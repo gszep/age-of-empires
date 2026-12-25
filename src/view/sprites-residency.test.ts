@@ -13,7 +13,8 @@ describe('late textures on frozen fog snapshots (#88)', () => {
   it.each([false, true])('finishes the tree mask without changing the frozen pose (body already loaded: %s)', bodyLoaded => {
     const state = createGame();
     const tree = treeOf(state);
-    state.elevation[Math.floor(tree.position.y) * state.width + Math.floor(tree.position.x)] = 3;
+    // A genuine plateau keeps the expected level independent of the hotspot.
+    state.elevation.fill(3);
     const assets = fakeAssets();
     const still = { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 };
     const atlas = (image: string): Atlas => ({ image, size: [16, 12], framesInFile: 1, scale: 2,
@@ -131,6 +132,7 @@ describe('late textures on frozen fog snapshots (#88)', () => {
 describe('cold unit frames (#287)', () => {
   it('keeps the complete old pose moving until every new page is ready, then swaps geometry and colour together', () => {
     const state = createGame(), assets = fakeAssets();
+    state.elevation.fill(2); // This test compares flat-projection displacement on a plateau.
     const entity = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
     const art = assets.entities.villager;
     art.animations.walk = { ...art.animations.idle };

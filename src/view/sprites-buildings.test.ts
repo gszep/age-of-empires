@@ -31,7 +31,8 @@ describe('TC mixed cast-shadow/body deltas (#199)', () => {
     }
     const state = createGame(199);
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
-    state.elevation[Math.floor(tc.position.y) * state.width + Math.floor(tc.position.x)] = 2;
+    // A plateau, not one raised tile whose mesh corners average its neighbours.
+    state.elevation.fill(2);
     return { assets, tcArt, state, tc, view: createEntityView(assets, tc) };
   }
 

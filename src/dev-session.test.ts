@@ -3,6 +3,11 @@ import { loadSession, loadSessionSetup, saveSession, SNAPSHOT_VERSION } from './
 import { applyCommand, createGame, stepGame } from './sim/game';
 import { checksumState } from './sim/checksum';
 import { FALLBACK_RULES } from './sim/data';
+import { createReplayGame } from './sim/replay';
+import { synchronizationHash } from './shared/checksum';
+import { SharedMatch } from './shared/match';
+import frozenFarm from './headless/fixtures/pre-farm-motion-v13.json';
+import type { MatchRecord } from './protocol/types';
 
 beforeEach(() => {
   const data = new Map<string, string>();
@@ -13,6 +18,37 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([13, 14] as const)('resumes v%s farming through dev and shared JSON snapshots without upgrading its policy', version => {
+  const record = { ...frozenFarm, version } as MatchRecord;
+  const state = createReplayGame(record);
+  expect(applyCommand(state, record.commands[0].command).ok).toBe(true);
+  while (state.tick < 350) stepGame(state);
+  const worker = state.entities.find(e => e.id === 2)!;
+  expect(worker.order.kind).toBe('gather');
+  expect(worker.carrying?.kind).toBe('food');
+  saveSession(state);
+  const resumed = loadSession(state.rules)!;
+  expect(resumed).toBeDefined();
+  const host = new SharedMatch(JSON.parse(JSON.stringify(state)));
+  host.humanTwo = true; // This frozen match has two idle strategies, not example AI.
+  for (const restored of [resumed, host.state]) {
+    if (version === 13) expect(restored).not.toHaveProperty('farmMotionVersion');
+    else expect(restored.farmMotionVersion).toBe(1);
+    expect(synchronizationHash(restored)).toBe(synchronizationHash(state));
+  }
+  let movingTicks = 0;
+  for (let i = 0; i < 100; i++) {
+    const before = { ...worker.position };
+    stepGame(state); stepGame(resumed); host.advance();
+    expect(synchronizationHash(resumed)).toBe(synchronizationHash(state));
+    expect(synchronizationHash(host.state)).toBe(synchronizationHash(state));
+    if (worker.position.x !== before.x || worker.position.y !== before.y) movingTicks++;
+  }
+  expect(movingTicks > 0).toBe(version === 14);
+  host.restart(record.seed, 'arabia');
+  expect(host.state.farmMotionVersion).toBe(1);
+});
 
 it.each([0, 1] as const)('resumes Arabia generation %s without upgrading legacy terrain or markers', version => {
   const state = createGame(30, undefined, undefined, 'arabia', undefined, undefined, undefined, version);

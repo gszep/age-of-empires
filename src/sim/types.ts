@@ -305,6 +305,8 @@ export interface GameState {
   herdClaimVersion?: 1;
   /** New matches allow Settlement reseeding; absent in pre-v13 recordings/snapshots. */
   settlementReseedVersion?: 1;
+  /** New matches enable in-field farm motion during harvesting; absent in pre-v14 recordings/snapshots. */
+  farmMotionVersion?: 1;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping.
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
   mapgenVersion?: 1 | 2 | 3;

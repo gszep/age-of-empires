@@ -7,6 +7,7 @@ import { FALLBACK_RULES } from '../sim/data';
 import { freeSpot } from '../sim/test-helpers/economy';
 import { SharedMatch } from '../shared/match';
 import { validateMatchRecord } from '../protocol/validate';
+import { MATCH_FORMAT_VERSION } from '../protocol/types';
 
 // Synthetic venue plumbing: real Inca construction/costs are covered by the
 // imported economy tests. Keep this compatibility test runnable without assets.
@@ -19,7 +20,7 @@ function fixture() {
   return { rules, state, worker, target };
 }
 
-it.each([12, 13] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
+it.each([12, 13, 14] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
   const { rules, worker, target } = fixture();
   // A v12 launch config starts current rules; only recorded v12 playback is legacy.
   const { record } = await runMatch({ version: 12, seed: 321, maxTimeSeconds: 20 }, {
@@ -31,19 +32,19 @@ it.each([12, 13] as const)('v%s replays a recorded Settlement reseed with versio
       return [{ kind: 'reseed', player: 1, buildingId: venue.id, enabled: true }];
     } }, 2: { decide: () => [] },
   }, rules);
-  expect(record.version).toBe(13);
+  expect(record.version).toBe(MATCH_FORMAT_VERSION);
   expect(record.result.rejectedCommands).toEqual([]);
   const reseed = record.commands.find(c => c.command.kind === 'reseed')!;
   expect(reseed).toBeDefined();
   const wire = JSON.parse(JSON.stringify({ ...record, version, result: { ...record.result, version } }));
-  if (version === 12) {
-    // Independent legacy expectation: execute the build, omit the rejected
-    // reseed from state evolution, but retain it in the recording being replayed.
+  if (version < MATCH_FORMAT_VERSION) {
+    // Synthetic legacy control (not a frozen recording): omit the v14 marker,
+    // execute the build, and reject reseed only in v12. Keep every command.
     const expected = createReplayGame(wire, rules);
     wire.checksums = [];
     while (expected.tick < record.checksums.at(-1)!.tick) {
       for (const entry of record.commands.filter(c => c.tick === expected.tick)) {
-        if (entry.command.kind === 'reseed') {
+        if (version === 12 && entry.command.kind === 'reseed') {
           const before = checksumState(expected);
           expect(applyCommand(expected, entry.command).ok).toBe(false);
           expect(checksumState(expected)).toBe(before);
@@ -61,7 +62,7 @@ it.each([12, 13] as const)('v%s replays a recorded Settlement reseed with versio
   expect(replayRecord(wire, rules, state => {
     if (state.tick <= reseed.tick) return;
     checkedOutcome = true;
-    expect(state.players[1].autoReseedFarms).toBe(version === 13 ? true : undefined);
+    expect(state.players[1].autoReseedFarms).toBe(version >= 13 ? true : undefined);
   })).toEqual({ ok: true, checked: wire.checksums.length });
   expect(checkedOutcome).toBe(true);
 });

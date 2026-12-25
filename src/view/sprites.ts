@@ -9,7 +9,7 @@ import { rulesForPlayer } from '../sim/civilizations';
 import { unitRulesForEntity } from '../sim/rules';
 import { hasGarrisonFlag } from '../sim/garrison';
 import { corpseAgeSeconds, swingSeconds } from '../sim/game';
-import { createTerrainPatch, elevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
+import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
 import { contourLayerOrder, groundLayerOrder, projectileLayerOrder, rallyLayerOrder, spriteLayerOrder } from './render-order';
 import { worldToIso, isoDepth, TILE_H } from './iso';
 import type { Entity, GameState, Point, ReadonlyGameState, DeepReadonly } from '../sim/types';
@@ -624,8 +624,13 @@ export function applyFrame(
   frameIndex: number,
   position: Point,
   tint: number,
+  groundHeightPixels = 0,
 ): void {
   const mesh = piece.mesh;
+  const iso = worldToIso(position.x, position.y);
+  // Reset even an empty frame: caller-applied layer offsets must never build
+  // up while a piece is hidden. Cold (nonempty) pages still get full geometry.
+  mesh.position.set(iso.x, iso.y + groundHeightPixels, 0);
   const frame = atlas.frames[Math.min(frameIndex, atlas.frames.length - 1)];
   const page = frame && atlasPage(atlas, frame);
   // Shadow atlases hold zero-sized entries where a frame casts none.
@@ -667,9 +672,8 @@ export function applyFrame(
   const w = frame.w / scale;
   const h = frame.h / scale;
   mesh.scale.set(w, h, 1);
-  const iso = worldToIso(position.x, position.y);
   // Anchor the hotspot at the entity ground position.
-  mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y - h / 2 + frame.cy / scale, 0);
+  mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y + groundHeightPixels - h / 2 + frame.cy / scale, 0);
 }
 
 /** Resolve the imported entity data for a given game entity (used by view effects to get particle definitions). */
@@ -695,13 +699,13 @@ function buildingDamageFraction(entity: Entity): number {
 
 function updateDamage(
   view: EntityView, assets: ContentAssets, state: ReadonlyGameState, entity: Entity,
-  imported: ImportedEntity | undefined, animationName: string, frameIndex: number, depth: number, time: number,
+  imported: ImportedEntity | undefined, animationName: string, frameIndex: number, depth: number, time: number, raise: number,
 ): void {
   const lost = buildingDamageFraction(entity);
   const standing = lost > 0;
   const damageAtlas = standing ? imported?.atlases[`${animationName}-damage`] : undefined;
   if (view.damage && damageAtlas) {
-    applyFrame(view.damage, assets, damageAtlas, frameIndex, entity.position, 0x000000);
+    applyFrame(view.damage, assets, damageAtlas, frameIndex, entity.position, 0x000000, raise);
     view.damage.mesh.renderOrder = spriteLayerOrder(depth, 1.5);
     (view.damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
   } else if (view.damage) {
@@ -741,7 +745,7 @@ function updateDamage(
     const frames = effect.atlas.framesInFile;
     const frame = Math.floor(((time / cycle) + phase) * frames) % Math.max(1, frames);
     applyFrame(piece, assets, effect.atlas, frame,
-      { x: 0, y: 0 }, 0xffffff);
+      { x: 0, y: 0 }, 0xffffff, raise);
     // Placed by hand: the offset is in sprite pixels from the hotspot, y
     // down, and applyFrame anchored the hotspot at the origin.
     piece.mesh.position.x += iso.x + flame.offset[0];
@@ -800,7 +804,7 @@ export function createFlagView(assets: ContentAssets | undefined, owner: number)
 /** The flag waves on its own clock; it marks a place, not a moment. */
 export function updateFlagView(
   view: EntityView, assets: ContentAssets | undefined,
-  owner: number, position: Point, time: number,
+  owner: number, position: Point, time: number, groundHeightPixels = 0,
 ): void {
   const flag = assets?.entities[profileArtKey(assets, owner, 'rally-flag')];
   const atlas = flag?.atlases['idle'];
@@ -815,19 +819,21 @@ export function updateFlagView(
   const depth = isoDepth(position.x, position.y);
   const shadowAtlas = flag?.atlases['idle-shadow'];
   if (shadowAtlas) {
-    applyFrame(view.shadow, assets, shadowAtlas, frame, position, 0x000000);
+    applyFrame(view.shadow, assets, shadowAtlas, frame, position, 0x000000, groundHeightPixels);
     view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
     configureShadow(view.shadow, assets);
+  } else {
+    view.shadow.mesh.visible = false;
   }
   // Over every sprite: the flag marks a point on the map, and a building
   // between the camera and that point must not swallow it.
-  applyFrame(view.body, assets, atlas, frame, position, 0xffffff);
+  applyFrame(view.body, assets, atlas, frame, position, 0xffffff, groundHeightPixels);
   view.body.mesh.renderOrder = rallyLayerOrder(depth);
   const colorAtlas = flag?.atlases['idle-playercolor'];
   if (colorAtlas && owner !== 0) {
     applyFrame(
       view.color, assets, colorAtlas, frame, position,
-      view.color.mapNode ? 0xffffff : PLAYER_COLORS[owner],
+      view.color.mapNode ? 0xffffff : PLAYER_COLORS[owner], groundHeightPixels,
     );
     view.color.mesh.renderOrder = rallyLayerOrder(depth, 1);
     (view.color.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
@@ -1049,7 +1055,7 @@ function updateFarmView(
   }
   if (!view.patch) return;
   const iso = worldToIso(entity.position.x - entity.radius, entity.position.y - entity.radius);
-  view.patch.position.set(iso.x, iso.y + elevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS, 0);
+  view.patch.position.set(iso.x, iso.y + interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS, 0);
   view.patch.renderOrder = groundLayerOrder(200, isoDepth(entity.position.x, entity.position.y));
   view.patch.visible = !entity.dead;
 }
@@ -1076,7 +1082,7 @@ function updateGarrisonFlags(
     bodies.push(body); colors.push(color);
     view.group.add(body.mesh, color.mesh);
   }
-  const raise = elevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
+  const raise = interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
   for (let i = 0; i < count; i++) {
     const body = bodies[i], color = colors[i], flag = flags[i];
     const depth = isoDepth(entity.position.x, entity.position.y);
@@ -1117,6 +1123,7 @@ export function updateEntityView(
   hasGarrison = hasGarrisonFlag(entity),
 ): void {
   const depth = isoDepth(entity.position.x, entity.position.y);
+  const raise = interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
   view.soundPose = undefined;
   // A new animation may have no contour. Do not leave the previous animation
   // eligible for updateOcclusion to revive after its texture expires.
@@ -1206,8 +1213,7 @@ export function updateEntityView(
       Math.floor(elapsed / duration * deathEffect.atlas.framesInFile));
     view.frameIndex = frame;
     view.animationState = `${choice.key}/death-effect/${imported!.deathEffect}`;
-    applyFrame(view.body, assets, deathEffect.atlas, frame, entity.position, 0xffffff);
-    view.body.mesh.position.y += elevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
+    applyFrame(view.body, assets, deathEffect.atlas, frame, entity.position, 0xffffff, raise);
     view.body.mesh.renderOrder = spriteLayerOrder(depth, 9);
     if (elapsed >= duration) view.body.mesh.visible = false;
     for (const piece of [view.shadow, view.color, view.outline]) piece.mesh.visible = false;
@@ -1379,21 +1385,21 @@ export function updateEntityView(
   const shadowAtlas = imported?.atlases[`${choice.name}-shadow`];
   if (shadowAtlas && !entity.dead) {
     // Mask sheets are neutral white, so the shadow asks for black here.
-    applyFrame(view.shadow, assets, shadowAtlas, frameIndex, entity.position, 0x000000);
+    applyFrame(view.shadow, assets, shadowAtlas, frameIndex, entity.position, 0x000000, raise);
     view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
     configureShadow(view.shadow, assets);
   } else {
     view.shadow.mesh.visible = false;
   }
 
-  applyFrame(view.body, assets, atlas, frameIndex, entity.position, tint);
+  applyFrame(view.body, assets, atlas, frameIndex, entity.position, tint, raise);
   view.frameIndex = frameIndex;
   view.body.mesh.renderOrder = spriteLayerOrder(depth);
   (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = animation.alpha ?? 1;
   // The leap over the school, on the same clock; its empty frames draw nothing.
   const leapAtlas = imported?.atlases['leap'];
   if (view.leap && leapAtlas && !entity.dead) {
-    applyFrame(view.leap, assets, leapAtlas, frameIndex % leapAtlas.framesInFile, entity.position, tint);
+    applyFrame(view.leap, assets, leapAtlas, frameIndex % leapAtlas.framesInFile, entity.position, tint, raise);
     view.leap.mesh.renderOrder = spriteLayerOrder(depth, 2);
   } else if (view.leap) {
     view.leap.mesh.visible = false;
@@ -1406,7 +1412,7 @@ export function updateEntityView(
     // A ramp piece reads the colour from the palette, so it draws untinted;
     // without imported ramps the sheet is multiplied by the flat player colour.
     const colorTint = view.color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner];
-    applyFrame(view.color, assets, colorAtlas, frameIndex, entity.position, colorTint);
+    applyFrame(view.color, assets, colorAtlas, frameIndex, entity.position, colorTint, raise);
     view.color.mesh.renderOrder = spriteLayerOrder(depth, 1);
     (view.color.mesh.material as THREE.MeshBasicMaterial).opacity =
       (entity.buildProgress !== undefined ? 0.85 : 1) * (animation.alpha ?? 1);
@@ -1416,14 +1422,14 @@ export function updateEntityView(
   (view.body.mesh.material as THREE.MeshBasicMaterial).opacity =
     (entity.buildProgress !== undefined ? 0.85 : 1) * (animation.alpha ?? 1);
 
-  updateDamage(view, assets, state, entity, imported, choice.name, frameIndex, depth, time);
+  updateDamage(view, assets, state, entity, imported, choice.name, frameIndex, depth, time, raise);
 
   // The contour AoE2 shows through a building that hides a unit. It is
   // positioned every frame but stays hidden until `updateOcclusion` finds
   // something actually drawing in front of it.
   const outlineAtlas = imported?.atlases[`${choice.name}-outline`];
   if (outlineAtlas && view.outlineColor !== undefined && isUnit(entity.kind) && !entity.dead) {
-    applyFrame(view.outline, assets, outlineAtlas, frameIndex, entity.position, view.outlineColor);
+    applyFrame(view.outline, assets, outlineAtlas, frameIndex, entity.position, view.outlineColor, raise);
     // Above all bodies at every map depth. Visibility admits the whole entity;
     // ground fog remains below sprites and unseen units have no live view.
     view.outline.mesh.renderOrder = contourLayerOrder(depth);
@@ -1473,7 +1479,7 @@ export function updateEntityView(
       const frame = layerFrameIndex(anim, sheet, view.facing, elapsed, !!entity.dead);
       const pieceOrder = layer.belowBody ? -2 : 2 + index * 2;
       const order = spriteLayerOrder(depth, pieceOrder);
-      applyFrame(piece, assets, sheet, frame, entity.position, 0xffffff);
+      applyFrame(piece, assets, sheet, frame, entity.position, 0xffffff, raise);
       piece.mesh.position.x += layer.x;
       piece.mesh.position.y -= layer.y;
       piece.mesh.renderOrder = order;
@@ -1485,7 +1491,7 @@ export function updateEntityView(
         const maskSheet = imported.atlases[`${layer.animation}-${suffix}`];
         if (suffix === 'shadow' && layer.shadow === false) continue;
         if (!maskSheet || entity.dead || (suffix === 'outline' && view.outlineColor === undefined)) continue;
-        applyFrame(part, assets, maskSheet, frame, entity.position, tint);
+        applyFrame(part, assets, maskSheet, frame, entity.position, tint, raise);
         part.mesh.position.x += layer.x; part.mesh.position.y -= layer.y;
         if (suffix === 'shadow') {
           part.mesh.renderOrder = groundLayerOrder(500, depth); configureShadow(part, assets);
@@ -1493,7 +1499,7 @@ export function updateEntityView(
       }
       const mask = imported.atlases[`${layer.animation}-playercolor`];
       if (colorPiece && mask && entity.owner !== 0) {
-        applyFrame(colorPiece, assets, mask, frame, entity.position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner]);
+        applyFrame(colorPiece, assets, mask, frame, entity.position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise);
         colorPiece.mesh.position.x += layer.x;
         colorPiece.mesh.position.y -= layer.y;
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);
@@ -1503,7 +1509,7 @@ export function updateEntityView(
       const damage = view.layerDamage?.[index];
       const damageAtlas = imported.atlases[`${layer.animation}-damage`];
       if (damage && damageAtlas && lost > 0) {
-        applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000);
+        applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000, raise);
         damage.mesh.position.x += layer.x; damage.mesh.position.y -= layer.y;
         damage.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1.5);
         (damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
@@ -1523,7 +1529,7 @@ export function updateEntityView(
     // Annex art is anchored by its own frame hotspot; the DAT misplacement
     // is display-order metadata here, not an additional world offset.
     const order = spriteLayerOrder(depth, 1 + index * 2);
-    applyFrame(piece, assets, annexAtlas, 0, entity.position, 0xffffff);
+    applyFrame(piece, assets, annexAtlas, 0, entity.position, 0xffffff, raise);
     piece.mesh.renderOrder = order;
     // A mask fits only the art it was decoded with. The Asian Castle/Imperial
     // front pieces have no player-colour layer, and borrowing the Dark Age
@@ -1532,7 +1538,7 @@ export function updateEntityView(
     if (colorPiece && annexColorAtlas && entity.owner !== 0) {
       applyFrame(
         colorPiece, assets, annexColorAtlas, 0, entity.position,
-        colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner],
+        colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise,
       );
       colorPiece.mesh.renderOrder = spriteLayerOrder(depth, 2 + index * 2);
       (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
@@ -1543,19 +1549,11 @@ export function updateEntityView(
     // anchored by their own hotspot and drawn below every body.
     const annexShadowAtlas = annex.atlases[`annex${index}-${annexName}-shadow`];
     if (shadowPiece && annexShadowAtlas) {
-      applyFrame(shadowPiece, assets, annexShadowAtlas, 0, entity.position, 0x000000);
+      applyFrame(shadowPiece, assets, annexShadowAtlas, 0, entity.position, 0x000000, raise);
       shadowPiece.mesh.renderOrder = groundLayerOrder(500, depth);
       configureShadow(shadowPiece, assets);
     } else if (shadowPiece) {
       shadowPiece.mesh.visible = false;
     }
   }
-
-  // `applyFrame` anchors every piece on the flat world point. Raise the whole
-  // assembled entity by the surveyed level after all body/mask/annex updates.
-  const raise = elevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
-  for (const piece of [
-    view.shadow, view.body, view.color, view.outline, ...view.annexes, ...view.annexColors,
-    ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? []), ...(view.layerDamage ?? []),
-  ]) piece.mesh.position.y += raise;
 }

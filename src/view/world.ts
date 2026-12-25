@@ -1,8 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { attribute, floor, fract, smoothstep as smoothstepNode, texture as textureNode, uv, vec2 } from 'three/tsl';
-import { TILE_W, TILE_H, worldToIso } from './iso';
+import { TILE_W, TILE_H, worldToIso, isoToWorld } from './iso';
 import { isOpenWater } from '../sim/mapgen';
-import { elevationAt } from '../sim/elevation';
 import { maskU, nativeMaskLayout, type ContentAssets, type ImportedTerrain } from './assets';
 import { createFoam } from './foam';
 import { GROUND_FOG_ORDER } from './render-order';
@@ -23,7 +22,7 @@ export const ELEVATION_PIXELS = TILE_H / 2;
 
 export function elevatedWorldToIso(state: ReadonlyGameState, x: number, y: number) {
   const iso = worldToIso(x, y);
-  return { x: iso.x, y: iso.y + elevationAt(state, x, y) * ELEVATION_PIXELS };
+  return { x: iso.x, y: iso.y + interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS };
 }
 
 function cornerElevation(state: ReadonlyGameState, x: number, y: number): number {
@@ -35,6 +34,86 @@ function cornerElevation(state: ReadonlyGameState, x: number, y: number): number
     count++;
   }
   return count ? total / count : 0;
+}
+
+/**
+ * Piecewise planar height interpolation using triangle-based linear
+ * interpolation. Renders smooth slopes within each tile's two triangles:
+ * - Triangle 1 (NWS): corners (x,y), (x+1,y), (x+1,y+1)
+ * - Triangle 2 (NSE): corners (x,y), (x+1,y+1), (x,y+1)
+ * Each triangle is a planar surface; height is linear within it.
+ * Uses corner elevation averages, same as terrain mesh vertex heights.
+ */
+export function interpolatedElevationAt(
+  state: ReadonlyGameState, px: number, py: number,
+): number {
+  if (state.width <= 0 || state.height <= 0) return 0;
+  // Keep the last tile at the exact right/bottom edge, with fraction 1.
+  // Outside the board extend its rim height, never a tile-centre step.
+  const x = Math.max(0, Math.min(state.width, px));
+  const y = Math.max(0, Math.min(state.height, py));
+  const tx = Math.min(Math.floor(x), state.width - 1);
+  const ty = Math.min(Math.floor(y), state.height - 1);
+  const fx = x - tx;
+  const fy = y - ty;
+
+  // Get the four corner elevations for this tile
+  const h00 = cornerElevation(state, tx, ty);        // (0, 0) corner
+  const h10 = cornerElevation(state, tx + 1, ty);    // (1, 0) corner
+  const h11 = cornerElevation(state, tx + 1, ty + 1); // (1, 1) corner
+  const h01 = cornerElevation(state, tx, ty + 1);    // (0, 1) corner
+
+  // Determine which triangle contains the point and interpolate linearly
+  if (fx >= fy) {
+    // Triangle 1: vertices (0,0,h00), (1,0,h10), (1,1,h11)
+    // Plane equation: z = h00 + (h10 - h00)*fx + (h11 - h10)*fy
+    return h00 + (h10 - h00) * fx + (h11 - h10) * fy;
+  } else {
+    // Triangle 2: vertices (0,0,h00), (1,1,h11), (0,1,h01)
+    // Plane equation: z = h00 + (h11 - h01)*fx + (h01 - h00)*fy
+    return h00 + (h11 - h01) * fx + (h01 - h00) * fy;
+  }
+}
+
+/** Exact inverse of the rendered N–S triangles. Along a screen ray x and y
+ * increase together, parallel to that diagonal, so height is linear between
+ * integer tile-edge crossings. Solve those segments, front to back, rather
+ * than leaving the residual (or oscillation) of a fixed number of iterations.
+ * Prefer actual ground to the clamped extension outside the board. */
+export function elevatedIsoToWorld(state: ReadonlyGameState, sx: number, sy: number) {
+  const base = isoToWorld(sx, sy);
+  const point = (t: number) => ({ x: base.x + t, y: base.y + t });
+  const lift = (t: number) => interpolatedElevationAt(state, base.x + t, base.y + t) * ELEVATION_PIXELS / TILE_H;
+  const crossings = new Set<number>();
+  for (let x = 0; x <= state.width; x++) crossings.add(x - base.x);
+  for (let y = 0; y <= state.height; y++) crossings.add(y - base.y);
+  const edges = [...crossings].sort((a, b) => b - a);
+  let outside: number | undefined;
+  const accept = (t: number) => {
+    const p = point(t), epsilon = 1e-9;
+    if (p.x >= -epsilon && p.y >= -epsilon && p.x <= state.width + epsilon && p.y <= state.height + epsilon) return p;
+    outside ??= t;
+    return undefined;
+  };
+  // Beyond either end both coordinates are clamped: height is constant.
+  const front = lift(edges[0]);
+  if (front >= edges[0]) {
+    const hit = accept(front); if (hit) return hit;
+  }
+  let hi = edges[0], fhi = hi - lift(hi);
+  for (const lo of edges.slice(1)) {
+    const flo = lo - lift(lo);
+    if (Math.abs(fhi) < 1e-12 || fhi * flo <= 0) {
+      const t = Math.abs(fhi) < 1e-12 ? hi : lo - flo * (hi - lo) / (fhi - flo);
+      const hit = accept(t); if (hit) return hit;
+    }
+    hi = lo; fhi = flo;
+  }
+  const back = lift(hi);
+  if (back <= hi) {
+    const hit = accept(back); if (hit) return hit;
+  }
+  return point(outside ?? back);
 }
 
 /** One mesh per terrain class, hence four draw calls regardless of board size.

@@ -34,7 +34,7 @@ import type { ConfirmationResult, ProductionItem, ResourceStatus, ScoreRow } fro
 import { costLabel, displayName as nameFrom, plainHelp } from './view/names';
 import { contextCursor, cursorCss } from './view/cursors';
 import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, type EntityView } from './view/sprites';
-import { createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, elevatedWorldToIso, elevationAt, ELEVATION_PIXELS } from './view/world';
+import { createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS } from './view/world';
 import { createScatter, fillScatter } from './view/scatter';
 import { createCueWatcher, pollCues } from './view/cues';
 import { ConstructionCues } from './view/construction-cues';
@@ -902,14 +902,7 @@ function screenToWorld(clientX: number, clientY: number): Point {
   const rect = renderer.domElement.getBoundingClientRect();
   const sx = (clientX - rect.left - rect.width / 2) / zoom + cameraCenter.x;
   const sy = -((clientY - rect.top - rect.height / 2) / zoom) + cameraCenter.y;
-  let point = isoToWorld(sx, sy);
-  // Invert the raised terrain iteratively: the first pass finds the tile on
-  // the flat projection, the second removes that tile's surveyed screen lift.
-  for (let pass = 0; pass < 2; pass++) {
-    const raise = elevationAt(game, point.x, point.y) * ELEVATION_PIXELS;
-    point = isoToWorld(sx, sy - raise);
-  }
-  return point;
+  return elevatedIsoToWorld(game, sx, sy);
 }
 
 function pickEntity(point: Point, intent: 'selection' | 'context' = 'context'): Entity | undefined {
@@ -1960,10 +1953,9 @@ function syncScene(time: number): void {
       views.set(key, flagView);
       scene.add(flagView.group);
     }
-    view.updateFlagView(flagView, assets, entity.owner, entity.rally.target, time);
-    flagView.body.mesh.position.y += elevationAt(
+    view.updateFlagView(flagView, assets, entity.owner, entity.rally.target, time, interpolatedElevationAt(
       game, entity.rally.target.x, entity.rally.target.y,
-    ) * ELEVATION_PIXELS;
+    ) * ELEVATION_PIXELS);
   }
 
   // Arrows in flight. They are simulation state, so they render from it
@@ -2006,7 +1998,7 @@ function syncScene(time: number): void {
     const art = projectile.art ?? shooterRules?.unpacked?.projectileArt ?? shooterRules?.projectileArt ?? 'arrow';
     view.updateProjectileView(
       entityView, assets, position, heading, progress, span, projectile.launchHeight,
-      profileArtKey(assets, projectile.owner, art), time, elevationAt(game, position.x, position.y) * ELEVATION_PIXELS,
+      profileArtKey(assets, projectile.owner, art), time, interpolatedElevationAt(game, position.x, position.y) * ELEVATION_PIXELS,
       projectile.impact?.effect,
     );
   }
@@ -2260,7 +2252,7 @@ renderer.setAnimationLoop(now => {
     game.entities.some(e => e.id === id && (!e.dead || isCarcass(e))));
   syncScene(gameTimeSeconds(game));
   effectPlayer.update(gameTimeSeconds(game), now / 1000, effectSnapshot?.visibleIds,
-    point => elevationAt(game, point.x, point.y) * ELEVATION_PIXELS);
+    point => interpolatedElevationAt(game, point.x, point.y) * ELEVATION_PIXELS);
   fog.mesh.visible = !revealMap;
   if (!revealMap) fog.update(game);
 

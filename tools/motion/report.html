@@ -1,0 +1,51 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Empires Lab · Motion comparison</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101819;color:#f2eee2;font:16px/1.55 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:5vh 4vw}header,footer{color:#aabebd}header{font:bold 12px monospace;letter-spacing:.15em;color:#ebbe77}h1{font:normal clamp(2rem,5vw,3.8rem) Georgia,serif;letter-spacing:-.04em;margin:12px 0}h2{font-size:16px;font-weight:500;margin:0 0 12px;color:var(--c)}section{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:24px}article{min-width:0;background:#172425;border:1px solid #304043;padding:16px;border-radius:10px}canvas{width:100%;background:#101819;display:block;border-radius:5px}p{margin:10px 0}output{font:14px monospace;white-space:nowrap}nav{display:flex;align-items:center;gap:18px;margin:20px 0}button{padding:10px 18px;font:600 15px system-ui;background:#f3d19a;border:0;border-radius:6px;color:#151d20;cursor:pointer}input{width:100%;min-width:60px;accent-color:#ebb66a}small,footer{font-size:14px;color:#abc0bf}footer{padding-top:14px;border-top:1px solid #314446}strong{font-weight:500;color:#f1e5cb}@media(max-width:670px){section{grid-template-columns:1fr}main{padding:16px}article{padding:10px}}
+</style>
+<main><header>EMPIRES LAB &nbsp; / &nbsp; FRAME ANALYSIS</header>
+<h1>Motion comparison</h1><div id="intro">Selection-ring centers in two fixed-camera clips, resized to fit 480 × 280. Compare spans in ring diameters when the zoom differs.</div>
+<section></section><nav><button type="button">Play</button><input aria-label="Time" type="range" min="0" value="0"><output></output></nav>
+<footer><strong>Read the trace.</strong> The dot marks the current sample. A gap means the ring was not detected. The shaded path shows the full recording. Width and height are the central 90% of the measured positions, not total distance traveled. Camera movement will also move the trace.</footer></main>
+<script>
+const model=/*METRICS*/null;
+const $=s=>document.querySelector(s),range=$('input'),button=$('button');
+const {clips,frames,fps}=model;range.max=frames-1;
+const colors=['#ecb872','#63dbbf'];
+const contexts=clips.map(({metrics:m,offset,label,radius,pose},i)=>{
+ const pane=document.createElement('article');pane.style.setProperty('--c',colors[i]);
+ pane.innerHTML=`<h2></h2><canvas width="480" height="280"></canvas><p>Width ${m.dx.toFixed(1)} px &nbsp; · &nbsp; Height ${m.dy.toFixed(1)} px<br>${m.horizontalDiameters.toFixed(2)} × ${m.verticalDiameters.toFixed(2)} ring diameters</p><small>${m.valid}/${frames} samples · radius ${radius} px · start ${offset.toFixed(2)} s</small>`;
+ pane.querySelector('h2').textContent=`${i?'B':'A'} · ${label}`;
+ const animation=document.createElement('p');
+ const scored=pose.bouts.filter(b=>b.status!=='unscored');
+ animation.textContent=!pose.bouts.length?'No sustained movement to assess.':
+   `${scored.filter(b=>b.status==='pose changed').length} of ${scored.length} scored walks show pose change. ${pose.bouts.length-scored.length} unscored.`;
+ pane.append(animation);
+ for(const bout of pose.bouts){
+   const seek=document.createElement('button');seek.textContent=`${(bout.start/fps).toFixed(1)}s · ${bout.status}`;
+   seek.style.cssText='font-size:13px;margin:3px;padding:7px';
+   seek.onclick=()=>{stop();range.value=bout.start;draw()};pane.append(seek);
+ }
+ $('section').append(pane);return pane.querySelector('canvas').getContext('2d');
+});
+function draw(){
+ const at=Number(range.value);$('output').value=`${(at/fps).toFixed(1)} / ${((frames-1)/fps).toFixed(1)} s`;
+ clips.forEach(({points},i)=>{
+  const g=contexts[i];g.clearRect(0,0,480,280);g.lineWidth=1;g.strokeStyle='#233334';
+  for(let x=0;x<480;x+=40)g.strokeRect(x+.5,.5,40,280);
+  for(let y=0;y<280;y+=40)g.strokeRect(.5,y+.5,480,40);
+  g.strokeStyle=colors[i];g.lineWidth=3;g.lineCap='round';g.lineJoin='round';
+  for(const end of [frames-1,at]){
+   g.globalAlpha=end===at?1:.24;g.beginPath();
+   for(let j=0;j<=end;j++){const p=points[j];if(!p)continue;if(points[j-1])g.lineTo(p.x,p.y);else g.moveTo(p.x,p.y)}g.stroke();
+  }
+  const p=points[at];g.globalAlpha=1;g.fillStyle=colors[i];g.font='14px monospace';
+  if(p){g.beginPath();g.arc(p.x,p.y,5,0,Math.PI*2);g.fill();g.fillText(`x ${p.x.toFixed(1)}  y ${p.y.toFixed(1)}`,14,24)}else g.fillText('No detection',14,24);
+  g.fillText(clips[i].pose.states[at],14,264);
+ });
+}
+let timer;function stop(){clearInterval(timer);timer=null;button.textContent='Play'}
+button.onclick=()=>{if(timer){stop();return}if(+range.value>=frames-1)range.value=0;button.textContent='Pause';timer=setInterval(()=>{range.stepUp();draw();if(+range.value===frames-1)stop()},1000/fps)};
+range.oninput=()=>{stop();draw()};draw();
+$('footer').append(' Pose change is estimated from an isolated blue unit. Each movement segment needs at least two above-noise comparisons within 0.8 seconds. Low change warrants inspection; this is not proof of a correct walk cycle.');
+</script></html>

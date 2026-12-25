@@ -24,7 +24,7 @@ import { rulesForPlayer } from '../sim/civilizations';
 import type { GameState, ReadonlyGameState, PlayerId } from '../sim/types';
 import { atlasPage, spriteTexture, type Atlas, type ContentAssets, type ImportedTerrain } from './assets';
 import { isoDepth, worldToIso } from './iso';
-import { elevationAt, ELEVATION_PIXELS, FOG_EXPLORED } from './world';
+import { interpolatedElevationAt, ELEVATION_PIXELS, FOG_EXPLORED } from './world';
 
 interface Pass {
   /** Which of the biome's three objects. */
@@ -199,7 +199,7 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
     const h = frame.h / scale;
     mesh.scale.set(w, h, 1);
     const iso = worldToIso(x, y);
-    iso.y += elevationAt(state, x, y) * ELEVATION_PIXELS;
+    iso.y += interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS;
     mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y - h / 2 + frame.cy / scale, 0);
     // Among the entity bodies, at its own depth, so a villager walks in
     // front of a bush and behind the next one.

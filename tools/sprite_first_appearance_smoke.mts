@@ -1,6 +1,7 @@
 /** #287: an already visible unit must survive a cold animation-page load. */
 import assert from 'node:assert/strict';
 import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { immutableWatch } from './vite-watch.ts';
 import { createGame, stepGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -18,7 +19,9 @@ for (let y = -2; y <= 2; y++) for (let x = -2; x <= 15; x++) {
 stepGame(state);
 const { rules: ignored, ...saved } = state;
 const server = await startServer({ plugins: [{
-  name: 'first-appearance-probe', enforce: 'pre', transform(code, id) {
+  name: 'first-appearance-probe', enforce: 'pre',
+  config: () => ({ server: { watch: immutableWatch } }),
+  transform(code, id) {
     if (id.endsWith('/src/main.ts')) {
       const anchor = 'renderer.render(scene, camera);';
       assert(code.includes(anchor));
@@ -26,17 +29,19 @@ const server = await startServer({ plugins: [{
         globalThis.__sampleSprite?.(); ${anchor}`);
     }
     if (id.endsWith('/src/view/assets.ts')) {
-      const anchor = 'loader.loadAsync(CONTENT_BASE + image).then(texture => {';
+      // Hold the shared entry before choosing BC or PNG, not a PNG-only loader.
+      const anchor = 'const loadPage = async () => {';
       assert(code.includes(anchor));
-      return code.replace(anchor, '(async () => { await globalThis.__holdSprite?.(image); return loader.loadAsync(CONTENT_BASE + image); })().then(texture => {');
+      return code.replace(anchor, `${anchor} await globalThis.__holdSprite?.(image);`);
     }
   },
-}], port: 5267 });
+}], port: 5267, publicDir: process.env.OWNED_PUBLIC ?? 'public' });
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
+  await page.evaluateOnNewDocument('globalThis.__name = f => f');
   await page.goto('http://127.0.0.1:5267/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert.equal((await query({ type: 'snapshot' })).entities.length, saved.entities.length);
@@ -51,7 +56,9 @@ try {
     const atlas = w.__spriteAssets.entities[key].atlases.walk;
     w.__walkImages = (atlas.pages ?? [atlas]).map((p: any) => p.image);
     w.__held = []; w.__samples = [];
-    w.__holdSprite = (image: string) => new Promise<void>(resolve => w.__held.push({ image, resolve }));
+    w.__holdSprite = (image: string) => {
+      if (w.__walkImages.includes(image)) return new Promise<void>(resolve => w.__held.push({ image, resolve }));
+    };
     w.__sampleSprite = () => {
       const v = w.__spriteViews.get(`e${id}`);
       w.__samples.push({ body: v.body.mesh.visible, color: v.color.mesh.visible,

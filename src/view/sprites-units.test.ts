@@ -14,7 +14,8 @@ describe('surveyed elevation', () => {
   it('raises fallback entities onto their terrain level', () => {
     const state = createGame();
     const entity = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
-    state.elevation[Math.floor(entity.position.y) * state.width + Math.floor(entity.position.x)] = 3;
+    // Every corner under the entity must belong to the level-three plateau.
+    state.elevation.fill(3);
     const view = createEntityView(undefined, entity);
     updateEntityView(view, undefined, state, entity, 0);
     const flat = worldToIso(entity.position.x, entity.position.y);
@@ -423,6 +424,53 @@ describe('what a death leaves behind', () => {
     // The felled trunk has no animation to play out, so the stump is immediate.
     updateEntityView(view, assets, state, tree, 1);
     expect(view.animationState).toBe('tree-oak/decay');
+  });
+
+  it.each([
+    { name: 'death only', hasDecay: false, frames: [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3] },
+    { name: 'death then decay', hasDecay: true, frames: [0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3] },
+  ])('advances $name and holds its terminal frame on the simulation clock (#350)', ({ hasDecay, frames }) => {
+    const assets = corpseAssets();
+    const art = assets.entities.villager;
+    for (const name of ['death', 'decay']) {
+      art.animations[name] = { frames: 4, directions: 1, frameSeconds: 0.25, mirroringMode: 0 };
+      art.atlases[name] = { image: `villager/${name}.png`, size: [16, 4], framesInFile: 4,
+        frames: Array.from({ length: 4 }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })) };
+      const texture = new THREE.DataTexture(new Uint8Array(16 * 4 * 4).fill(255), 16, 4);
+      texture.needsUpdate = true;
+      assets.textures.set(art.atlases[name].image, texture);
+    }
+    if (!hasDecay) {
+      delete art.animations.decay;
+      delete art.atlases.decay;
+      assets.textures.delete('villager/decay.png');
+    }
+    const state = createGame();
+    const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    applyCommand(state, { kind: 'delete', player: 1, entityIds: [villager.id] });
+    const view = createEntityView(assets, villager);
+    expect(view.fallback).toBeFalsy();
+    // 20 simulation ticks/second: sample before/on every frame boundary,
+    // then past both one-second clips. Wall time stays fixed throughout.
+    const ticks = [0, 4, 5, 9, 10, 14, 15, 19, 20, 24, 25, 29, 30, 34, 35, 39, 40, 45, 50, 55];
+    const startedAt = state.tick;
+    for (const [i, tick] of ticks.entries()) {
+      run(state, tick - (ticks[i - 1] ?? 0));
+      updateEntityView(view, assets, state, villager, 100);
+      const name = hasDecay && tick >= 20 ? 'decay' : 'death';
+      const frame = frames[i];
+      expect(state.tick).toBe(startedAt + tick);
+      expect(state.entities).toContain(villager);
+      expect([view.animationState, view.frameIndex], `corpse age: ${tick} ticks`)
+        .toEqual([`villager/${name}`, frame]);
+      expect(view.body.mesh.visible).toBe(true);
+      expect((view.body.mesh.material as THREE.MeshBasicMaterial).map)
+        .toBe(assets.textures.get(`villager/${name}.png`));
+      // Distinct rectangles, including applyFrame's half-texel inset.
+      const left = (frame * 4 + 0.5) / 16, right = (frame * 4 + 3.5) / 16;
+      expect(Array.from(view.body.mesh.geometry.getAttribute('uv').array))
+        .toEqual([left, 0.875, right, 0.875, left, 0.125, right, 0.125]);
+    }
   });
 });
 

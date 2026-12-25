@@ -1,0 +1,132 @@
+{
+  "version": 13,
+  "seed": 350,
+  "rulesOrigin": "fallback",
+  "civilizations": {
+    "1": "open",
+    "2": "open"
+  },
+  "mode": "random-map",
+  "decideIntervalSeconds": 0.5,
+  "maxTimeSeconds": 90,
+  "commands": [
+    {
+      "tick": 0,
+      "command": {
+        "kind": "build",
+        "player": 1,
+        "building": "farm",
+        "builderIds": [
+          2
+        ],
+        "target": {
+          "x": 23.5,
+          "y": 59.5
+        }
+      }
+    }
+  ],
+  "checksums": [
+    {
+      "tick": 100,
+      "hash": "fc74757b"
+    },
+    {
+      "tick": 200,
+      "hash": "02d7e4f9"
+    },
+    {
+      "tick": 300,
+      "hash": "74df855c"
+    },
+    {
+      "tick": 400,
+      "hash": "6f893e57"
+    },
+    {
+      "tick": 500,
+      "hash": "ab9f9fea"
+    },
+    {
+      "tick": 600,
+      "hash": "699d3d25"
+    },
+    {
+      "tick": 700,
+      "hash": "b198bdc6"
+    },
+    {
+      "tick": 800,
+      "hash": "a578503f"
+    },
+    {
+      "tick": 900,
+      "hash": "8011128c"
+    },
+    {
+      "tick": 1000,
+      "hash": "255eaa5e"
+    },
+    {
+      "tick": 1100,
+      "hash": "05166031"
+    },
+    {
+      "tick": 1200,
+      "hash": "d76d2d4e"
+    },
+    {
+      "tick": 1300,
+      "hash": "398416fe"
+    },
+    {
+      "tick": 1400,
+      "hash": "7e0836d4"
+    },
+    {
+      "tick": 1500,
+      "hash": "5053593e"
+    },
+    {
+      "tick": 1600,
+      "hash": "128d4140"
+    },
+    {
+      "tick": 1700,
+      "hash": "3f091102"
+    },
+    {
+      "tick": 1800,
+      "hash": "2ab89521"
+    }
+  ],
+  "result": {
+    "version": 13,
+    "mode": "random-map",
+    "seed": 350,
+    "timeSeconds": 90,
+    "players": {
+      "1": {
+        "food": 230,
+        "wood": 140,
+        "gold": 100,
+        "stone": 0,
+        "population": 4,
+        "entities": 6,
+        "age": 0,
+        "researched": []
+      },
+      "2": {
+        "food": 200,
+        "wood": 200,
+        "gold": 100,
+        "stone": 0,
+        "population": 4,
+        "entities": 5,
+        "age": 0,
+        "researched": []
+      }
+    },
+    "rejectedCommands": []
+  }
+}

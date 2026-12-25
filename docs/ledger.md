@@ -2050,6 +2050,21 @@ when the result looks right. When a row is later read from a file, delete it
   the inert open Settlement placeholder's otherwise zero cost. This is an
   observation-only strategy priority, not new native placement or economy rules.
 
+## Farmer movement while harvesting (#350)
+
+From match format 14, every two food carried selects a new point on a ring
+inside the field. The starting direction varies by worker. The farmer uses
+normal ground movement and unit speed. The walk animation is selected only on
+actual displacement, and work resumes at rest. This uses the existing food
+clock during repositioning; the distance back to a drop site can still change
+delivery time. Replays through v13 and older snapshots retain stationary work.
+
+The owned publication has separate walk, work, and carry clips. It does not
+establish the native waypoint shape, interval, or food gain during movement.
+Those choices are Lab approximations pending a matched native capture. In the
+seed 350 browser fixture the first load was still 10 food, but delivery moved
+from tick 492 to tick 532. See `tools/farm_motion_smoke.mts` for the measurement.
+
 ## Shift-queued building placement (#290)
 
 **Implemented:** the input layer in `src/main.ts` now checks `event.shiftKey` when a building foundation is placed (regular building at line 959, wall at line 1003). If Shift is held, `buildMode` remains active after `placeBuilding()` returns, allowing the player to click additional foundations without re-entering build mode. When Shift is released or the player exits build mode via Escape/right-click, the normal flow resumes.

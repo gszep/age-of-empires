@@ -161,6 +161,7 @@ export function createGame(
     trebuchetTargetingVersion: 1,
     herdClaimVersion: 1,
     settlementReseedVersion: 1,
+    farmMotionVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
@@ -1847,6 +1848,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     }
     return;
   }
+
   clearPath(entity);
 
   // Claim only when work starts, never on hover or a remote/queued order.
@@ -1881,6 +1883,30 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     entity.carrying.node = node.kind === 'resource' ? nodeOf(node) : undefined;
     if (entity.kind === 'villager') entity.carrying.task = villagerTaskOn(state, node);
   }
+  // In-field travel remains part of the existing harvest-rate budget; it must
+  // not multiply output or silently reduce it by inserting unpaid work ticks.
+  // The load-local waypoint policy is not calibrated native timing/geometry.
+  // No global clock, RNG, fishing memory or per-farmer motion state is involved.
+  // Farm motion is enabled in v14+; pre-v14 replays use stationary harvesting.
+  if (state.farmMotionVersion && node.kind === 'farm' && entity.kind === 'villager'
+    && entity.carrying?.kind === 'food' && entity.carrying.amount >= 2
+    && entity.carrying.amount < activeCapacity && (node.amount ?? 0) > 0) {
+    const positionIndex = Math.floor(entity.carrying.amount / 2);
+    const angle = ((positionIndex + entity.id) % 8) * Math.PI / 4;
+    const target = {
+      x: node.position.x + Math.cos(angle) * node.radius * 0.6,
+      y: node.position.y + Math.sin(angle) * node.radius * 0.6,
+    };
+    const before = { ...entity.position };
+    moveTowardOnGround(state, entity, target, speed);
+    const tile = tileOf(entity.position);
+    // A farm is passable, not permission to walk into a neighbouring obstacle.
+    if (isBlocked(grid, tile.x, tile.y)) entity.position = before;
+    // Only actual displacement selects walk art and movement-derived facing.
+    // Arrival's final (possibly short) step is still a walking tick.
+    if (distance(before, entity.position) > 1e-9) entity.activity = 'moving';
+  }
+
   // A worked-out farm is consumed, as in AoE2 where it must be rebuilt.
   if ((node.kind === 'farm' || node.kind === 'fish-trap') && (node.amount ?? 0) <= 0) kill(state, node);
 }

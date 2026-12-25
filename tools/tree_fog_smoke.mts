@@ -6,9 +6,11 @@ import { root, ownedManifest, startServer, launchBrowser, newPage } from './smok
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { updateVisibility } from '../src/sim/visibility.ts';
+import { expandAtlasFrames } from '../src/view/atlas-metadata.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 
-const manifest = ownedManifest();
+// Match the production loader: a shared page may carry framesRef rather than frames.
+const manifest = expandAtlasFrames(ownedManifest());
 const rules = rulesFromManifest(manifest);
 const state = createGame(2, rules);
 const tree = state.entities.find(e => e.resourceKind === 'wood' && e.id % manifest.entities['tree-oak'].atlases.idle.framesInFile === 0)!;

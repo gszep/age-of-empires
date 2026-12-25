@@ -10,6 +10,43 @@ Run them from the repo root: `npx tsx tools/probes/snapshot.ts`.
 
 ## Maintained issue-acceptance checks
 
+- **`tools/group_slope_smoke.mts`** — #350, private port 5500. Three separated
+  villagers climb a synthetic rise, change direction while walking and stop on
+  command. Checks each walk clock through the actual turn, rendered height and
+  shadow registration, body/shadow pixel contributions and six idle ticks. This
+  is not the 25-unit formation or a crowded stop.
+
+- **`tools/combat_motion_smoke.mts`** — #350, private port 5382. Follows an
+  archer's windup, releases and impacts, the victim's visible death and the
+  first three decay poses. Tests bound texture coordinates, shadow pixels and
+  paused pose stability, not full corpse lifetime or despawn. For a saved
+  combat pose `p`, use `p.animations ?? trace.artAnimations[p.key]` and
+  `p.info ?? animations[p.animation]`; unexpected changes stay inline.
+
+  Both run with `node --import tsx tools/<name>.mts` against an owned publication
+  (`OWNED_PUBLIC` can select a separate read-only public directory). They step
+  private Chromium and a separate Node simulation together, save tick hashes
+  and measurements under `.local/` and optionally record fixed-camera crops
+  (`RECORD_FRAMES=1`). Play numbered PNGs at 20 fps for simulation time. These
+  are Lab captures, not native game footage or a frame-rate benchmark.
+
+- **`tools/slope_shadow_smoke.mts`** — #350. Run with `node --import tsx` and
+  `OWNED_PUBLIC` pointing to an existing publication. Private port 5378. Checks
+  each rendered walk tick across two slopes, body and shadow hotspots, walk
+  clock and five shadow on/off/on ground comparisons. `RECORD_FRAMES=1` saves
+  private crops. `REPORT_BASELINE=1` is diagnostic only, not an acceptance pass.
+
+- **`tools/farm_motion_smoke.mts`** — #350 uses an actual right-click in a
+  private Chromium session on port 5371. It measures the first load from first
+  work to first return, so approach and drop-off walks cannot mask a stationary
+  harvest. Run `node --import tsx tools/farm_motion_smoke.mts` with an owned
+  publication (`OWNED_PUBLIC` can select a separate read-only public directory).
+  `RECORD_FRAMES=1` adds a viewport crop every 0.1 game seconds before return.
+  `.local/motion350-*/samples.json` includes authoritative positions, screen
+  positions, frame numbers, tick boundaries, and banked food. Only use
+  `REPORT_BASELINE=1` on the old revision to measure without asserting a fix.
+  These are Lab samples, not DE recordings or a real-time performance benchmark.
+
 - **`tools/techtree_smoke.mts`** — private-server #138 menu click, complete owned
   node count, age rows, native icon reuse/localization, Escape/Back/focus, and
   real public Loom research → computed green border/background. It also checks
@@ -189,7 +226,7 @@ fixed port, plugins, waits and timeouts.
   cycles, decoded-byte and GPU-texture release, unchanged paused pixels and
   synchronization hashes. A private transform advances only the cache clock.
 - **`sprite_first_appearance_smoke.mts`** — #287's cold first public move with
-  owned villager art. Holds page loads at the loader boundary and samples every
+  owned villager art. Holds walk pages before BC/PNG selection and samples every
   render frame: body and colour must remain visible until walk art arrives.
   Checks real-renderer pixel readback and page errors after release. Unit tests
   additionally cover partial first appearance, multi-page animation boundaries,
