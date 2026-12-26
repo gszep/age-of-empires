@@ -46,6 +46,8 @@ export interface MatchPlayerState {
 
 export interface MatchViewSummary {
   matchId?: string;
+  map?: string;
+  seed?: number;
   status?: string;
   rulesOrigin?: string;
   initialChecksum?: string;
@@ -114,21 +116,24 @@ export class MatchView {
   /** Apply one event; a `snapshot` resets the whole rebuild (late join, resync). */
   apply(event: AgentMatchEvent): void {
     if (event.type === 'snapshot') { this.reset(event.snapshot); return; }
-    if (!this.state || this.view.matchId === undefined) return; // nothing to add deltas to yet
+    if (!this.snapshot) return;
     switch (event.type) {
       case 'command':
+        this.view.players[event.command.player].commands += 1;
+        this.view.commands += 1;
+        if (!this.state) break;
         this.pending.commands.push({ tick: event.tick, command: event.command });
         this.advanceTo(event.tick);
-        this.view.commands = this.pending.commands.length;
         break;
       case 'tick':
-        this.advanceTo(event.tick);
+        if (this.state) this.advanceTo(event.tick);
+        else this.view.tick = event.tick;
         this.view.timeSeconds = event.timeSeconds;
         break;
       case 'decision': {
         const player = this.view.players[event.player];
         if (event.phase === 'begin') { player.usage += 1; player.thinking = true; }
-        if (event.phase === 'end') { player.thinking = false; player.last = 'ok'; player.commands += event.commands ?? 0; }
+        if (event.phase === 'end') { player.thinking = false; player.last = 'ok'; }
         if (event.phase === 'fail') { player.thinking = false; player.last = 'failed'; }
         break;
       }
@@ -136,7 +141,7 @@ export class MatchView {
         // Hashes arrive only with the terminal record. Rebuild the *received*
         // command stream from its recipe with those hashes now available. Do
         // not replace it with record.commands: that would conceal lost deltas.
-        if (event.record && this.snapshot) {
+        if (event.record && this.state) {
           const players = this.view.players;
           this.reset({ ...this.snapshot, status: event.status, tick: this.view.tick,
             timeSeconds: this.view.timeSeconds, commands: this.pending.commands,
@@ -144,6 +149,7 @@ export class MatchView {
           this.view.players = players;
         }
         this.view.status = event.status;
+        this.view.players[1].thinking = this.view.players[2].thinking = false;
         if (event.result !== undefined) this.view.result = event.result;
         if (event.record !== undefined) this.view.record = event.record;
         if (event.failure !== undefined) this.view.failure = event.failure;
@@ -164,6 +170,8 @@ export class MatchView {
     this.snapshot = snapshot;
     this.view = {
       matchId: snapshot.matchId,
+      map: snapshot.start.map,
+      seed: snapshot.start.seed,
       status: snapshot.status,
       rulesOrigin: snapshot.start.rulesOrigin,
       initialChecksum: snapshot.start.initialChecksum,
@@ -182,6 +190,9 @@ export class MatchView {
     };
     this.state = undefined;
     this.pending = { commands: [], applied: 0, checksums: new Map(), failures: 0, checked: 0 };
+    // Orders include rejected commands. Only this prefix and command deltas
+    // are authoritative: decision notifications can straddle a reconnect.
+    for (const { command } of snapshot.commands) this.view.players[command.player].commands += 1;
     if (snapshot.start.rulesOrigin !== FALLBACK_RULES.origin) {
       this.view.viewError = 'rules-mismatch';
       this.view.viewErrorMessage = `match uses '${snapshot.start.rulesOrigin}' rules; this page only renders '${FALLBACK_RULES.origin}' matches`;

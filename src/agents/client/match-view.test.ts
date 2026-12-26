@@ -73,9 +73,29 @@ it('refuses a snapshot built with other rules instead of rendering it', () => {
   const view = new MatchView();
   const snapshot = fakeSnapshot();
   snapshot.start.rulesOrigin = 'imported';
+  snapshot.commands.push({ tick: 0, command: { kind: 'stop', player: 1, entityIds: [entityId[1]] } });
   view.apply({ type: 'snapshot', snapshot });
+  view.apply({ type: 'command', tick: 0, command: { kind: 'stop', player: 2, entityIds: [entityId[2]] } });
+  view.apply({ type: 'tick', tick: 20, timeSeconds: 1 });
+  view.apply({ type: 'match-ended', status: 'aborted' });
+  expect(view.summary()).toMatchObject({ status: 'aborted', seed, map: 'arabia', tick: 20, commands: 2,
+    players: { 1: { commands: 1 }, 2: { commands: 1 } } });
   expect(view.summary().viewError).toBe('rules-mismatch');
   expect(view.gameState).toBeUndefined();
+});
+
+it('counts rejected orders across a resnapshot, not a decision end or a successful apply', () => {
+  const view = new MatchView();
+  const snapshot = fakeSnapshot();
+  // Both players attempt to order an opponent's villager.
+  snapshot.commands.push({ tick: 0, command: { kind: 'stop', player: 1, entityIds: [entityId[2]] } });
+  view.apply({ type: 'snapshot', snapshot });
+  view.apply({ type: 'snapshot', snapshot });
+  view.apply({ type: 'decision', phase: 'end', player: 2, commands: 1, tick: 0, time: 0 });
+  expect(view.summary().players[2].commands).toBe(0);
+  view.apply({ type: 'command', tick: 0, command: { kind: 'stop', player: 2, entityIds: [entityId[1]] } });
+  expect(view.summary()).toMatchObject({ commands: 2, players: { 1: { commands: 1 }, 2: { commands: 1 } } });
+  expect(checksumState(view.gameState!)).toBe(snapshot.start.initialChecksum);
 });
 
 it('refuses a snapshot whose initial checksum does not verify, and applies nothing', () => {
@@ -168,6 +188,9 @@ it('late-joins from a mid-match snapshot and stays duplicate-free', async () => 
   expect(summary.status).toBe('finished');
   expect(summary.reconstructionOk).toBe(true);
   expect(summary.commands).toBe(record.commands.length);
+  for (const p of [1, 2] as const) {
+    expect(summary.players[p].commands).toBe(record.commands.filter(c => c.command.player === p).length);
+  }
   // The early stream and the late rebuild agree on the canonical command list.
   const earlyCommands = early.events.filter(e => e.type === 'command').map(e => (e as { command: unknown }).command);
   expect(earlyCommands).toEqual(record.commands.map(entry => entry.command));
@@ -299,6 +322,11 @@ it('resubscribes after an overflow gap and rebuilds from the fresh snapshot', as
   expect(summary.matchId).toBe(finalSnapshot.snapshot.matchId);
   expect(summary.status).toBe('finished');
   expect(summary.commands).toBe(finalSnapshot.snapshot.commands.length);
+  for (const p of [1, 2] as const) {
+    const count = finalSnapshot.snapshot.commands.filter(c => c.command.player === p).length;
+    expect(count).toBeGreaterThan(0);
+    expect(summary.players[p].commands).toBe(count);
+  }
   expect(summary.reconstructionOk).toBe(true);
 });
 

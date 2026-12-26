@@ -19,9 +19,15 @@ import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createServer, loadConfigFromFile } from 'vite';
+import type { HTTPRequest } from 'puppeteer';
 import { launchBrowser, newPage, root } from './smoke-harness.mjs';
 import { agentsPagePlugin } from '../src/agents/server/plugin.ts';
 import { catalogueWire, declaredError, promptObservation, textWire } from '../src/headless/opencode-fake.ts';
+import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS } from '../src/sim/data.ts';
+import { createReplayGame } from '../src/sim/replay.ts';
+import { applyCommand, stepGame } from '../src/sim/game.ts';
+import { observe } from '../src/sim/observe.ts';
+import type { MatchRecord } from '../src/protocol/types.ts';
 
 const port = 5317;
 const base = `http://127.0.0.1:${port}`;
@@ -107,6 +113,34 @@ const open = async (viewport?: { width: number; height: number }) => {
 const view = (page: any) => page.evaluate(() => (window as any).__agentsDebug({ type: 'view' }));
 const pageState = (page: any) => page.evaluate(() => (window as any).__agentsDebug({ type: 'page' }));
 
+// Inspect displayed values, not just the development probe's model. A background
+// tab can defer painting until it is brought forward.
+async function checkScoreboard(page: typeof tabs[number]['page'], record: MatchRecord) {
+  await page.bringToFront();
+  await page.waitForFunction(() => document.querySelector('#agents-result')?.textContent?.includes('Replay verified'));
+  assert.equal(await page.$eval('.agents-context', el => el.textContent),
+    `Seed ${record.seed} · Tick ${Math.round(record.result.timeSeconds / TICK_SECONDS)}`);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  const cards = await page.evaluate(() => Array.from(document.querySelectorAll('.agents-player'), card => ({
+    model: card.querySelector('.agents-model')!.textContent,
+    age: card.querySelector('.agents-age')!.textContent,
+    ...Object.fromEntries(Array.from(card.querySelectorAll('dt'), key => [key.textContent, key.nextElementSibling!.textContent])),
+  })));
+  assert.equal(cards.length, 2);
+  for (const p of [1, 2] as const) {
+    const card = cards[p - 1], player = record.result.players[p];
+    assert.equal(card.age, AGE_NAMES[player.age]);
+    assert.equal(card.model, p === 1 ? 'provider-a/vendor/model-a' : 'provider-b/model-b');
+    assert.match(card.Population, new RegExp(`^${player.population} / [0-9]+$`));
+    assert.equal(Number(card.Orders), record.commands.filter(entry => entry.command.player === p).length);
+    assert.ok(Number(card['Lab score']) > 0);
+    for (const key of ['food', 'wood', 'gold', 'stone'] as const) {
+      assert.equal(Number(card[key[0].toUpperCase() + key.slice(1)]), player[key]);
+    }
+  }
+  return cards;
+}
+
 try {
   browser = await launchBrowser({ protocolTimeout: 30_000 });
   // The regular game and agent page share this private real-config server.
@@ -170,6 +204,16 @@ try {
 
   // 2. Catalogue returns; selectors populate; explicit Start begins a live match.
   mode = 'happy';
+  const blockCapability = (request: HTTPRequest) => {
+    void (request.url().endsWith('/agents/api/capability') ? request.abort() : request.continue());
+  };
+  first.page.on('request', blockCapability);
+  await first.page.setRequestInterception(true);
+  await first.page.click('#agents-retry');
+  await first.page.waitForFunction(() => document.querySelector('#agents-catalogue')?.textContent?.includes('network:'));
+  assert.ok((await pageState(first.page)).startDisabled, 'a working catalogue alone does not grant Start');
+  await first.page.setRequestInterception(false);
+  first.page.off('request', blockCapability);
   await first.page.click('#agents-retry');
   await first.page.waitForFunction(() => typeof (window as any).__agentsDebug === 'function', { timeout: 60_000, polling: 100 });
   await first.page.waitForFunction(async () => (await (window as any).__agentsDebug({ type: 'page' })).models === 2, { timeout: 60_000 });
@@ -177,6 +221,8 @@ try {
   assert.equal(state.models, 2, 'two selectable models');
   assert.deepEqual(state.selected, ['provider-a/vendor/model-a', 'provider-b/model-b']);
   assert(state.rulesText.includes('fallback'), `rules badge: ${state.rulesText}`);
+  assert.equal(await first.page.$eval('#agents-map', el => (el as HTMLSelectElement).value), 'arabia');
+  await first.page.select('#agents-map', 'black-forest');
   await first.page.evaluate(() => { (document.getElementById('agents-seed') as HTMLInputElement).value = '352'; });
   await first.page.waitForFunction(async () => !(await (window as any).__agentsDebug({ type: 'page' })).startDisabled, { timeout: 30_000, polling: 100 });
   mode = 'unavailable';
@@ -192,20 +238,43 @@ try {
   }, { timeout: 60_000, polling: 200 });
   const live = await view(first.page);
   assert.equal(live.matchId, 'match-1');
+  assert.equal(live.map, 'black-forest');
+  assert.equal(live.seed, 352);
+  assert.match((await pageState(first.page)).statusText, /Black Forest/);
   assert.equal(live.rulesOrigin, 'fallback');
   assert.ok(live.verified, 'initial checksum verified in the browser');
   assert.ok(live.tick >= 40 && live.entities > 0 && live.commands > 0, 'live ticks, entities and accepted commands');
   const pixels = await first.page.evaluate(() => {
     const canvas = document.querySelector('#agents-board') as HTMLCanvasElement;
     const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
-    let red = 0, blue = 0;
+    let red = 0, blue = 0, redLeft = 0, blueRight = 0;
     for (let i = 0; i < data.length; i += 4) {
-      if (data[i] === 226 && data[i + 1] === 83 && data[i + 2] === 75) red++;
-      if (data[i] === 75 && data[i + 1] === 127 && data[i + 2] === 226) blue++;
+      const left = (i / 4) % canvas.width < canvas.width / 2;
+      if (data[i] === 226 && data[i + 1] === 83 && data[i + 2] === 75) { red++; if (left) redLeft++; }
+      if (data[i] === 75 && data[i + 1] === 127 && data[i + 2] === 226) { blue++; if (!left) blueRight++; }
     }
-    return { red, blue };
+    return { red, blue, redLeft, blueRight };
   });
   assert.ok(pixels.red > 0 && pixels.blue > 0, 'canvas actually paints both players (sRGB pixels)');
+  // Seed 352, Black Forest: P1 TC (30,60) projects right, P2 (90,60) left.
+  assert.ok(pixels.redLeft > 0 && pixels.blueRight > 0, 'team colours match their projected starts');
+  const treePatch = await first.page.evaluate(async () => {
+    // An isolated view fixture, never the running match. A 340x180 board
+    // projects (4,4) to (170,90) at the center of an 8x8 uniform forest.
+    const { drawTacticalBoard } = await import('/src/agents/client/tactical-board.ts');
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    ctx.canvas.width = 340; ctx.canvas.height = 180;
+    const tree = { kind: 'resource', resourceKind: 'wood', owner: 0, position: { x: 4, y: 4 } };
+    const map = { width: 8, height: 8, terrain: Array(64).fill(10), entities: [tree] };
+    const center = () => {
+      drawTacticalBoard(ctx, map, 340, 180);
+      return [...ctx.getImageData(170, 90, 1, 1).data];
+    };
+    const full = center();
+    map.entities.pop();
+    return { full, cleared: center() };
+  });
+  assert.deepEqual(treePatch, { full: [101,151,89,255], cleared: [48,72,59,255] }, 'clearing wood exposes cached forest terrain (sRGB)');
   await first.page.screenshot({ path: `${root}.local/astra-agents-live.png` });
   console.log('STAGE live board passed');
 
@@ -217,7 +286,20 @@ try {
   }, { timeout: 60_000, polling: 200 });
   const lateView = await view(second.page);
   assert.equal(lateView.matchId, 'match-1');
+  assert.match((await pageState(second.page)).statusText, /Black Forest/);
+  await second.page.select('#agents-map', 'islands');
+  assert.match((await pageState(second.page)).statusText, /Black Forest/, 'next setup does not change the live map');
+  assert.match(await second.page.$eval('.agents-context', el => el.textContent!), /^Seed 352 · Tick \d+$/,
+    'show the actual launch seed, not the generator state or next setup');
   assert.ok(lateView.verified, 'late joiner verified the initial checksum');
+  // Exercise the persisted-page lifecycle explicitly; a synthetic transition
+  // is not evidence that the browser elected to use its navigation cache.
+  await second.page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await second.page.waitForFunction(async tick => (await (window as any).__agentsDebug({ type: 'view' })).tick > tick,
+    { timeout: 30_000 }, lateView.tick);
   console.log('STAGE late join passed');
 
   // 4. Cross-origin requests and websockets are refused; no command route exists.
@@ -281,6 +363,8 @@ try {
     assert.equal(summary.reconstructionChecked, summary.record.checksums.length);
     assert.ok(summary.record.checksums.length >= 1, 'at least one periodic checksum was verified');
     assert.ok(summary.record.commands.length > 0, 'commands retained');
+    assert.equal(summary.record.map, 'black-forest');
+    assert.equal(summary.record.seed, 352);
     assert.ok(summary.record.commands.some((entry: any) => entry.command.player === 1));
     assert.ok(summary.record.commands.some((entry: any) => entry.command.player === 2));
     assert.ok(summary.record.commands.every((entry: any) => ['train', 'stop'].includes(entry.command.kind)), 'browser command injection never reaches the record');
@@ -288,6 +372,23 @@ try {
   }
   assert.equal(stopped[0].tick, stopped[1].tick, 'both tabs settled at the same tick');
   assert.deepEqual(stopped[0].record, stopped[1].record, 'both tabs retained the same record');
+  const cards = await checkScoreboard(first.page, stopped[0].record);
+  const game = createReplayGame(stopped[0].record, FALLBACK_RULES);
+  for (const { tick, command } of stopped[0].record.commands) {
+    while (game.tick < tick) stepGame(game);
+    applyCommand(game, command);
+  }
+  while (game.tick < stopped[0].tick) stepGame(game);
+  for (const p of [1, 2] as const) {
+    const o = observe(game, p), card = cards[p - 1];
+    assert.equal(Number(card['Lab score']), o.scores![p]);
+    assert.equal(card.Population, `${o.population} / ${o.populationCap}`);
+    assert.equal(Number(card.Villagers), o.entities.filter(e => e.owner === p && e.kind === 'villager').length);
+    // The fixture only trains villagers, leaving just the starting scout.
+    assert.equal(Number(card.Military), o.entities.filter(e => e.owner === p && e.kind === 'scout-cavalry').length);
+  }
+  assert.deepEqual(await checkScoreboard(second.page, stopped[0].record), cards, 'late joiner sees all orders and scores');
+  await first.page.bringToFront();
   state = await pageState(first.page);
   assert.deepEqual(state.retained.map((entry: any) => entry.matchId), ['match-1'], 'replay retained in-page');
   assert.ok(state.retained[0].commands > 0);
@@ -323,6 +424,7 @@ try {
   await first.page.waitForFunction(async () => typeof (window as any).__agentsDebug === 'function'
     && (await (window as any).__agentsDebug({ type: 'view' })).reconstructionOk === true, { timeout: 60_000 });
   assert.deepEqual((await view(first.page)).record, stopped[0].record);
+  assert.deepEqual(await checkScoreboard(first.page, stopped[0].record), cards, 'scoreboard survives reload');
   assert.equal(generations, callsBeforeReload, 'HMR reload does not launch another match');
   console.log('AGENTS RELOAD GREEN: ended snapshot and exact record recovered without generation');
 
@@ -334,6 +436,22 @@ try {
   assert.ok(ended.record?.commands.length > 0, 'ended-state snapshot carries the record');
   assert.ok(ended.reconstructionOk, 'ended-state rebuild verified the record checksums');
   assert.equal(ended.reconstructionChecked, ended.record.checksums.length);
+  assert.deepEqual(await checkScoreboard(third.page, ended.record), cards, 'terminal snapshot agrees with live tabs');
+  await third.page.setViewport({ width: 390, height: 844, deviceScaleFactor: 1 });
+  await third.page.waitForFunction(() => {
+    const canvas = document.querySelector<HTMLCanvasElement>('#agents-board')!;
+    return canvas.width === canvas.clientWidth && canvas.width < 390;
+  });
+  const cssWidth = await third.page.$eval('#agents-board', board => board.clientWidth);
+  await third.page.setViewport({ width: 390, height: 844, deviceScaleFactor: 2 });
+  await third.page.waitForFunction(w => document.querySelector<HTMLCanvasElement>('#agents-board')!.width === 2 * w,
+    { timeout: 5_000 }, cssWidth);
+  assert.deepEqual(await checkScoreboard(third.page, ended.record), cards);
+  assert.ok(await third.page.evaluate(() => {
+    const board = document.querySelector<HTMLCanvasElement>('#agents-board')!;
+    return document.documentElement.scrollWidth <= innerWidth && board.width === 2 * board.clientWidth;
+  }), 'narrow high-DPI view fits with a sharp map');
+  await third.page.screenshot({ path: `${root}.local/astra-agents-mobile.png`, fullPage: true });
   console.log('MATCH GREEN:', JSON.stringify({ seed: 352, tick: ended.tick, commands: ended.commands, checked: ended.reconstructionChecked, pixels }));
 
   // 7. An auth failure surfaces typed and sanitized, with no fabricated record.

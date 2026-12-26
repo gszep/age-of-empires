@@ -1,159 +1,129 @@
-/* Styles for the `?agents=2` live agent-match spectator page (#352). */
-
-#agents-app {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  box-sizing: border-box;
-  color: #dfe7e1;
-  background: #10160f;
-  font: 14px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
+/* The spectator page has its own document, independent of the game's HUD. */
+body {
+  margin: 0;
+  background: #0a1215;
+  color: #e7efed;
+  font: 14px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
-
-.agents-header {
+#agents-app {
+  --line: #2b3e44;
+  --muted: #afc2c4;
+  --gold: #f2d197;
+  margin: auto;
+  max-width: 1520px;
+  padding: clamp(12px, 2.5vw, 40px);
+  overflow-wrap: anywhere;
+}
+#agents-app * { box-sizing: border-box; }
+.agents-header, .agents-controls, .agents-seat, .agents-replay-row {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  align-items: baseline;
   gap: 8px 14px;
 }
+.agents-header { padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.agents-header h1 { margin: 0; font: 26px Georgia, serif; }
+.agents-brand, .agents-badge, .agents-age, .agents-status, .agents-replays-heading {
+  font-size: 12px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.agents-brand { color: var(--gold); font-weight: 700; }
+.agents-badge { margin-left: auto; color: var(--muted); }
+.agents-controls { align-items: flex-end; margin: 18px 0 6px; }
+.agents-field { display: grid; gap: 4px; flex: 1 1 205px; min-width: 0; font-size: 12px; color: var(--muted); }
+.agents-setup { flex: 0 1 142px; }
+.agents-select, .agents-button {
+  height: 38px;
+  min-width: 0;
+  max-width: 100%;
+  font: 14px system-ui, sans-serif;
+  border: 1px solid #41565a;
+  border-radius: 4px;
+  color: inherit;
+  background: #142329;
+  padding: 0 10px;
+}
+.agents-button { cursor: pointer; padding: 0 15px; font-weight: 600; }
+.agents-button:hover:enabled { filter: brightness(1.2); }
+.agents-button:disabled { opacity: .45; cursor: default; }
+.agents-start { color: #1d211c; background: var(--gold); border-color: var(--gold); }
+.agents-stop { color: #ffbdb2; border-color: #925851; }
+.agents-catalogue, .agents-board-note { font-size: 13px; color: var(--muted); }
+.agents-failure { margin-top: 10px; padding: 10px; color: #ffcabf; background: #422621; }
+.agents-hidden { display: none; }
 
-.agents-header h1 {
-  font-size: 18px;
+.agents-ticker {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0 10px;
+}
+.agents-status { color: var(--gold); }
+.agents-clock { font-size: 26px; letter-spacing: .04em; }
+.agents-context { text-align: right; color: var(--muted); }
+.agents-players {
+  display: grid;
+  grid-template-columns: minmax(190px, 18%) 1fr minmax(190px, 18%);
+  gap: 12px;
+}
+.agents-player, .agents-arena {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #101e23;
+}
+.agents-player { padding: 16px; border-top: 3px solid var(--team); }
+#agents-player-1 { --team: #4b7fe2; --accent: #95bdff; }
+#agents-player-2 { --team: #e2534b; --accent: #ffaba2; }
+.agents-seat { justify-content: space-between; color: var(--accent); }
+.agents-model { display: block; margin: 8px 0; min-height: 3em; font-size: 13px; }
+.agents-player dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 6px;
   margin: 0;
 }
-
-.agents-badge {
-  font-size: 12px;
-  color: #9fb4a5;
-  border: 1px solid #31402f;
-  border-radius: 10px;
-  padding: 2px 8px;
+.agents-player dt { color: var(--muted); }
+.agents-player dd { text-align: right; font-weight: 600; margin: 0; }
+.agents-player dd:first-of-type { color: var(--accent); font-size: 24px; }
+.agents-player :is(dt, dd):is(:nth-of-type(5), :nth-of-type(9)) {
+  margin-top: 5px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
+.agents-activity { display: block; min-height: 1.5em; margin-top: 10px; color: var(--gold); }
+.agents-arena { position: relative; min-height: min(32vw, 480px); background: #0e191c; overflow: hidden; }
+.agents-board { position: absolute; inset: 0; width: 100%; height: calc(100% - 32px); }
+.agents-empty { position: absolute; top: 50%; width: 100%; padding: 0 12px; text-align: center; color: var(--muted); transform: translateY(-50%); }
+.agents-legend { position: absolute; bottom: 10px; width: 100%; text-align: center; color: var(--muted); font-size: 12px; }
+.agents-empty:not([hidden]) + .agents-legend { display: none; }
+.agents-board-note { text-align: center; margin: 12px 0 20px; }
+.agents-footer { display: grid; gap: 12px; }
+.agents-result { color: var(--gold); }
+.agents-replays { display: grid; gap: 8px; }
+.agents-replays-heading { color: var(--muted); }
+.agents-replay-row { justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--line); }
 
-.agents-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: flex-end;
+@media (max-width: 940px) {
+  .agents-players { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .agents-arena { grid-row: 1; grid-column: 1 / -1; aspect-ratio: 1.7; }
+  .agents-player { padding: 10px; font-size: 13px; }
+  .agents-seat { gap: 4px; }
+  .agents-controls { gap: 8px; }
+  .agents-field { flex: 1 1 42%; }
+  .agents-button { padding: 0 10px; }
+  .agents-badge { margin: 0; }
 }
-
-.agents-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  font-size: 12px;
-  color: #9fb4a5;
-  min-width: 0;
-}
-
-.agents-select {
-  background: #1b241a;
-  border: 1px solid #31402f;
-  border-radius: 4px;
-  color: #dfe7e1;
-  font: inherit;
-  padding: 4px 6px;
-  min-width: 140px;
-  max-width: 100%;
-}
-
-.agents-button {
-  background: #24502f;
-  border: 1px solid #35693f;
-  border-radius: 4px;
-  color: #eaf3ea;
-  font: inherit;
-  padding: 6px 14px;
-  cursor: pointer;
-}
-
-.agents-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.agents-stop {
-  background: #5a2f2f;
-  border-color: #7a3f3f;
-}
-
-.agents-catalogue {
-  font-size: 12px;
-  color: #9fb4a5;
-  min-height: 1em;
-}
-
-.agents-status {
-  font-size: 15px;
-}
-
-.agents-players {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-  font-size: 12px;
-  color: #b8c7ba;
-}
-
-.agents-failure {
-  border: 1px solid #7a3f3f;
-  background: #3a1f1f;
-  border-radius: 4px;
-  padding: 6px 10px;
-  color: #f3d7d7;
-  font-size: 13px;
-}
-
-.agents-hidden {
-  display: none;
-}
-
-.agents-board {
-  width: 100%;
-  height: 320px;
-  border: 1px solid #31402f;
-  border-radius: 4px;
-  background: #182119;
-  image-rendering: pixelated;
-}
-
-.agents-board-note {
-  font-size: 11px;
-  color: #7d917f;
-}
-
-.agents-footer {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.agents-replays-heading {
-  color: #9fb4a5;
-  font-size: 12px;
-}
-
-.agents-replay-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-
-.agents-loading {
-  padding: 16px;
-  color: #9fb4a5;
-}
-
-@media (max-width: 560px) {
-  .agents-board {
-    height: 220px;
-  }
-
-  .agents-select {
-    min-width: 120px;
-  }
+@media (max-width: 540px) {
+  .agents-header h1 { order: 1; width: 100%; }
+  .agents-field:not(.agents-setup) { flex-basis: 100%; }
+  .agents-ticker { gap: 6px; }
+  .agents-context, .agents-status, .agents-age { font-size: 11px; }
+  .agents-legend { font-size: 10px; }
+  .agents-clock { font-size: 20px; }
+  .agents-player dd:first-of-type { font-size: 19px; }
 }
