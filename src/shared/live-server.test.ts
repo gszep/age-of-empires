@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -69,6 +69,8 @@ const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function fixture(options?: LiveControllerOptions, tick = 0, paused = true) {
+  // The parent exists on agent hosts but not on a clean CI runner.
+  mkdirSync('/tmp/opencode', { recursive: true });
   const root = mkdtempSync('/tmp/opencode/empires-live-');
   const checkpoint = resolve(root, 'match.json');
   const initial = createGame(374);
