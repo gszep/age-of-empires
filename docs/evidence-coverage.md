@@ -17,7 +17,12 @@ decompile exports carry no behavioural proof — no runtime was observed
 semantic functions exists (rea-resume-plan.md:32-50); the December 2026
 targeted pass attempted 82 starts — 50 legible, 21 truncated, 11 failed —
 and its semantic coverage remains **unknown**
-(aoe2de-native-machinery-notes.md:268).
+(aoe2de-native-machinery-notes.md:268). A December 31 bulk pass attempted
+all 166,730 `.pdata` starts of the same build: 38.44% legible candidates,
+24.17% truncated and 37.39% failed by a structural screen, and none of the
+18 large candidates for per-tick update logic became legible. Static
+decompilation is not continued; the gaps below need runtime observation of
+the original (aoe2de-native-machinery-notes.md, "Depot bulk pass").
 
 | Domain | Lab status | Evidence held | Key gaps | Tracking issue |
 | --- | --- | --- | --- | --- |

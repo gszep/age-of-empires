@@ -506,6 +506,36 @@ exact-address reference counts and attribution; the three retained October
 address annotations fall inside half-open `.pdata` ranges (166,730 entries)
 and are not guaranteed semantic functions.
 
+### Depot bulk pass (December 31, 2026)
+
+Every `.pdata` start of the same depot build (`AoE2DE_s.exe`
+101.103.48987.0, 71,648,568 bytes, SHA-256 `6378ca6f…a321a4`) was attempted
+once: **166,730 starts — 64,084 legible candidates (38.44%), 40,302 truncated
+(24.17%), 62,344 failed (37.39%)**. The screen measures structure, not
+semantic correctness, and a `.pdata` entry is an unwind range, not a
+function: a routine can occupy several ranges and some leaves have none.
+
+- **Legibility falls with size.** 32,959 of 67,029 ranges of at most 64 bytes
+  pass the screen; 21 of 1,110 ranges over 4 KiB do; none of the 104 ranges
+  over 16 KiB does.
+- **The large update candidates stayed unreadable.** **0 of 18** large
+  candidates for shared action, attack, gather, group motion, motion, combat,
+  moving-object and sprite-list updates became legible. Range-bounded flow
+  recovery covered 346 of their 210,878 bytes. No candidate establishes an
+  update rule.
+- **Diagnostics do not name handlers.** None of the 271 previously identified
+  diagnostic addresses matched a large range directly; five literal hits fell
+  in small ranges, and no exact direct caller of those five was found.
+- **Method.** Headless, with no runtime observation and no game-process
+  access: 105.5 minutes of decompiler time, at most eight low-priority
+  workers, an 8 s cap per function, peak sampled memory 2.95 GB. The index
+  and the emitted bodies stay private; this page carries counts and
+  conclusions only.
+
+**Decision:** static decompilation of this build is exhausted for per-tick
+update logic and is not continued. The open questions below need runtime
+observation of the original.
+
 ### Runtime observations needed
 
 - **Movement (#373):** compare one group order with separate orders to the
