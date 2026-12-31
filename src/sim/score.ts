@@ -13,6 +13,16 @@ export interface ScoreBreakdown {
   total: number;
 }
 
+/** Sum the displayed integer scores, including eliminated teammates. Team
+ * ids are sparse and independent of player ids. No extra snapshot state. */
+export function teamScores(state: ReadonlyGameState): Partial<Record<number, number>> {
+  const totals: Partial<Record<number, number>> = {};
+  if (state.armies) for (const { id, team } of state.armies.seats) {
+    totals[team] = (totals[team] ?? 0) + calculateScore(state, id).total;
+  }
+  return totals;
+}
+
 export const resourceValue = (cost: DeepReadonly<Cost>): number => cost.food + cost.wood + cost.gold + cost.stone;
 
 /** Replay setup only: pre-v4 records had no receipts/counters in their hashes. */

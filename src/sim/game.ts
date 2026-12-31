@@ -35,7 +35,7 @@ import type {
   AnimalKind, BuildingKind, Command, Entity, GameState, Order, PlayerId, Point, Projectile, ResourceKind,
   UnitKind, ReadonlyGameState, DeepReadonly, GameMode,
 } from './types';
-import { assertSeatInvariant, hasSeat, isOccupied, occupiedSeats, seatRecords, seatValue } from './army-teams';
+import { armySeat, assertSeatInvariant, hasSeat, hostileTarget, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue } from './army-teams';
 
 
 export type CommandResult = { ok: true } | { ok: false; reason: string };
@@ -668,7 +668,8 @@ function isGatherable(state: GameState, entity: Entity, gatherer: Entity, claimA
   }
   // Owned help26149 permits explicit abandoned-farm capture. Automatic target
   // searches keep their existing own-farm policy. Reservations span owners.
-  return entity.kind === 'farm' && (entity.owner === gatherer.owner || claimAbandonedFarm)
+  return entity.kind === 'farm' && (entity.owner === gatherer.owner
+    || (claimAbandonedFarm && !sameSide(state, entity.owner, gatherer.owner)))
     && !entity.dead && entity.buildProgress === undefined && (entity.amount ?? 0) > 0
     && farmAvailable(state, entity, gatherer);
 }
@@ -723,7 +724,7 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
     return { kind: 'gather', targetId: targetEntity.id };
   } else if (
     unitRules?.heal && !entity.relics?.length && targetEntity && targetEntity.id !== entity.id
-    && targetEntity.owner === entity.owner && isUnit(targetEntity.kind)
+    && sameSide(state, targetEntity.owner, entity.owner) && isUnit(targetEntity.kind)
     && targetEntity.hp < targetEntity.maxHp
   ) {
     return { kind: 'heal', targetId: targetEntity.id };
@@ -731,7 +732,8 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
     unitRules?.convert && targetEntity && canConvert(state, entity, targetEntity)
   ) {
     return { kind: 'convert', targetId: targetEntity.id };
-  } else if (targetEntity && isHuntable(state, targetEntity) && armed) {
+  } else if (targetEntity && isHuntable(state, targetEntity) && armed
+    && (!state.armies || !sameSide(state, targetEntity.owner, entity.owner))) {
     // Gaia owns it, so the usual "somebody else's" test never fires; hunting
     // is what an order onto a live deer or boar means.
     return { kind: 'attack', targetId: targetEntity.id };
@@ -745,7 +747,7 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
     return { kind: 'repair', targetId: targetEntity.id };
   } else if (targetEntity && canGarrison(state, entity, targetEntity)) {
     return { kind: 'garrison', targetId: targetEntity.id };
-  } else if (targetEntity && targetEntity.owner !== 0 && targetEntity.owner !== entity.owner && armed) {
+  } else if (targetEntity && hostileTarget(state, entity.owner, targetEntity.owner) && armed) {
     return { kind: 'attack', targetId: targetEntity.id };
   }
   return { kind: 'move', target: { ...target } };
@@ -812,7 +814,7 @@ export function planContextCommand(
   if (units.length) return { kind: 'order', player, entityIds: units.map(e => e.id), target,
     targetId: targetEntity && targetEntity.id !== units[0].id ? targetEntity.id : undefined,
     ...(queue ? { queue: true } : {}) };
-  const hostile = targetEntity !== undefined && targetEntity.owner !== 0 && targetEntity.owner !== player;
+  const hostile = targetEntity !== undefined && hostileTarget(state, player, targetEntity.owner);
   const towers = own.filter(e => canShoot(state, e)
     && (hostile || trainableUnitsAt(state, player, e.kind as BuildingKind).length === 0));
   if (towers.length) return { kind: 'order', player, entityIds: towers.map(e => e.id), target,
@@ -837,6 +839,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     return rejected(`civilisation is not loaded for player ${command.player}`);
   }
   if (matchOver(state)) return rejected('match is over');
+  if (armySeat(state, command.player)?.defeated) return rejected('player is defeated');
   if (command.kind === 'attack-ground') {
     if (!state.players[command.player] || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
       || command.target.x < 0 || command.target.y < 0 || command.target.x >= state.width || command.target.y >= state.height) return rejected('target is not on the map');
@@ -883,6 +886,19 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     }
     if (command.kind === 'order' && targetEntity) {
       const selected = state.entities.filter(e => !e.dead && e.owner === command.player && command.entityIds.includes(e.id));
+      // Targeted right clicks carry no verb. Only actual assistance, trade
+      // or gathering may name another friendly army. Reject the whole group
+      // before cancelling windups or appending to any queue.
+      if (targetEntity.owner !== command.player && sameSide(state, command.player, targetEntity.owner)) {
+        for (const actor of selected) {
+          if (canShoot(state, actor)) return rejected('cannot attack an ally');
+          if (!isUnit(actor.kind)) continue;
+          const order = resolveUnitOrder(state, actor, command.target, targetEntity);
+          if (order.kind !== 'heal' && order.kind !== 'repair' && order.kind !== 'trade' && order.kind !== 'gather') {
+            return rejected('cannot attack an ally');
+          }
+        }
+      }
       if (selected.length && selected.every(e => isUnit(e.kind) && !!unitRulesForEntity(state, e).convert)) {
         const missing = selected.map(e => conversionPermissionError(state, e, targetEntity)).find(Boolean);
         if (missing) return rejected(missing);
@@ -921,7 +937,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
         // A tower cannot be sent anywhere, so only a hostile target means
         // anything to it: pointing at the ground releases it back to
         // picking its own targets.
-        entity.order = targetEntity && targetEntity.owner !== 0 && targetEntity.owner !== entity.owner
+        entity.order = targetEntity && hostileTarget(state, entity.owner, targetEntity.owner)
           ? { kind: 'attack', targetId: targetEntity.id }
           : { kind: 'idle' };
       } else {
@@ -1771,7 +1787,7 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
       player.retainedHousing = (player.retainedHousing ?? 0) + retained;
     }
   }
-  if (state.scoreVersion && killer !== 0 && entity.owner !== 0 && killer !== entity.owner) {
+  if (state.scoreVersion && killer !== 0 && hostileTarget(state, killer, entity.owner)) {
     const player = state.players[killer];
     const value = assetScore(state, entity);
     if (value) player.scoreKilledValue = (player.scoreKilledValue ?? 0) + value;
@@ -1787,7 +1803,7 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
     // A sinking transport loses every nested passenger. They disappear rather
     // than escaping, so transfer their value along with the hull's.
     if (state.scoreVersion && killer !== 0) for (const passenger of entitiesWithGarrison(entity.garrison ?? [])) {
-      if (passenger.owner !== killer && passenger.owner !== 0) {
+      if (hostileTarget(state, killer, passenger.owner)) {
         const value = assetScore(state, passenger);
         if (value) state.players[killer].scoreKilledValue = (state.players[killer].scoreKilledValue ?? 0) + value;
       }
@@ -1828,6 +1844,11 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   // Resolve the id once for this update. Searching for id AND farm kind scans
   // the whole array for every ordinary tree/mineral gatherer (#167).
   let assigned = state.entities.find(e => e.id === assignedId);
+  // A crop/herd may have changed hands while its worker was walking.
+  if (assigned && !assigned.dead && assigned.owner !== entity.owner && sameSide(state, assigned.owner, entity.owner)) {
+    becomeIdle(entity);
+    return;
+  }
   const assignedFarm = assigned && (assigned.kind === 'farm' || assigned.kind === 'fish-trap') ? assigned : undefined;
   if (assignedFarm && !farmAvailable(state, assignedFarm, entity)) {
     // Repair old snapshots before either gathering or banking. An incumbent's
@@ -2173,7 +2194,7 @@ function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
     ? { id: 0, kind: 'resource', owner: 0, position: entity.order.target, radius: 0,
       hp: 1, maxHp: 1, activity: 'idle', order: { kind: 'idle' } }
     : state.entities.find(e => !e.dead && e.id === targetId);
-  if (!target || target.owner === entity.owner || target.hp <= 0) {
+  if (!target || sameSide(state, target.owner, entity.owner) || target.hp <= 0) {
     // A hunter carries home what it just killed rather than standing over it.
     const carcass = state.entities.find(e => e.id === targetId);
     if (entity.kind === 'villager' && carcass && isGatherable(state, carcass, entity)) {
@@ -2368,7 +2389,7 @@ function updateHealer(state: GameState, grid: NavGrid, entity: Entity, healedTar
   const rules = unitRulesForEntity(state, entity);
   const heal = rules.heal;
   const target = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
-  if (!heal || !target || target.owner !== entity.owner || target.hp >= target.maxHp) {
+  if (!heal || !target || !sameSide(state, target.owner, entity.owner) || target.hp >= target.maxHp) {
     becomeIdle(entity);
     return;
   }
@@ -2399,7 +2420,7 @@ function updateHealer(state: GameState, grid: NavGrid, entity: Entity, healedTar
 export function isRepairable(state: GameState, repairer: Entity, target: Entity): boolean {
   if (!isUnit(repairer.kind)) return false;
   const repair = unitRulesForEntity(state, repairer)?.repair;
-  if (!repair || target.dead || target.owner !== repairer.owner || target.id === repairer.id) return false;
+  if (!repair || target.dead || !sameSide(state, target.owner, repairer.owner) || target.id === repairer.id) return false;
   if (target.hp >= target.maxHp) return false;
   if (isBuilding(target.kind)) return target.buildProgress === undefined;
   if (!isUnit(target.kind)) return false;
@@ -2476,7 +2497,7 @@ function infantryCrewCount(state: GameState, carrier: Entity): number {
 function canCrossWall(state: GameState, carrier: Entity, wall: Entity): boolean {
   const task = isUnit(carrier.kind) && unitRulesForEntity(state, carrier).unloadOverWall;
   return !!task && !wall.dead && wall.buildProgress === undefined && wall.owner !== 0
-    && wall.owner !== carrier.owner && !!carrier.garrison?.length && isBuilding(wall.kind)
+    && !sameSide(state, wall.owner, carrier.owner) && !!carrier.garrison?.length && isBuilding(wall.kind)
     && buildingRulesFor(state, wall.owner, wall.kind).datClass === task.targetClass;
 }
 
@@ -2794,7 +2815,7 @@ function applyDamage(
   target.hp -= damageFrom(state, target, attacks, origin, ignoresArmor);
   if (target.hp <= 0) {
     const attacker = state.entities.find(e => e.id === attackerId);
-    if (!target.dead && attacker && attacker.owner !== target.owner && attacker.owner !== 0 && isUnit(attacker.kind) && isUnit(target.kind)) {
+    if (!target.dead && attacker && !sameSide(state, attacker.owner, target.owner) && attacker.owner !== 0 && isUnit(attacker.kind) && isUnit(target.kind)) {
       const targetRules = unitRulesForEntity(state, target);
       // Gold reward from DAT kill bounties.
       const reward = unitRulesForEntity(state, attacker).killReward;
@@ -2811,7 +2832,7 @@ function applyDamage(
   if (isAnimal(target.kind, rulesForPlayer(state, target.owner)) && unitRulesForEntity(state, target).attacks.some(a => a.amount > 0)
     && target.order.kind !== 'attack') {
     const attacker = state.entities.find(e => e.id === attackerId && !e.dead);
-    if (attacker && attacker.owner !== target.owner) {
+    if (attacker && !sameSide(state, attacker.owner, target.owner)) {
       target.order = { kind: 'attack', targetId: attackerId };
       target.activity = 'moving';
     }
@@ -2961,7 +2982,7 @@ function applyBlast(
 ): void {
   for (const other of [...state.entities]) {
     if (other.dead || other.kind === 'relic' || other.id === directHitId) continue;
-    if (excludeOwner !== undefined && other.owner === excludeOwner) continue;
+    if (excludeOwner !== undefined && sameSide(state, other.owner, excludeOwner)) continue;
     if (blastDefenseLevelOf(state, other) < attackLevel) continue;
     if (distance(other.position, at) - other.radius > radius) continue;
     if (other.kind === 'resource') {
@@ -3034,7 +3055,7 @@ function updateProjectiles(state: GameState): void {
     if (projectile.piercing) {
       const bolt = projectile.piercing;
       for (const other of state.entities) {
-        if (other.dead || other.kind === 'resource' || other.owner === projectile.owner || bolt.hitIds.includes(other.id)) continue;
+        if (other.dead || other.kind === 'resource' || sameSide(state, other.owner, projectile.owner) || bolt.hitIds.includes(other.id)) continue;
         if (pointToSegment(other.position, projectile.position, next) > other.radius + bolt.radius) continue;
         bolt.hitIds.push(other.id);
         applyDamage(state, other, other.id === projectile.targetId ? projectile.attacks : bolt.attacks, projectile.shooterId, projectile.origin, false, projectile.owner);
@@ -3046,13 +3067,13 @@ function updateProjectiles(state: GameState): void {
       continue;
     }
 
-    // Anything not the shooter's own can be struck, gaia's animals included:
+    // Anything outside the shooter's team can be struck, gaia's animals included:
     // a hunter's arrow is the same arrow.
     const intended = projectile.interceptRadius !== undefined
-      ? state.entities.filter(e => !e.dead && e.owner !== projectile.owner && e.kind !== 'resource' && e.kind !== 'relic'
+      ? state.entities.filter(e => !e.dead && !sameSide(state, e.owner, projectile.owner) && e.kind !== 'resource' && e.kind !== 'relic'
         && pointToSegment(e.position, projectile.position, next) <= e.radius + projectile.interceptRadius!)
         .sort((a, b) => distance(a.position, projectile.position) - distance(b.position, projectile.position) || a.id - b.id)[0]
-      : state.entities.find(e => e.id === projectile.targetId && !e.dead && e.owner !== projectile.owner);
+      : state.entities.find(e => e.id === projectile.targetId && !e.dead && !sameSide(state, e.owner, projectile.owner));
     if (intended && pointToSegment(intended.position, projectile.position, next) <= intended.radius + (projectile.interceptRadius ?? 0)) {
       const at = { ...intended.position };
       applyDamage(state, intended, projectile.attacks, projectile.shooterId, projectile.origin, projectile.ignoresArmor, projectile.owner);
@@ -3085,7 +3106,7 @@ function struckBy(state: GameState, projectile: Projectile, at: Point): Entity |
   let closest: Entity | undefined;
   let best = Infinity;
   for (const entity of state.entities) {
-    if (entity.dead || entity.kind === 'resource' || entity.owner === projectile.owner) continue;
+    if (entity.dead || entity.kind === 'resource' || sameSide(state, entity.owner, projectile.owner)) continue;
     const gap = distance(entity.position, at);
     if (gap > entity.radius) continue;
     // Ties broken by id, so the same shot lands on the same head in a replay.
@@ -3110,7 +3131,7 @@ function automaticBlastRisk(state: GameState, entity: Entity, target: Entity, ru
   if (!guardsFriendlyBlast(entity, rules) || !rules.projectileSpeed || !rules.blastRadius) return false;
   const points = [target.position];
   if (shooterLeadsTarget(state, entity)) points.push(leadPoint(state, entity, target, rules.projectileSpeed));
-  return state.entities.some(other => !other.dead && other.owner === entity.owner && other.kind !== 'relic'
+  return state.entities.some(other => !other.dead && sameSide(state, other.owner, entity.owner) && other.kind !== 'relic'
     && blastDefenseLevelOf(state, other) >= (rules.blastAttackLevel ?? 0)
     && points.some(at => distance(other.position, at) - other.radius <= rules.blastRadius!));
 }
@@ -3141,7 +3162,7 @@ function acquireAutomaticTarget(state: GameState, entity: Entity): void {
   let best: Entity | undefined;
   let bestDistance = Infinity;
   for (const candidate of state.entities) {
-    if (candidate.dead || candidate.owner === 0 || candidate.owner === entity.owner) continue;
+    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
     if (rules.unpacked && (candidate.hp <= 0 || !isBuilding(candidate.kind)
       || !isEntityVisible(state, entity.owner as PlayerId, candidate)
       || !inRange(entity, candidate, .35 + rules.unpacked.range)
@@ -3177,7 +3198,8 @@ function updateTower(state: GameState, entity: Entity): void {
   // and stays in range; once it does not, the tower goes back to defending
   // itself rather than sitting idle on a target it can no longer reach.
   if (entity.order.kind === 'attack') {
-    const ordered = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId && !e.dead);
+    const ordered = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId && !e.dead
+      && (!state.armies || hostileTarget(state, entity.owner, e.owner)));
     const reachable = ordered
       && distance(entity.position, ordered.position) - ordered.radius <= entity.radius + attack.range
       && !tooClose(state, entity, ordered);
@@ -3189,7 +3211,7 @@ function updateTower(state: GameState, entity: Entity): void {
   }
 
   for (const candidate of target ? [] : state.entities) {
-    if (candidate.dead || candidate.owner === 0 || candidate.owner === entity.owner) continue;
+    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
     // Buildings are valid targets too, but a unit in range is the live threat,
     // so units outrank them however close the building is.
     if (target && isUnit(target.kind) && !isUnit(candidate.kind)) continue;
@@ -3625,18 +3647,42 @@ function trainsAnything(state: GameState, kind: Entity['kind'], player: PlayerId
 function isDefeated(state: GameState, player: PlayerId): boolean {
   let townCenter = false;
   let unit = false;
-  let production = false;
   for (const entity of state.entities) {
     if (entity.dead || entity.owner !== player || isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) continue;
     if (entity.kind === 'town-center') townCenter = true;
     if (isUnit(entity.kind) || entity.garrison?.length) unit = true;
-    // "Can still produce" is asked of the rules, not of a list of building
-    // names: a player left with only a stable or a castle is not beaten.
-    if (entity.buildProgress === undefined && trainsAnything(state, entity.kind, player)) production = true;
+    if (townCenter && unit) return false;
   }
-  // Domination: no units and nothing that can produce them (approximation of
-  // AoE2 conquest, which requires razing everything).
-  return !townCenter || (!unit && !production);
+  // Existing Lab conquest: losing the last TC alone suffices. Only a seat
+  // with a TC but no units needs the more expensive production lookup.
+  if (!townCenter) return true;
+  for (const entity of state.entities) {
+    if (!entity.dead && entity.owner === player && entity.buildProgress === undefined
+      && trainsAnything(state, entity.kind, player)) return false;
+  }
+  return true;
+}
+
+/** Evaluate every seat before resolving simultaneous losses. Defeat sticks,
+ * even if an ally survives. Leave remaining assets on the board, not under
+ * another player's control; stop active orders and production. */
+function updateArmyConquest(state: GameState): void {
+  const seats = state.armies!.seats;
+  let team = 0, contested = false;
+  for (const seat of seats) {
+    if (seat.defeated) continue;
+    if (isDefeated(state, seat.id)) {
+      seat.defeated = true;
+      for (const entity of state.entities) {
+        if (entity.dead || entity.owner !== seat.id) continue;
+        becomeIdle(entity);
+        entity.orderQueue = undefined;
+      }
+    } else if (!team) team = seat.team;
+    else if (seat.team !== team) contested = true;
+  }
+  if (!team) state.draw = true;
+  else if (!contested) state.teamVictory = { team, seats: seats.filter(s => s.team === team).map(s => s.id) };
 }
 
 /**
@@ -3657,7 +3703,7 @@ function updateAnimals(state: GameState): void {
   for (const entity of state.entities) {
     if (entity.dead || !isUnit(entity.kind)) continue;
     if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) animals.push(entity);
-    else if (entity.owner !== 0) units.push(entity);
+    else if (entity.owner !== 0 && !armySeat(state, entity.owner)?.defeated) units.push(entity);
   }
   if (!animals.length || !units.length) return;
   for (const animal of animals) {
@@ -3677,7 +3723,7 @@ function updateAnimals(state: GameState): void {
       const d = distance(other.position, animal.position);
       if (d < nearestDistance) { nearest = other; nearestDistance = d; }
       if (claimRange !== undefined && d <= claimRange) {
-        if (claimant && other.owner !== claimant) contested = true;
+        if (claimant && !sameSide(state, other.owner, claimant)) contested = true;
         claimant = (newGaiaClaim && claimant
           ? Math.min(claimant, other.owner) : other.owner) as PlayerId;
       }
@@ -3686,7 +3732,7 @@ function updateAnimals(state: GameState): void {
       // Resolve contested Gaia claims, but do not steal a defended herd or
       // cancel its owner's move order every tick. Ownership remembers the
       // earlier claimant; the minimum slot above only breaks an unclaimed tie.
-      if (claimant && animal.owner !== claimant
+      if (claimant && !sameSide(state, animal.owner, claimant)
         && (!contested || newGaiaClaim)) {
         seatValue(state.players, claimant);
         animal.owner = claimant;
@@ -3728,29 +3774,30 @@ function stepGameBody(state: GameState): void {
   updateGates(state);
   const land = terrainLayer(state, LAND_RESTRICTION);
   const grid = entityGrid(state, undefined, undefined, land);
-  // Collision is shared. Owners additionally plan routes through uncontested
+  // Collision is shared. Teams additionally plan routes through uncontested
   // closed gates so a distant move order can approach and open one.
-  const gateOwners = new Set<PlayerId>();
+  const gateTeams = new Set<number>();
   for (const entity of state.entities) {
     if (entity.dead || entity.owner === 0 || entity.buildProgress !== undefined) continue;
     if (!rulesForPlayer(state, entity.owner).buildings[entity.kind as BuildingKind]?.passableForOwner) continue;
-    gateOwners.add(entity.owner as PlayerId);
+    gateTeams.add(armySeat(state, entity.owner)?.team ?? entity.owner);
   }
-  const grids = new Map<Uint8Array, Map<PlayerId | 0, NavGrid>>([[land, new Map([[0, grid]])]]);
+  const grids = new Map<Uint8Array, Map<number, NavGrid>>([[land, new Map([[0, grid]])]]);
   const gridFor = (entity: Entity): NavGrid => {
     const layer = terrainLayer(state, restrictionOf(rulesForPlayer(state, entity.owner), entity), entity.owner);
-    const owner = entity.owner !== 0 && gateOwners.has(entity.owner as PlayerId)
-      ? entity.owner as PlayerId : 0;
+    const team = gateTeams.size && entity.owner && (armySeat(state, entity.owner)?.team ?? entity.owner);
+    const key = gateTeams.has(team) ? team : 0;
     let byOwner = grids.get(layer);
     if (!byOwner) {
       byOwner = new Map();
       grids.set(layer, byOwner);
     }
-    let built = byOwner.get(owner);
+    let built = byOwner.get(key);
     if (!built) {
+      const owner = key ? entity.owner : 0;
       built = entityGrid(state, undefined, owner || undefined, layer);
       if (owner) built.routing = entityGrid(state, undefined, owner, layer, true);
-      byOwner.set(owner, built);
+      byOwner.set(key, built);
     }
     return built;
   };
@@ -3770,6 +3817,7 @@ function stepGameBody(state: GameState): void {
       }
       continue;
     }
+    if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
     if (isUnit(entity.kind)) {
       if (state.movingSeparationVersion) starts.push({ ...entity.position });
       updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets);
@@ -3879,6 +3927,7 @@ function stepGameBody(state: GameState): void {
   // own kill the moment the blow lands, so a town center razed in a fight never
   // reaches that flag. One match ran the full half hour with the loser's town
   // center rubble and nothing left to decide it.
+  if (state.armies) return updateArmyConquest(state);
   const kings = state.mode === 'regicide' ? livingKings(state) : undefined;
   const p1Out = kings ? !kings.some(k => k.owner === 1) : isDefeated(state, 1);
   const p2Out = kings ? !kings.some(k => k.owner === 2) : isDefeated(state, 2);

@@ -1,13 +1,13 @@
-import type { BuildingKind, Command, EntityKind, ResourceKind, UnitKind } from './types';
+import type { BuildingKind, Command, EntityKind, PlayerId, ResourceKind, UnitKind } from './types';
 import { isBuilding, isFishKind } from './data';
 import { distance } from './nav';
-import type { PlayerObservation } from '../protocol/types';
+import type { SimulationObservation } from './observe';
 import { DOCK_WOOD, FISHING_SHIP_WOOD, fishingWater, fishingDockSite, fishingOrders, fishingProducer, plannedWood } from './ai-fishing';
-import { CASTLE_STONE, TREBUCHET_BUDGET, enemyWonderDeadline, siegePlan } from './ai-siege';
+import { CASTLE_STONE, TREBUCHET_BUDGET, enemyWonderDeadline, observedEnemy, siegePlan } from './ai-siege';
 import { observedBuildingSites } from './ai-placement';
 
 interface Spotted {
-  id: number; kind: string; owner: number; x: number; y: number; hp: number;
+  id: number; kind: string; owner: PlayerId | 0; x: number; y: number; hp: number;
   resource?: ResourceKind; node?: string; amount?: number; training?: unknown; researching?: unknown;
   buildProgress?: number; order?: string;
   livestock?: boolean;
@@ -222,9 +222,9 @@ export interface ExampleAiOptions {
 }
 
 export function exampleAiCommands(
-  observation: PlayerObservation, options: ExampleAiOptions = {},
+  observation: SimulationObservation, options: ExampleAiOptions = {},
 ): Command[] {
-  if (observation.winner) return [];
+  if (observation.winner || observation.teamVictory || observation.defeated?.includes(observation.player)) return [];
   const player = observation.player;
   const commands: Command[] = [];
   // Visible entities plus fogged memory: everything legitimately known.
@@ -771,9 +771,9 @@ export function exampleAiCommands(
   // joined the raze, and five militia were left to chew through a town center
   // with two thousand four hundred hit points on their own.
   const enemySoldiers = observation.entities.filter(
-    e => e.hp > 0 && e.owner !== 0 && e.owner !== player && e.kind !== 'villager' && !isBuilding(e.kind as EntityKind),
+    e => e.hp > 0 && observedEnemy(observation, e.owner) && e.kind !== 'villager' && !isBuilding(e.kind as EntityKind),
   );
-  const enemyTcVisible = known.find(e => e.kind === 'town-center' && e.owner !== 0 && e.owner !== player);
+  const enemyTcVisible = known.find(e => e.kind === 'town-center' && observedEnemy(observation, e.owner));
 
   // March only with an army the age would call one. Three militia marched
   // the moment they existed, and once the barracks stood by minute seven the
@@ -834,12 +834,12 @@ export function exampleAiCommands(
     // Castle Age unit the moment they existed, and sent the army marching at
     // whichever monk it last saw instead of at something that stays put.
     const enemyBuilding = known
-      .filter(e => e.owner !== 0 && e.owner !== player && isBuilding(e.kind as EntityKind))
+      .filter(e => observedEnemy(observation, e.owner) && isBuilding(e.kind as EntityKind))
       .sort((a, b) => distance(idleMilitia[0], a) - distance(idleMilitia[0], b) || a.id - b.id)[0];
-    // March toward the mirrored base position until the enemy town center is seen.
+    // Only 1v1 has a mirrored base. Army waves wait for scouting.
     const target = enemyTc
       ? { x: enemyTc.x, y: enemyTc.y }
-      : tc ? { x: observation.mapWidth - tc.x, y: tc.y }
+      : tc && !observation.enemies ? { x: observation.mapWidth - tc.x, y: tc.y }
       : enemyBuilding ? { x: enemyBuilding.x, y: enemyBuilding.y } : undefined;
     if (target) {
       commands.push({

@@ -1,7 +1,7 @@
 import { TICK_SECONDS } from './data';
 import { isEntityVisible } from './visibility';
 import { isAnimal, isUnit } from './data';
-import type { BuildingKind, Entity, GameState, PlayerId } from './types';
+import type { BuildingKind, Entity, GameState, PlayerId, TeamVictory } from './types';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, populationLimitFor } from './rules';
 import { wonderCountdowns } from './wonder';
 import { researchCostFor, technologyRequirementsMet } from './technologies';
@@ -13,7 +13,7 @@ import type { ObservedEntity, PlayerObservation, RememberedEntityObservation } f
 import { PROTOCOL_VERSION } from '../protocol/types';
 import { observedTerrain } from '../protocol/terrain';
 import { garrisonCount, hasGarrisonFlag } from './garrison';
-import { alliedSeats, occupiedSeats, seatRecords, seatsAllied, seatValue } from './army-teams';
+import { alliedSeats, occupiedSeats, seatRecords, seatValue } from './army-teams';
 import { calculateScore } from './score';
 
 /** Kind identity is public; memory must never consult the hidden live actor. */
@@ -87,8 +87,17 @@ function observeEntity(state: GameState, entity: Entity, player: PlayerId): Obse
   return observed;
 }
 
+/** Army-only extension for simulation consumers. The legacy 1v1 protocol
+ * and its JSON schema do not transport army matches. */
+export interface SimulationObservation extends PlayerObservation {
+  allies?: PlayerId[];
+  enemies?: PlayerId[];
+  defeated?: PlayerId[];
+  teamVictory?: TeamVictory;
+}
+
 /** Canonical player-filtered observation; the only sanctioned agent input. */
-export function observe(state: GameState, player: PlayerId): PlayerObservation {
+export function observe(state: GameState, player: PlayerId): SimulationObservation {
   const self = seatValue(state.players, player);
   const visibility = seatValue(state.visibility, player);
   const visibleIds = new Set<number>();
@@ -112,7 +121,7 @@ export function observe(state: GameState, player: PlayerId): PlayerObservation {
     explored.push(visibility.explored.slice(y * state.width, (y + 1) * state.width).join(''));
   }
   const populationLimit = populationLimitFor(state, player);
-  const observation: PlayerObservation = {
+  const observation: SimulationObservation = {
     version: PROTOCOL_VERSION,
     // Every occupied seat, ascending: legacy observations still carry
     // exactly seats 1 and 2; an army match (#374) scores all its seats.
@@ -138,6 +147,12 @@ export function observe(state: GameState, player: PlayerId): PlayerObservation {
     explored,
     terrain: observedTerrain(state, player),
   };
+  if (state.armies) {
+    observation.allies = alliedSeats(state, player);
+    observation.enemies = occupiedSeats(state).filter(id => id !== player && !observation.allies!.includes(id));
+    observation.defeated = state.armies.seats.filter(s => s.defeated).map(s => s.id);
+    if (state.teamVictory) observation.teamVictory = { team: state.teamVictory.team, seats: [...state.teamVictory.seats] };
+  }
   if (state.winner) observation.winner = state.winner;
   if (state.draw) observation.draw = true;
   if (state.mode === 'regicide') observation.treason = {
@@ -173,20 +188,17 @@ export function observe(state: GameState, player: PlayerId): PlayerObservation {
 }
 
 /**
- * Deterministic concise text rendering of an observation. `state`, when
- * given, classifies the allies and enemies of an army match (#374);
- * without it — the legacy runner's call — the rendering is unchanged.
+ * Army observations carry their own public relations. Older callers can
+ * still supply the roster as a fallback.
  */
 export function describeObservation(
-  observation: PlayerObservation,
+  observation: SimulationObservation,
   state?: Pick<GameState, 'players' | 'armies'>,
 ): string {
   if (state) seatValue(state.players, observation.player);
   const mine = observation.entities.filter(e => e.owner === observation.player);
-  const others = observation.entities.filter(e => e.owner !== 0 && e.owner !== observation.player);
-  const enemies = state?.armies
-    ? others.filter(e => e.owner !== 0 && !seatsAllied(state, e.owner, observation.player))
-    : others;
+  const allies = observation.allies ?? (state?.armies ? alliedSeats(state, observation.player) : undefined);
+  const enemies = observation.entities.filter(e => e.owner !== 0 && e.owner !== observation.player && !allies?.includes(e.owner));
   const nodes = [
     ...observation.entities.filter(e => e.kind === 'resource'),
     ...observation.memory.filter(e => e.kind === 'resource'),
@@ -212,15 +224,16 @@ export function describeObservation(
     `remembered: ${observation.memory.length}`,
     `resource nodes: ${nodes.filter(e => e.resource === 'food').length} food, ${nodes.filter(e => e.resource === 'wood').length} wood, ${nodes.filter(e => e.resource === 'gold').length} gold, ${nodes.filter(e => e.resource === 'stone').length} stone`,
   ];
-  if (state?.armies) {
-    const allies = alliedSeats(state, observation.player);
-    const foes = occupiedSeats(state).filter(seat => seat !== observation.player && !allies.includes(seat));
+  if (allies) {
+    const foes = observation.enemies ?? (state ? occupiedSeats(state).filter(seat => seat !== observation.player && !allies.includes(seat)) : []);
     parts.push(`allies: ${allies.map(seat => `p${seat}`).join(',') || 'none'}`);
     parts.push(`enemies: ${foes.map(seat => `p${seat}`).join(',') || 'none'}`);
+    if (observation.defeated?.length) parts.push(`defeated: ${observation.defeated.map(id => `p${id}`).join(',')}`);
   }
   parts.push(`wonder countdowns: ${observation.wonderCountdowns?.map(w =>
     `p${w.owner}#${w.entityId}@${w.x},${w.y} ${w.remainingSeconds}s`).join('; ') || 'none'}`);
   if (observation.winner) parts.push(observation.winner === observation.player ? 'result: victory' : 'result: defeat');
+  if (observation.teamVictory) parts.push(observation.teamVictory.seats.includes(observation.player) ? 'result: victory' : 'result: defeat');
   if (observation.draw) parts.push('result: draw');
   if (observation.treason?.kings.length) parts.push(`enemy kings: ${observation.treason.kings.map(k => `p${k.owner}@${k.x},${k.y}`).join('; ')}`);
   return parts.join(' | ');

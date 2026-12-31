@@ -1,7 +1,7 @@
 import { playerAttributeFor } from './rules';
 import type { Command, GameState, PlayerId, ResourceKind } from './types';
 import type { CommandResult } from './game';
-import { hasSeat, isOccupied, seatValue } from './army-teams';
+import { armySeat, hasSeat, isOccupied, seatValue } from './army-teams';
 
 export type Commodity = Exclude<ResourceKind, 'gold'>;
 export const COMMODITIES: Commodity[] = ['wood', 'food', 'stone'];
@@ -44,6 +44,7 @@ export function maximumTribute(state: GameState, owner: PlayerId, resource: Reso
 export function applyMarketCommand(state: GameState, command: Extract<Command, { kind: 'exchange' | 'tribute' | 'tribute-batch' }>): CommandResult {
   const no = (reason: string): CommandResult => ({ ok: false, reason });
   if (!isOccupied(state, command.player)) return no('unknown player');
+  if (armySeat(state, command.player)?.defeated) return no('player is defeated');
   const player = state.players[command.player];
   if (command.kind === 'exchange') {
     if (!COMMODITIES.includes(command.resource) || !['buy', 'sell'].includes(command.side)

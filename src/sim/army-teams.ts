@@ -65,6 +65,7 @@ export function assertSeatInvariant(state: Omit<GameState, 'rules'>, legacyOnly 
   if (seats.length < 2 || keys.length !== seats.length) invalid('players');
   if (state.armies === undefined) {
     if (seats.length !== 2 || seats[0] !== 1 || seats[1] !== 2) invalid('legacy players');
+    if (state.teamVictory !== undefined) invalid('teamVictory');
   } else {
     const roster = state.armies?.seats;
     if (legacyOnly || !Array.isArray(roster) || roster.length !== seats.length) invalid('armies.seats');
@@ -75,8 +76,17 @@ export function assertSeatInvariant(state: Omit<GameState, 'rules'>, legacyOnly 
         invalid(`armies.seats[${index}]`);
       }
       teams.add(entry.team);
+      if (entry.defeated !== undefined && entry.defeated !== true) invalid(`armies.seats[${index}].defeated`);
     }
     if (teams.size < 2) invalid('armies.seats teams');
+    const active = new Set(roster.filter(s => !s.defeated).map(s => s.team));
+    const victory = state.teamVictory;
+    if (victory !== undefined) {
+      const winners = roster.filter(s => s.team === victory?.team);
+      if (active.size !== 1 || !active.has(victory?.team) || !Array.isArray(victory.seats)
+        || victory.seats.length !== winners.length || winners.some((s, i) => s.id !== victory.seats[i])) invalid('teamVictory');
+    } else if (active.size === 1) invalid('missing teamVictory');
+    if ((active.size === 0) !== !!state.draw) invalid('draw');
   }
   const owner = (id: unknown, path: string, gaia = false) => {
     if (!(gaia && id === 0) && !hasSeat(state.players, id)) invalid(path);
@@ -109,12 +119,38 @@ export function assertSeatInvariant(state: Omit<GameState, 'rules'>, legacyOnly 
     for (const timer of state.wonderCountdowns) owner(timer?.owner, 'wonderCountdown.owner');
   }
   if (state.winner !== undefined) owner(state.winner, 'winner');
+  if (state.armies) {
+    if (state.winner !== undefined) invalid('winner');
+    if (state.mode === 'regicide' || state.wonderVictory || state.wonderCountdowns) invalid('army victory settings');
+  }
+}
+
+type Teams = Pick<ReadonlyGameState, 'armies'>;
+
+/** Internal lookup on the validated, sorted roster. No closures, sets or
+ * transient arrays in target, projectile or movement loops. */
+export function armySeat(state: Teams, id: PlayerId) {
+  const seats = state.armies?.seats;
+  if (seats) for (let i = 0; i < seats.length; i++) if (seats[i].id === id) return seats[i];
+}
+
+/** Combat/assistance, NOT command authority. Gaia equals only itself; callers
+ * that permit hunting or neutral splash must not require an enemy seat. */
+export function sameSide(state: Teams, a: PlayerId | 0, b: PlayerId | 0): boolean {
+  if (a === b) return true;
+  if (!state.armies || !a || !b) return false;
+  const team = armySeat(state, a)?.team;
+  return team !== undefined && team === armySeat(state, b)?.team;
+}
+
+export function hostileTarget(state: Teams, actor: PlayerId | 0, target: PlayerId | 0): boolean {
+  return target !== 0 && !sameSide(state, actor, target);
 }
 
 /** The team a seat plays on, or nothing when the match has no army marker. */
 export function teamOfSeat(state: Pick<GameState, 'armies' | 'players'>, seat: PlayerId): number | undefined {
   if (!hasSeat(state.players, seat)) return undefined;
-  return state.armies?.seats.find(army => army.id === seat)?.team;
+  return armySeat(state, seat)?.team;
 }
 
 /** Whether two seats play on the same team of an army match. */

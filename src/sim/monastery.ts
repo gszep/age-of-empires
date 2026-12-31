@@ -1,6 +1,7 @@
 import { isBuilding, isUnit, TICK_SECONDS } from './data';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity } from './rules';
 import { rulesForPlayer } from './civilizations';
+import { hostileTarget } from './army-teams';
 import type { Entity, GameState } from './types';
 
 function taskFor(state: GameState, monk: Entity, target: Entity) {
@@ -13,7 +14,7 @@ function taskFor(state: GameState, monk: Entity, target: Entity) {
 }
 
 export function conversionPermissionError(state: GameState, monk: Entity, target: Entity): string | undefined {
-  if (target.owner === 0 || target.owner === monk.owner || target.dead || !unitRulesForEntity(state, monk).convert) return;
+  if (!hostileTarget(state, monk.owner, target.owner) || target.dead || !unitRulesForEntity(state, monk).convert) return;
   const targetRules = isUnit(target.kind) ? unitRulesForEntity(state, target)
     : isBuilding(target.kind) ? buildingRulesForEntity(state, target) : undefined;
   // Research cannot remove a target's permanent immunity.
@@ -28,7 +29,7 @@ export function conversionPermissionError(state: GameState, monk: Entity, target
 }
 
 export function canConvert(state: GameState, monk: Entity, target: Entity): boolean {
-  if (target.dead || target.owner === 0 || target.owner === monk.owner || monk.relics?.length
+  if (target.dead || !hostileTarget(state, monk.owner, target.owner) || monk.relics?.length
     || !unitRulesForEntity(state, monk).convert) return false;
   if (isUnit(target.kind)) {
     if (unitRulesForEntity(state, target).conversionImmune) return false;

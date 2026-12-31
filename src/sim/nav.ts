@@ -10,6 +10,7 @@
  */
 import { groundAllows, isBuilding, LAND_RESTRICTION, TICK_SECONDS, type GameRules } from './data';
 import { rulesForPlayer } from './civilizations';
+import { sameSide } from './army-teams';
 import { unitRulesForEntity } from './rules';
 import type { Entity, GameState, PlayerId, Point } from './types';
 
@@ -183,7 +184,7 @@ export function entityGrid(
     if (building?.passable) continue;
     const open = entity.buildProgress === undefined && building?.passableForOwner
       && (entity.gateState === 'open' || (planGateApproach && forOwner !== undefined
-        && entity.owner === forOwner && entity.gateState !== 'blocked'));
+        && sameSide(state, entity.owner, forOwner) && entity.gateState !== 'blocked'));
     if (open && building.gateOpening === undefined) {
       continue;
     }
@@ -506,7 +507,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: P
       // Only steer co-travellers. Crossing traffic and an enemy chasing
       // a moving target must still be able to close to weapon contact.
       if (a.settling !== b.settling || (!a.settling
-        && (a.unit.owner !== b.unit.owner || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+        && (!sameSide(state, a.unit.owner, b.unit.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
       const dx = b.unit.position.x - a.unit.position.x;
       const dy = b.unit.position.y - a.unit.position.y;
       const contact = a.unit.radius + b.unit.radius;

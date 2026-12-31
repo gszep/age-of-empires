@@ -14,6 +14,17 @@ experimentation as the environment hardens. Current two-seat competitive play
 does not yet deliver co-op teams or generated campaigns. [Priorities](product.md)
 and [research decisions](research-directions.md) guide the next playable subset.
 
+## Opt-in team simulation (#374)
+
+`createArmyGame` supports 2–5 occupied seats on fixed teams on the flat test
+board. Allies share sight from tick zero, not command authority. Conquest
+eliminates individual seats and ends with `teamVictory` or a draw.
+`observe` includes allies, enemies and defeated seats; `teamScores` sums
+seat totals. Army Regicide and Wonder victory are unavailable. See
+[team rules](ledger.md#opt-in-army-scenario-fixed-teams-and-conquest-374)
+and `src/sim/team-rules.test.ts`. This is simulation support, not a shipped
+multi-seat lobby, host, controller assignment, map generator or wire format.
+
 ## Play
 
 - Ysgramor: <http://localhost:5173/>; independent solo: <http://localhost:5173/?solo=1>.

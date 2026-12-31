@@ -4,8 +4,7 @@
  * the one authoritative engine. This module only deals the opening — the
  * same `GameState` shape, the same rules tables, the same placement
  * legality, one fog per seat, and the real `stepGame`/`applyCommand`.
- * There is no second engine; two-player victory and hostility still need the
- * next slice before this foundation can be offered as a playable team match.
+ * There is no second engine.
  *
  * Launch metadata stays at the boundary: seats arrive as neutral
  * simulation data (id, team, civilisation). Roster controllers — including
@@ -13,9 +12,7 @@
  *
  * First-slice bounds, deliberately: a fixed flat board with one legal
  * start per seat (not generalized mapgen), no lobby, no record schema, no
- * controllers, no team victory and no diplomacy — a right-click on an
- * allied unit still resolves as an attack order the way any non-owned
- * target does, and combat strike logic is untouched. Legacy `createGame`
+ * controllers or diplomacy changes. Teams are fixed at launch. Legacy `createGame`
  * matches never see any of this: their state and checksums are unchanged.
  */
 import { FALLBACK_RULES, NODE_OF_RESOURCE, isUnit } from './data';
@@ -28,7 +25,7 @@ import {
 } from './game';
 import { createVisibility, updateVisibility } from './visibility';
 import { ARMY_TEAM_MAX, assertSeatInvariant, isSeat, SEAT_MAX, seatRecords } from './army-teams';
-import type { GameState, PlayerId, Point, ResourceKind } from './types';
+import type { GameMode, GameState, PlayerId, Point, ResourceKind } from './types';
 
 /**
  * Neutral per-seat launch data: which seat, which team, which civilisation.
@@ -46,7 +43,15 @@ export interface ArmySeatSetup {
 export interface ArmyScenarioOptions {
   /** Explicit per-seat population ceiling, before civilisation bonuses. */
   populationLimit?: number;
+  mode?: GameMode;
+  wonderVictory?: boolean;
 }
+
+/** Reasons shared with the lobby; never silently downgrade a requested mode. */
+export const ARMY_DISABLED_SETTINGS = {
+  regicide: 'Regicide is unavailable in army matches: team King defeat rules are not established.',
+  wonderVictory: 'Wonder victory is unavailable in army matches: team countdown rules are not established.',
+} as const;
 
 export const ARMY_SCENARIO_SEATS_MIN = 2;
 export const ARMY_SCENARIO_SEATS_MAX = SEAT_MAX;
@@ -103,6 +108,9 @@ export function createArmyGame(
   options: ArmyScenarioOptions = {},
 ): GameState {
   const { populationLimit } = options;
+  if (options.mode === 'regicide') throw new Error(ARMY_DISABLED_SETTINGS.regicide);
+  if (options.mode !== undefined && options.mode !== 'random-map') throw new Error('invalid army game mode');
+  if (options.wonderVictory !== undefined && options.wonderVictory !== false) throw new Error(ARMY_DISABLED_SETTINGS.wonderVictory);
   if (!validPopulationLimit(populationLimit)) throw new Error(`invalid population limit ${populationLimit}`);
   if (!Array.isArray(seats) || seats.length < ARMY_SCENARIO_SEATS_MIN || seats.length > ARMY_SCENARIO_SEATS_MAX) {
     throw new Error(`an army match occupies ${ARMY_SCENARIO_SEATS_MIN}..${ARMY_SCENARIO_SEATS_MAX} seats`);

@@ -9,7 +9,8 @@ import { hasSeat } from './army-teams';
  * the inspected owned text only says “a few seconds” and “flashing X”. */
 export const TREASON_GOLD = reference.treasonGold;
 export const TREASON_TICKS = 10 * TICKS_PER_SECOND;
-export const matchOver = (s: Pick<GameState, 'winner' | 'draw'>): boolean => !!s.winner || !!s.draw;
+export const matchOver = (s: Pick<ReadonlyGameState, 'winner' | 'draw' | 'teamVictory'>): boolean =>
+  !!s.winner || !!s.draw || !!s.teamVictory;
 
 export function livingKings(state: ReadonlyGameState): { id: number; owner: PlayerId; position: Point }[] {
   const kings: { id: number; owner: PlayerId; position: Point }[] = [];

@@ -8,7 +8,7 @@ import type { BuildingRules, GameRules, ProjectileRules, TechEffect, UnitRules }
 import { isBuilding, isUnit } from './data';
 import { rulesForPlayer } from './civilizations';
 import { technologyFor } from './technologies';
-import { seatValue } from './army-teams';
+import { sameSide, seatValue } from './army-teams';
 import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, UnitKind } from './types';
 
 /** Rules cache state: active only during stepGame execution. Cleared after each step. */
@@ -99,6 +99,8 @@ export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonl
  * building cargo still uses the inferred capture policy. See ledger #178. */
 export function inheritConvertedUnit(state: GameState, entity: Entity, owner: PlayerId): void {
   seatValue(state.players, owner);
+  // Building capture recurses into cargo separately from monk targeting.
+  if (state.armies && sameSide(state, entity.owner, owner)) return;
   // A King's owned hero-mode immunity survives capture of its carrier too.
   if (isUnit(entity.kind) && unitRulesForEntity(state, entity).conversionImmune) return;
   if (isBuilding(entity.kind)) {

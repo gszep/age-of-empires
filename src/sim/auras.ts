@@ -3,7 +3,7 @@ import { unitRulesForEntity, buildingRulesForEntity } from './rules';
 import { rulesForPlayer } from './civilizations';
 import { technologyFor } from './technologies';
 import type { GameState } from './types';
-import { occupiedSeats } from './army-teams';
+import { armySeat, occupiedSeats, sameSide } from './army-teams';
 
 /** Passive XS healing tasks. Resolve converted sources through their captured
  * rules, and apply the strongest overlapping aura once per recipient.
@@ -28,10 +28,10 @@ export function updateHealingAuras(state: GameState): void {
       && !kinds.get(source.owner)?.has(source.kind)) continue;
     const aura = (isBuilding(source.kind) ? buildingRulesForEntity(state, source)
       : unitRulesForEntity(state, source)).healingAura;
-    if (!aura) continue;
+    if (!aura || (source.owner && armySeat(state, source.owner)?.defeated)) continue;
     for (const target of state.entities) {
       if (target.id === source.id || target.dead || target.hp <= 0 || target.hp >= target.maxHp
-        || target.owner !== source.owner || target.buildProgress !== undefined) continue;
+        || !sameSide(state, target.owner, source.owner) || target.buildProgress !== undefined) continue;
       const rules = rulesForPlayer(state, target.owner);
       const targetRules = isUnit(target.kind) ? (target.convertedRules ?? rules.units[target.kind])
         : isBuilding(target.kind) ? (target.convertedBuildingRules ?? rules.buildings[target.kind]) : undefined;

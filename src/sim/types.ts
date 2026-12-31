@@ -257,7 +257,13 @@ export interface PlayerState {
 /** The seats an opt-in army match (#374) occupies, with each seat's team. */
 export interface ArmyMatch {
   /** Occupied seats in ascending id order; ids are unique. */
-  seats: { id: PlayerId; team: number }[];
+  seats: { id: PlayerId; team: number; defeated?: true }[];
+}
+
+export interface TeamVictory {
+  team: number;
+  /** Whole winning roster, including any previously defeated seats. */
+  seats: PlayerId[];
 }
 
 /**
@@ -368,7 +374,7 @@ export interface GameState {
   /** Opt-in army match (#374): the command seats this match occupies and
    * each seat's team, as neutral simulation data. Absent on every legacy
    * two-player game, so those snapshots and checksums are unchanged.
-   * Allies share vision; team victory and diplomacy are later work. */
+   * Allies share vision; teams stay fixed throughout the match. */
   armies?: ArmyMatch;
   /** Internally indexed only after checking membership or iterating occupiedSeats.
    * seatRecords is the sole constructor assertion for these sparse-at-runtime maps.
@@ -376,6 +382,8 @@ export interface GameState {
   players: Record<PlayerId, PlayerState>;
   visibility: Record<PlayerId, PlayerVisibility>;
   winner?: PlayerId;
+  /** Army conquest only; never overload a legacy player id with a team. */
+  teamVictory?: TeamVictory;
 }
 
 /**

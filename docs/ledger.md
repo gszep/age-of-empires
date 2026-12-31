@@ -1,21 +1,39 @@
 # Ledger of approximations
 
-## Opt-in army scenario and allied vision (#374)
+## Opt-in army scenario, fixed teams and conquest (#374)
 
-**Inferred, awaiting native calibration:** seats on the same explicit team
+**Chosen Lab policy, awaiting native calibration:** seats on the same explicit team
 share current line of sight and exploration from allied entities from tick zero.
 Each occupied seat still owns separate fog arrays and last-seen memory; allies'
 resources, orders, research and cargo remain private in observations. This is
 not evidence of DE's exact team-vision timing, research requirements or diplomacy.
-No treaty changes or historical explored-map merging are implemented.
+No treaty changes or historical explored-map merging are implemented. Owned
+Spies help 28408 supports excluding locked allies from the villager price;
+sharing the resulting sight (not the research) with the whole team is chosen.
 
 **Chosen test scenario, not native map generation:** `createArmyGame` places
 legal starts on a fixed flat grass board with a ring of town centres and fixed
 resource offsets. It uses existing simulation rules, not an RMS approximation.
-Legacy `createGame` never opts into this. Team victory/defeat and hostility are
-not implemented: combat still treats other owners as opponents and conquest
-still checks seats 1 and 2. Do not expose this foundation as a playable team
-match until those contracts, controllers and a versioned N-seat record are added.
+Legacy `createGame` never opts into this.
+
+**Chosen team semantics, not native evidence:** owned diplomacy layout and
+Allied Victory wording do not establish team behaviour (see
+[evidence coverage](evidence-coverage.md)). Allies count as own for attacks,
+conversion, direct hits, blast exclusions and catapult caution, healing,
+repair, auras, steering and gate passage. A siege blast that can hurt the
+shooter’s army can hurt allies too, without enemy kill credit. No allied
+farm/herd seizure. Orders, building work, garrisons, deposits, research and
+civilisation effects remain owner-specific. Trade still needs a different
+owner; tribute is not restricted to allies.
+
+Conquest retains the Lab predicate per seat: no living Town Center, **or**
+neither units nor production. At tick end defeat sticks; survivors remain
+visible on the board with active orders and production stopped. No new
+commands or transfer of control. The last team with an undefeated seat wins
+as a whole (even earlier casualties); no surviving teams means a draw. Team
+scores sum displayed individual totals. Army Regicide and Wonder victory
+are refused: no calibrated team King loss or countdown/tie policy. No change
+to legacy two-player victory, tie rules or recording format.
 
 ## Displayed unit travel (#381)
 

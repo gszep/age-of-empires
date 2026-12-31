@@ -1,5 +1,6 @@
 import { isUnit } from './data';
 import { isGateKind } from './buildings';
+import { sameSide } from './army-teams';
 import { rulesForPlayer } from './civilizations';
 import type { GameState } from './types';
 
@@ -28,7 +29,7 @@ export function updateGates(state: GameState): void {
     for (const unit of units) {
       const dx = Math.abs(unit.position.x - gate.position.x);
       const dy = Math.abs(unit.position.y - gate.position.y);
-      if (unit.owner === gate.owner && gate.owner !== 0) {
+      if (gate.owner !== 0 && sameSide(state, unit.owner, gate.owner)) {
         if (dx <= GATE_OPEN_RANGE && dy <= GATE_OPEN_RANGE) friendly = true;
       } else if (unit.owner !== 0 && dx < door.x + unit.radius && dy < door.y + unit.radius) {
         enemy = true;

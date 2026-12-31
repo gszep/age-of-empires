@@ -2,7 +2,7 @@ import type { Cost, GameRules, TechRules } from './data';
 import { rulesForPlayer } from './civilizations';
 import { playerAttributeFor } from './rules';
 import type { Entity, GameState, PlayerId } from './types';
-import { seatValue } from './army-teams';
+import { hostileTarget, seatValue } from './army-teams';
 
 /** Disabled automatic technologies. Legacy imports lost these live relic-count prerequisites. */
 const DISABLED = new Set(['automatic-699', 'automatic-700', 'automatic-701', 'automatic-702']);
@@ -34,7 +34,7 @@ export function researchCostFor(state: GameState, owner: PlayerId, key: string):
   for (const resource of ['food', 'wood', 'gold', 'stone'] as const) price[resource] = Math.max(0, Math.trunc(Math.fround(Math.trunc(price[resource]) * factor)));
   if (!tech.effects.some(e => e.resource === 'spies')) return price;
   const count = (entities: Entity[]): number => entities.reduce((n, e) => e.dead ? n : n
-    + (e.owner !== 0 && e.owner !== owner && e.kind === 'villager' ? 1 : 0) + count(e.garrison ?? []), 0);
+    + (hostileTarget(state, owner, e.owner) && e.kind === 'villager' ? 1 : 0) + count(e.garrison ?? []), 0);
   return { ...price, gold: Math.round(tech.cost.gold * count(state.entities) * factor) };
 }
 

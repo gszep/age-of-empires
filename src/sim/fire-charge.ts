@@ -1,6 +1,6 @@
 import { isBuilding, isUnit, TICK_SECONDS, TICKS_PER_SECOND } from './data';
 import { unitRulesForEntity } from './rules';
-import { seatValue } from './army-teams';
+import { hostileTarget, seatValue } from './army-teams';
 import type { Entity, GameState, Point, Projectile } from './types';
 
 /** Replay initialization only. Marker-less snapshots already select this policy. */
@@ -31,7 +31,7 @@ export function releaseFireCharge(state: GameState, unit: Entity, target: Entity
   // Pre-v7 recordings/marker-less snapshots retain the old building projectile
   // and charge expenditure, including subsequent recharges and releases.
   if (!rules || (state.siphonsVersion === 1 && isBuilding(target.kind))
-    || unit.owner === 0 || target.owner === 0 || target.owner === unit.owner
+    || unit.owner === 0 || !hostileTarget(state, unit.owner, target.owner)
     || (unit.charge ?? rules.maximum) + 1e-9 < 1) return;
   const shot = rules.projectile;
   unit.charge = Math.max(0, (unit.charge ?? rules.maximum) - 1);

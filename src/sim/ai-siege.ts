@@ -5,8 +5,8 @@
  */
 import { isBuilding } from './data';
 import { distance } from './nav';
-import type { PlayerObservation } from '../protocol/types';
-import type { Command } from './types';
+import type { SimulationObservation } from './observe';
+import type { Command, PlayerId } from './types';
 
 export const CASTLE_STONE = 650;
 export const TREBUCHET_BUDGET = 200;
@@ -14,18 +14,23 @@ export const TREBUCHET_LIMIT = 4;
 
 /** Example policy, not a reproduction of native tactical AI: earliest opposing
  * announcement first, entity id breaks ties independently of array order. */
-export function enemyWonderDeadline(observation: PlayerObservation) {
-  return observation.wonderCountdowns?.filter(w => w.owner !== observation.player)
+export function enemyWonderDeadline(observation: SimulationObservation) {
+  return observation.wonderCountdowns?.filter(w => observedEnemy(observation, w.owner))
     .sort((a, b) => a.remainingSeconds - b.remainingSeconds || a.entityId - b.entityId)[0];
 }
 
-export function siegePlan(observation: PlayerObservation, army: number) {
+/** Never infer a team from seat numbers. Legacy observations are 1v1. */
+export function observedEnemy(observation: SimulationObservation, owner: PlayerId | 0): boolean {
+  return owner !== 0 && owner !== observation.player && !observation.allies?.includes(owner);
+}
+
+export function siegePlan(observation: SimulationObservation, army: number) {
   const deadline = enemyWonderDeadline(observation);
   const mine = observation.entities.filter(e => e.owner === observation.player && e.hp > 0);
   const castles = mine.filter(e => e.kind === 'castle').sort((a, b) => a.id - b.id);
   const engines = mine.filter(e => e.kind === 'trebuchet');
   const targets = [...observation.entities, ...observation.memory]
-    .filter(e => e.hp > 0 && e.owner !== 0 && e.owner !== observation.player && isBuilding(e.kind));
+    .filter(e => e.hp > 0 && observedEnemy(observation, e.owner) && isBuilding(e.kind));
   const active = observation.age >= 2 && (deadline !== undefined || (army >= 10 && targets.length > 0));
   const count = engines.length + castles.filter(e => e.training?.kind === 'trebuchet').length;
   const saving = active && observation.age >= 3 && count < TREBUCHET_LIMIT;
