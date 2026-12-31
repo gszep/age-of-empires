@@ -82,6 +82,31 @@ retention, payloads or upload behavior. This adapter adds no DAT/RMS/XS value,
 gameplay timing or compatibility marker. See the
 [comparison and evidence limits](aoe2de-binary-learnings.md).
 
+## Settling without interrupting work (#384, #381; match format 17)
+
+**Lab approximation.** The evidence for contact does not tell us how DE
+settles a crowd. `movingSeparationVersion: 2` keeps the format 16 steering
+budget. Gatherers and idle units settle separately. An arriving gatherer can
+keep walking apart until it stops or collects its first resource. Thereafter
+it holds its spot while other arrivals still see its disc. In-field walks
+remain real travel. A resting idle unit only starts a new correction of at
+least one walking step. If its radius reaches blocked ground on either
+axis, it also needs at least half a radius of net push. This limits repeated
+restarts in herds crowded against a Town Center without preventing groups
+in open ground from spreading. A walk already in progress can take a shorter
+final step. This accepts some overlap instead of repeatedly moving a stationary
+unit. A real step aside can still be brief, particularly on fresh spawns.
+
+After steering and construction, an in-place deposit or in-reach handoff
+uses the work activity, not an invented travel tick. No work or resources
+are credited by this pose correction. The separation budget while displaying
+work or idle is **zero tiles**, both per tick and accumulated: actual movement
+must walk. This is not a view debounce or a change to cold-page snap rules.
+In the seed 42 flat-lane test with eight workers per resource over 120 game
+seconds, simply pinning all gatherers raised output about 5% over format 15.
+Letting empty-handed arrivals settle kept both yields within 2%.
+Format 16 records and snapshots retain marker 1 and the earlier behavior.
+
 ## Walking separation (#373, #371, #365; match format 16)
 
 **Lab approximation, not native collision response.** The static evidence for

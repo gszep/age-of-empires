@@ -211,6 +211,12 @@ export class MatchView {
       snapshot.start.mapgenVersion ?? 3,
     );
     let initial = checksumState(state);
+    // v16 used the original settling rule. Starts carry a checksum, not
+    // a match format, so try that exact recipe before older ones.
+    if (initial !== snapshot.start.initialChecksum) {
+      state.movingSeparationVersion = 1;
+      initial = checksumState(state);
+    }
     // v15 starts, with or without an explicit generation, predate steering.
     if (initial !== snapshot.start.initialChecksum) {
       delete state.movingSeparationVersion;

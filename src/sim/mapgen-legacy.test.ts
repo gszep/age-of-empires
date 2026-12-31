@@ -50,7 +50,7 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
       expect(settlementReseedVersion).toBe(1);
       expect(farmMotionVersion).toBe(1);
       expect(attackMotionVersion).toBe(1);
-      expect(movingSeparationVersion).toBe(1);
+      expect(movingSeparationVersion).toBe(2);
       expect(dynamic).toEqual(JSON.parse(canonicalSnapshot(state)));
     };
     expectSameDynamicState();

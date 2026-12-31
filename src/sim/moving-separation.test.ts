@@ -1,10 +1,12 @@
 import { expect, it } from 'vitest';
 import { TICK_SECONDS } from './data';
-import { applyCommand, createGame, stepGame, unitRulesForEntity } from './game';
+import { applyCommand, createGame, holdOf, stepGame, unitRulesForEntity } from './game';
 import { TERRAIN_WATER } from './mapgen';
+import { MOTION_AUDIT_THRESHOLDS, MotionAuditor } from './motion-audit';
 import { distance } from './nav';
 import type { Entity, GameState, Point } from './types';
 import { updateVisibility } from './visibility';
+import { chooseAnimation } from '../view/sprites';
 
 const west = { x: 40.5, y: 60.5 }, east = { x: 60.5, y: 60.5 };
 
@@ -131,4 +133,148 @@ it('all six lumberjacks keep banking full loads without jumps beside a busy camp
   expect(longest).toBe(0);
   expect(Math.min(...banked)).toBeGreaterThanOrEqual(3);
   expect(state.players[1].wood - wood).toBeGreaterThanOrEqual(180);
+});
+
+it('does not restart short walks toward a blocked tile as idle neighbours spread', () => {
+  const { state, units: [a, b] } = lane(2, 'villager');
+  // A neighbour just finishing a walk can resolve the small overlap.
+  // The idle unit should not restart a walk as the correction shrinks.
+  a.position = { x: 40.02, y: 60.5 };
+  b.position = { x: 40.4, y: 60.5 };
+  b.activity = 'moving';
+  state.terrain[60 * state.width + 39] = TERRAIN_WATER;
+  const start = { ...a.position };
+  for (let i = 0; i < 20; i++) {
+    stepGame(state);
+    expect(a.activity).toBe('idle');
+    expect(a.position).toEqual(start);
+  }
+  expect(distance(a.position, b.position)).toBeGreaterThan(.39);
+});
+
+it('keeps shallow contact beside a wall from repeatedly waking the herd, but splits a stack', () => {
+  const { state, units: [a, b] } = lane(2);
+  const { hp, radius, speed } = state.rules.units.sheep;
+  for (const u of [a, b]) Object.assign(u, { kind: 'sheep', hp, maxHp: hp, radius });
+  // A tangential push larger than one step, but less than half a radius.
+  const push = radius / 3;
+  expect(push).toBeGreaterThan(speed * TICK_SECONDS);
+  a.position = { x: 40.01, y: 60.25 };
+  b.position = { x: a.position.x, y: a.position.y + 2 * (radius - push) };
+  state.terrain[60 * state.width + 39] = TERRAIN_WATER;
+  const start = { ...a.position };
+  stepGame(state);
+  expect(a.activity).toBe('idle');
+  expect(a.position).toEqual(start);
+  b.position = { ...start };
+  stepGame(state);
+  expect(distance(a.position, b.position)).toBeGreaterThan(0);
+});
+
+it('keeps a blocked full-load return beside its tree visible to the stuck-walk audit', () => {
+  const { state, units: [worker] } = lane(1, 'villager');
+  // The tree blocks the direct step west to the TC; water closes the other exits.
+  state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!.position = { x: 30, y: 60.5 };
+  worker.position = { x: 40.02, y: 60.5 };
+  const tree: Entity = { ...worker, id: state.nextId++, kind: 'resource', owner: 0, radius: .5,
+    position: { x: 39.5, y: 60.5 }, node: 'tree', resourceKind: 'wood', amount: 100 };
+  state.entities.push(tree);
+  for (const [x, y] of [[40, 59], [40, 61], [41, 60]]) state.terrain[y * state.width + x] = TERRAIN_WATER;
+  updateVisibility(state);
+  order(state, [worker], tree.position, tree.id);
+  worker.activity = 'gathering';
+  const amount = holdOf(state, worker, tree);
+  worker.carrying = { kind: 'wood', amount, task: 'lumberjack' };
+  const start = { ...worker.position }, wood = state.players[1].wood;
+  const audit = new MotionAuditor(state);
+  for (let i = 0; i < MOTION_AUDIT_THRESHOLDS.stuckTicks; i++) {
+    audit.step();
+    expect(worker.position).toEqual(start);
+    expect(worker.activity).toBe('carrying');
+  }
+  expect(worker.carrying?.amount).toBe(amount);
+  expect(state.players[1].wood).toBe(wood);
+  expect(tree.amount).toBe(100);
+  expect(audit.report().examples['stuck-walk']).toMatchObject([
+    { entityId: worker.id, activity: 'carrying', tick: MOTION_AUDIT_THRESHOLDS.stuckTicks },
+  ]);
+});
+
+it('keeps working through in-place banking and a farm reseed with no false travel tick', () => {
+  const { state, units: [worker] } = lane(1, 'villager');
+  const { hp, radius } = state.rules.buildings.farm;
+  const farm: Entity = { ...worker, id: state.nextId++, kind: 'farm', hp, maxHp: hp, radius,
+    resourceKind: 'food', amount: 1, position: { x: 42.5, y: 60.5 } };
+  const home = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!;
+  home.position = { x: 38, y: 60.5 };
+  state.entities.push(farm);
+  state.players[1].autoReseedFarms = true;
+  updateVisibility(state);
+  order(state, [worker], farm.position, farm.id);
+  worker.activity = 'gathering';
+  worker.carrying = { kind: 'food', amount: 10, task: 'farmer' };
+  const food = state.players[1].food;
+  stepGame(state);
+  expect(state.players[1].food).toBe(food + 10);
+  expect(worker.activity).toBe('gathering');
+  expect(worker.position).toEqual(west);
+  worker.gatherProgress = .999;
+  stepGame(state);
+  expect(farm.dead).toBe(true);
+  stepGame(state);
+  expect(worker.order.kind).toBe('build');
+  expect(worker.activity).toBe('building');
+  const next = state.entities.find(e => e.kind === 'farm' && !e.dead)!;
+  next.buildProgress = .99999;
+  stepGame(state);
+  expect(worker.order).toEqual({ kind: 'gather', targetId: next.id });
+  expect(worker.activity).toBe('gathering');
+  expect(worker.position).toEqual(west);
+});
+
+it('holds the work pose between real trips and keeps the crowded v15 harvest rate', () => {
+  const { state } = lane(0);
+  const villager = state.rules.units.villager;
+  const groups = (['wood', 'gold'] as const).map((resource, index) => {
+    const y = index ? 63 : 57;
+    const workers = Array.from({ length: 8 }, (): Entity => ({
+      id: state.nextId++, kind: 'villager', owner: 1, hp: villager.hp, maxHp: villager.hp, radius: villager.radius,
+      position: { x: west.x, y: y + .5 }, order: { kind: 'idle' }, activity: 'idle',
+    }));
+    const target: Entity = { ...workers[0], id: state.nextId++, kind: 'resource', owner: 0, radius: .5,
+      position: { x: 43.5, y: y + .5 }, node: index ? 'gold' : 'tree', resourceKind: resource, amount: 10000 };
+    const kind = index ? 'mining-camp' : 'lumber-camp';
+    const { hp, radius } = state.rules.buildings[kind];
+    state.entities.push(...workers, target, { ...workers[0], id: state.nextId++, kind,
+      hp, maxHp: hp, radius, position: { x: 38, y } });
+    return { workers, target, resource, initial: state.players[1][resource], baseline: index ? 260 : 266 };
+  });
+  updateVisibility(state);
+  for (const { workers, target } of groups) order(state, workers, target.position, target.id);
+  const units = groups.flatMap(group => group.workers);
+  const tracks = units.map(u => ({ point: { ...u.position }, pose: '', since: 0 }));
+  let standing = 0, shortest = Infinity;
+  for (let tick = 1; tick <= 2400; tick++) {
+    stepGame(state);
+    units.forEach((unit, i) => {
+      const track = tracks[i];
+      const pose = chooseAnimation(state, unit).name;
+      if (pose !== 'walk' && pose !== 'carry') standing += distance(track.point, unit.position);
+      if (pose !== track.pose) {
+        if (track.pose) shortest = Math.min(shortest, tick - track.since);
+        track.pose = pose;
+        track.since = tick;
+      }
+      track.point = { ...unit.position };
+    });
+  }
+  expect(standing).toBe(0);
+  expect(shortest).toBeGreaterThanOrEqual(6);
+  for (const { workers, target, resource, initial, baseline } of groups) {
+    const banked = state.players[1][resource] - initial;
+    const gathered = 10000 - target.amount!;
+    expect(banked).toBeGreaterThanOrEqual(240);
+    expect(banked + workers.reduce((n, u) => n + (u.carrying?.amount ?? 0), 0)).toBe(gathered);
+    expect(Math.abs(gathered / baseline - 1)).toBeLessThanOrEqual(.02);
+  }
 });

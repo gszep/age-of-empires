@@ -465,7 +465,7 @@ function searchPath(grid: NavGrid, startTile: Point, goal: Point): Point[] | und
   return waypoints;
 }
 
-const isTraveling = (entity: Entity): boolean =>
+const isTraveling = (entity: { activity?: Entity['activity'] }): boolean =>
   entity.activity === 'moving' || entity.activity === 'carrying';
 
 /**
@@ -476,12 +476,14 @@ const isTraveling = (entity: Entity): boolean =>
 const isEngaged = (entity: Entity): boolean => entity.activity === 'attacking';
 
 type UnitGrid = NavGrid | ((entity: Entity) => NavGrid);
+type StepStart = Point & { activity?: Entity['activity'] };
 
 /** v16. Resolve from the proposed steps, not from a sequence of already
  * displaced neighbours. A walker steers rather than taking an extra step;
  * idle units and gatherers may walk out of a pile after arrival. Strikes
  * stay anchored. Nothing here changes a path, a task or the RNG. */
-function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: Point[]): void {
+function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: StepStart[]): void {
+  const holdGround = state.movingSeparationVersion === 2;
   const walkers = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i], from = starts[i];
@@ -495,7 +497,13 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: P
       if (!state.entities.includes(unit)) continue;
       unit.activity = 'moving';
     }
-    walkers.push({ unit, from, settling, dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0 });
+    const working = unit.activity === 'gathering';
+    // Allow arriving gatherers to finish spreading out, but never restart
+    // travel for a worker at rest or keep pushing a loaded worker out of
+    // reach. Their discs still give incoming workers something to steer by.
+    const resting = holdGround && settling && !dx && !dy && !isTraveling(from);
+    const anchored = holdGround && working && (resting || !!unit.carrying);
+    walkers.push({ unit, from, settling, working, anchored, resting, dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0 });
   }
   // Sweep the proposed discs; distant pairs don't need a contact test.
   walkers.sort((a, b) => a.left - b.left || a.unit.id - b.unit.id);
@@ -506,7 +514,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: P
       if (b.left >= right) break;
       // Only steer co-travellers. Crossing traffic and an enemy chasing
       // a moving target must still be able to close to weapon contact.
-      if (a.settling !== b.settling || (!a.settling
+      if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
         && (!sameSide(state, a.unit.owner, b.unit.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
       const dx = b.unit.position.x - a.unit.position.x;
       const dy = b.unit.position.y - a.unit.position.y;
@@ -526,14 +534,29 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: P
       b.x += nx * scale; b.y += ny * scale;
     }
   }
-  for (const { unit, from, settling, dx, dy, x, y } of walkers) {
-    if (!x && !y) continue;
+  for (const { unit, from, settling, anchored, resting, dx, dy, x, y } of walkers) {
+    if (anchored || (!x && !y)) continue;
     const step = settling ? unitRulesForEntity(state, unit).speed * TICK_SECONDS : Math.hypot(dx, dy);
     if (!step) continue;
     // Turn by at most a quarter-step and lose at most 5% of the stride.
     const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));
     const vx = dx + x * weight, vy = dy + y * weight;
     const length = Math.hypot(vx, vy);
+    // Don't start a new idle walk for a sub-step correction. Against a
+    // wall, pressure can change direction each tick as neighbours settle
+    // (notably a herd at a TC). Only restart there for deep overlap: half
+    // a radius of push means equal discs overlap by a radius. Walks in
+    // progress still finish normally, including a short final step.
+    if (resting) {
+      if (length < step) continue;
+      const r = unit.radius;
+      if (length < r / 2) {
+        const g = typeof grid === 'function' ? grid(unit) : grid;
+        const tx = Math.floor(from.x), ty = Math.floor(from.y);
+        if (isBlocked(g, Math.floor(from.x - r), ty) || isBlocked(g, Math.floor(from.x + r), ty)
+          || isBlocked(g, tx, Math.floor(from.y - r)) || isBlocked(g, tx, Math.floor(from.y + r))) continue;
+      }
+    }
     const scale = settling ? Math.min(1, step / length) : Math.max(step * .95, Math.min(step, length)) / length;
     const px = from.x + vx * scale, py = from.y + vy * scale;
     // A spawn can be outside a footprint yet inside its rasterized tile.
@@ -556,7 +579,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: P
  * Traveling units pass through others (AoE2 lets crossing groups overlap in
  * motion); they spread out once they stop.
  */
-export function separateUnits(state: GameState, movable: Entity[], grid: UnitGrid, starts: Point[]): void {
+export function separateUnits(state: GameState, movable: Entity[], grid: UnitGrid, starts: StepStart[]): void {
   if (separationObserver && !motionObserverBoundaryActive()) {
     return withMotionObserverErrors(() => separateUnits(state, movable, grid, starts));
   }

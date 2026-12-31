@@ -30,7 +30,7 @@ function v14Hash(state: ReturnType<typeof createGame>) {
   // The archived v14 games predate the attack-motion marker; never
   // regenerate their hashes for a change unrelated to map generation.
   expect(state.attackMotionVersion).toBe(1);
-  expect(state.movingSeparationVersion).toBe(1);
+  expect(state.movingSeparationVersion).toBe(2);
   delete state.attackMotionVersion;
   delete state.movingSeparationVersion;
   return checksumState(state);

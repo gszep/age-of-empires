@@ -331,8 +331,9 @@ export interface GameState {
   farmMotionVersion?: 1;
   /** Absent in pre-v15 saves/replays: retain moving swings and legacy reload. */
   attackMotionVersion?: 1;
-  /** Absent through v15: only separate stationary units, without a step limit. */
-  movingSeparationVersion?: 1;
+  /** Absent through v15: unbounded stationary pushes. v16: steer and settle.
+   * v17: keep working units anchored. */
+  movingSeparationVersion?: 1 | 2;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
    * 4: detailed Black Forest.
    * Absent retains the legacy map, including Black Forest48987 land parameters. */

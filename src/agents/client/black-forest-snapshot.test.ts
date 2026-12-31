@@ -82,6 +82,15 @@ it('reconstructs a v15 start with explicit generation 4 and legacy separation', 
   expect(view.gameState).not.toHaveProperty('movingSeparationVersion');
 });
 
+it('reconstructs a v16 start with the original settling rules rather than upgrading its marker', () => {
+  const record: MatchRecord = { ...oldRecord, version: 16, mapgenVersion: 4, result: { ...oldRecord.result, version: 16 } };
+  const start = { ...oldStart, mapgenVersion: 4 as const, initialChecksum: checksumState(createReplayGame(record)) };
+  const view = new MatchView();
+  view.apply({ type: 'snapshot', snapshot: snapshot(start, 20, record) });
+  expect(view.summary().reconstructionOk).toBe(true);
+  expect(view.gameState).toMatchObject({ mapgenVersion: 4, attackMotionVersion: 1, movingSeparationVersion: 1 });
+});
+
 it('records v4 in live starts, reconnects mid-stream and exports the identical full-record recipe', async () => {
   let start!: MatchStart;
   const live = new MatchView();
@@ -98,9 +107,9 @@ it('records v4 in live starts, reconnects mid-stream and exports the identical f
       },
     });
   expect(start.mapgenVersion).toBe(4);
-  expect(record.version).toBe(16);
+  expect(record.version).toBe(17);
   expect(live.gameState?.attackMotionVersion).toBe(1);
-  expect(live.gameState?.movingSeparationVersion).toBe(1);
+  expect(live.gameState?.movingSeparationVersion).toBe(2);
   expect(record.mapgenVersion).toBe(4);
   live.apply(wire({ type: 'match-ended', status: 'finished', record, result: record.result }));
   expect(live.summary()).toMatchObject({ verified: true, reconstructionOk: true, reconstructionFailures: 0 });

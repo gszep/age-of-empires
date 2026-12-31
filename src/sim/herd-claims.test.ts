@@ -124,7 +124,7 @@ function outcomes(rules: GameRules) {
         expect(settlementReseedVersion).toBe(1);
         expect(farmMotionVersion).toBe(1);
         expect(attackMotionVersion).toBe(1);
-        expect(movingSeparationVersion).toBe(1);
+        expect(movingSeparationVersion).toBe(2);
         expect(dynamic).toEqual(JSON.parse(canonicalSnapshot(legacy.state)));
       }
     }

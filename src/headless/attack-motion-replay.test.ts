@@ -27,8 +27,8 @@ it('replays the original v14 combat recording, including its moving swings', () 
   expect(replayRecord({ ...record, version: 15 }).ok).toBe(false);
 });
 
-it('writes v16 from a legacy launch and replays only stationary attacks, with real damage', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(16);
+it('writes v17 from a legacy launch and replays only stationary attacks, with real damage', async () => {
+  expect(MATCH_FORMAT_VERSION).toBe(17);
   expect(PROTOCOL_VERSION).toBe(12);
   const old = frozen as MatchRecord;
   const config = { version: 14 as const, seed: old.seed, maxTimeSeconds: old.maxTimeSeconds };
@@ -37,8 +37,8 @@ it('writes v16 from a legacy launch and replays only stationary attacks, with re
     player, { decide: ({ observation: o }: import('../protocol/types').StrategyInputMessage) =>
       old.commands.filter(c => c.tick === Math.round(o.time * 20) && c.command.player === player).map(c => c.command) },
   ])) as Parameters<typeof runMatch>[1]);
-  expect(record.version).toBe(16);
-  expect(result.version).toBe(16);
+  expect(record.version).toBe(MATCH_FORMAT_VERSION);
+  expect(result.version).toBe(MATCH_FORMAT_VERSION);
   expect(result.rejectedCommands).toEqual([]);
   const wire = JSON.parse(JSON.stringify(record)) as MatchRecord;
   expect(validateMatchRecord(wire)).toBe(true);
@@ -56,6 +56,6 @@ it('writes v16 from a legacy launch and replays only stationary attacks, with re
   })).toEqual({ ok: true, checked: 16 });
   expect(hits).toBe(9);
   expect(replayRecord({ ...wire, version: 14 }).ok).toBe(false);
-  expect(validateMatchConfig({ ...config, version: 17 })).toBe(false);
-  expect(validateMatchRecord({ ...wire, version: 17 })).toBe(false);
+  expect(validateMatchConfig({ ...config, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
+  expect(validateMatchRecord({ ...wire, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
 });

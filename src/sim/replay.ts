@@ -31,6 +31,7 @@ export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 
   if (record.version < 14) delete state.farmMotionVersion;
   if (record.version < 15) delete state.attackMotionVersion;
   if (record.version < 16) delete state.movingSeparationVersion;
+  else if (record.version === 16) state.movingSeparationVersion = 1;
   assertSeatInvariant(state, true);
   for (const entry of record.commands ?? []) {
     const command = entry?.command;

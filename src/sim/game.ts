@@ -226,7 +226,7 @@ export function createGame(
     settlementReseedVersion: 1,
     farmMotionVersion: 1,
     attackMotionVersion: 1,
-    movingSeparationVersion: 1,
+    movingSeparationVersion: 2,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
@@ -3804,7 +3804,7 @@ function stepGameBody(state: GameState): void {
   const builderCounts = new Map<number, number>();
   const healedTargets = new Set<number>();
   const movable: Entity[] = [];
-  const starts: Point[] = [];
+  const starts: (Point & { activity: Entity['activity'] })[] = [];
   for (const entity of [...state.entities]) {
     if (entity.dead) {
       entity.decayTicks = (entity.decayTicks ?? 0) - 1;
@@ -3819,7 +3819,7 @@ function stepGameBody(state: GameState): void {
     }
     if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
     if (isUnit(entity.kind)) {
-      if (state.movingSeparationVersion) starts.push({ ...entity.position });
+      if (state.movingSeparationVersion) starts.push({ ...entity.position, activity: entity.activity });
       updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets);
       movable.push(entity);
     } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
@@ -3905,6 +3905,30 @@ function stepGameBody(state: GameState): void {
     }
   }
 
+  // Finish the motion pass after construction hands workers to the next
+  // task. An in-place deposit, reseed or handoff is not a step. Select the
+  // work pose only when already within reach; don't credit any extra work.
+  if (state.movingSeparationVersion === 2) {
+    for (let i = 0; i < movable.length; i++) {
+      const unit = movable[i], from = starts[i], order = unit.order;
+      if (unit.dead || (order.kind !== 'gather' && order.kind !== 'build')
+        || (unit.activity !== 'moving' && unit.activity !== 'carrying')
+        || unit.position.x !== from.x || unit.position.y !== from.y) continue;
+      // A deposit clears the load. A carrier still holding it may be
+      // blocked en route to the drop site, even within reach of the node.
+      if (unit.activity === 'carrying' && unit.carrying) continue;
+      if (from.activity === 'gathering' && unit.activity === 'carrying') {
+        // The last load can outlive its node. Finishing it on the spot
+        // still belongs to the work just performed.
+        unit.activity = 'gathering';
+        continue;
+      }
+      const target = state.entities.find(e => e.id === order.targetId);
+      if (target && inRange(unit, target, order.kind === 'build' ? .4 : .3)) {
+        unit.activity = order.kind === 'build' ? 'building' : 'gathering';
+      }
+    }
+  }
   updateVisibility(state);
 
   const newlyDead = state.entities.some(e => !e.dead && (e.hp <= 0 || (e.kind === 'resource' && (e.amount ?? 0) <= 0)));
