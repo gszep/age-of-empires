@@ -192,7 +192,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         updateLiveActivity();
         if (!players.size || match.settings.paused || matchOver(match.state)) { accumulator = 0; return; }
         // Gate before observing/cloning. Model latency never blocks this timer.
-        if (liveController?.canRequest()) {
+        if (liveController?.canRequest(match.state.tick)) {
           const observation = observe(match.state, 2);
           void liveController.requestDecision({
             type: 'observation', observation, text: describeObservation(observation), rejected: [],

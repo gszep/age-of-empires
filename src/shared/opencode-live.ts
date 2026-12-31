@@ -71,37 +71,24 @@ async function validateModel(
   }
 }
 
-/**
- * Create live controller options with OpenCode strategy factory.
- * Returns LiveControllerOptions directly (not wrapped).
- *
- * createStrategy is reusable: each call produces a fresh Strategy with new grant/controller.
- * Lifetime budget is shared across all invocations and never reset on pause/restart.
- * Model validation happens at factory time, not strategy creation time.
- * Model reference is snapshotted before validation to prevent caller mutations.
- */
-export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise<LiveControllerOptions> {
-  const {
-    client,
-    model,
-    timeoutMs,
-    lifetimeRequestCap = 4096,
-    authorize = false,
-    decisionIntervalMs,
-    onStatus,
-  } = options;
-
-  if (!authorize) {
+/** Shared admission for command strategies and strategic reviews. One closure
+ * per controller lifetime, not per generation or connection. */
+export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
+  const { client, model, lifetimeRequestCap = 4096, authorize } = options;
+  if (authorize !== true) {
     throw new Error('OpenCode live agent requires explicit authorization (set authorize: true)');
+  }
+  if (!Number.isInteger(lifetimeRequestCap) || lifetimeRequestCap < 1 || lifetimeRequestCap > 1_000_000) {
+    throw new OpenCodeError('invalid-request', 'Invalid lifetime request cap');
   }
 
   // Snapshot model reference BEFORE async validation to prevent caller mutations.
   // Later requests must stay pinned to this snapshot, not the original.
-  const snapshotModel: OpenCodeModelRef = {
+  const snapshotModel: OpenCodeModelRef = Object.freeze({
     id: model.id,
     providerID: model.providerID,
     ...(model.variant !== undefined && { variant: model.variant }),
-  };
+  });
 
   // Validate model once at factory time using snapshot
   const controller = new AbortController();
@@ -110,30 +97,52 @@ export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise
   // Single global budget, never reset across pause/restart
   let requestsUsed = 0;
 
+  function checkBudget() {
+    if (requestsUsed >= lifetimeRequestCap) {
+      throw new OpenCodeError('request-cap', 'Lifetime request cap exhausted');
+    }
+  }
+  return () => {
+    checkBudget();
+    const matchController = new AbortController();
+    const match = new MatchGrant(`live-match-${Date.now()}-${Math.random()}`, matchController.signal);
+    match.arm();
+    return {
+      client, model: snapshotModel, match, remaining: lifetimeRequestCap - requestsUsed,
+      claimRequest() {
+        if (!match.live || match.signal.aborted) throw new OpenCodeError('aborted', 'Strategy stopped');
+        checkBudget();
+        requestsUsed++;
+      },
+      end() {
+        match.end();
+        matchController.abort();
+      },
+    };
+  };
+}
+
+/** Create directly usable options with a fresh grant per strategy. */
+export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise<LiveControllerOptions> {
+  const { timeoutMs, decisionIntervalMs, onStatus } = options;
+  const open = await prepareOpenCodeLive(options);
   return {
     createStrategy: () => {
-      if (requestsUsed >= lifetimeRequestCap) {
-        throw new Error('OpenCode live agent lifetime request cap exhausted');
-      }
-
-      const matchController = new AbortController();
-      const matchGrant = new MatchGrant(`live-match-${Date.now()}-${Math.random()}`, matchController.signal);
-
+      const seat = open();
       const strategy = opencodeStrategy({
         player: 2,
-        match: matchGrant,
-        model: snapshotModel, // Use pinned snapshot, not original
-        client,
+        match: seat.match,
+        model: seat.model,
+        client: seat.client,
         timeoutMs,
-        maxRequests: lifetimeRequestCap - requestsUsed, // Remaining budget for this strategy
+        maxRequests: seat.remaining,
       });
 
       // Wrap strategy.stop to end grant and abort
       const originalStop = strategy.stop;
       strategy.stop = function stop() {
         originalStop?.call(this);
-        matchGrant.end();
-        matchController.abort();
+        seat.end();
       };
 
       // Leave strategy.drain intact: cancellation is not raw settlement.
@@ -141,15 +150,9 @@ export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise
       // Track requests against global budget
       const originalDecide = strategy.decide;
       strategy.decide = async function decide(input: StrategyInputMessage) {
-        requestsUsed++;
-        if (requestsUsed > lifetimeRequestCap) {
-          throw new OpenCodeError('request-cap', 'Lifetime request cap exhausted');
-        }
+        seat.claimRequest();
         return originalDecide.call(this, input);
       };
-
-      // Explicit arm by caller
-      matchGrant.arm();
 
       return strategy;
     },

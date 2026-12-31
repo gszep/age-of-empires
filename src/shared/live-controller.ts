@@ -12,12 +12,24 @@ export type LiveControllerStatus =
   | { phase: 'failed'; reason: string }
   | { phase: 'stopped' };
 
+/** Ordinary decisions own their transport until drain. A synchronous routine
+ * may instead serialize its own background reviews, provided retirement
+ * cancels them and drains the physical transport before another seat starts. */
+export type LiveStrategy = (Strategy & { backgroundReviews?: false }) | {
+  backgroundReviews: true;
+  decide(input: StrategyInputMessage): Command[];
+  stop(): Promise<void>;
+  drain(): Promise<void>;
+};
+
 export interface LiveControllerOptions {
   /** A fresh Strategy per lifecycle. stop() is terminal, not a reusable abort API. */
-  createStrategy: () => Strategy;
+  createStrategy: (reviewFailed?: (timedOut: boolean) => void) => LiveStrategy;
   timeoutMs?: number;
   /** Wall-clock minimum between request starts, independent of simulation speed. */
   decisionIntervalMs?: number;
+  /** Optional additional simulation-time minimum for scripted routines. */
+  decisionIntervalTicks?: number;
   onStatus?: (status: LiveControllerStatus) => void;
 }
 
@@ -27,7 +39,7 @@ export interface LiveControllerOptions {
  * logical completion is not evidence that its underlying work has ended.
  */
 export class LiveController {
-  private strategy?: Strategy;
+  private strategy?: LiveStrategy;
   private inFlight?: { cancel: () => void };
   private stopping?: Promise<void>;
   private buffered?: { generation: number; commands: Command[] };
@@ -40,13 +52,16 @@ export class LiveController {
   private drainFailed = false;
   private lastFailureReason?: string;
   private nextRequestAt = -Infinity;
+  private nextDecisionTick = 0;
   private readonly timeoutMs: number;
   private readonly intervalMs: number;
 
   constructor(private readonly options: LiveControllerOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.intervalMs = options.decisionIntervalMs ?? 1000;
-    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 300_000
+    const ticks = options.decisionIntervalTicks ?? 0;
+    if (!Number.isSafeInteger(ticks) || ticks < 0
+      || !Number.isFinite(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 300_000
       || !Number.isFinite(this.intervalMs) || this.intervalMs < 100 || this.intervalMs > 60_000) {
       throw new Error('Invalid live controller timeout or cadence');
     }
@@ -61,8 +76,9 @@ export class LiveController {
   /** Terminal failure survives pause/reconnect; only explicit restart clears it. */
   get failureReason(): string | undefined { return this.lastFailureReason; }
 
-  canRequest(): boolean {
+  canRequest(tick?: number): boolean {
     return this.active && !this.stopped && !this.failed && !this.inFlight
+      && (tick === undefined || tick >= this.nextDecisionTick)
       && !this.stopping && !this.buffered && performance.now() >= this.nextRequestAt;
   }
 
@@ -71,7 +87,10 @@ export class LiveController {
     this.strategy = undefined;
     if (!strategy) return;
     try {
-      const stopping = Promise.resolve(strategy.stop?.()).catch(() => {
+      const stopped = strategy.stop?.();
+      const cleanup = strategy.backgroundReviews ? Promise.all([stopped, strategy.drain()]) : stopped;
+      const stopping = Promise.resolve(cleanup).then(() => {}, () => {
+        if (strategy.backgroundReviews) this.drainFailed = true;
         this.failed = true;
         this.report({ phase: 'failed', reason: 'Strategy cleanup failed' });
       }).finally(() => {
@@ -79,6 +98,7 @@ export class LiveController {
       });
       this.stopping = stopping;
     } catch {
+      if (strategy.backgroundReviews) this.drainFailed = true;
       this.failed = true;
       this.report({ phase: 'failed', reason: 'Strategy cleanup failed' });
     }
@@ -86,6 +106,7 @@ export class LiveController {
 
   private invalidate(reason: string): void {
     this.epoch++;
+    this.nextDecisionTick = 0;
     this.buffered = undefined;
     this.rejected = [];
     this.inFlight?.cancel();
@@ -126,8 +147,9 @@ export class LiveController {
 
   async requestDecision(input: StrategyInputMessage, tick: number, generation: number): Promise<void> {
     if (this.generation !== generation) this.reset(generation);
-    if (!this.canRequest()) return;
+    if (!this.canRequest(tick)) return;
     this.nextRequestAt = performance.now() + this.intervalMs;
+    if (this.options.decisionIntervalTicks) this.nextDecisionTick = tick + this.options.decisionIntervalTicks;
     const epoch = this.epoch;
     let cancel!: () => void;
     const cancelled = new Promise<undefined>(resolve => { cancel = () => resolve(undefined); });
@@ -145,7 +167,11 @@ export class LiveController {
       // Clone before crossing the Strategy boundary, including nested memory.
       const snapshot = structuredClone({ ...input, rejected: [...input.rejected, ...this.rejected] });
       this.rejected = [];
-      this.strategy ??= this.options.createStrategy();
+      this.strategy ??= this.options.createStrategy(timedOut => {
+        if (this.epoch === epoch && !this.stopped && !this.failed) {
+          fail(timedOut ? 'Strategy timed out' : 'Strategy decision failed');
+        }
+      });
       const strategy = this.strategy;
       this.report({ phase: 'requesting', tick });
       dispatched = true;
@@ -155,7 +181,7 @@ export class LiveController {
       });
       const releaseAfterDrain = async () => {
         try {
-          if (strategy.drain) await strategy.drain();
+          if (!strategy.backgroundReviews && strategy.drain) await strategy.drain();
           if (this.inFlight === flight) this.inFlight = undefined;
         } catch {
           // Failed drainage cannot establish that physical work ended. Keep

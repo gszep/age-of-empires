@@ -1,0 +1,392 @@
+import { opposition } from './opposition';
+/** #352 measured deposit correction. Pure observation -> ordinary commands.
+ * Prices/gates below are the supplied imported Britons profile, not guessed
+ * researchCosts availability (that observation field contains price overrides).
+ * Strategy thresholds are policy, not claims about native AI behaviour.
+ */
+import type { ObservedEntity, PlayerObservation } from '../../protocol/types';
+import type { BuildingKind, Command, Point, ResourceKind } from '../../sim/types';
+import { FALLBACK_RULES, isBuilding, isFishKind, isUnit, type Cost } from '../../sim/data';
+import { constructionScreen } from './sites';
+
+export interface EconomyParams {
+  workerCap: number;
+  investSmith: boolean;
+  development: 'boom' | 'balanced' | 'pressure';
+}
+const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
+const resources = ['food', 'wood', 'gold', 'stone'] as const;
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+const techs: Record<string, { at: BuildingKind; age: number; cost: Cost; gate?: string }> = {
+  'feudal-age': { at: 'town-center', age: 0, cost: cost(500), gate: 'automatic-659' },
+  'castle-age': { at: 'town-center', age: 1, cost: cost(800, 0, 200), gate: 'automatic-660' },
+  'imperial-age': { at: 'town-center', age: 2, cost: cost(1000, 0, 800), gate: 'automatic-661' },
+  loom: { at: 'town-center', age: 0, cost: cost(0, 0, 50) },
+  'man-at-arms': { at: 'barracks', age: 1, cost: cost(100, 0, 40) },
+  crossbowman: { at: 'archery-range', age: 2, cost: cost(175, 0, 100) },
+  fletching: { at: 'blacksmith', age: 1, cost: cost(100, 0, 50) },
+  forging: { at: 'blacksmith', age: 1, cost: cost(150) },
+  'padded-archer-armor': { at: 'blacksmith', age: 1, cost: cost(100) },
+  'scale-mail-armor': { at: 'blacksmith', age: 1, cost: cost(100) },
+  'double-bit-axe': { at: 'lumber-camp', age: 1, cost: cost(100, 50) },
+  'horse-collar': { at: 'mill', age: 1, cost: cost(75, 75) },
+};
+
+export function economy(o: PlayerObservation, p: EconomyParams, commands: Command[]): Command[] {
+  if (o.winner || o.draw) return [];
+  const own = o.entities.filter(e => e.owner === o.player && e.hp > 0);
+  const byId = new Map(own.map(e => [e.id, e]));
+  const visible = new Map(o.entities.map(e => [e.id, e]));
+  const known = new Map([...o.memory, ...o.entities].map(e => [e.id, e]));
+  const workers = own.filter(e => e.kind === 'villager').sort((a, b) => a.id - b.id);
+  const home = own.find(e => e.kind === 'town-center' && e.buildProgress === undefined);
+  if (!home) return commands.slice();
+  const army = own.filter(e => isUnit(e.kind) && !e.livestock
+    && !['villager', 'scout-cavalry', 'sheep', 'deer', 'boar', 'king', 'trade-cart',
+      'fishing-ship', 'trade-cog', 'transport-ship', 'monk'].includes(e.kind)).length;
+  const { enemy } = opposition(o);
+  const threats = o.entities.filter(e => enemy(e)
+    && !e.livestock && isUnit(e.kind) && distance(e, home) < 14);
+  const emergency = threats.length > army;
+  const safe = (e: ObservedEntity) => (e.order === 'idle' || e.order === 'gather')
+    && e.buildTargetId === undefined && e.activity !== 'attacking';
+  const protectedWorkers = new Set(workers.filter(e => !safe(e)).map(e => e.id));
+  // Preserve all tactical/scout/herding orders, and protect both existing and
+  // proposed builders. Replace only ordinary resource-directed worker orders.
+  const orders: Command[] = [];
+  const builds = commands.filter((c): c is Extract<Command, { kind: 'build' }> => c.kind === 'build');
+  for (const c of builds) for (const id of c.builderIds) protectedWorkers.add(id);
+  for (const c of commands) {
+    if (c.kind === 'order') {
+      // control.execute strips fogged IDs at the wire boundary. A resource
+      // coordinate is still an economic request, not a tactical order to keep.
+      // Otherwise the baseline's old resource slots repeatedly cancel this
+      // allocator's gather/bank trips (measured in deposits-before.jsonl).
+      const at = c.targetId === undefined ? [...known.values()].find(e =>
+        e.resource !== undefined && distance(e, c.target) < .02) : known.get(c.targetId);
+      const economic = !c.queue && at && (at.resource !== undefined || at.kind === 'farm')
+        && (at.owner === 0 || at.owner === o.player);
+      const ids = c.entityIds.filter(id => byId.get(id)?.kind !== 'villager'
+        || !economic || protectedWorkers.has(id));
+      if (ids.length) {
+        orders.push(ids.length === c.entityIds.length ? c : { ...c, entityIds: ids });
+        for (const id of ids) protectedWorkers.add(id);
+      }
+    } else if (!['build', 'train', 'research'].includes(c.kind)) orders.push(c);
+  }
+  const out: Command[] = [];
+  const bank = cost(o.food, o.wood, o.gold, o.stone);
+  const pay = (c: Command, price: Cost, reserve: Cost = cost()) => {
+    // A reserve constrains spending that resource, not unrelated purchases:
+    // a missing wood reserve must not prevent food-only emergency production.
+    if (resources.some(r => bank[r] < price[r]
+      || (price[r] > 0 && bank[r] - price[r] < reserve[r]))) return false;
+    resources.forEach(r => { bank[r] -= price[r]; });
+    out.push(c); return true;
+  };
+  const pending = new Set(own.flatMap(e => [
+    ...(e.researching ? [e.researching.tech] : []), ...(e.researchQueue ?? []),
+  ]));
+  const busy = new Set(own.filter(e => e.training || e.researching || e.researchQueue?.length
+    || e.buildProgress !== undefined).map(e => e.id));
+  let workerCount = workers.length + own.filter(e => e.training?.kind === 'villager').length;
+  let population = o.population + own.filter(e => e.training).length;
+  const ageKey = ['feudal-age', 'castle-age', 'imperial-age'][o.age];
+  const agePrice = ageKey ? o.researchCosts?.[ageKey] ?? techs[ageKey].cost : cost();
+  const growth = p.development === 'boom' ? [12, 22, 30] :
+    p.development === 'balanced' ? [10, 18, 26] : [10, 16, 22];
+  const threshold = Math.min(p.workerCap, growth[Math.min(o.age, 2)]);
+  const ageing = !!ageKey && pending.has(ageKey);
+  const saving = !!ageKey && !ageing && workerCount >= threshold;
+  // A local emergency buys defenders, but never consumes the last villager's
+  // food. Boom invests first; pressure keeps a larger field force before banking.
+  const forceFloor = p.development === 'boom' ? 0 : p.development === 'balanced' ? 3 : 6;
+  const hardBank = saving && (!emergency || o.food >= agePrice.food)
+    && (o.age === 0 || army >= forceFloor || o.food >= agePrice.food * .75);
+  let reserve = hardBank ? agePrice : cost(saving ? 100 : 50);
+  const research = (key: string, buildingId: number, held = reserve) => {
+    const t = techs[key], at = byId.get(buildingId);
+    if (!t || !at || at.kind !== t.at || busy.has(at.id) || pending.has(key)
+      || o.researched.includes(key) || o.age < t.age || (t.gate && !o.researched.includes(t.gate))
+      || (t.at === 'blacksmith' && !p.investSmith)) return false;
+    if (!pay({ kind: 'research', player: o.player, buildingId, tech: key },
+      o.researchCosts?.[key] ?? t.cost, held)) return false;
+    pending.add(key); busy.add(at.id); return true;
+  };
+  // Age funding has priority over every same-batch purchase, not just training.
+  if (ageKey && research(ageKey, home.id, cost())) reserve = cost(50);
+  const ready = (kind: BuildingKind) => own.find(e => e.kind === kind && e.buildProgress === undefined);
+  // Paid foundations already own their wood. A castle or two distinct Castle
+  // buildings can supply the imported gate; never manufacture that research.
+  const castleKinds: BuildingKind[] = ['monastery', 'siege-workshop', 'university'];
+  const castleSites = castleKinds.filter(kind => own.some(e => e.kind === kind));
+  const nextCastle = o.age === 2 && !o.researched.includes('automatic-661')
+    && !own.some(e => e.kind === 'castle') && castleSites.length < 2
+    ? castleKinds.find(kind => !castleSites.includes(kind)) : undefined;
+  const castleWood = nextCastle ? FALLBACK_RULES.buildings[nextCastle].cost.wood : 0;
+  const farms = own.filter(e => e.kind === 'farm');
+  const producerKinds = ['barracks', 'archery-range', 'blacksmith', 'market'];
+  const nextProducer = !own.some(e => e.kind === 'barracks') ? 'barracks'
+    : o.age >= 1 && ready('barracks') && !own.some(e => e.kind === 'archery-range') ? 'archery-range'
+      : o.age >= 1 && ready('archery-range') && !own.some(e => e.kind === (p.investSmith ? 'blacksmith' : 'market'))
+        ? p.investSmith ? 'blacksmith' : 'market' : undefined;
+  const producerWood = farms.length >= 3 && nextProducer ? FALLBACK_RULES.buildings[nextProducer].cost.wood : 0;
+  const buildingReserve = Math.max(castleWood, producerWood);
+  const currentResource = (e: ObservedEntity): ResourceKind | undefined =>
+    known.get(e.gatherTargetId ?? -1)?.resource ?? e.carrying?.kind;
+  const goldBottleneck = saving && o.food >= agePrice.food && o.gold < agePrice.gold;
+  const desiredGold = o.age === 0 ? 0 : Math.max(1, Math.round(workers.length *
+    (goldBottleneck ? .4 : o.age === 2 && !ageing ? .25 : p.development === 'pressure' ? .2 : .14)));
+  const desiredWood = Math.max(1, Math.round(workers.length * (o.wood > 400 ? .2 : .3)));
+  const desired = { wood: desiredWood, gold: desiredGold, stone: 0,
+    food: Math.max(1, workers.length - desiredWood - desiredGold) };
+  const occupiedFarms = new Set(workers.filter(e => e.order === 'gather').map(e => e.gatherTargetId));
+  const danger = (at: Point) => threats.some(e => distance(e, at) < 7);
+  const sources = [...known.values()].filter(e => e.resource && (e.amount ?? 0) > 0
+    && !isFishKind(e.node) && !danger(e) && distance(e, home) <= (e.resource === 'food' ? 24 : 40)
+    && (e.kind === 'resource' || (e.kind === 'farm' && e.owner === o.player && e.buildProgress === undefined)
+      || (e.resource === 'food' && (e.livestock || e.kind === 'sheep' || e.kind === 'deer')
+        && (e.hp <= 0 || (e.owner === o.player && distance(e, home) <= 2.5)))));
+  // The same eight-tile service radius as the input routine's CAMP_RANGE.
+  // Price the recurring loaded + empty trip, not just the first walk from TC.
+  const banksFor = (resource: ResourceKind) => own.filter(e => isBuilding(e.kind)
+    && e.buildProgress === undefined && FALLBACK_RULES.buildings[e.kind].accepts.includes(resource));
+  const bankDistance = (node: typeof sources[number]) =>
+    Math.min(...banksFor(node.resource!).map(b => distance(node, b)));
+  const served = (node: typeof sources[number]) => bankDistance(node) <= 8;
+  const workedWood = workers.filter(w => w.order === 'gather' && currentResource(w) === 'wood')
+    .flatMap(w => { const node = known.get(w.gatherTargetId!); return node ? [node] : []; });
+  const campSites = own.filter(e => e.kind === 'lumber-camp');
+  // Save the actual first-camp price even BEFORE the scout reveals wood.
+  // Previously the second farm spent 60 of 90 wood at 57/60s, before discovery.
+  // The initial emergency plot remains available; paid camp foundations count.
+  const woodInfrastructure = !campSites.length && farms.length > 0 ? 100 : 0;
+  const foodWorkers = workers.filter(e => e.order === 'gather' && currentResource(e) === 'food').length;
+  const naturalFood = sources.filter(e => e.resource === 'food' && e.kind !== 'farm' && served(e));
+  const foodSupply = naturalFood.reduce((n, e) => n + (e.amount ?? 0), 0);
+  // Farms are productive capacity, not an arbitrary single-plot prerequisite.
+  // Keep a limited early bridge, then expand as food expires or workers grow.
+  const farmTarget = Math.max(0, desired.food - Math.min(desired.food, Math.floor(foodSupply / 150)));
+  const needFarm = farms.length < farmTarget && (foodWorkers < desired.food || o.food < agePrice.food);
+  let site: ReturnType<typeof constructionScreen> | undefined;
+  const legalSite = (kind: BuildingKind, at: Point, builders: number[]) => {
+    const screen = site ??= constructionScreen(o);
+    return screen.validSite(kind, at) && builders.every(id => {
+      const worker = byId.get(id);
+      return worker && screen.approach(worker, at);
+    });
+  };
+  let built = false;
+  const builders = () => workers.filter(e => safe(e) && !protectedWorkers.has(e.id)
+    && !e.carrying?.amount).sort((a, b) => Number(a.order !== 'idle') - Number(b.order !== 'idle')
+      || Number(currentResource(a) === 'food') - Number(currentResource(b) === 'food') || a.id - b.id);
+  const place = (kind: BuildingKind, price: Cost, parallelMiners?: ObservedEntity[]) => {
+    if (built || (!(kind === 'farm' && parallelMiners) && own.some(e => e.kind === kind && e.buildProgress !== undefined))
+      || resources.some(r => bank[r] < price[r])) return false;
+    const available = parallelMiners ?? builders();
+    if (!available.length) return false;
+    const screen = site ??= constructionScreen(o);
+    const candidates: Point[] = [];
+    for (let y = -12; y <= 12; y++) for (let x = -12; x <= 12; x++)
+      candidates.push({ x: Math.round(home.x) + x, y: Math.round(home.y) + y });
+    candidates.sort((a, b) => distance(a, home) - distance(b, home)
+      || distance(a, available[0]) - distance(b, available[0]) || a.y - b.y || a.x - b.x);
+    for (const at of candidates) {
+      if (danger(at) || !screen.validSite(kind, at)) continue;
+      const builder = available.find(w => screen.approach(w, at));
+      if (!builder) continue;
+      if (!pay({ kind: 'build', player: o.player, builderIds: [builder.id], building: kind, target: at }, price)) return false;
+      protectedWorkers.add(builder.id); built = true; return true;
+    }
+    return false;
+  };
+  // Baseline paid work and critical housing/drop sites precede expansion.
+  const critical = (c: typeof builds[number]) =>
+    ['house', 'lumber-camp', 'mill', 'mining-camp'].includes(c.building);
+  const acceptBuild = (c: typeof builds[number]) => {
+    if (built || (c.building === 'blacksmith' && !p.investSmith)) return;
+    if (own.some(e => e.kind === c.building && e.buildProgress !== undefined)) return;
+    const price = FALLBACK_RULES.buildings[c.building]?.cost;
+    // Apply the reserve to baseline farm proposals too, not only new farms.
+    if (c.building === 'farm' && bank.wood < 60 + Math.max(woodInfrastructure,
+      farms.length >= 3 ? buildingReserve : 0)) return;
+    if (c.building === 'lumber-camp' && workedWood.length) {
+      const unserved = workedWood.filter(n => bankDistance(n) > 8);
+      if (!unserved.length) return;
+      // Site the paid camp at the working patch, not an unrelated known wood.
+      // All candidates use the existing observation-only legality screen.
+      const anchor = unserved.slice().sort((a, b) =>
+        unserved.reduce((n, e) => n + distance(a, e), 0)
+        - unserved.reduce((n, e) => n + distance(b, e), 0) || a.id - b.id)[0];
+      const candidates: Point[] = [];
+      for (let y = -8; y <= 8; y++) for (let x = -8; x <= 8; x++)
+        candidates.push({ x: Math.round(anchor.x) + x, y: Math.round(anchor.y) + y });
+      candidates.sort((a, b) => unserved.reduce((n, e) => n + distance(a, e), 0)
+        - unserved.reduce((n, e) => n + distance(b, e), 0) || distance(a, home) - distance(b, home)
+        || a.y - b.y || a.x - b.x);
+      const target = candidates.find(at => distance(at, anchor) <= 8 && !danger(at) && legalSite('lumber-camp', at, c.builderIds));
+      if (target) c = { ...c, target };
+    }
+    if (price && legalSite(c.building, c.target, c.builderIds) && pay(c, price)) {
+      built = true;
+      c.builderIds.forEach(id => protectedWorkers.add(id));
+    }
+  };
+  builds.filter(critical).forEach(acceptBuild);
+  // Reuse the baseline's proposed builder for a farm only if it was proposing a
+  // discretionary building; ongoing construction is never interrupted.
+  for (const c of builds.filter(c => !critical(c))) for (const id of c.builderIds)
+    if (byId.get(id) && safe(byId.get(id)!)) protectedWorkers.delete(id);
+  // Establish a small food bridge, then fund the gate before unlimited farm
+  // expansion. Supplemental construction must not cancel an accepted builder.
+  for (const c of out) if (c.kind === 'build') c.builderIds.forEach(id => protectedWorkers.add(id));
+  // A funded producer grant from the site-recovery stage must not lose its
+  // budget or builder to discretionary farms in this stage.
+  if (!built) builds.filter(c => producerKinds.includes(c.building)).forEach(acceptBuild);
+  if (nextCastle && (farms.length >= 3 || foodSupply >= 450))
+    place(nextCastle, FALLBACK_RULES.buildings[nextCastle].cost);
+  if (needFarm && bank.wood >= 60 + woodInfrastructure && (farms.length < 3 || ready('barracks'))
+    && (farms.length < 6 || ready('archery-range') || o.age === 0))
+    if (farms.length < 3 || bank.wood >= 60 + buildingReserve) place('farm', cost(0, 60));
+  if (!built) builds.filter(c => !critical(c)).forEach(acceptBuild);
+  for (const c of out) if (c.kind === 'build') c.builderIds.forEach(id => protectedWorkers.add(id));
+  // investSmith=false must not make the Castle prerequisite impossible.
+  if (!built && o.age === 1 && ready('archery-range') && !p.investSmith
+    && !own.some(e => e.kind === 'market')) place('market', cost(0, 175));
+  if (!built && nextCastle) place(nextCastle, FALLBACK_RULES.buildings[nextCastle].cost);
+  const infrastructureReserve = !ready('barracks') && farms.length >= 3 ? 175 :
+    o.age >= 1 && !ready('archery-range') && farms.length >= 6 ? 175 : 0;
+  if (!built && needFarm && bank.wood >= 60 + Math.max(infrastructureReserve, woodInfrastructure,
+    farms.length >= 3 ? buildingReserve : 0))
+    place('farm', cost(0, 60));
+  // Recover any orphaned foundation using an ordinary right-click.
+  for (const foundation of own.filter(e => isBuilding(e.kind) && e.buildProgress !== undefined)) {
+    if (workers.some(e => e.buildTargetId === foundation.id)) continue;
+    const screen = site ??= constructionScreen(o);
+    if (!isBuilding(foundation.kind) || !screen.clear(foundation.kind, foundation)) continue;
+    const builder = builders().find(w => screen.approach(w, foundation));
+    if (!builder) continue;
+    orders.push({ kind: 'order', player: o.player, entityIds: [builder.id],
+      target: { x: foundation.x, y: foundation.y }, targetId: foundation.id });
+    protectedWorkers.add(builder.id);
+  }
+  const trainWorker = () => {
+    if (workerCount >= p.workerCap || busy.has(home.id) || population >= o.populationCap) return;
+    // Before the growth threshold, invest in income; afterwards protect age food.
+    // With 10–13 workers and a known wood source, test investing in growth
+    // while waiting on the Dark Age gate. Known wood may not be accessible.
+    let held = 0;
+    if (saving && !ageing && !pending.has(ageKey)) {
+      const isBalancedDark = o.age === 0 && p.development === 'balanced';
+      const inGrowthRange = workerCount >= 10 && workerCount < 14;
+      const gateNotResearched = !o.researched.includes('automatic-659');
+      const hasWood = sources.some(s => s.resource === 'wood');
+
+      if (isBalancedDark && inGrowthRange && gateNotResearched && !emergency && hasWood) {
+        held = 0; // Reduce to zero for growth
+      } else {
+        held = agePrice.food; // Keep original behavior
+      }
+    }
+    if (pay({ kind: 'train', player: o.player, buildingId: home.id, unit: 'villager' },
+      cost(50), cost(held))) { workerCount++; population++; busy.add(home.id); }
+  };
+  trainWorker();
+  // Early Loom is useful under pressure, but never queue it in front of growth.
+  for (const c of commands) if (c.kind === 'research' && !techs[c.tech]?.gate)
+    research(c.tech, c.buildingId, c.tech === 'loom' ? cost() : reserve);
+  // Once income is established, paid eco upgrades are useful without raiding the
+  // age account. Their prerequisites and costs were checked against the input.
+  if (p.development !== 'pressure' && workers.length >= 12) {
+    for (const key of ['double-bit-axe', 'horse-collar']) {
+      const at = ready(techs[key].at);
+      if (at) research(key, at.id);
+    }
+  }
+  for (const c of commands) if (c.kind === 'train' && c.unit !== 'villager') {
+    const at = byId.get(c.buildingId), unit = FALLBACK_RULES.units[c.unit];
+    if (!at || busy.has(at.id) || !unit || (unit.age ?? 0) > o.age || population >= o.populationCap) continue;
+    if (['man-at-arms', 'crossbowman', 'arbalester'].includes(c.unit) && !o.researched.includes(c.unit)) continue;
+    if (c.unit === 'militia' && o.researched.includes('man-at-arms')) continue;
+    const held = { ...reserve, wood: Math.max(needFarm ? 60 : 0, buildingReserve) };
+    if (pay(c, unit.cost, held)) { busy.add(at.id); population++; }
+  }
+  // Keep productive assignments stable. Rebalance at most one non-idle worker
+  // per call, with a surplus margin; never interrupt a banking load.
+  const counts = { food: 0, wood: 0, gold: 0, stone: 0 };
+  workers.forEach(e => { const r = currentResource(e); if (e.order === 'gather' && r) counts[r]++; });
+  let retasked = false;
+  for (const w of workers.filter(e => safe(e) && !protectedWorkers.has(e.id))
+    .sort((a, b) => Number(a.order !== 'idle') - Number(b.order !== 'idle') || a.id - b.id)) {
+    const current = currentResource(w);
+    const currentNode = known.get(w.gatherTargetId ?? -1);
+    // Empty lumberjacks may relocate to a served patch, including on a return
+    // leg. Do not abandon a load or oscillate within one camp.
+    const relocateWood = current === 'wood' && currentNode && !served(currentNode)
+      && sources.some(n => n.resource === 'wood' && served(n));
+    // An empty return leg is the reliable post-deposit opportunity. Requiring
+    // "not moving" misses it, while waiting for a surplus of two can leave zero
+    // gold miners forever. Count target assignments BEFORE the first deposit.
+    const urgentGold = desired.gold > counts.gold && counts.gold === 0
+      && sources.some(n => n.resource === 'gold');
+    const surplus = current && counts[current] > desired[current]
+      + (urgentGold || current === 'stone' ? 0 : 1);
+    if (w.order !== 'idle' && (retasked || w.carrying?.amount
+      || !current || (!relocateWood && !surplus))) continue;
+    const ranked = (['food', 'wood', 'gold'] as const).slice().sort((a, b) =>
+      (desired[b] - counts[b]) - (desired[a] - counts[a]));
+    if (relocateWood) ranked.sort((a, b) => Number(b === 'wood') - Number(a === 'wood'));
+    else if (urgentGold) ranked.sort((a, b) => Number(b === 'gold') - Number(a === 'gold'));
+    let target: typeof sources[number] | undefined;
+    for (const r of ranked) {
+      if (w.order !== 'idle' && !(relocateWood && r === 'wood') && (r === current || counts[r] >= desired[r])) continue;
+      target = sources.filter(e => e.resource === r && (e.kind !== 'farm' || !occupiedFarms.has(e.id))
+        && (!(relocateWood && r === 'wood') || served(e)))
+        .sort((a, b) => Number(!served(a)) - Number(!served(b))
+          || (distance(w, a) + 2 * bankDistance(a)) - (distance(w, b) + 2 * bankDistance(b))
+          || Number(!visible.has(a.id)) - Number(!visible.has(b.id))
+          || Number(a.kind !== 'farm' && a.hp > 0) - Number(b.kind !== 'farm' && b.hp > 0)
+          || distance(w, a) - distance(w, b) || a.id - b.id)[0];
+      if (target) break;
+    }
+    if (!target) continue;
+    if (w.order !== 'idle') { retasked = true; if (current) counts[current]--; }
+    counts[target.resource!]++;
+    if (target.kind === 'farm') occupiedFarms.add(target.id);
+    orders.push({ kind: 'order', player: o.player, entityIds: [w.id],
+      target: { x: target.x, y: target.y }, ...(visible.has(target.id) ? { targetId: target.id } : {}) });
+  }
+  // Preserve tactical order sequence; economy never appends an override for
+  // a protected actor. Public input/engine validators remain authoritative.
+  // Only after baseline allocation/spending: append one parallel plot without
+  // changing its commands, stealing a loaded miner, or adding a second retask.
+  const foundations = farms.filter(e => e.buildProgress !== undefined);
+  if (!built && !retasked && p.development === 'balanced' && o.age === 2 && saving
+    && o.researched.includes('automatic-661') && !o.researched.includes('imperial-age')
+    && !pending.has('imperial-age')
+    && !commands.some(c => (c.kind === 'research' && c.tech === 'imperial-age')
+      || (c.kind === 'order' && c.queue))
+    && o.food < 1000 && o.gold >= 1000 && bank.gold >= 800 && bank.wood >= 120
+    && !threats.length && needFarm
+    && foodWorkers >= farms.length - foundations.length && foundations.length === 1
+    && workers.some(w => w.order === 'build' && w.buildTargetId === foundations[0].id)
+    && !orders.some(c => c.kind === 'order' && c.entityIds.some(id =>
+      byId.get(id)?.kind === 'villager' && byId.get(id)?.order !== 'idle'))) {
+    // Count actual assignments, including loaded miners; only the chosen
+    // builder must be empty. Memory-only nodes and cargo labels are not proof.
+    const miners = workers.filter(w => {
+      const node = visible.get(w.gatherTargetId ?? -1);
+      return w.order === 'gather' && node?.kind === 'resource' && node.owner === 0
+        && node.resource === 'gold' && node.node === 'gold' && node.hp > 0 && (node.amount ?? 0) > 0;
+    });
+    const named = new Set([...commands, ...orders, ...out].flatMap(c =>
+      'entityIds' in c ? c.entityIds : 'builderIds' in c ? c.builderIds : []));
+    if (miners.length >= 3) {
+      const screen = site ??= constructionScreen(o);
+      const available = miners.filter(w => safe(w) && !protectedWorkers.has(w.id)
+        && !named.has(w.id) && !w.carrying?.amount && !w.carryingRelic && !screen.dangerous(w));
+      if (!screen.dangerous(home)) place('farm', cost(0, 60), available);
+    }
+  }
+  return [...orders, ...out];
+}
