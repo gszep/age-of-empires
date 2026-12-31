@@ -3,7 +3,7 @@
 Tools in this directory define reproducible import steps. Tool installations, source game files, and generated proprietary content live in ignored directories.
 
 ```text
-.tools/          the import pipeline's Python virtualenv
+.venv/           the import pipeline's Python virtualenv
 .local/aoe2de/   local source configuration and intermediate data
 public/imported/ browser-ready local atlases/manifests
 ```
@@ -67,8 +67,9 @@ See [`docs/owned-assets-setup.md`](../docs/owned-assets-setup.md) for patch-matc
    `public/imported/aoe2/<key>/<state>.png` plus the combined manifest. The
    player-colour sheet carries the main layer's grey in RGB and the mask's
    coverage in alpha, because that grey indexes the player's palette block.
-   Sheets convert in parallel (`--jobs`, four by default; a worker on a
-   large x2 sheet holds two gigabytes). Decoding all of it still takes the
+   Sheets convert in parallel (`--jobs`, CPU/memory-aware by default,
+   `AOE2_IMPORT_JOBS` overrides; a worker on a large x2 sheet holds two
+   gigabytes). Decoding all of it still takes the
    better part of an hour, so an atlas is reused from
    `.local/aoe2de/atlas-cache.json` when source hash, frame count and that layer's
    decoder dependencies match. `atlas_cache.py` partitions BC1, BC4 and outline
@@ -154,8 +155,9 @@ for field layouts, reference/licence boundary, English packs and retained mixer
 limitations. Audio-only diagnostics must use a private `--out`; they are not a
 replacement for the coordinated full import entrypoint.
 
-`npm run test:import` runs the integration suite (`test_import_aoe2.py`) against
-the owned fixture, including determinism checks.
+`npm run test:import` runs the Python test suites (`tools/test_*.py`, including
+the `test_import_aoe2.py` integration suite against the owned fixture, with
+determinism checks).
 
 ## Recorded approximations and source gaps
 

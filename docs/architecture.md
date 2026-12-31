@@ -131,11 +131,13 @@ for both players without revealing hidden entities. It retains v10's public
 score totals for both players and v9's mode,
 draw, temporary positions and run-length encoded explored terrain/elevation for
 fog-safe coastal planning, plus own-building waiting research. New records/results
-are v4 with score accounting (v3 introduced research queue rules); v1–v3
-replay retains pre-score hashes and v1/v2 replay retains busy-building research
+use `MATCH_FORMAT_VERSION` from `src/protocol/types.ts`, with score accounting
+since v4 (v3 introduced research queue rules);
+v1–v3 replay retains pre-score hashes and v1/v2 replay retains busy-building research
 rejection through an absent `researchQueueVersion` state marker. Legacy v1
 recordings are accepted only without a mode field and mean random map. Shared
-protocol 6 additionally carries the authoritative match population ceiling and
+protocol (`SHARED_VERSION` in `src/shared/protocol.ts`) additionally carries
+the authoritative match population ceiling and
 opt-in Wonder completion deadlines/win state, and rejects pre-score simulation
 clients. Persisted shared checkpoints v4 remain loadable without changing their
 state or legacy research rules; subsequent saves write a v5 envelope.
