@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Private lobby preview — Open Empires Lab</title>
+  </head>
+  <body>
+    <main id="lobby" class="dialog">
+      <header>
+        <div>
+          <p>Open Empires Lab · Offline preview</p>
+          <h1>Private unranked lobby</h1>
+        </div>
+        <label>Inspect as <select id="actor"></select></label>
+      </header>
+      <p id="preview-note">Sample seats only. No room is created and Start only checks the draft.</p>
+      <p id="hint" aria-live="polite"></p>
+    </main>
+    <script type="module" src="/src/view/lobby-preview.ts"></script>
+  </body>
+</html>
