@@ -68,6 +68,13 @@ npm run verify:owned > .local/verify-owned.log 2>&1
   start; any later non-Markdown edit invalidates it. See `docs/TESTING.md`.
   Markdown-only commits need no checkpoint. Commit only green work and push each
   commit; model-provider tests remain opt-in.
+- After every completed change batch, commit and push before moving to another
+  task or handing off. Do not leave verified changes only in a local worktree.
+  Never bypass the required checks to satisfy this rule: if verification or
+  pushing is blocked, preserve the work and report the blocker explicitly.
+- For deployable game changes, follow commit/push with deployment and verify
+  the actual running result. Preserve active matches and rollback releases;
+  report a deployment blocker rather than calling pushed source delivered.
 - Verification builds with `OPEN_CONTENT_ONLY=1`: do not copy the local owned
   asset tree into `dist` on every check. Owned checks still read source depots and
   `public/`. Per-stage logs/timings are under `.local/verification/`.

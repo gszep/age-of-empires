@@ -38,7 +38,10 @@
     { "action": "edit", "resource": "~/.local/share/opencode/log", "effect": "deny" },
     { "action": "edit", "resource": "~/.local/share/opencode/log/*", "effect": "deny" },
     { "action": "doom_loop", "resource": "*", "effect": "deny" },
-    { "action": "question", "resource": "*", "effect": "deny" }
+    { "action": "question", "resource": "*", "effect": "deny" },
+    { "action": "external_directory", "resource": "~/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/*", "effect": "ask" },
+    { "action": "external_directory", "resource": "/home/gszep/Documents/repos/age-of-empires/.local/worktrees/issue-375-input-latency/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "/home/gszep/Documents/repos/age-of-empires/.local/worktrees/issue-376-attack-motion/*", "effect": "allow" }
   ],
   "agents": {
     "orchestrator": {

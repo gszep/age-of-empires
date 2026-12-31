@@ -165,10 +165,23 @@ on age or PID existence alone.
 
 ## Compression checkpoint
 
-After each substantial integrated feature batch and before expanding scope, ask
-for a compression round over a bounded area. This is a safe-point repository
-audit, not automatic chat compaction. Stop competing edits first; never do it
-during a rollout.
+After a substantial integrated batch, finish delivery and verify the running
+result before starting a bounded round. This is repository maintenance and
+gameplay exploration, not chat compaction or a new recurring job. Never trim
+during a rollout or while competing edits are active.
+
+Start with recent direct player feedback, open issues, prior attempts and
+unfinished deliveries. Check actual spare capacity and reuse the existing
+issue owner. Do not repeat a completed experiment without new evidence.
+
+Reserve verification time and choose **one gameplay experiment** before broad
+cleanup. Record the hypothesis, smallest distinguishing test, budget and stop
+condition. For example, replay the same group orders before and after an
+avoidance change: measure overlap duration, arrival and stalls, and check
+crossing traffic and narrow gaps. Preserve the seed, orders, ticks and view
+for a playable comparison. Keep negative results and limitations. If no
+experiment is justified or capacity is unavailable, say why. Keep experimental
+behavior changes separate from behavior-preserving cleanup.
 
 - Record the base SHA and `node tools/footprint.mjs` output. Stage new files before
   the final measurement; ignored assets, binaries and symlinks are excluded.
@@ -181,8 +194,13 @@ during a rollout.
   deleted and net lines, plus before/after build and owned-checkpoint stage seconds on
   comparable idle runs. Say when timing is unavailable; line savings are not a
   speed measurement. Keep logs in ignored `.local/` and summarize on the issue.
-- Commit verified reductions as `refactor:` or `docs:` and push. Record retained
-  complexity and follow-up issues. There is no automatic churn threshold yet.
+- Judge the result by what became easier to maintain or faster to deliver
+  under unchanged acceptance checks. Fewer lines alone do not establish a win.
+  For a no-op, name the paths inspected and why the complexity must remain.
+- Commit and push verified reductions separately as `refactor:` or `docs:`.
+  Deploy runtime changes and verify them in play. Give one concise result
+  with the comparison, evidence, unresolved issues and next decision. Keep
+  owned captures private.
 
 ## Public CI
 
