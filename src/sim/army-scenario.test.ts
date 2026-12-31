@@ -60,6 +60,8 @@ describe('army match scenario (#374 first slice)', () => {
     assertSeatInvariant(state);
     expect(state.attackMotionVersion).toBe(1);
     expect(state.movingSeparationVersion).toBe(1);
+    expect(state.boardingSeparationVersion).toBe(1);
+    expect(state.meleeSpacingVersion).toBe(1);
     expect(occupiedSeats(state)).toEqual([1, 2, 3, 4, 5]);
     const ids = state.armies!.seats.map(s => String(s.id));
     expect(Reflect.ownKeys(state.players)).toEqual(ids);
@@ -321,12 +323,14 @@ describe('army match scenario (#374 first slice)', () => {
     assertSeatInvariant(state);
   });
 
-  it.each([14, 15, 16] as const)('checks v%s replay seat references before accepting the command stream', version => {
+  it.each([14, 15, 16, 17, 18] as const)('checks v%s replay seat references before accepting the command stream', version => {
     const start = { version, seed: 42, civilizations: { 1: 'open', 2: 'open' } };
     const state = createReplayGame(start);
     assertSeatInvariant(state);
     expect(state.attackMotionVersion).toBe(version >= 15 ? 1 : undefined);
-    expect(state.movingSeparationVersion).toBe(version === 16 ? 1 : undefined);
+    expect(state.movingSeparationVersion).toBe(version === 16 ? 1 : version >= 17 ? 2 : undefined);
+    expect(state.boardingSeparationVersion).toBe(version >= 18 ? 1 : undefined);
+    expect(state.meleeSpacingVersion).toBe(version >= 18 ? 1 : undefined);
     expect(() => createReplayGame({ ...start, commands: [
       { tick: 0, command: { kind: 'stop', player: 3, entityIds: [1] } },
     ] })).toThrow('Invalid seat reference: replay command');
@@ -427,6 +431,8 @@ describe('five-seat army boards on generated maps (#374 real boards)', () => {
       const state = createArmyGame(42, FALLBACK_RULES, armySeats(), { map });
       assertSeatInvariant(state);
       expect(state.movingSeparationVersion).toBe(2);
+      expect(state.boardingSeparationVersion).toBe(1);
+      expect(state.meleeSpacingVersion).toBe(1);
       expect(state.width).toBe(200);
       expect(state.height).toBe(200);
       expect(state.terrain).toHaveLength(200 * 200);

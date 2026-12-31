@@ -149,7 +149,16 @@ export interface WaterMaterialOptions {
 export function surfaceOpacity(preset: WaterPreset, waterClass: string | null | undefined): number {
   const row = (waterClass && preset.types[waterClass]) || preset.types.normal;
   const opacity = (row?.opacity ?? 32) / 255;
-  return 1 - (1 - opacity) ** 2;
+  const base = 1 - (1 - opacity) ** 2;
+  // Presets like Dimmed pin opacity to 10/255 across every depth and carry
+  // their surface strength in reflectivity (50..250). Without DE's darkened
+  // seabed pass, 7.7% leaves static g_wtr.png almost untouched (#401); cap at
+  // Calm's 60/255 two-layer ceiling so skyIntensity 2 never clips on deep water.
+  const reflectivity = (row?.reflectivity ?? 0) / 255;
+  const ceiling = 1 - (1 - 60 / 255) ** 2;
+  return opacity > 0 && opacity < 24 / 255
+    ? Math.max(base, Math.min(ceiling, reflectivity))
+    : base;
 }
 
 /**

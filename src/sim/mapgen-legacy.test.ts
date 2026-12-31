@@ -33,6 +33,8 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
     delete state.farmMotionVersion;
     delete state.attackMotionVersion;
     delete state.movingSeparationVersion;
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
     expect(state).not.toHaveProperty('mapgenVersion');
     expect(state).not.toHaveProperty('packingVersion');
     expect(state).not.toHaveProperty('siphonsVersion');
@@ -42,7 +44,7 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
     expect(checksumState(state), `seed ${seed}`).toBe(initial);
     const restored = JSON.parse(JSON.stringify(state));
     const expectSameDynamicState = () => {
-      const { packingVersion, siphonsVersion, trebuchetTargetingVersion, herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current));
+      const { packingVersion, siphonsVersion, trebuchetTargetingVersion, herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current));
       expect(packingVersion).toBe(1);
       expect(siphonsVersion).toBe(1);
       expect(trebuchetTargetingVersion).toBe(1);
@@ -51,6 +53,8 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
       expect(farmMotionVersion).toBe(1);
       expect(attackMotionVersion).toBe(1);
       expect(movingSeparationVersion).toBe(2);
+      expect(boardingSeparationVersion).toBe(1);
+      expect(meleeSpacingVersion).toBe(1);
       expect(dynamic).toEqual(JSON.parse(canonicalSnapshot(state)));
     };
     expectSameDynamicState();

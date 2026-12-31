@@ -1,7 +1,7 @@
 /** Owned Goth selection, paid unique research, both Huskarl producers and art. */
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
@@ -15,7 +15,7 @@ if (pending) manifest.civilizations.goths.civilization.enabled = true;
 assert.equal(manifest.civilizations.goths.civilization.enabled, true);
 const body = pending ? gzipSync(JSON.stringify(manifest)) : undefined;
 const rules = rulesFromManifest(manifest);
-const server = await startServer({ port: 5268, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'goth-acceptance', enforce: 'pre',
     configureServer(server) { if (body) server.middlewares.use((req, res, next) => {
       if (req.url?.split('?')[0] !== '/imported/aoe2/manifest.json') return next();
@@ -32,6 +32,7 @@ const server = await startServer({ port: 5268, plugins: [{
                 pending: v?.body.pendingTexture, fallback: v?.fallback }; } } });`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
@@ -47,7 +48,7 @@ try {
       await (window as any).__empiresDebug({ type: 'snapshot' }), arg), { timeout: 120000, polling: 100 }, fn.toString(), arg);
     } finally { await pause(true); }
   };
-  await page.goto('http://127.0.0.1:5268/?solo=1', { waitUntil: 'domcontentloaded' }); await ready();
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' }); await ready();
   await page.keyboard.press('F10'); await page.click('#menu-dialog [data-menu="setup"]'); await page.select('#civilization-1', 'goths'); await page.select('#civilization-2', 'franks');
   await page.locator('#map-setup button[type="submit"]').click(); await pause(true);
   assert.equal((await snapshot()).players[1].civilization, 'goths');

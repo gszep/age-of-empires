@@ -60,7 +60,11 @@ function trace(state: GameState, units: Entity[], ticks: number) {
 it.each(['legacy', 'individual', 'group', 'nearby', 'gap', 'crossing'])(
   'six stacked men-at-arms: %s orders across twenty tiles', scenario => {
     const { state, units } = lane(scenario === 'crossing' ? 12 : 6);
-    if (scenario === 'legacy') delete state.movingSeparationVersion;
+    if (scenario === 'legacy') {
+      delete state.movingSeparationVersion;
+      delete state.boardingSeparationVersion;
+      delete state.meleeSpacingVersion;
+    }
     if (scenario === 'gap') {
       for (let y = 0; y < state.height; y++) if (y !== 60) state.terrain[y * state.width + 50] = TERRAIN_WATER;
     }

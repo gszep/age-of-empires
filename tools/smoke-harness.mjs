@@ -1,7 +1,8 @@
 /**
  * The shared launch for browser smokes: a private Vite server on the script's
- * own fixed port, headless Chrome on SwiftShader, and a page that records its
- * errors. Plain ESM so tsx-run `.mts` smokes and `node`-run `.mjs` ones share it.
+ * own port -- fixed, or 0 to ask the OS for a free one -- headless Chrome on
+ * SwiftShader, and a page that records its errors. Plain ESM so tsx-run
+ * `.mts` smokes and `node`-run `.mjs` ones share it.
  * Script-specific plugins, waits and timeouts stay in each script.
  */
 import { existsSync, readFileSync } from 'node:fs';
@@ -36,6 +37,17 @@ export async function startServer({ port, strictPort = true, root: base = root, 
   await server.listen();
   return server;
 }
+
+/**
+ * The port a started server actually listens on. `startServer({ port: 0 })`
+ * asks the OS for a free one, so two smokes can run at once and a stray
+ * listener left by a killed run can no longer fail the next (#358).
+ * @param {import('vite').ViteDevServer} server
+ */
+export const portOf = (server) => {
+  const address = server.httpServer?.address();
+  return typeof address === 'object' && address ? address.port : server.config.server.port;
+};
 
 /** @param {import('puppeteer').LaunchOptions} [options] */
 export const launchBrowser = ({ args = chromeArgs, ...options } = {}) =>

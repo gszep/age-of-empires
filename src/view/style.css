@@ -4,14 +4,14 @@ html, body, #app {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #1b1b14;
+  background: #000000;
   font-family: Georgia, 'Times New Roman', serif;
   color: #f3ead2;
   user-select: none;
   -webkit-user-select: none;
 }
 
-canvas.battlefield { display: block; position: absolute; inset: 0; }
+canvas.battlefield { display: block; position: absolute; inset: 0; background: #000000; }
 
 /* Text is drawn at 0.70 of the widget files' PointSize: a screenshot of the
    reference at this scale sets "Dark Age" (PointSize 44) 16 px high and the
@@ -81,7 +81,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   text-shadow: 0.05em 0 0 #000, -0.05em 0 0 #000, 0 0.05em 0 #000, 0 -0.05em 0 #000;
 }
 #resource-panel.placed .idle-villager { position: absolute; margin: 0; }
-#resource-panel.placed .idle-count { z-index: 1; pointer-events: none; }
+#resource-panel.placed .idle-count { z-index: 1; pointer-events: none; align-items: center; justify-content: center; }
 #resource-panel.placed .age-shield { position: absolute; background-size: 100% 100%; background-repeat: no-repeat; }
 #resource-panel.placed .age-bar { position: absolute; overflow: hidden; }
 #resource-panel.placed .age-fill { position: absolute; left: 0; top: 0; height: 100%; width: 0; background-size: auto 100%; background-repeat: no-repeat; }
@@ -272,29 +272,44 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
 #selection-panel {
   left: calc(516px * var(--ui-scale)); bottom: 0; z-index: 1;
   width: calc(1368px * var(--ui-scale)); height: calc(413px * var(--ui-scale));
-  padding: calc(56px * var(--ui-scale)) 0 0 calc(60px * var(--ui-scale));
+  padding: calc(56px * var(--ui-scale)) calc(60px * var(--ui-scale)) 0 calc(60px * var(--ui-scale));
 }
-#selection-content { display: flex; gap: calc(30px * var(--ui-scale)); }
+#selection-content { position: relative; display: flex; align-items: flex-start; gap: calc(30px * var(--ui-scale)); }
+#selection-panel:not(.placed) .object-owner {
+  position: absolute; right: 0; top: calc(-24px * var(--ui-scale));
+  font-size: calc(34px * var(--text-scale)); white-space: nowrap;
+  text-shadow: 0.08em 0 0 #000, -0.08em 0 0 #000, 0 0.08em 0 #000, 0 -0.08em 0 #000;
+}
+#selection-panel:not(.placed) .object-stats { display: flex; flex-direction: column; gap: calc(6px * var(--ui-scale)); padding-top: calc(36px * var(--ui-scale)); }
+#selection-panel:not(.placed) .stat-value { font-size: calc(28px * var(--text-scale)); color: #e8dcbc; white-space: nowrap; }
+#selection-panel:not(.placed) .object-progress { margin-left: auto; margin-right: auto; padding-top: calc(36px * var(--ui-scale)); }
 #civ-emblem { background-size: 100% 100%; background-repeat: no-repeat; pointer-events: none; }
 /* Placed contents: each box is the widget's own (Clipped's children). */
 #selection-panel.placed { padding: 0; }
 #selection-panel.placed #selection-content { display: block; position: absolute; inset: 0; }
 #selection-panel.placed .placed-box { position: absolute; }
 #selection-panel.placed .placed-box > * { width: 100%; height: 100%; }
-/* The stat rows: each StatIcon box is 50 tall with its icon at the left and
-   its label at 60, stacked down from the ObjectStats anchor. */
+/* The stat rows: stacked cleanly down from the ObjectStats anchor so 4-row
+   garrisonable buildings (0/15, attack, armor, range) align beside portrait + HP. */
 #selection-panel.placed .object-stats { display: flex; flex-direction: column; }
-#selection-panel.placed .stat { position: relative; height: calc(50px * var(--ui-scale)); width: calc(200px * var(--ui-scale)); }
-#selection-panel.placed .stat-icon { position: absolute; left: 0; top: 0; width: calc(50px * var(--ui-scale)); height: calc(50px * var(--ui-scale)); background-size: contain; background-repeat: no-repeat; background-position: center; }
-#selection-panel.placed .stat-value { position: absolute; left: calc(60px * var(--ui-scale)); top: 0; height: 100%; display: flex; align-items: center; font-size: calc(30px * var(--text-scale)); color: #f3ead2; white-space: nowrap; }
+#selection-panel.placed .stat { position: relative; height: calc(44px * var(--ui-scale)); width: calc(180px * var(--ui-scale)); }
+#selection-panel.placed .stat-icon { position: absolute; left: 0; top: 0; width: calc(44px * var(--ui-scale)); height: calc(44px * var(--ui-scale)); background-size: contain; background-repeat: no-repeat; background-position: center; }
+#selection-panel.placed .stat-value { position: absolute; left: calc(52px * var(--ui-scale)); top: 0; height: 100%; display: flex; align-items: center; font-size: calc(30px * var(--text-scale)); color: #f3ead2; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #selection-panel.placed .object-name { white-space: nowrap; line-height: 1; display: flex; align-items: center; }
 /* A group's portraits at the command button's own 80x80 pitch (the
    `QueueButtons` anchor gives the origin and no size of its own). */
 #selection-panel.placed .selection-grid { gap: calc(6px * var(--ui-scale)); padding: 0; height: 100%; }
 #selection-panel.placed .selection-member { width: calc(80px * var(--ui-scale)); height: calc(80px * var(--ui-scale)); }
 #selection-panel.placed .hp-bar, #selection-panel.placed .progress-bar { margin: 0; }
-#selection-panel.placed .object-detail, #selection-panel.placed .object-hp,
+#selection-panel.placed .object-owner, #selection-panel.placed .object-detail, #selection-panel.placed .object-hp,
 #selection-panel.placed .progress-label { white-space: nowrap; display: flex; align-items: center; margin: 0; }
+#selection-panel.placed .object-owner {
+  justify-content: flex-end; text-align: right;
+  font-size: calc(40px * var(--text-scale)); color: #f7ecd0;
+  text-shadow: 0.08em 0 0 #000, -0.08em 0 0 #000, 0 0.08em 0 #000, 0 -0.08em 0 #000,
+    0.06em 0.06em 0 #000, -0.06em -0.06em 0 #000, 0.06em -0.06em 0 #000, -0.06em 0.06em 0 #000;
+}
+#selection-panel.placed .object-detail { justify-content: flex-end; text-align: right; }
 .portrait {
   width: calc(120px * var(--ui-scale)); height: calc(120px * var(--ui-scale));
   background-size: cover; background-color: rgba(0, 0, 0, 0.35);
@@ -306,6 +321,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   background: #3a0d0d; border: 1px solid #000; margin-top: calc(8px * var(--ui-scale));
 }
 .hp-fill { height: 100%; background: var(--ui-LifeBarHealthy, #2ecc40); }
+.object-hp { font-variant-numeric: tabular-nums; }
 .object-hp, .object-detail { font-size: calc(32px * var(--text-scale)); color: #e8dcbc; }
 .progress-label { font-size: calc(28px * var(--text-scale)); color: #ffe9a8; margin-top: calc(6px * var(--ui-scale)); }
 /* On the parchment the widget files write in dark brown (57,28,27):
@@ -313,7 +329,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
    the training StatusLabel 38. */
 #selection-panel.placed .object-name, #selection-panel.placed .object-hp, #selection-panel.placed .object-detail,
 #selection-panel.placed .progress-label { color: #391c1b; text-shadow: none; }
-#selection-panel.placed .object-detail { font-size: calc(40px * var(--text-scale)); }
+#selection-panel.placed .object-detail { font-size: calc(34px * var(--text-scale)); }
 #selection-panel.placed .progress-label { font-size: calc(38px * var(--text-scale)); }
 #selection-panel.placed .stat-value { color: #391c1b; }
 .progress-bar {
@@ -354,6 +370,20 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
 /* FontsHolder: 48 Normal with a 0.1 em outline. */
 .score-name { font-size: calc(48px * var(--text-scale)); white-space: nowrap; text-shadow: 0.1em 0 0 #000, -0.1em 0 0 #000, 0 0.1em 0 #000, 0 -0.1em 0 #000; }
 .score-civ, .score-age { width: calc(48px * var(--ui-scale)); height: calc(48px * var(--ui-scale)); background-size: contain; background-repeat: no-repeat; background-position: center; }
+/* Lab team rows: allow names to wrap without taking space from the score. */
+#score-panel.team-match {
+  bottom: calc(420px * var(--ui-scale)); max-width: 45vw; background-color: #171714de;
+  font-size: max(12px, calc(40px * var(--text-scale))); font-variant-numeric: tabular-nums;
+}
+.team-match .score-row { height: auto; min-height: 1.5em; max-width: 100%; gap: .55em; }
+.team-match .score-row > * { flex: none; }
+.team-match .score-row .score-name { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: inherit; }
+.team-match .score-badge { width: 1.15em; height: 1.15em; font-size: inherit; }
+.score-row.defeated { opacity: .68; }
+.score-row.defeated .score-name, .diplomacy-row.defeated [data-diplomacy-cell="name"] { text-decoration: line-through; }
+.score-row.own .score-badge { outline: 1px solid #f5f0dc; }
+.score-team { white-space: nowrap; }
+.score-team-total { line-height: 1.5; color: #ffd986; }
 #map-panel {
   right: 0; bottom: 0;
   width: calc(860px * var(--ui-scale)); height: calc(413px * var(--ui-scale));
@@ -414,8 +444,16 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   font: bold max(13px, calc(var(--options-font) * 1px * var(--ui-scale))) 'AoE2 body', Georgia, serif; }
 #options-dialog.native-options #options-title { font: max(20px, calc(var(--options-heading) * 1px * var(--ui-scale))) 'AoE2 heading', Georgia, serif; }
 #options-dialog.native-options form { gap: calc(60px * var(--ui-scale)); }
-#diplomacy-dialog { --diplomacy-columns: 35px minmax(0, 1fr) 130px repeat(4, 65px) repeat(4, 50px); --diplomacy-row: 42px; --tribute-width: 42px; --tribute-height: 30px;
+#diplomacy-dialog { --diplomacy-row: 42px; --tribute-width: 42px; --tribute-height: 30px;
   width: 940px; max-width: 96vw; max-height: 92vh; padding: 0; border: none; background: #171714; color: #e0ddd3; isolation: isolate; pointer-events: auto; }
+#diplomacy-dialog.team-match { width: 1120px; margin: auto; }
+.team-match .diplomacy-table { overflow-x: auto; }
+.team-match .diplomacy-row > span { padding-inline: .2em; overflow-wrap: anywhere; }
+.team-match .diplomacy-row :is([data-diplomacy-cell="name"], [data-diplomacy-cell="civilization"]) {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.team-match .diplomacy-row.defeated { opacity: .65; }
+[data-diplomacy-totals] { text-align: center; color: #ffd986; margin-top: .75em; }
 #diplomacy-dialog:has(.native-frame) { background: transparent; }
 #diplomacy-dialog::backdrop { background: rgba(0, 0, 0, .92); }
 .diplomacy-content { padding: calc(70px * var(--ui-scale)) calc(20px * var(--ui-scale)) calc(60px * var(--ui-scale)); }
@@ -523,6 +561,12 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   font-size: calc(40px * var(--text-scale)); pointer-events: none;
 }
 #defeat-notification[hidden] { display: none; }
+#hud > #army-defeats { position: absolute; top: calc(300px * var(--ui-scale)); left: 2%; }
+#army-defeats { max-width: 48vw; font-size: max(14px, calc(40px * var(--text-scale))); }
+#army-defeats > div { display: flex; align-items: center; gap: .5em; padding: .3em .6em; background: #171714ed; }
+#army-defeats .defeat-number { flex: none; width: 1.3em; height: 1.3em; color: white; text-shadow: 0 1px 2px black; }
+#army-defeats .defeat-civ { width: 1.3em; height: 1.3em; }
+#army-defeats .defeat-text { text-align: left; }
 .defeat-civ { background-size: contain; background-repeat: no-repeat; background-position: center; }
 .defeat-number { display: inline-grid; place-items: center; color: black; }
 .defeat-text { display: inline-flex; align-items: center; overflow-wrap: anywhere; overflow: hidden; }

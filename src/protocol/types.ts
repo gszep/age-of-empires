@@ -3,7 +3,8 @@ import type { NodeKind } from '../sim/data';
 
 /** v12 adds optional livestock identity; v11 added population ceilings/Wonder countdowns; v10 scores; v9 waiting research. */
 export const PROTOCOL_VERSION = 12;
-/** v17 anchors working units during separation;
+/** v18 excludes boarded passengers from separation and keeps allied melee attackers spaced;
+ * v17 anchors working units during separation;
  * v16 separates overlapping walkers within their step budget;
  * v15 separates attack pursuit from stationary windup/release;
  * v14 enables in-field farm motion during harvesting;
@@ -14,7 +15,7 @@ export const PROTOCOL_VERSION = 12;
  * v7 excludes buildings from Siphons charge;
  * v6 calibrates packing work/time; v5 deals all Arabia biomes;
  * v4 records score receipts; v3 enables research queues. */
-export const MATCH_FORMAT_VERSION = 17;
+export const MATCH_FORMAT_VERSION = 18;
 
 export interface ObservedEntity {
   /** Public livestock identity from match rules, not ownership or current orders. */
@@ -116,7 +117,7 @@ export interface RejectedCommand {
 export interface MatchConfig {
   wonderVictory?: boolean;
   populationLimit?: number;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   maxTimeSeconds?: number;
   decideIntervalSeconds?: number;
@@ -148,11 +149,11 @@ export interface PlayerSummary {
 export interface MatchResult {
   mode?: import('../sim/types').GameMode;
   draw?: boolean;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   timeSeconds: number;
   winner?: PlayerId;
-  /** v1–v17 records are still strictly two-player; army records need a new format. */
+  /** v1–v18 records are still strictly two-player; army records need a new format. */
   players: { 1: PlayerSummary; 2: PlayerSummary };
   rejectedCommands: RejectedCommand[];
 }
@@ -185,7 +186,7 @@ export interface MatchRecord {
   wonderVictory?: boolean;
   populationLimit?: number;
   mode?: import('../sim/types').GameMode;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   rulesOrigin: 'fallback' | 'imported';
   /**

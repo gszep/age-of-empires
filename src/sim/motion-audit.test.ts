@@ -19,6 +19,10 @@ const distance = (a: Readonly<Point>, b: Readonly<Point>) => Math.hypot(a.x - b.
 function selectSeparation(state: GameState, version: number) {
   if (version === 15) delete state.movingSeparationVersion;
   else if (version === 16) state.movingSeparationVersion = 1;
+  if (version < 18) {
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
+  }
 }
 
 function scene(rules = FALLBACK_RULES) {
@@ -58,7 +62,7 @@ function reportedStep(state: GameState, entity: Entity, to: Point, budget: numbe
 }
 
 describe('exact motion audit', () => {
-  it.each([15, 16, 17])('walks through the final arrival snap and idle transition without a violation (v%s)', version => {
+  it.each([15, 16, 17, 18])('walks through the final arrival snap and idle transition without a violation (v%s)', version => {
     const { state, unit } = scene();
     selectSeparation(state, version);
     const target = { x: 46.57, y: 41.53 };
@@ -126,7 +130,7 @@ describe('exact motion audit', () => {
     expect(audit.report().counts['locomotion-within-budget']).toBe(1);
   });
 
-  it.each([15, 16, 17])('counts each actual nudge and its walking-step exceedance (v%s)', version => {
+  it.each([15, 16, 17, 18])('counts each actual nudge and its walking-step exceedance (v%s)', version => {
     const { state, units } = scene();
     selectSeparation(state, version);
     units.forEach(e => { e.position = { x: 40.5, y: 40.5 }; });
@@ -156,7 +160,7 @@ describe('exact motion audit', () => {
     expect(r.counts['locomotion-above-budget']).toBe(0);
   });
 
-  it.each([16, 17])('attributes v%s steering from each proposed walking endpoint, not the start of the tick', version => {
+  it.each([16, 17, 18])('attributes v%s steering from each proposed walking endpoint, not the start of the tick', version => {
     const { state, units } = scene();
     selectSeparation(state, version);
     for (const unit of units) unit.position = { x: 40.5, y: 40.5 };
@@ -171,7 +175,7 @@ describe('exact motion audit', () => {
     expect(r.counts.unattributed).toBe(0);
   });
 
-  it.each([15, 16, 17])('sees real intermediate-only contacts absent from both endpoint snapshots (v%s)', version => {
+  it.each([15, 16, 17, 18])('sees real intermediate-only contacts absent from both endpoint snapshots (v%s)', version => {
     const { state, units } = scene();
     selectSeparation(state, version);
     const initial = units.map(e => ({ ...e.position }));
@@ -297,6 +301,8 @@ describe('exact motion audit', () => {
   it('does not report refused nudges and reports clamped displacement rather than requested push', () => {
     const { state, units } = scene();
     delete state.movingSeparationVersion; // v15 clamps at .2, v16 allows movement in the current tile
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
     const pair = units.slice(0, 2);
     pair.forEach(e => { e.position = { x: .2, y: .2 }; });
     const grid = buildNavGrid(state);
@@ -334,6 +340,8 @@ describe('exact motion audit', () => {
   it.each([false, true])('chase distinguishes v15 stationary attacks from legacy gliding (legacy=%s)', legacy => {
     const { state, unit, scout } = scene();
     delete state.movingSeparationVersion;
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
     unit.position = { x: 60.5, y: 60.5 }; scout.position = { x: 59.5, y: 60.5 };
     if (legacy) delete state.attackMotionVersion;
     applyCommand(state, { kind: 'order', player: 1, entityIds: [unit.id], target: { x: 100.5, y: 60.5 } });
@@ -369,7 +377,7 @@ describe('exact motion audit', () => {
     expect(audit.report().counts.unattributed).toBe(1);
   });
 
-  it.each([15, 16, 17])('attributes boarding/unloading exactly, retaining the boarding-tick shove only in v15 (v%s)', version => {
+  it.each([15, 16, 17, 18])('attributes boarding/unloading exactly, retaining the boarding-tick shove only in v15 (v%s)', version => {
     const { state, passenger, carrier } = boardingScene();
     selectSeparation(state, version);
     const initial = { ...carrier.position };
@@ -417,7 +425,7 @@ describe('exact motion audit', () => {
       carrierAfterBoarding, passengerNudge: aboard[0], carrierDisplacement: distance(initial, carrierAfterBoarding) }));
   });
 
-  it.each([15, 16, 17])('a building garrison blocks the boarding-tick nudge and excludes existing cargo on later ticks (v%s)', version => {
+  it.each([15, 16, 17, 18])('a building garrison blocks the boarding-tick nudge and excludes existing cargo on later ticks (v%s)', version => {
     const { state, unit, units } = scene();
     selectSeparation(state, version);
     const home = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!;
@@ -442,7 +450,7 @@ describe('exact motion audit', () => {
     expect(audit.report().counts.unattributed).toBe(0);
   });
 
-  it.each([15, 16, 17].flatMap(version => ['locomotion', 'separation', 'both'].map(mode => ({ version, mode }))))(
+  it.each([15, 16, 17, 18].flatMap(version => ['locomotion', 'separation', 'both'].map(mode => ({ version, mode }))))(
     'a throwing $mode observer reports the first failure only AFTER an identical complete tick (v$version)', ({ mode, version }) => {
       const setup = () => {
         const f = scene();
@@ -524,7 +532,7 @@ describe('exact motion audit', () => {
     expect(observed.carrier.garrison).toBeUndefined();
   });
 
-  it.each([15, 16, 17])('a standalone separation reports failure only after every nudge has committed (v%s)', version => {
+  it.each([15, 16, 17, 18])('a standalone separation reports failure only after every nudge has committed (v%s)', version => {
     const plain = scene(), observed = scene();
     for (const f of [plain, observed]) {
       selectSeparation(f.state, version);
@@ -571,7 +579,7 @@ describe('exact motion audit', () => {
     expect(setUnitTeleportObserver(undefined)).toBe(teleport);
   });
 
-  it.each([15, 16, 17])('observers change neither checksums, synchronization hashes nor snapshots (v%s)', version => {
+  it.each([15, 16, 17, 18])('observers change neither checksums, synchronization hashes nor snapshots (v%s)', version => {
     const run = (enabled: boolean) => {
       const { state, units, unit } = scene();
       selectSeparation(state, version);

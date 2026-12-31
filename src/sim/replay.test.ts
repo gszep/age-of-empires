@@ -6,7 +6,7 @@ import { checksumState } from './checksum';
 import oldFarmRecord from '../headless/fixtures/pre-farm-motion-v13.json';
 import type { MatchRecord } from '../protocol/types';
 
-it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
+it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
   const rules = trebuchetReplayRules(), original = JSON.stringify(rules);
   const state = createReplayGame({ version, seed: 131, civilizations: { 1: 'open', 2: 'open' },
     mode: version === 1 ? undefined : 'random-map' }, rules);
@@ -22,6 +22,8 @@ it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] as const)('b
   expect(state.farmMotionVersion).toBe(version >= 14 ? 1 : undefined);
   expect(state.attackMotionVersion).toBe(version >= 15 ? 1 : undefined);
   expect(state.movingSeparationVersion).toBe(version >= 17 ? 2 : version === 16 ? 1 : undefined);
+  expect(state.boardingSeparationVersion).toBe(version >= 18 ? 1 : undefined);
+  expect(state.meleeSpacingVersion).toBe(version >= 18 ? 1 : undefined);
   expect(state.rules.units.trebuchet.unpacked!.seconds).toBeCloseTo(version >= 6 ? 50 / 4.5 : 4.5);
   const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'trebuchet' }).ok).toBe(true);

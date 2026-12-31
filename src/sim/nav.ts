@@ -484,14 +484,21 @@ type StepStart = Point & { activity?: Entity['activity'] };
  * stay anchored. Nothing here changes a path, a task or the RNG. */
 function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: StepStart[]): void {
   const holdGround = state.movingSeparationVersion === 2;
-  const walkers = [];
+  const meleeSpacing = !!state.meleeSpacingVersion;
+  const walkers: {
+    unit: Entity; from: StepStart; settling: boolean; working: boolean; anchored: boolean;
+    resting: boolean; traveling: boolean; engaged: boolean; evasive: boolean;
+    dx: number; dy: number; left: number; x: number; y: number;
+  }[] = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i], from = starts[i];
     if (unit.dead || unit.unpacked || unit.packingTicks !== undefined) continue;
+    const engaged = meleeSpacing && unit.activity === 'attacking';
     const settling = (unit.order.kind === 'idle' && unit.activity === 'idle') || unit.activity === 'gathering';
-    if (!settling && !isTraveling(unit)) continue;
+    const traveling = isTraveling(unit);
+    if (!settling && !traveling && !engaged) continue;
     const dx = unit.position.x - from.x, dy = unit.position.y - from.y;
-    if (!settling && !dx && !dy) continue;
+    if (!settling && !engaged && !dx && !dy) continue;
     if (settling && (dx || dy)) {
       // A final short step still walks. Boarding is a transfer, not a step.
       if (!state.entities.includes(unit)) continue;
@@ -502,8 +509,11 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     // travel for a worker at rest or keep pushing a loaded worker out of
     // reach. Their discs still give incoming workers something to steer by.
     const resting = holdGround && settling && !dx && !dy && !isTraveling(from);
-    const anchored = holdGround && working && (resting || !!unit.carrying);
-    walkers.push({ unit, from, settling, working, anchored, resting, dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0 });
+    const anchored = (holdGround && working && (resting || !!unit.carrying)) || engaged;
+    walkers.push({
+      unit, from, settling, working, anchored, resting, traveling, engaged, evasive: false,
+      dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0,
+    });
   }
   // Sweep the proposed discs; distant pairs don't need a contact test.
   walkers.sort((a, b) => a.left - b.left || a.unit.id - b.unit.id);
@@ -512,32 +522,71 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     for (let j = i + 1; j < walkers.length; j++) {
       const b = walkers[j];
       if (b.left >= right) break;
-      // Only steer co-travellers. Crossing traffic and an enemy chasing
-      // a moving target must still be able to close to weapon contact.
-      if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
-        && (!sameSide(state, a.unit.owner, b.unit.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+      // v18: an engaged allied strike anchors its ground while incoming
+      // same-side walkers steer around it instead of stacking on the target.
+      const anchoredPair = a.engaged || b.engaged;
+      let solo: typeof a | undefined;
+      if (anchoredPair) {
+        if (a.engaged && b.engaged) continue;
+        const other = a.engaged ? b : a;
+        if (!other.traveling || !sameSide(state, a.unit.owner, b.unit.owner)) continue;
+        solo = other;
+      } else {
+        // Only steer co-travellers. Crossing traffic and an enemy chasing
+        // a moving target must still be able to close to weapon contact.
+        if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
+          && (!sameSide(state, a.unit.owner, b.unit.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+      }
       const dx = b.unit.position.x - a.unit.position.x;
       const dy = b.unit.position.y - a.unit.position.y;
       const contact = a.unit.radius + b.unit.radius;
       const squared = dx * dx + dy * dy;
       if (squared >= contact * contact) continue;
-      const push = (contact - Math.sqrt(squared)) / 2;
-      if (push < 1e-5) continue;
+      const gap = contact - Math.sqrt(squared);
+      if (gap < (solo ? 1e-5 : 2e-5)) continue;
       // Retain the #83 symmetry breaker, without choosing a fixed axis.
       const bias = 1e-6;
       const phaseA = a.unit.id * 2.399963229728653;
       const phaseB = b.unit.id * 2.399963229728653;
       const nx = dx + (Math.cos(phaseB) - Math.cos(phaseA)) * bias;
       const ny = dy + (Math.sin(phaseB) - Math.sin(phaseA)) * bias;
-      const scale = push / (Math.hypot(nx, ny) || 1);
-      a.x -= nx * scale; a.y -= ny * scale;
-      b.x += nx * scale; b.y += ny * scale;
+      const normal = Math.hypot(nx, ny) || 1;
+      const scale = (solo ? gap : gap / 2) / normal;
+      if (solo === a) {
+        a.x -= nx * scale; a.y -= ny * scale;
+        a.evasive = true;
+      } else if (solo === b) {
+        b.x += nx * scale; b.y += ny * scale;
+        b.evasive = true;
+      } else {
+        a.x -= nx * scale; a.y -= ny * scale;
+        b.x += nx * scale; b.y += ny * scale;
+      }
     }
   }
-  for (const { unit, from, settling, anchored, resting, dx, dy, x, y } of walkers) {
+  for (const { unit, from, settling, anchored, resting, engaged, evasive, dx, dy, x, y } of walkers) {
     if (anchored || (!x && !y)) continue;
     const step = settling ? unitRulesForEntity(state, unit).speed * TICK_SECONDS : Math.hypot(dx, dy);
     if (!step) continue;
+    if (evasive) {
+      // Resolve a contact with an anchored strike from the proposed endpoint,
+      // capped to one walking step. This slides around the ally without the
+      // forced full-stride jitter that would keep guard-blocking the swing.
+      let px = unit.position.x + x, py = unit.position.y + y;
+      const ox = px - from.x, oy = py - from.y;
+      const length = Math.hypot(ox, oy);
+      if (length > step) { px = from.x + ox * step / length; py = from.y + oy * step / length; }
+      const tx = Math.floor(px), ty = Math.floor(py);
+      if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+        && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty)) continue;
+      const proposed = separationObserver ? { ...unit.position } : undefined;
+      unit.position.x = px;
+      unit.position.y = py;
+      if (proposed) notifyMotionObserver(separationObserver!, state, {
+        entityId: unit.id, from: proposed, to: { x: px, y: py },
+      });
+      continue;
+    }
     // Turn by at most a quarter-step and lose at most 5% of the stride.
     const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));
     const vx = dx + x * weight, vy = dy + y * weight;
@@ -567,7 +616,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     const proposed = separationObserver ? { ...unit.position } : undefined;
     unit.position.x = px;
     unit.position.y = py;
-    if (settling) unit.activity = 'moving';
+    if (settling && !engaged) unit.activity = 'moving';
     if (proposed) notifyMotionObserver(separationObserver!, state, {
       entityId: unit.id, from: proposed, to: { x: px, y: py },
     });

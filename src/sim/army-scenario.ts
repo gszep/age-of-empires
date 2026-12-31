@@ -167,6 +167,8 @@ export function createArmyGame(
     attackMotionVersion: 1,
     // New generated matches use v17 settling. Keep the flat control reproducible.
     movingSeparationVersion: mapName ? 2 : 1,
+    boardingSeparationVersion: 1,
+    meleeSpacingVersion: 1,
     gridSpawnVersion: 1,
     ...(populationLimit !== undefined ? { populationLimit } : {}),
     // The validated roster's seat and team split, as neutral data.

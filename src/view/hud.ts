@@ -4,6 +4,10 @@
  * selection panel bottom-centre, minimap panel bottom-right. Falls back to an
  * open skin when imported assets are absent.
  */
+import { garrisonCount } from '../sim/garrison';
+import { isBuilding, isUnit, type AttackValue } from '../sim/data';
+import { isCarcass } from '../sim/game';
+import { buildingRulesForEntity, unitRulesForEntity } from '../sim/rules';
 import { materialUrl, iconUrl, ownedIconUrl, type ImportedHotkey, type PlayerColors, type UiAssets } from './assets';
 import { placeCommands } from './command-grid';
 import { CommandTooltip, formatCommandAriaLabel, type CommandHelp, type CommandHelpStatKind } from './command-help';
@@ -12,9 +16,9 @@ import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
 import { SetupScreen } from './setup-screen';
 import { launchSeed } from '../match-setup';
-import { Minimap, type MinimapColorMode, type MinimapFilter } from './minimap';
+import { Minimap, SEAT_DOT_COLORS, type MinimapColorMode, type MinimapFilter } from './minimap';
 import { wireMinimapPointer } from './map-input';
-import { DiplomacyDialog, type TributeDraft } from './diplomacy';
+import { DiplomacyDialog, scoreTeamTotals, type TributeDraft } from './diplomacy';
 import { TechTreeDialog } from './techtree';
 import './techtree.css';
 import './objectives.css';
@@ -26,7 +30,9 @@ import { WONDER_YEARS } from '../sim/wonder';
 import { AGE_SDF_TREATMENT, COUNTER_SDF_TREATMENT, SDFLabels, type SDFTreatment, type Tint } from './sdf-text';
 import { WonderPanel } from './wonder';
 import type { GameState, PlayerId, Point, ReadonlyGameState, ResourceKind } from '../sim/types';
-import { seatValue } from '../sim/army-teams';
+import { seatValue, occupiedSeats, armySeat } from '../sim/army-teams';
+import { calculateScore } from '../sim/score';
+import type { MatchOutcome } from './cues';
 
 /**
  * What the resource panel shows beside the stockpiles: who is gathering what,
@@ -47,7 +53,7 @@ export interface ResourceStatus {
 
 /** One line of the score panel. */
 export interface ScoreRow {
-  number: number;
+  number: PlayerId;
   name: string;
   /** The player's colour as CSS, for the badge. */
   color: string;
@@ -58,6 +64,33 @@ export interface ScoreRow {
   /** 0 Dark .. 3 Imperial. */
   age: number;
   score?: number;
+  /** The seat's team in an army match (#374); absent in legacy matches. */
+  team?: number;
+  /** The seat has been eliminated; its line stays up, dimmed (#374). */
+  defeated?: boolean;
+  /** The seat is the viewer's own (#374). */
+  own?: boolean;
+}
+
+/** One pass over occupied seats for the score panel, diplomacy and notices.
+ * Presentation may supply names and colours, never a score or team. */
+export function matchScoreRows(
+  state: ReadonlyGameState, viewer: PlayerId,
+  present?: (seat: PlayerId) => Partial<Pick<ScoreRow, 'name' | 'color' | 'textColor' | 'civIcon'>>,
+): ScoreRow[] {
+  return occupiedSeats(state).map(seat => {
+    const roster = armySeat(state, seat);
+    return {
+      number: seat,
+      name: `Player ${seat}`,
+      color: SEAT_DOT_COLORS[seat],
+      textColor: '#ffffff',
+      ...present?.(seat),
+      age: seatValue(state.players, seat).age,
+      score: calculateScore(state, seat).total,
+      ...(roster && { team: roster.team, defeated: !!roster.defeated, own: seat === viewer }),
+    };
+  });
 }
 
 export interface CommandButton {
@@ -81,6 +114,9 @@ export interface CommandButton {
 export interface SelectionInfo {
   name: string;
   icon?: string;
+  /** Top-right owner and civilization label (`PlayerName (Civilization)`), in player colour (#416). */
+  ownerLabel?: string;
+  ownerColor?: string;
   /** Left off for something with no health to show: a carcass is read by the
    * food left on it, and the DAT gives its corpse unit no hit points at all. */
   hp?: number;
@@ -115,7 +151,7 @@ export interface HudCallbacks {
   onPreferences?(preferences: Preferences): void;
   /** A grid button was pressed; `shift` is the reference's batch modifier. */
   onCommand(id: string, shift?: boolean): void;
-  onTribute?(draft: TributeDraft): { ok: boolean; reason?: string };
+  onTribute?(draft: TributeDraft, recipient: PlayerId): { ok: boolean; reason?: string };
   /** A portrait in the group grid was clicked: select that one entity. */
   onSelectMember(id: number): void;
   onCancelTraining(buildingId: number, index: number): void;
@@ -142,6 +178,89 @@ export interface HudCallbacks {
   onStartMatch(setup: import('../match-setup').MatchSetup): boolean;
 }
 
+function escapeSelectionHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/**
+ * Format an entity's hit points for the selection panel (`2400/2400`, `#415`, `#416`).
+ * Rounds `maxHp` to an integer so floating-point multiplier tails (such as
+ * `1750.0004999999999`) never leak into the HUD or let `Math.ceil(hp)` exceed `maxHp`.
+ */
+export function formatSelectionHp(hp: number, maxHp: number): string {
+  const roundedMax = Math.max(0, Math.round(maxHp));
+  const clampedHp = Math.max(0, Math.min(roundedMax, Math.ceil(hp)));
+  return `${clampedHp}/${roundedMax}`;
+}
+
+/**
+ * Format the reference's top-right `ObjectOwnerNameCulture` label (`#416`),
+ * e.g. `Player 1 (Britons)`. Returns `undefined` for Gaia / unowned objects.
+ */
+export function formatOwnerCultureLabel(
+  ownerName: string | undefined, civilizationName: string | undefined,
+): string | undefined {
+  const owner = ownerName?.trim();
+  if (!owner) return undefined;
+  const civ = civilizationName?.trim();
+  return civ ? `${owner} (${civ})` : owner;
+}
+
+/**
+ * The stat rows beside the selection portrait (`ObjectStats`): garrison/transport
+ * occupancy (`0/15`, `#416`) for completed owned carriers and garrisonable
+ * buildings, followed by attack, melee/pierce armour, range, and carried load.
+ */
+export function selectionStatsForEntity(
+  state: GameState, entity: GameState['entities'][number], viewer: PlayerId,
+): SelectionInfo['stats'] {
+  if (entity.kind === 'resource' || isCarcass(entity)) return undefined;
+  const icons = 'textures/ingame/staticons/';
+  const stats: NonNullable<SelectionInfo['stats']> = [];
+  // Scorpions retain a zero melee attack for rams' negative melee armour;
+  // their displayed attack and icon are nevertheless the pierce attack.
+  const attacksOf = (attacks: AttackValue[]) =>
+    attacks.find(a => a.class === 4 && a.amount > 0) ?? attacks.find(a => a.class === 3);
+  const armourOf = (armors: AttackValue[], cls: number) =>
+    armors.find(a => a.class === cls)?.amount ?? 0;
+  if (isUnit(entity.kind)) {
+    const unit = unitRulesForEntity(state, entity);
+    if (entity.owner === viewer) {
+      const capacity = unit.transportCapacity ?? unit.infantryCapacity;
+      if (capacity && capacity > 0) {
+        const icon = unit.transportCapacity ? 'transport' : 'garrison';
+        stats.push({ icon: `${icons}${icon}.png`, value: `${garrisonCount(entity)}/${capacity}`, title: 'Garrison' });
+      }
+    }
+    const attacks = entity.unpacked && unit.unpacked ? unit.unpacked.attacks : unit.attacks;
+    const attack = attacksOf(attacks);
+    if (attack && attack.amount > 0) {
+      stats.push({ icon: `${icons}${attack.class === 3 ? 'pierceAttack' : 'damage'}.png`, value: String(attack.amount), title: 'Attack' });
+    }
+    stats.push({ icon: `${icons}armor.png`, value: `${armourOf(unit.armors, 4)}/${armourOf(unit.armors, 3)}`, title: 'Armor (melee/pierce)' });
+    const range = entity.unpacked && unit.unpacked ? unit.unpacked.range : unit.range;
+    if (range) stats.push({ icon: `${icons}range.png`, value: String(range), title: 'Range' });
+    if (entity.carrying) stats.push({ icon: `${icons}${entity.carrying.kind}.png`, value: String(entity.carrying.amount), title: 'Carrying' });
+  } else if (isBuilding(entity.kind)) {
+    const building = buildingRulesForEntity(state, entity);
+    const used = garrisonCount(entity);
+    const capacity = entity.owner === viewer && entity.buildProgress === undefined
+      && ((building.garrison?.types ?? 0) > 0 || used > 0)
+      ? building.garrison?.capacity
+      : undefined;
+    if (capacity && capacity > 0) {
+      stats.push({ icon: `${icons}garrison.png`, value: `${used}/${capacity}`, title: 'Garrison' });
+    }
+    if (building.attack) {
+      const attack = attacksOf(building.attack.attacks);
+      if (attack?.amount) stats.push({ icon: `${icons}pierceAttack.png`, value: String(attack.amount), title: 'Attack' });
+    }
+    stats.push({ icon: `${icons}armor.png`, value: `${armourOf(building.armors, 4)}/${armourOf(building.armors, 3)}`, title: 'Armor (melee/pierce)' });
+    if (building.attack) stats.push({ icon: `${icons}range.png`, value: String(building.attack.range), title: 'Range' });
+  }
+  return stats;
+}
+
 const REFERENCE_WIDTH = 3840;
 
 /** The greying is stated as ours, never as native runtime behaviour (#349). */
@@ -153,6 +272,21 @@ export type ConfirmationResult = 'yes' | 'no' | 'aborted';
 
 export interface ProductionItem {
   producer: number; name: string; icon?: string; fraction: number; blocked: boolean; pending?: boolean; count?: number;
+  /** Optional stable grouping key for condensing pending queue entries (#411). */
+  kind?: string;
+}
+
+/**
+ * #374: the setup menu's two-seat civilization selection. An army roster
+ * deals its own sparse seats, so it selects nothing rather than reading or
+ * inventing seats 1 and 2; a legacy match reads its two dealt seats.
+ */
+export function civilizationSelection(state: {
+  armies?: unknown;
+  players: { 1?: { civilization: string }; 2?: { civilization: string } };
+}): { 1: string; 2: string } | undefined {
+  if (state.armies) return undefined;
+  return { 1: state.players[1]!.civilization, 2: state.players[2]!.civilization };
 }
 
 export class Hud {
@@ -236,7 +370,7 @@ export class Hud {
     installUiColors(this.root, ui, new URLSearchParams(location.search).get('uiPalette') ?? 'default');
     placeFeedback(this.root, ui);
     this.diplomacy = new DiplomacyDialog(this.root, ui, strings,
-      draft => this.callbacks.onTribute?.(draft) ?? { ok: false, reason: 'read-only' },
+      (draft, recipient) => this.callbacks.onTribute?.(draft, recipient) ?? { ok: false, reason: 'read-only' },
       () => this.callbacks.onSound('button_ui'));
     this.options = new OptionsDialog(this.root, ui, strings,
       preferences => this.callbacks.onPreferences?.(preferences), () => this.callbacks.onSound('button_ui'));
@@ -415,6 +549,7 @@ export class Hud {
       <div id="defeat-notification" hidden role="status" aria-live="polite">
         <span class="defeat-civ"></span><span class="defeat-number"></span><span class="defeat-text"></span>
       </div>
+      <div id="army-defeats" role="log" aria-live="polite"></div>
       <!-- #349: the native in-game menu (dialogingamemenu.xaml) is one ButtonLarge
          stack in a dialog2 frame with no heading and no Resume control; Cancel
          and the X close carry the old dialog's resume/close semantics. The
@@ -769,7 +904,10 @@ export class Hud {
         widgetBox(this.ui?.layouts.menupanel, 'Background', button.dataset.widget!), true);
     }
     place('.idle-villager', widgetBox(resources, 'Background', 'Idle'), true);
-    place('.idle-count', widgetBox(resources, 'Background', 'IdleWorkers'), true);
+    place('.idle-count', idleBadgeBox(
+      widgetBox(resources, 'Background', 'Idle'),
+      widgetBox(resources, 'Background', 'IdleWorkers'),
+    ), true);
     place('.age-shield', widgetBox(resources, 'Background', 'AgeUp'), true);
     place('.age-bar', widgetBox(resources, 'Background', 'AgeBar'), true);
     const ageBar = this.root.querySelector<HTMLElement>('.age-bar');
@@ -827,24 +965,26 @@ export class Hud {
     note.textContent = enabled ? 'Choose a map and seed to start a new game.' : 'Ysgramor starts shared matches.';
   }
 
-  configureCivilizations(choices: { id: string; label: string }[], selected: { 1: string; 2: string },
+  configureCivilizations(choices: { id: string; label: string }[], selected: { 1: string; 2: string } | undefined,
     enabled: boolean, label: string, internalName?: string, hudStyle = 'CivWest'): void {
     if (internalName) this.civilizationName = internalName;
     const form = this.root.querySelector<HTMLFormElement>('#map-setup')!;
     const slots = form.querySelector<HTMLElement>('#setup-slots')!;
-    for (const player of [1, 2] as const) {
-      let select = form.querySelector<HTMLSelectElement>(`#civilization-${player}`);
-      if (!select) {
-        const caption = document.createElement('label');
-        caption.htmlFor = `civilization-${player}`;
-        caption.textContent = `${label} ${player}`;
-        select = document.createElement('select');
-        select.id = caption.htmlFor;
-        const slot = document.createElement('div');
-        slot.className = 'setup-slot';
-        slot.append(caption, select);
-        slots.append(slot);
-      }
+    // #374: `undefined` selects no seats — an army roster deals its own
+    // sparse seats, so the two-slot setup leaves the Players panel empty
+    // instead of inventing seats 1 and 2; the HUD skin below still applies
+    // and a later legacy configuration rebuilds the slots it needs.
+    slots.replaceChildren();
+    if (selected !== undefined) for (const player of [1, 2] as const) {
+      const caption = document.createElement('label');
+      caption.htmlFor = `civilization-${player}`;
+      caption.textContent = `${label} ${player}`;
+      const select = document.createElement('select');
+      select.id = caption.htmlFor;
+      const slot = document.createElement('div');
+      slot.className = 'setup-slot';
+      slot.append(caption, select);
+      slots.append(slot);
       select.replaceChildren(...choices.map(choice => new Option(choice.label, choice.id)));
       select.value = selected[player];
       select.disabled = !enabled;
@@ -856,6 +996,18 @@ export class Hud {
       'selection-panel': 'SingleSelectionPanel', 'map-panel': 'MapPanel' };
     for (const [id, suffix] of Object.entries(panels)) {
       this.root.querySelector<HTMLElement>(`#${id}`)!.style.backgroundImage = this.texture(hudStyle + suffix);
+    }
+  }
+
+  /**
+   * #374: an army roster keeps the seats its scenario dealt, so the
+   * two-slot restart has nothing to re-deal; its actions grey out in the
+   * pause menu and the end dialog under the same policy phrasing as quit.
+   */
+  setRestartUnavailable(reason: string): void {
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-menu="restart"]')) {
+      button.disabled = true;
+      button.title = MENU_POLICY(reason);
     }
   }
 
@@ -1025,7 +1177,12 @@ export class Hud {
   }
 
   showDefeat(player: ScoreRow): void {
-    const panel = this.root.querySelector<HTMLElement>('#defeat-notification')!;
+    const army = player.team !== undefined;
+    const panel = army ? document.createElement('div') : this.root.querySelector<HTMLElement>('#defeat-notification')!;
+    if (army) {
+      panel.dataset.player = String(player.number);
+      panel.innerHTML = '<span class="defeat-civ"></span><span class="defeat-number"></span><span class="defeat-text"></span>';
+    }
     const text = panel.querySelector<HTMLElement>('.defeat-text')!;
     text.textContent = (this.strings.playerDefeated ?? '%s was defeated').replace('%s', () => player.name);
     text.style.color = player.textColor;
@@ -1034,6 +1191,15 @@ export class Hud {
     badge.style.backgroundColor = player.color;
     const civ = panel.querySelector<HTMLElement>('.defeat-civ')!;
     civ.style.backgroundImage = player.civIcon ? this.texture(player.civIcon) : 'none';
+    if (army) {
+      // The final tick can eliminate several seats. Each line owns its expiry.
+      this.root.querySelector('#army-defeats')!.append(panel);
+      this.messageTimers.set(panel, window.setTimeout(() => {
+        panel.remove();
+        this.messageTimers.delete(panel);
+      }, 6000));
+      return;
+    }
     panel.hidden = false;
     window.clearTimeout(this.defeatTimer);
     this.defeatTimer = window.setTimeout(() => { panel.hidden = true; }, 6000);
@@ -1149,7 +1315,7 @@ export class Hud {
     const selectionIdentity = !info
       ? ''
       : info.members
-        ? `g:${info.members.map(m => m.id).join(',')}`
+        ? `g:${info.members.map(m => `${m.id}:${m.icon ?? ''}`).join(',')}`
         : `s:${info.name}:${info.icon ?? ''}`;
     if (selectionIdentity !== this.lastSelectionIdentity) {
       this.lastSelectionIdentity = selectionIdentity;
@@ -1205,37 +1371,50 @@ export class Hud {
       }
       return;
     }
-    const health = info.hp !== undefined && info.maxHp !== undefined && info.maxHp > 0;
+    const roundedMaxHp = info.maxHp !== undefined ? Math.round(info.maxHp) : 0;
+    const health = info.hp !== undefined && info.maxHp !== undefined && roundedMaxHp > 0;
     const fraction = health ? Math.max(0, Math.min(1, info.hp! / info.maxHp!)) : 0;
+    const hpText = health ? formatSelectionHp(info.hp!, info.maxHp!) : '';
+    const ownerStyle = info.ownerColor ? ` style="color:${escapeSelectionHtml(info.ownerColor)}"` : '';
+    const ownerHtml = info.ownerLabel
+      ? `<div class="object-owner"${ownerStyle}>${escapeSelectionHtml(info.ownerLabel)}</div>`
+      : '';
     if (!placed) {
       this.selectionPanel.innerHTML = `
+        ${ownerHtml}
         <div class="portrait" style="background-image:${info.icon ?? 'none'}"></div>
         <div class="object-info">
           <div class="object-name">${info.name}</div>
           ${health ? `
           <div class="hp-bar"><div class="hp-fill" style="width:${(fraction * 100).toFixed(1)}%;${info.hpColor ? `background:${info.hpColor}` : ''}"></div></div>
-          <div class="object-hp">${Math.ceil(info.hp!)} / ${info.maxHp}</div>` : ''}
+          <div class="object-hp">${hpText}</div>` : ''}
           ${info.details.map(line => `<div class="object-detail">${line}</div>`).join('')}
-          ${info.progress ? `
-            <div class="progress-label">${info.progress.label}${info.progress.name ? `<br>${info.progress.name}` : ''}</div>
-            <div class="progress-bar"><div class="progress-fill" style="width:${(info.progress.fraction * 100).toFixed(1)}%"></div></div>` : ''}
-        </div>`;
+        </div>
+        ${info.stats?.length ? `<div class="object-stats">${info.stats.map(stat => `
+          <div class="stat" title="${stat.title}"><span class="stat-value">${stat.title}: ${stat.value}</span></div>`).join('')}</div>` : ''}
+        ${info.progress ? `<div class="object-progress">
+          <div class="progress-label">${info.progress.label}${info.progress.name ? `<br>${info.progress.name}` : ''}</div>
+          <div class="progress-bar"><div class="progress-fill" style="width:${(info.progress.fraction * 100).toFixed(1)}%"></div></div>
+        </div>` : ''}`;
       return;
     }
     // Each piece where the reference's `Clipped` area puts it: the name above
     // the portrait, the hit-point bar under it with the number beneath, the
-    // owner's line to the right, and the training or research bar where
-    // `StatusLabel` and `Progress` sit.
+    // owner's line in the top-right (`ObjectOwnerNameCulture`), any extra
+    // status detail beneath it (`ObjectOwnerStance`), and the training or
+    // research bar where `StatusLabel` and `Progress` sit.
     const at = (name: string): string => `class="placed-box" style="${this.placedStyle(name)}`;
+    const detailWidget = info.ownerLabel ? 'ObjectOwnerStance' : 'ObjectOwnerNameCulture';
     this.selectionPanel.innerHTML = `
       <div ${at('ObjectName')}"><div class="object-name">${info.name}</div></div>
       <div ${at('ObjectImage')}"><div class="portrait" style="background-image:${info.icon ?? 'none'}"></div></div>
       ${health ? `
       <div ${at('HPProgress')}"><div class="hp-bar"><div class="hp-fill" style="width:${(fraction * 100).toFixed(1)}%;${info.hpColor ? `background:${info.hpColor}` : ''}"></div></div></div>
-      <div ${at('ObjectHealth')}"><div class="object-hp">${Math.ceil(info.hp!)} / ${info.maxHp}</div></div>` : ''}
-      ${info.details.length ? `<div ${at('ObjectOwnerNameCulture')}"><div class="object-detail">${info.details.join(' · ')}</div></div>` : ''}
+      <div ${at('ObjectHealth')}"><div class="object-hp">${hpText}</div></div>` : ''}
+      ${info.ownerLabel ? `<div ${at('ObjectOwnerNameCulture')}">${ownerHtml}</div>` : ''}
+      ${info.details.length ? `<div ${at(detailWidget)}"><div class="object-detail">${info.details.join(' · ')}</div></div>` : ''}
       ${info.stats?.length ? `<div ${at('ObjectStats')}"><div class="object-stats">${info.stats.map(stat => `
-        <div class="stat" title="${stat.title}"><span class="stat-icon" style="background-image:url('${this.ui!.base}${stat.icon}')"></span><span class="stat-value">${stat.value}</span></div>`).join('')}</div></div>` : ''}
+        <div class="stat" title="${stat.title}"><span class="stat-icon" style="background-image:${this.ui ? `url('${this.ui.base}${stat.icon}')` : 'none'}"></span><span class="stat-value">${stat.value}</span></div>`).join('')}</div></div>` : ''}
       ${info.progress ? `
         <div ${at('StatusLabel')}"><div class="progress-label${info.progress.name ? ' training-status' : ''}">${info.progress.label}${info.progress.name ? `<br>${info.progress.name}` : ''}</div></div>
         <div ${at('Progress')}"><div class="progress-bar"><div class="progress-fill" style="width:${(info.progress.fraction * 100).toFixed(1)}%"></div></div></div>` : ''}
@@ -1341,13 +1520,42 @@ export class Hud {
     if (panel.dataset.signature === signature) return;
     panel.dataset.signature = signature;
     panel.style.backgroundImage = this.texture('BlackPanel_CC');
-    panel.innerHTML = rows.map(row => `
-      <div class="score-row">
-        <span class="score-badge" style="background:${row.color}">${row.number}</span>
-        <span class="score-name" style="color:${row.textColor}">${row.name}${row.score !== undefined ? `: ${row.score}` : ''}</span>
-        ${row.civIcon ? `<span class="score-civ" style="background-image:${this.texture(row.civIcon)}"></span>` : ''}
-        <span class="score-age" style="background-image:${this.texture(`PlayerAge${row.age + 1}Icon`)}"></span>
-      </div>`).join('');
+    const totals = scoreTeamTotals(rows);
+    panel.classList.toggle('team-match', totals.length > 0);
+    const teamLabel = this.strings.team ?? 'Team';
+    panel.replaceChildren();
+    const renderRow = (row: ScoreRow) => {
+      const line = document.createElement('div');
+      line.className = 'score-row';
+      line.dataset.player = String(row.number);
+      line.classList.toggle('defeated', !!row.defeated);
+      line.classList.toggle('own', !!row.own);
+      const cell = (className: string, text = '') => {
+        const span = document.createElement('span');
+        span.className = className;
+        span.textContent = text;
+        line.append(span);
+        return span;
+      };
+      cell('score-badge', String(row.number)).style.backgroundColor = row.color;
+      const name = cell('score-name', row.name);
+      name.style.color = row.textColor;
+      if (row.team !== undefined) {
+        if (row.score !== undefined) cell('score-value', String(row.score));
+        cell('score-team', `${teamLabel} ${row.team}`);
+      } else if (row.score !== undefined) name.append(`: ${row.score}`);
+      if (row.civIcon) cell('score-civ').style.backgroundImage = this.texture(row.civIcon);
+      cell('score-age').style.backgroundImage = this.texture(`PlayerAge${row.age + 1}Icon`);
+      panel.append(line);
+    };
+    for (const { team, total } of totals) {
+      rows.filter(row => row.team === team).forEach(renderRow);
+      const footer = document.createElement('div');
+      footer.className = 'score-team-total';
+      footer.textContent = `${teamLabel} ${team}: ${total}`;
+      panel.append(footer);
+    }
+    rows.filter(row => row.team === undefined).forEach(renderRow);
   }
 
   private setResourceText(element: HTMLElement, text: string): void {
@@ -1382,24 +1590,31 @@ export class Hud {
     if (fill) fill.style.width = `${(Math.max(0, Math.min(1, status.ageProgress)) * 100).toFixed(1)}%`;
   }
 
-  showEnd(victory: boolean): void {
+  showEnd(outcome: MatchOutcome, army: boolean): void {
     this.commandTooltip?.hide();
     this.resolveConfirmation?.('aborted');
     this.closePopup();
-    placeEndScreen(this.root, this.ui, victory);
-    this.endDialog.querySelector('#end-title')!.textContent = victory
-      ? this.strings.victoryTitle ?? 'You are victorious!' : this.strings.defeatTitle ?? 'You have been defeated!';
+    // Army matches have a Lab result dialog, not a defeat skin for a draw.
+    // Move the live stack above the modal backdrop, retaining each timer.
+    if (army) this.endDialog.append(this.root.querySelector('#army-defeats')!);
+    else placeEndScreen(this.root, this.ui, outcome === 'victory');
+    this.endDialog.querySelector('#end-title')!.textContent = outcome === 'draw'
+      ? this.strings.gameDraw ?? 'The match is a draw.'
+      : outcome === 'victory'
+        ? this.strings.victoryTitle ?? 'You are victorious!' : this.strings.defeatTitle ?? 'You have been defeated!';
     buttonText(this.endDialog.querySelector<HTMLElement>('[data-end="return"]')!, this.strings.returnToMap ?? 'Return to Map');
     buttonText(this.endDialog.querySelector<HTMLElement>('[data-end="leave"]')!, this.strings.leaveMap ?? 'Leave Map');
     if (!this.endOpen) (this.endDialog as HTMLDialogElement).showModal();
     this.endDialog.focus();
     this.stopEmbers?.();
-    if (this.ui?.nativeFeedback) this.stopEmbers = animateEmbers(this.endDialog.querySelector('canvas')!);
+    if (!army && this.ui?.nativeFeedback) this.stopEmbers = animateEmbers(this.endDialog.querySelector('canvas')!);
   }
 
   get endOpen(): boolean { return (this.endDialog as HTMLDialogElement).open; }
 
   hideEnd(): void {
+    const notices = this.endDialog.querySelector('#army-defeats');
+    if (notices) this.root.append(notices);
     this.stopEmbers?.(); this.stopEmbers = undefined;
     if (this.endOpen) (this.endDialog as HTMLDialogElement).close();
     if (this.endDialog.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
@@ -1418,11 +1633,14 @@ export class Hud {
     const queue = this.root.querySelector<HTMLElement>('#global-production')!;
     queue.hidden = items.length === 0;
     queue.replaceChildren();
-    for (const pending of [false, true]) {
+    const activeItems = items.filter(item => !item.pending);
+    const pendingItems = condensePendingProductionItems(items);
+    for (const [pending, rowItems] of [[false, activeItems], [true, pendingItems]] as const) {
       const row = document.createElement('div'); row.className = 'production-row';
-      for (const item of items.filter(item => !!item.pending === pending)) {
+      for (const item of rowItems) {
         const button = document.createElement('button');
         button.dataset.producer = String(item.producer);
+        if (item.kind) button.dataset.kind = item.kind;
         button.title = item.name; button.setAttribute('aria-label', item.name);
         button.className = `production-item${item.blocked ? ' blocked' : ''}${pending ? ' pending' : ''}`;
         if (item.icon) button.style.backgroundImage = item.icon;
@@ -1463,4 +1681,48 @@ export class Hud {
       : ownedIconUrl(this.ui, this.playerColors, category, index, owner);
     return url ? `url('${url}')` : undefined;
   }
+}
+
+/**
+ * Condense pending row-2 entries of the global production queue (#411) into one
+ * tile per distinct queued unit kind in order of first appearance, summing
+ * counts while leaving active row-1 items untouched (matching AoE2:DE).
+ */
+export function condensePendingProductionItems(items: readonly ProductionItem[]): ProductionItem[] {
+  const groups = new Map<string, ProductionItem>();
+  for (const item of items) {
+    if (!item.pending) continue;
+    const key = item.kind ?? `${item.name}\0${item.icon ?? ''}`;
+    const count = item.count ?? 1;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.count = (existing.count ?? 1) + count;
+    } else {
+      groups.set(key, { ...item, count });
+    }
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Resolve the dark circular badge box on the resource panel's `Idle` button
+ * (`textures/ingame/icons/idle-villager_*.png`, 50x50 drawn into the 70x70
+ * `Idle` widget box; `#412`). In the shipped texture the black circular cutout
+ * spans x=[29,45], y=[27,43] -> (56.5/70, 49/70) of the 70x70 icon with a
+ * 24x24 interior box, whereas `resourcepanel.json`'s `IdleWorkers` TopRight
+ * label box at (1044,56,60x32) sits below the cutout when bottom-aligned.
+ */
+export function idleBadgeBox(
+  idleBox: { left: number; top: number; width: number; height: number } | undefined,
+  fallbackBox?: { left: number; top: number; width: number; height: number },
+): { left: number; top: number; width: number; height: number } | undefined {
+  if (!idleBox || idleBox.width <= 0 || idleBox.height <= 0) return fallbackBox;
+  const width = (24 / 70) * idleBox.width;
+  const height = (24 / 70) * idleBox.height;
+  return {
+    left: idleBox.left + (39.5 / 70) * idleBox.width,
+    top: idleBox.top + (37 / 70) * idleBox.height,
+    width,
+    height,
+  };
 }

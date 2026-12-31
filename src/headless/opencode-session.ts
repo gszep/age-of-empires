@@ -1,15 +1,16 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { OpenCodeClient as Service, SessionMessageInfo } from '@opencode/client';
+import type { ConfigEntry, OpenCodeClient as Service, SessionMessageInfo } from '@opencode/client';
 import { callTransport, OpenCodeError, type OpenCodeModelRef, type OpenCodeTransport } from './opencode-client';
 
 const deny = { action: '*', resource: '*', effect: 'deny' } as const;
 const system = 'You are a text-only strategy engine. Return only the requested answer. Never take actions.';
 // Leave the service's sign-in plugins running. Their tools are still denied.
-const policies = ['tool.use', 'mcp.use', 'skill.use', 'websearch.use'].map(action =>
-  ({ action, resource: '*', effect: 'deny' }));
+const policyActions = ['tool.use', 'mcp.use', 'skill.use', 'websearch.use'] as const;
+const requiredPolicyActions = ['tool.use', 'mcp.use', 'skill.use'] as const;
+const policies = policyActions.map(action => ({ action, resource: '*', effect: 'deny' }));
 
 function refuse(): never {
   throw new OpenCodeError('route-refused', 'Unverified session, capabilities or model');
@@ -24,6 +25,63 @@ function denied(rule?: { action: string; resource: string; effect: string }) {
   return rule?.action === '*' && rule.resource === '*' && rule.effect === 'deny';
 }
 
+function strictWildcardDeny(rules: ReadonlyArray<{ action: string; resource: string; effect: string }> | undefined): boolean {
+  if (!Array.isArray(rules)) return false;
+  // Last match wins. The service appends narrower denies of its own.
+  const wildcard = rules.map(denied).lastIndexOf(true);
+  return wildcard >= 0 && !rules.slice(wildcard).some(rule => rule?.effect !== 'deny');
+}
+
+function isExternalSkillPath(skillPath: string, directory: string): boolean {
+  if (/^skill:\/\/[^/\s]+\/.+/.test(skillPath)) return true;
+  if (!isAbsolute(skillPath)) return false;
+  const rel = relative(resolve(directory), resolve(skillPath));
+  return rel !== '' && (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+function verifyEffectiveConfig(configs: ReadonlyArray<ConfigEntry>, directory: string, agent: string): void {
+  if (!Array.isArray(configs)) refuse();
+  const seatPath = resolve(directory, 'opencode.json');
+  const seatIndex = configs.findIndex(entry => entry?.type === 'document' && Boolean(entry.path) && resolve(entry.path!) === seatPath);
+  if (seatIndex < 0) refuse();
+  const seatEntry = configs[seatIndex];
+  if (seatEntry?.type !== 'document') refuse();
+  const seat = seatEntry.info;
+  if (!seat || seat.default_agent !== agent || seat.share !== 'disabled' || seat.websearch !== false
+    || seat.skills?.length || Object.keys(seat.mcp?.servers ?? {}).length
+    || !strictWildcardDeny(seat.permissions)
+    || !strictWildcardDeny(seat.agents?.[agent]?.permissions)) refuse();
+
+  for (const higher of configs.slice(seatIndex + 1)) {
+    if (higher?.type !== 'document') continue;
+    const info = higher.info;
+    if (!info) refuse();
+    if ((info.websearch !== undefined && info.websearch !== false)
+      || (info.share !== undefined && info.share !== 'disabled')
+      || (info.default_agent !== undefined && info.default_agent !== agent)
+      || info.skills?.length || Object.keys(info.mcp?.servers ?? {}).length
+      || info.permissions?.some((rule: { effect?: string }) => rule?.effect !== 'deny')
+      || info.agents?.[agent]?.permissions?.some((rule: { effect?: string }) => rule?.effect !== 'deny')) refuse();
+  }
+
+  type PolicyLike = { action?: string; resource?: string; effect?: string };
+  const rulesOf = (entry: ConfigEntry): PolicyLike[] => entry?.type === 'document'
+    ? [...(entry.info?.policies ?? []), ...(entry.info?.experimental?.policies ?? [])] : [];
+  if (configs.slice(seatIndex).flatMap(rulesOf).some(rule => rule?.effect !== 'deny')) refuse();
+
+  const allPolicies = configs.flatMap(rulesOf);
+  const policyDenied = (action: string) => {
+    const last = allPolicies.map(rule => rule?.action === action && rule.resource === '*' && rule.effect === 'deny').lastIndexOf(true);
+    return last >= 0 && !allPolicies.slice(last).some(rule =>
+      (rule?.action === action || rule?.action === '*') && rule?.effect !== 'deny');
+  };
+  for (const action of requiredPolicyActions) {
+    if (!policyDenied(action)) refuse();
+  }
+  // OpenCode >=2.5 includes websearch.use in policies; 2.2.x enforces websearch: false above.
+  if (allPolicies.some(rule => rule?.action === 'websearch.use') && !policyDenied('websearch.use')) refuse();
+}
+
 /** Retry the read-only capability snapshot as a unit, never session creation
  * or a prompt. A cold agent and a failed read share the same three attempts. */
 async function verifyCapabilities(service: Service, directory: string, agent: string, signal: AbortSignal) {
@@ -33,17 +91,26 @@ async function verifyCapabilities(service: Service, directory: string, agent: st
     if (agents.location.directory !== directory) refuse();
     const selected = agents.data.find(a => a.id === agent);
     if (!selected) return false;
-    // Last match wins. The service appends narrower denies of its own.
-    const wildcard = selected.permissions.map(denied).lastIndexOf(true);
-    if (selected.mode !== 'primary' || selected.system !== system
-      || wildcard < 0 || selected.permissions.slice(wildcard).some(rule => rule.effect !== 'deny')) refuse();
+    if (selected.mode !== 'primary' || selected.system !== system || !strictWildcardDeny(selected.permissions)) refuse();
     // Check each result before the next read: an outage cannot mask a refusal.
     bounded.throwIfAborted();
+    const configs = await service.config.get({ location }, { signal: bounded });
+    verifyEffectiveConfig(configs, directory, agent);
+    bounded.throwIfAborted();
+    // Host-global MCP/skill catalogues may remain visible on hosts with user
+    // skills (~/.agents/skills, ~/.claude/skills, ~/.config/opencode/skills)
+    // or global MCP configs, provided effective agent permissions and location
+    // policies strictly deny *, tool.use, mcp.use, skill.use and websearch,
+    // and zero seat-local skills or MCP servers exist in `directory`.
     const mcp = await service.mcp.list({ location }, { signal: bounded });
-    if (mcp.location.directory !== directory || mcp.data.length) refuse();
+    if (mcp.location.directory !== directory || !Array.isArray(mcp.data)
+      || mcp.data.some(server => !server || typeof server.name !== 'string' || !server.name
+        || typeof server.status?.status !== 'string')) refuse();
     bounded.throwIfAborted();
     const skills = await service.skill.list({ location }, { signal: bounded });
-    if (skills.location.directory !== directory || skills.data.length) refuse();
+    if (skills.location.directory !== directory || !Array.isArray(skills.data)
+      || skills.data.some(skill => !skill || typeof skill.id !== 'string' || !skill.id
+        || typeof skill.path !== 'string' || !isExternalSkillPath(skill.path, directory))) refuse();
     return true;
   };
   const warmup = [600, 1000];

@@ -1,6 +1,6 @@
 /** #289: real left-click selection over farms, with right-click work preserved. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -28,14 +28,15 @@ const server = await startServer({ plugins: [{
     assert(code.includes('let paused = false;'));
     return code.replace('let paused = false;', 'let paused = true;');
   },
-}], port: 5268 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   if (fallback) await blockImported(page);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5268/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 60_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert.equal((await query({ type: 'sim' })).tick, state.tick);

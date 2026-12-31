@@ -823,6 +823,15 @@ export interface FogLayer {
  */
 export const FOG_EXPLORED = 0.5;
 export const FOG_UNSEEN = 1;
+/** Shared pure-black colour of unexplored fog shroud and out-of-map void (#403). */
+export const SHROUD_COLOR = 0x000000;
+export const SHROUD_COLOR_HEX = '#000000';
+
+export function createBattlefieldScene(): THREE.Scene {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(SHROUD_COLOR);
+  return scene;
+}
 /**
  * Where across a tile the fog edge falls and how soft it is, as fractions of
  * the ramp between one tile's centre and the next. The renderer filters the
@@ -941,7 +950,7 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   visibilityTexture.unpackAlignment = 1;
 
   const material = new THREE.MeshBasicNodeMaterial({
-    color: 0x000000, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
+    color: SHROUD_COLOR, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
   });
   const sample = bicubic(textureNode(visibilityTexture), width, height);
   // The same curve as `fogAlpha` above; change both or neither.

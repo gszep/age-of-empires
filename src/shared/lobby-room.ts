@@ -270,8 +270,11 @@ export class LobbyRoom {
   /** Dispatch a client lobby action as the authenticated actor. The action
    * always passes through the reviewed reducer; the room only refuses action
    * types no session may carry and role violations `lobbyAccess` already
-   * denies, so it never grants anything the reducer would not. */
-  dispatch(sessionToken: string, action: LobbyControlAction): LobbyRoomResult<LobbyDispatch> {
+   * denies, so it never grants anything the reducer would not. `onLaunch`
+   * runs inside an accepted Start, before the room closes; if it throws, the
+   * Start is rolled back and refused with `launch-refused`. */
+  dispatch(sessionToken: string, action: LobbyControlAction,
+      onLaunch?: (launch: LobbyLaunch) => void): LobbyRoomResult<LobbyDispatch> {
     if (this.#phase !== 'lobby') return refuse('room-launched');
     const actor = this.#actorFor(sessionToken);
     if (!actor) return refuse('invalid-token');
@@ -292,7 +295,7 @@ export class LobbyRoom {
       return refuse('unauthorized-action');
     }
     if (isolated.type === 'start' && !this.#humansPresent()) return refuse('humans-absent');
-    return this.#apply(actor, isolated);
+    return this.#apply(actor, isolated, onLaunch);
   }
 
   /** Server-only: grant or revoke real generation authorization for a model
@@ -351,7 +354,7 @@ export class LobbyRoom {
   }
 
   /** Apply one action through the reviewed reducer and reconcile membership. */
-  #apply(actor: LobbyActor, action: LobbyAction): LobbyRoomResult<LobbyDispatch> {
+  #apply(actor: LobbyActor, action: LobbyAction, onLaunch?: (launch: LobbyLaunch) => void): LobbyRoomResult<LobbyDispatch> {
     const before = this.#state;
     const next = reduceLobby(before, actor, action, this.#rules);
     if (next === before) return { ok: true, value: { snapshot: this.snapshot(), applied: false } };
@@ -362,20 +365,27 @@ export class LobbyRoom {
       const draft = this.#state.seats.find(s => s.id === seat);
       if (!draft || draft.controller.kind !== 'human') this.#guests.delete(seat);
     }
-    if (action.type === 'start') return this.#handOff();
+    if (action.type === 'start') return this.#handOff(before, onLaunch);
     return { ok: true, value: { snapshot: this.snapshot(), applied: true } };
   }
 
   /** Freeze the launch payload and close the room. Start reached here only
    * after the reducer accepted it, so the roster and settings already passed
    * `lobbyAccess`; parse again anyway so no validity is invented here. */
-  #handOff(): LobbyRoomResult<LobbyDispatch> {
+  #handOff(before: LobbyState, onLaunch?: (launch: LobbyLaunch) => void): LobbyRoomResult<LobbyDispatch> {
     const parsed = parseArmyRoster({ seats: this.#state.seats }, this.#rules);
     if (!parsed.ok) return refuse('launch-refused');
     const { map, seed, mode, populationLimit, wonderVictory } = this.#state.settings;
     // Random resolves once here at launch, through the reviewed launch helper.
     const resolved = seed === 'random' ? launchSeed() : launchSeed(seed);
-    this.#launch = Object.freeze({ roster: parsed.roster, map, ...resolved, mode, populationLimit, wonderVictory, recording: true });
+    const launch: LobbyLaunch = Object.freeze({ roster: parsed.roster, map, ...resolved, mode, populationLimit, wonderVictory, recording: true });
+    // Startup transaction (#380 live host): the caller builds its match inside
+    // the handoff. If that fails, Start is not consumed: the draft returns to
+    // its pre-Start state, readiness included, and the room stays open.
+    if (onLaunch) {
+      try { onLaunch(launch); } catch { this.#state = before; return refuse('launch-refused'); }
+    }
+    this.#launch = launch;
     this.#phase = 'launched';
     return { ok: true, value: { snapshot: this.snapshot(), applied: true, launch: this.#launch } };
   }

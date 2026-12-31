@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Private live lobby — Open Empires Lab</title>
+    <style>
+      #live { width: min(1000px, 96%); margin: 2vh auto; color: #e2d1a7; font: 15px/1.4 Georgia, serif; text-align: left; }
+      #live[hidden] { display: none; }
+      #live h1 { color: #ffd966; font-size: 24px; margin: 0 0 6px; }
+      #live #bar, #live #note { min-height: 22px; }
+      #live #note { color: #ffb998; }
+      #live #result { color: #ffd966; font-size: 18px; margin: 4px 0; }
+      #live canvas { display: block; width: 960px; height: 560px; max-width: 100%; background: #050605; border: 1px solid #8a7340; cursor: crosshair; }
+      #live .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+      #live button { min-height: 34px; padding: 6px 14px; color: #f3ead2; background: #241c10; border: 1px solid #8a7340; font: 15px Georgia, serif; cursor: pointer; }
+      #live button:disabled { opacity: .6; cursor: default; }
+      #live .chip { padding: 2px 8px; border-bottom: 4px solid transparent; background: #21170880; }
+    </style>
+  </head>
+  <body>
+    <main id="lobby" class="dialog">
+      <header>
+        <div>
+          <p>Open Empires Lab · Private live room</p>
+          <h1>Private unranked lobby</h1>
+        </div>
+      </header>
+      <p id="presence">Connecting to the private host…</p>
+      <p id="hint" aria-live="polite"></p>
+    </main>
+    <section id="live" hidden>
+      <h1>Live army match · tactical board</h1>
+      <div id="bar" role="status"></div>
+      <div id="result" role="status"></div>
+      <canvas id="board" width="960" height="560"></canvas>
+      <div class="row">
+        <span>Left-click one of your units to select it, then right-click the board to send it there. Select your town centre to train.</span>
+      </div>
+      <div class="row">
+        <button id="train" disabled>Train villager</button>
+        <button id="delete" disabled>Delete selected (no undo)</button>
+        <span>Deleting your town centre concedes · arrow keys pan · wheel zooms</span>
+      </div>
+      <div class="row">
+        <span>Markers only, not the game HUD. Memory only: nothing is saved, and stopping the host ends the match.</span>
+      </div>
+      <div class="row" id="legend"></div>
+      <div id="note" aria-live="polite"></div>
+    </section>
+    <script type="module" src="/src/view/lobby-live.ts"></script>
+  </body>
+</html>

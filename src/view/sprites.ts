@@ -90,6 +90,8 @@ export interface EntityView {
   fallback: boolean;
   animationState?: string;
   animationStartedAt?: number;
+  soundStateKey?: string;
+  soundStartedAt?: number;
   soundPose?: SoundPose;
   /** The frame of that animation actually drawn this tick. Reported through
    * the debug protocol, so which variant a sprite chose — a wall's joint, a
@@ -279,6 +281,26 @@ export function entityKey(entity: Entity): string {
     return 'tree-oak';
   }
   return entity.kind;
+}
+
+/**
+ * The portrait index for an entity's current task and skin (issue #407).
+ *
+ * A female villager wears her own face in the selection panel and group grid
+ * (`villager-female` 16, and her task counterparts `villager-female-builder`
+ * 329, `-forager`/`-farmer`/`-fisher`/`-hunter`/`-shepherd` 331, `-goldminer`
+ * 333, `-stonemason` 335, `-lumberjack` 338), matching the sprite and voice
+ * `artKey` already chooses for her. Falls back to the skinned base unit when a
+ * task variant has no icon of its own.
+ */
+export function portraitIconId(
+  assets: ContentAssets | undefined, state: ReadonlyGameState, entity: Entity,
+): number | undefined {
+  if (!assets || entity.kind === 'resource') return undefined;
+  const salt = state.matchSeed ?? 0;
+  const variant = artKey(assets, entity, chooseAnimation(state, entity).key, salt);
+  return assets.entities[variant]?.iconId
+    ?? assets.entities[artKey(assets, entity, entityKey(entity), salt)]?.iconId;
 }
 
 /**
@@ -1361,14 +1383,6 @@ export function updateEntityView(
   const elapsed = deathElapsed === undefined ? time - (view.animationStartedAt ?? time)
     : choice.name.startsWith('decay') ? Math.max(0, deathElapsed - dyingSeconds) : deathElapsed;
 
-  const soundFrame = animation.frameSeconds > 0
-    ? Math.floor((swing ?? elapsed) / animation.frameSeconds) : 0;
-  view.soundPose = {
-    key: `${stateKey}/${swing !== undefined ? Math.round((time - swing) / TICK_SECONDS) : view.animationStartedAt}`,
-    frame: entity.dead || swing !== undefined ? Math.min(soundFrame, animation.frames - 1) : soundFrame,
-    direction: directionIndex(facing, animation.directions), animation,
-  };
-
   let frameIndex: number;
   if (isWallKind(entity.kind) && choice.name === 'idle') {
     frameIndex = Math.min(atlas.framesInFile - 1, wallShape(state, entity));
@@ -1437,10 +1451,14 @@ export function updateEntityView(
       if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, elapsed, false));
     }
     if (!ready) {
+      // Do not publish sound events for a cold pose whose pages are still
+      // loading; view.soundStateKey / view.soundStartedAt advance only once
+      // the pose is ready to draw (#400), while view.animationState stays
+      // unchanged for residency/slope retention (#303, #350).
+      view.soundPose = undefined;
       refreshEntityTextures(view, assets);
       if (state.attackMotionVersion && motion && !motion.snapped && view.poseAnimation
         && (!isLocomotion(view.poseAnimation) || !motion.canRetainWalk(view.facing))) {
-        view.soundPose = undefined;
         if (motion.translating) {
           view.facing = motion.hold(entity.position);
           updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
@@ -1473,6 +1491,20 @@ export function updateEntityView(
     view.poseAnimation = choice.name;
     clearOutlines();
   }
+
+  if (view.soundStateKey !== stateKey) {
+    view.soundStateKey = stateKey;
+    view.soundStartedAt = time;
+  }
+  const soundElapsed = deathElapsed === undefined ? time - (view.soundStartedAt ?? time)
+    : choice.name.startsWith('decay') ? Math.max(0, deathElapsed - dyingSeconds) : deathElapsed;
+  const soundFrame = animation.frameSeconds > 0
+    ? Math.floor((swing ?? soundElapsed) / animation.frameSeconds) : 0;
+  view.soundPose = {
+    key: `${stateKey}/${swing !== undefined ? Math.round((time - swing) / TICK_SECONDS) : view.soundStartedAt}`,
+    frame: entity.dead || swing !== undefined ? Math.min(soundFrame, animation.frames - 1) : soundFrame,
+    direction: directionIndex(facing, animation.directions), animation,
+  };
 
   // Imported shadow layer, anchored by its own hotspot like the body. Every
   // shadow draws below every body so entities never occlude each other's.

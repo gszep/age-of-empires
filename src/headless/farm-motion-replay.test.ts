@@ -21,7 +21,7 @@ it('replays the frozen pre-motion v13 farm through every original checksum', () 
 });
 
 it('records fresh current-format farming, validates wire formats, and replays motion and every checksum', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(17);
+  expect(MATCH_FORMAT_VERSION).toBe(18);
   expect(PROTOCOL_VERSION).toBe(12);
   // Old launch configs still start current matches, not historical simulations.
   const config = { version: 13 as const, seed: frozen.seed, maxTimeSeconds: frozen.maxTimeSeconds };

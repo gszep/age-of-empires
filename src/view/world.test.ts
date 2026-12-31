@@ -1,7 +1,8 @@
 import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
 import { TILE_H, TILE_W, worldToIso } from './iso';
-import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, SELECTION_OUTLINE_WIDTH, SELECTION_RING_SCALE, blendInfluences, blendMasksFor, blendModeFor, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createSelectionRing, createTerrainPatch, insetConvex, resolveSelectionMarker, updateSelectionOutline, updateSelectionRing } from './world';
+import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, SELECTION_OUTLINE_WIDTH, SELECTION_RING_SCALE, SHROUD_COLOR, SHROUD_COLOR_HEX, blendInfluences, blendMasksFor, blendModeFor, createBattlefieldScene, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createSelectionRing, createTerrainPatch, insetConvex, resolveSelectionMarker, updateSelectionOutline, updateSelectionRing } from './world';
+import { MINIMAP_UNEXPLORED } from './minimap';
 import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
 import { maskU, type ContentAssets } from './assets';
@@ -789,5 +790,29 @@ describe('meshes that lie on the ground', () => {
     updateSelectionRing(ring, 0.2);
     expect(winding(createFootprint(1.5))).toBeGreaterThan(0);
     expect(winding(ring)).toBeGreaterThan(0);
+  });
+
+  it('matches the out-of-map scene background to unexplored shroud black (#403)', () => {
+    expect(SHROUD_COLOR).toBe(0x000000);
+    expect(SHROUD_COLOR_HEX).toBe('#000000');
+    const scene = createBattlefieldScene();
+    expect(scene.background).toBeInstanceOf(THREE.Color);
+    expect((scene.background as THREE.Color).getHex()).toBe(SHROUD_COLOR);
+    expect(`#${(scene.background as THREE.Color).getHexString()}`).toBe(SHROUD_COLOR_HEX);
+
+    const fog = createFog(createGame(11));
+    try {
+      const material = fog.mesh.material as THREE.MeshBasicNodeMaterial;
+      expect(material.color.getHex()).toBe(SHROUD_COLOR);
+      expect(fogAlpha(0, 0)).toBe(FOG_UNSEEN);
+      expect(FOG_UNSEEN).toBe(1);
+    } finally {
+      fog.mesh.geometry.dispose();
+      (fog.mesh.material as THREE.Material).dispose();
+      fog.dispose();
+    }
+
+    const shroudRgb = [(SHROUD_COLOR >> 16) & 0xff, (SHROUD_COLOR >> 8) & 0xff, SHROUD_COLOR & 0xff];
+    expect([...MINIMAP_UNEXPLORED]).toEqual(shroudRgb);
   });
 });

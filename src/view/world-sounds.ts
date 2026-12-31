@@ -8,6 +8,20 @@ export interface SoundPose {
   animation: AnimationInfo;
 }
 
+export const DEFAULT_WORLD_SOUND_VOLUME = 0.6;
+export const WORK_WORLD_SOUND_VOLUME = 1;
+
+/** Animation `work*` foley (shepherd/hunter meat carving `364962026`, foraging
+ * `1921107785`, mining `1087753115`, farming `4001158563`, farm sowing
+ * `149272868`) ships in `Base.pck` at ~5–16x lower PCM RMS than combat strikes
+ * and unit deaths. Play subtle work foley at full player volume (`1`) while
+ * keeping combat/death/idle world events at `0.6`.
+ */
+export function worldSoundVolume(pose: SoundPose): number {
+  const animationName = pose.key.split('/').at(-2) ?? '';
+  return animationName.startsWith('work') ? WORK_WORLD_SOUND_VOLUME : DEFAULT_WORLD_SOUND_VOLUME;
+}
+
 /** Presentation-only frame crossing detector. Visibility/viewport filtering is
  * done by the caller; leaving either forgets the voice so re-entry is silent.
  */

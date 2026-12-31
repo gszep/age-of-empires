@@ -35,12 +35,24 @@ function gaiaColor(state: ReadonlyGameState, kind: string): string | undefined {
 
 /** AoE-style diamond minimap with fog, entity dots, and the camera diamond. */
 /** Fog shades, as RGB triples so the per-tile buffer can be written directly. */
-const UNEXPLORED = [0x00, 0x00, 0x00] as const;
+export const MINIMAP_UNEXPLORED = [0x00, 0x00, 0x00] as const;
+const UNEXPLORED = MINIMAP_UNEXPLORED;
 const IN_SIGHT = [0x6f, 0x8f, 0x4a] as const;
 const WATER = [0x38, 0x78, 0xa8] as const;
 const ROAD = [0xa8, 0x7d, 0x4e] as const;
 const FOREST = [0x31, 0x5f, 0x35] as const;
 const REMEMBERED_FACTOR = 0.55;
+
+/**
+ * Open-content dot colours for the command seats (#374). Seats 1 and 2 repeat
+ * `sprites.ts`'s two-player palette exactly, so a legacy match's minimap is
+ * unchanged; seats 3–5 previously all fell back to white, which read as one
+ * blob in a five-seat match. Our own picks, not the DAT's — with owned content
+ * the manifest's per-player `minimapColor` wins for every seat.
+ */
+export const SEAT_DOT_COLORS: Record<number, string> = {
+  1: '#1a6cff', 2: '#e02b2b', 3: '#37c837', 4: '#e8c04a', 5: '#3bc6c6',
+};
 
 /** DAT shade index: light, flat, dark. The human's editor reference (2026-09-22)
  * shows light on screen-right-facing slopes. With +x down-left and +y
@@ -234,7 +246,7 @@ export class Minimap {
   ): void {
     const ctx = this.context;
     const ownerColor = (owner: number): string =>
-      this.playerColor?.(owner) ?? playerColorHex(assets, owner) ?? '#ffffff';
+      this.playerColor?.(owner) ?? playerColorHex(assets, owner) ?? SEAT_DOT_COLORS[owner] ?? '#ffffff';
     const visibility = visibilityFor(state, this.player);
     const resourceDotSize = minimapResourceDotSize(state.width, state.height);
     const forest = this.terrainColors(assets).get(10); // owned Forest terrain slot

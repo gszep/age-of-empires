@@ -2506,7 +2506,8 @@
       "tech_researched",
       "victory",
       "defeat",
-      "flare"
+      "flare",
+      "animal_found"
     ],
     "materialPrefixes": [
       "WonderBanner",

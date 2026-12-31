@@ -1,10 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { createGame } from '../sim/game';
 import {
-  PLAYER_COLOR_BLEND, RAMP_LEVELS, luminance, ownedIconUrl, rampLut, tintIconPixels,
-  type PlayerColors, type UiAssets,
+  PLAYER_COLOR_BLEND, RAMP_LEVELS, iconUrl, luminance, ownedIconUrl, rampLut, tintIconPixels,
+  type ContentAssets, type ImportedEntity, type PlayerColors, type UiAssets,
 } from './assets';
+import { skinFamilies } from './skins';
+import { portraitIconId } from './sprites';
 
+const CONTENT_MANIFEST = 'public/imported/aoe2/manifest.json';
 const UI_MANIFEST = 'public/imported/aoe2/ui/manifest.json';
 
 describe('a portrait in its owner\'s colour', () => {
@@ -81,4 +85,34 @@ describe('a portrait in its owner\'s colour', () => {
       }
     }
   });
+
+  it.skipIf(!existsSync(CONTENT_MANIFEST) || !existsSync(UI_MANIFEST))(
+    'resolves real owned female and male villager portrait icons across every task variant (#407)',
+    () => {
+      const manifest = JSON.parse(readFileSync(CONTENT_MANIFEST, 'utf8')) as {
+        entities: Record<string, ImportedEntity>;
+      };
+      const ui = JSON.parse(readFileSync(UI_MANIFEST, 'utf8')) as UiAssets;
+      const assets = {
+        entities: manifest.entities,
+        skins: skinFamilies(manifest.entities),
+      } as unknown as ContentAssets;
+      const state = createGame(2989336821);
+      const villagers = Array.from({ length: 30 }, (_, i) => ({
+        id: i + 1, kind: 'villager' as const, owner: 1 as const, position: { x: 20, y: 20 },
+        hp: 25, maxHp: 25, radius: 0.25, activity: 'idle' as const, order: { kind: 'idle' as const },
+      }));
+      const female = villagers.find(v => portraitIconId(assets, state, v) === manifest.entities['villager-female'].iconId);
+      const male = villagers.find(v => portraitIconId(assets, state, v) === manifest.entities.villager.iconId);
+      expect(female).toBeDefined();
+      expect(male).toBeDefined();
+      expect(portraitIconId(assets, state, female!)).toBe(16);
+      expect(portraitIconId(assets, state, male!)).toBe(15);
+      for (const key of Object.keys(manifest.entities).filter(k => k.startsWith('villager'))) {
+        const iconId = manifest.entities[key].iconId;
+        expect(iconId, `${key} iconId`).toBeDefined();
+        expect(iconUrl(ui, 'Units', iconId!), `${key} iconUrl`).toBeTruthy();
+      }
+    },
+  );
 });

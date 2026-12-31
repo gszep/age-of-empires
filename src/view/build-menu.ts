@@ -52,6 +52,74 @@ export const pageOf = (kind: string): BuildPage =>
   MILITARY_BUILDINGS.has(kind) ? 'military' : 'economic';
 
 /**
+ * State transitions for the villager build sub-page (`economic` / `military`
+ * vs root `undefined`, issue #409):
+ * - Any explicit selection or re-selection action returns the command grid to
+ *   root (and drops any armed placement preview).
+ * - Committing an accepted building or wall-line placement without Shift exits
+ *   `buildMode` and returns `page` to root (`undefined`); holding Shift keeps
+ *   both `buildMode` and `page` active for batch placement, and a rejected
+ *   placement click clears `buildMode` while keeping `page` open so the player
+ *   can retry or pick another building on that page.
+ * - Cancelling an armed `buildMode` returns to root (`page = undefined`).
+ */
+export interface BuildMenuBindings {
+  getPage(): BuildPage | undefined;
+  setPage(page: BuildPage | undefined): void;
+  getMode(): BuildingKind | undefined;
+  setMode(mode: BuildingKind | undefined): void;
+}
+
+export interface BuildMenuController {
+  readonly page: BuildPage | undefined;
+  readonly mode: BuildingKind | undefined;
+  openPage(page: BuildPage): void;
+  closePage(): void;
+  armBuild(kind: BuildingKind): void;
+  clearMode(): void;
+  cancelBuildMode(): void;
+  onSelectionChanged(): void;
+  onSelectionPruned(hasSelectedVillager: boolean): void;
+  onPlacementCommitted(accepted: boolean, keepQueued: boolean): void;
+}
+
+export function createBuildMenuController(bindings?: BuildMenuBindings): BuildMenuController {
+  let pageState: BuildPage | undefined;
+  let modeState: BuildingKind | undefined;
+  const getPage = bindings ? bindings.getPage : () => pageState;
+  const setPage = bindings ? bindings.setPage : (next: BuildPage | undefined) => { pageState = next; };
+  const getMode = bindings ? bindings.getMode : () => modeState;
+  const setMode = bindings ? bindings.setMode : (next: BuildingKind | undefined) => { modeState = next; };
+  return {
+    get page() { return getPage(); },
+    get mode() { return getMode(); },
+    openPage(next) { setPage(next); },
+    closePage() { setPage(undefined); },
+    armBuild(kind) { setMode(kind); },
+    clearMode() { setMode(undefined); },
+    cancelBuildMode() {
+      setMode(undefined);
+      setPage(undefined);
+    },
+    onSelectionChanged() {
+      setMode(undefined);
+      setPage(undefined);
+    },
+    onSelectionPruned(hasSelectedVillager) {
+      if (!hasSelectedVillager) {
+        setMode(undefined);
+        setPage(undefined);
+      }
+    },
+    onPlacementCommitted(accepted, keepQueued) {
+      if (keepQueued) return;
+      setMode(undefined);
+      if (accepted) setPage(undefined);
+    },
+  };
+}
+
+/**
  * The buildings on one page, in the DAT's own order. Anything the DAT gives no
  * build button in an older manifest sorts after
  * what does, by name, so the slots that are stated stay where they are stated.

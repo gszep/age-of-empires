@@ -1,9 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { idleBadgeBox } from './hud';
 import { widgetBox } from './layout';
 import type { UiAssets, UiLayout } from './assets';
 
 const UI_MANIFEST = 'public/imported/aoe2/ui/manifest.json';
+const STYLE_CSS = 'src/view/style.css';
 const imported: UiAssets | undefined = existsSync(UI_MANIFEST)
   ? JSON.parse(readFileSync(UI_MANIFEST, 'utf8')) as UiAssets
   : undefined;
@@ -74,5 +76,21 @@ describe('widget geometry', () => {
     const second = widgetBox(imported!.layouts.commandpanel, 'BackgroundLeft', 'Button21')!;
     expect(first).toEqual({ left: 45, top: 90, width: 80, height: 80 });
     expect(second.left - first.left - first.width).toBe(14);
+  });
+
+  it('centers .idle-count in style.css instead of inheriting bottom-right worker rim alignment (#412)', () => {
+    const css = readFileSync(STYLE_CSS, 'utf8');
+    const rule = css.match(/#resource-panel\.placed\s+\.idle-count\s*\{([^}]*)\}/);
+    expect(rule).not.toBeNull();
+    expect(rule![1]).toContain('align-items: center');
+    expect(rule![1]).toContain('justify-content: center');
+  });
+
+  it.skipIf(!imported)('centers the idle villager badge box inside the shipped Idle icon circle (#412)', () => {
+    const resources = imported!.layouts.resourcepanel;
+    const idle = widgetBox(resources, 'Background', 'Idle')!;
+    const badge = idleBadgeBox(idle, widgetBox(resources, 'Background', 'IdleWorkers'))!;
+    expect(idle).toEqual({ left: 1045, top: 22, width: 70, height: 70 });
+    expect(badge).toEqual({ left: 1084.5, top: 59, width: 24, height: 24 });
   });
 });

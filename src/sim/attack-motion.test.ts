@@ -141,8 +141,12 @@ it('finishes the reported 0.6-second scout windup without resets or moving swing
 
 it.each([false, true])('continues a JSON chase deterministically (legacy=%s)', legacy => {
   const { state, attacker } = chase();
-  if (legacy) delete state.attackMotionVersion;
-  if (legacy) delete state.movingSeparationVersion;
+  if (legacy) {
+    delete state.attackMotionVersion;
+    delete state.movingSeparationVersion;
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
+  }
   for (let i = 0; i < 30; i++) stepGame(state);
   const resumed: GameState = JSON.parse(JSON.stringify(state));
   for (let i = 0; i < 300; i++) { stepGame(state); stepGame(resumed); }

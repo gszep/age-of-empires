@@ -250,6 +250,8 @@ describe('King survival and temporary Treason', () => {
     delete legacyState.farmMotionVersion;
     delete legacyState.attackMotionVersion;
     delete legacyState.movingSeparationVersion;
+    delete legacyState.boardingSeparationVersion;
+    delete legacyState.meleeSpacingVersion;
     delete legacyState.researchQueueVersion;
     legacy.checksums = record.checksums.map(({ tick }) => {
       while (legacyState.tick < tick) stepGame(legacyState);

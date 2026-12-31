@@ -1,5 +1,20 @@
 # Ledger of approximations
 
+## Private loopback live lobby (#380)
+
+**Chosen Lab transport and UI adapter, not DE multiplayer parity:** `tools/lobby_live.mts`
+and `src/shared/lobby-live.ts` serve an opt-in loopback-only (`127.0.0.1`) room
+over open content without touching the household `:5173` server or checkpoint.
+Each seat receives only its own `ArmyMatch.inputFor(seat).observation` at a
+chosen 125 ms view cadence (with unchanged terrain/explored omitted), ticks
+advance only while at least one human socket is attached, sockets are capped at
+16 connections, 16 KiB payloads, a 5 s hello deadline and 40 commands/s, and
+`recording()` retains an in-memory batch receipt rather than a replay file.
+Model seats require an explicit pre-authorized controller (`--fixture` wires
+three idle test fixtures, never a live model or silent fallback), and the
+browser page uses a compact marker board with a direct Delete control rather
+than the full WEST HUD.
+
 ## Scout Auto Scout (#387)
 
 - **Owned sources:** `depot_813781/resources/_common/dat/hotkeys.json` maps
@@ -108,6 +123,23 @@ retention, payloads or upload behavior. This adapter adds no DAT/RMS/XS value,
 gameplay timing or compatibility marker. See the
 [comparison and evidence limits](aoe2de-binary-learnings.md).
 
+## Melee approach spacing (#365, #381; match format 18)
+
+**Lab approximation.** No owned source states how DE spaces melee attackers
+sharing a target. `meleeSpacingVersion: 1` gives same-side melee attackers with
+the same attack order deterministic ranked standing positions: an angular fan
+inside hit tolerance around a unit target, or ordered points along the
+reachable side of a building footprint. An already-attacking unit holds its
+strike (and is still an anchored disc for incoming same-side walkers);
+an approaching attacker that overlaps it sidesteps through free ground rather
+than starting a frozen overlapping pose. Building attackers no longer close
+from the hit tolerance during reload. The separation budget, target reach,
+damage, deterministic order and pathing are unchanged, and no renderer offset
+is involved. This is a chosen white-box spacing rule, not native collision
+calibration; tight groups larger than the chosen side or ring allow can still
+fall back to soft contact. Formats through 17 omit the marker and retain their
+earlier approach and stacking exactly.
+
 ## Settling without interrupting work (#384, #381; match format 17)
 
 **Lab approximation.** The evidence for contact does not tell us how DE
@@ -132,6 +164,18 @@ In the seed 42 flat-lane test with eight workers per resource over 120 game
 seconds, simply pinning all gatherers raised output about 5% over format 15.
 Letting empty-handed arrivals settle kept both yields within 2%.
 Format 16 records and snapshots retain marker 1 and the earlier behavior.
+
+## Boarding separation (#383; match format 18)
+
+**Lab fix, not a native calibration.** On the tick a unit boards a mobile
+carrier, `updateGarrisoner` moves the passenger to the carrier and removes it
+from the map. Through format 17 that removed passenger could still enter the
+separation pass with its carrier: format 15's pair loop displaced both by
+0.325 tiles, and later steering displaced both when the passenger started at
+the carrier position. Match format 18 sets `boardingSeparationVersion: 1`:
+the movable set and its start snapshots drop units no longer in `state.entities`
+before separation. Marker-less saves and formats 1–17 keep their recorded
+behavior (`game.ts`, `replay.ts`, `match-view.ts`).
 
 ## Walking separation (#373, #371, #365; match format 16)
 
@@ -1566,7 +1610,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Selecting units over farms | left-click selects the nearest eligible living unit when the distance picker would otherwise choose a farm; context orders/cursors retain the crop target | Ability to manually select the villager is **human-requested** (#289). Farm-only priority is a **chosen** picking policy consistent with the ground patch under unit art, not a recovered native hit-test algorithm. Retains the existing radius-adjusted distance and 0.9-tile tolerance, visibility/interpolation, and distance-based carcass/ordinary-building picking. Owned and fallback browser clicks cover the villager, exposed field, Shift selection and right-click gathering | `view/selection.ts` `pickTarget`, `main.ts`, `tools/farm_selection_smoke.mts` | #289 |
 | Sprite shadow profile/composition | imported Default `shadow_strength` (1.0), black `shadow_color`. Ground-casting sprite masks (buildings, trees, units, resources, ships, remembered fog snapshots, rally flags and scatter) accumulate transmission over ground before applying the owned clamp/double in sRGB | Profile and shader operation **owned**; working in sRGB **measured** on towers. Retaining source-over coverage accumulation and reusing Default for every biome are **inferred**. [Calibration and remaining overlap error](shadow-overlap-calibration.md#building-shadow-transfer-379). No separate TC, tree or unit multiplier | `building-shadows.ts`, `sprites.ts` `configureShadow`, `import_content.py` `shadow_profile` | #379, #395, #396, #149 |
 | World terrain hillshade | `+dx-dy` over shared corner heights, applied to base terrain and blend overlays; existing strength 0.035, base 0.82, normalized-altitude contribution 0.16 and clamp 0.68–1 retained | Direction **human/reference-informed** by the 2026-09-22 editor capture (index records orientation only; original bytes/height grid unavailable). Strength/altitude/clamp remain **chosen**, not DE shader equivalence. Owned `TerrainSolid_vs/ps` transform/sample the tile; `TerrainAttributes_ps` samples `g_LightmapTexture` into output zw, and `CombineTerrainSpriteSMP_ps` names base/ambient/diffuse lighting. Our vertex shade is not that lightmap/compositor. **Measured** normalized linear-sRGB 5×5 world crops at 2/3 native projection scale: imported right faces 0.946/0.948, left 0.809/0.809; before correction front faces were both ≈0.949. The unshaded identical-geometry/UV draw cancels texture variation; no absolute reference RGB calibration is claimed | `world.ts` `createGround`, `tools/world_relief_smoke.mts` | #160; full composite #149 |
-| Selection outline width and colour, scene background | 2.5 px constant-width iso band (shared by square outlines and round rings, clamped on tiny rings below tip curvature radius), `0xf5f0dc`, `0x18140c` | chosen | `main.ts`, `world.ts` | #377 |
+| Selection outline width and colour, scene background | 2.5 px constant-width iso band (shared by square outlines and round rings, clamped on tiny rings below tip curvature radius), `0xf5f0dc`, `0x000000` (matching unexplored shroud) | chosen | `main.ts`, `world.ts` | #377, #403 |
 | Round selection ring radius | DAT `selection.outline` half-extents (fallback `entity.radius`, 0.05-tile guard, no 0.4 floor) projected at `0.75 * TILE_W` horizontal / `TILE_H / TILE_W` vertical | outline radii **owned** from DAT `outline_size_x/_y` (fallback `entity.radius`); `0.75 * TILE_W` projection scale, band width and colour remain **chosen** approximations, not measured DE pixel parity | `main.ts`, `world.ts` | #377 |
 | Damage soot curve | linear in hit points lost | chosen; the shader's curve is unread | `sprites.ts` | — |
 | Which build targets take the seed-sowing graphic | the farm | inferred (engine rule) | `sprites.ts` | — |
@@ -1587,12 +1631,12 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Water `g_terrainScale` | 1, so the Default preset repeats every `20 * 0.0045 * mapWidth` tiles (10.8 on 120) | engine-set, unstated; measured: the reference's streaks decorrelate along their length at that repeat's rate | `water.ts` `TERRAIN_SCALE` | #94 |
 | Water `g_time` unit | seconds times the preset's `water_normals_def.velocity` (0.125 in every preset), on the wall clock | inferred: the velocity has no shader input of its own; at a second per second the human found the drift fast | `water.ts` | #94 |
 | Water dome orientation | the dome's v not turned over: a flat sea looks up the lower-right quarter (83, 126, 169) | measured: the only quarter whose body sits under both of the reference's zones at one weight | `water.ts` `skyDomeMatrix` | #94 |
-| Water surface weight | `1 - (1 - opacity/255)^2` = 0.235 for the 32/255 classes, summed in linear light | measured: the 2026-09-19 composite's rim and open sea sit above their textures by one weight in all three channels (six numbers within 4%); the form is two layers of the stated opacity, whether the engine draws two is unread | `water.ts` `surfaceOpacity` | #94 |
+| Water surface weight | `1 - (1 - opacity/255)^2` = 0.235 for the 32/255 classes, summed in linear light; when a preset pins `opacity < 24` across depths (`Dimmed` = 10), fallback to `min(1 - (1 - 60/255)^2, reflectivity/255)` | measured (`Default`): the 2026-09-19 composite's rim and open sea sit above their textures by one weight in all three channels (six numbers within 4%); the form is two layers of the stated opacity, whether the engine draws two is unread. **Chosen (`Dimmed`):** without DE's darkened seabed pass, 10/255 (7.7%) left static `g_wtr.png` unshaded while `Dimmed` encodes depth in `reflectivity` (50–250); capping at `Calm`'s 41.5% ceiling avoids HDR sky clipping | `water.ts` `surfaceOpacity` | #94, #401 |
 | Water glint scale | 0.15 of the shader's, standing in for `g_VisibilityTexture`'s blue channel, which the engine fills | measured: at 1 a white dash on every mirroring facet, and the reference's open sea has none (99.9th percentile 16 over the mean at 0.52 of 1080p; 0.15 gives 13, 0.3 gives 25) | `water.ts` `GLINT_SCALE` | #94 |
 | Water shimmer | three fifths of the reference's fine contrast (high-pass std 3.2 against 5.2 at 0.52 of 1080p), symmetric as the reference's is | measured gap; the wobble reads a smooth quarter of the dome | `water.ts` | #94, #113 |
-| Shore foam frame placement | one 256-texel frame in each shore-side water tile's own 96x48 screen rectangle; `diag` for a single land edge, `ortho` across two adjacent ones; the far side is the frame turned over | owned: `WaveAnim_ps` (white at the atlas's red), the frames' 45/0-degree crests and their roll; **measured** (`islands-coast-2026-09-19.png`): the reference's band is ten pixels with a two-pixel core at its 0.8 zoom, which is the frame at one tile, and the crest's arrival at 82 texels then lands three pixels inside the tile edge; **inferred**: that a stepped pair takes `ortho`, and the quarter turn for a run down the screen (the reference shows no such run) | `foam.ts` | #89 |
+| Shore foam frame placement | one 256-texel frame in each shore-side water tile's own 96x48 screen rectangle, lifted by the water tile's corner-elevation plane; `diag` for a single land edge, `ortho` across two adjacent ones; the far side is the frame turned over | owned: `WaveAnim_ps` (white at the atlas's red), the frames' 45/0-degree crests and their roll; **measured** (`islands-coast-2026-09-19.png`): the reference's band is ten pixels with a two-pixel core at its 0.8 zoom, which is the frame at one tile, and the crest's arrival at 82 texels then lands three pixels inside the tile edge; **inferred**: that a stepped pair takes `ortho`, the quarter turn for a run down the screen (the reference shows no such run), and extrapolating `cornerElevation` to the quad corners so shore midpoints match `createGround` | `foam.ts` | #89, #401 |
 | Shore foam tempo and phase | 28 frames a second through a loop of 112, the sequence's last sixteen frames faded over its first (the 128th to the first is a cut, five times any other step, which ran along the coast as a wave); the human times DE's roll at about four seconds; a coast rolls together, each tile's phase a fiftieth of the roll on from its neighbour's along either axis (a coin per tile made each tile's crest leap on its own), the mirrored pair changing every twelve tiles | chosen; the reference shows a stretch at one point of the roll | `foam.ts` `FRAME_RATE`, `PHASE_TILES`, `VARIANT_TILES` | #89 |
-| Shore foam gaps | no frame on a water tile tucked into a corner (land on two adjacent sides and on a flanking diagonal) or in a one-tile channel (land on opposite sides) | inferred from `islands-coast-gaps-2026-09-19.png`: the cove's inner edges and an inward bend carry none, straight runs and stair-steps do | `foam.ts` | #89 |
+| Shore foam gaps | no frame on a water tile tucked into a corner (land on two adjacent sides and on a flanking diagonal), in a one-tile channel (land on opposite sides), or in a 4-connected open-water component under 64 tiles (`MIN_SURF_TILES`) | cove/bend gaps **inferred** from `islands-coast-gaps-2026-09-19.png` (straight runs and stair-steps carry foam); pond surf suppression reflects **owned** `includes/water_preset.inc` (`WATER_POND` sets `enable_waves 0`), with the 64-tile component threshold **chosen** so inland ponds/puddles omit ocean surf while seas on the same board retain it | `foam.ts` | #89, #401 |
 | Shore foam strength | the frames' alpha at 0.4 | measured: the reference's band along a straight shore is red +25 to +60 over the water's 80 with no bright core (white at 0.15-0.35) where the frames carry 0.3-0.75; the blend state is the engine's | `foam.ts` `STRENGTH` | #89 |
 | Default zoom | 0.8 | measured (the reference's default draws the 2x assets at 0.80) | `main.ts` | — |
 | DE's default zoom | 0.80 of ours (a 77-px tile) | measured: a 143-texel mangrove stands 115 px, the water's repeat vector is (404, 202) px | `docs/status.md` | — |
@@ -2218,3 +2262,18 @@ from tick 492 to tick 532. See `tools/farm_motion_smoke.mts` for the measurement
 - **Drag-selection during Shift-placement:** the reference may allow multi-unit selection while in build mode; this is unchanged (single-unit selection only).
 
 The behavior is behaviorally equivalent to holding Shift and clicking multiple times in the reference, which is the minimal correct implementation without wall-drag or UI polish.
+
+## Herdable collection cue fallback (`animal_found`) and villager work foley volume (#400)
+
+**Chosen fallback until next full audio import:** `sounds.json` defines
+`animal_found` (`Play_Animal_Discovered`, Wwise event `825619767` -> embedded
+media `36544150` in `Base.pck`), now declared in `tools/import-spec.json`.
+Until `npm run import:aoe2` republishes `public/imported/aoe2/audio/manifest.json`
+with `animal_found`, `resolveHerdableCollectionCue` falls back to the newly
+claimed herdable's own imported `select` cue (`sheep-select` /
+`dat-unit-305-select`) on the `'ui'` channel so discovering Gaia livestock gives
+immediate audible feedback without cutting off unit `'voice'` acknowledgements.
+Subtle villager `work*` animation foley (such as shepherd/hunter meat carving
+`events/364962026`, whose source PCM RMS is ~0.0078 vs ~0.06–0.10 for combat and
+deaths) plays at `worldSoundVolume` `1.0` instead of the `0.6` attenuation used
+for combat/death/idle world events.

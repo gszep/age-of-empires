@@ -1,6 +1,6 @@
 /** Owned petard impact, live ram crew and siege-tower wall crossing via real input. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
 import { buildingRulesFor, unitRulesFor } from '../src/sim/rules.ts';
 import { isBuilding, rulesFromManifest } from '../src/sim/data.ts';
@@ -30,7 +30,8 @@ const server = await startServer({ plugins: [{
             rect: [(center.x + 1) * innerWidth / 2 - w/2, (1 - center.y) * innerHeight / 2 - h/2, w, h] }; },
       } });`);
   },
-}], port: 5268 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   for (const civ of ['britons', 'franks']) {
@@ -70,7 +71,7 @@ try {
       { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
     const ready = () => page.waitForFunction(() => !!(window as any).__specialistProbe
       && typeof (window as any).__empiresDebug === 'function', { timeout: 120_000 });
-    await page.goto('http://127.0.0.1:5268/?solo=1', { waitUntil: 'domcontentloaded' }); await ready();
+    await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' }); await ready();
     await page.removeScriptToEvaluateOnNewDocument(handle.identifier);
     const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
     const snapshot = () => query({ type: 'snapshot' });

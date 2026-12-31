@@ -229,6 +229,8 @@ export function createGame(
     farmMotionVersion: 1,
     attackMotionVersion: 1,
     movingSeparationVersion: 2,
+    boardingSeparationVersion: 1,
+    meleeSpacingVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
@@ -2248,7 +2250,134 @@ function startPacking(entity: Entity, seconds: number): void {
   clearPath(entity);
 }
 
-function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
+/** v18: deterministic standing positions around a shared melee target. All
+ * same-side attackers approaching one target take ranks around its reachable
+ * side, so simultaneous arrivals cannot converge on one point. */
+function sharedMeleeApproachPoint(
+  state: GameState, grid: NavGrid, entity: Entity, target: Entity, livingUnits: readonly Entity[],
+): Point | undefined {
+  const group: Entity[] = [];
+  for (const other of livingUnits) {
+    if (other.dead || other.order.kind !== 'attack' || other.order.targetId !== target.id) continue;
+    if (!sameSide(state, entity.owner, other.owner)) continue;
+    if (attackRange(state, other, target) > 0) continue;
+    group.push(other);
+  }
+  if (group.length < 2) return undefined;
+  group.sort((a, b) => a.id - b.id);
+  const rank = group.findIndex(unit => unit.id === entity.id);
+  const count = group.length;
+  let avgX = 0, avgY = 0, maxRadius = entity.radius;
+  for (const unit of group) {
+    avgX += unit.position.x - target.position.x;
+    avgY += unit.position.y - target.position.y;
+    maxRadius = Math.max(maxRadius, unit.radius);
+  }
+  if (Math.hypot(avgX, avgY) < 1e-6) {
+    avgX = entity.position.x - target.position.x;
+    avgY = entity.position.y - target.position.y;
+  }
+  if (Math.hypot(avgX, avgY) < 1e-6) avgX = 1;
+  let slot: Point | undefined;
+  if (isBuilding(target.kind)) {
+    const half = halfExtent(target);
+    const hx = half.x + 0.02, hy = half.y + 0.02;
+    const sideX = Math.abs(avgX) >= Math.abs(avgY) ? Math.sign(avgX) || 1 : 0;
+    const sideY = sideX === 0 ? Math.sign(avgY) || 1 : 0;
+    const h = sideX ? hx : hy;
+    const maxReach = target.radius + entity.radius + 0.25;
+    const available = maxReach * maxReach - h * h;
+    if (available <= 0.01) return undefined;
+    const limit = Math.sqrt(available);
+    const contact = 2 * maxRadius + 0.005;
+    const spacing = count > 1 ? Math.min(contact + 0.05, 2 * limit / (count - 1)) : contact;
+    if (count > 1 && spacing < contact - 1e-9) return undefined;
+    const offset = (rank - (count - 1) / 2) * spacing;
+    slot = sideX
+      ? { x: target.position.x + sideX * h, y: target.position.y + offset }
+      : { x: target.position.x + offset, y: target.position.y + sideY * h };
+  } else {
+    const radius = Math.max(0, target.radius + entity.radius - 0.01);
+    // Quantize the shared facing so the fan does not chase its own wobble.
+    const base = Math.round(Math.atan2(avgY, avgX) / (Math.PI / 4)) * (Math.PI / 4);
+    const contact = 2 * maxRadius + 0.02;
+    let step = 2 * Math.asin(Math.min(0.95, contact / (2 * radius)));
+    if ((count - 1) * step > 2 * Math.PI - step) step = 2 * Math.PI / count;
+    const angle = base + (rank - (count - 1) / 2) * step;
+    slot = {
+      x: target.position.x + Math.cos(angle) * radius,
+      y: target.position.y + Math.sin(angle) * radius,
+    };
+  }
+  if (isBlocked(grid, Math.floor(slot.x), Math.floor(slot.y))) return undefined;
+  return slot;
+}
+
+/** v18: a melee attacker does not start a new frozen strike while it is still
+ * overlapping an ally that is already holding an attack pose. Return the
+ * closest such blocker so the mover can step around it to a free side. */
+function overlappingEngagedAlly(
+  state: GameState, entity: Entity, livingUnits: readonly Entity[],
+): Entity | undefined {
+  let blocker: Entity | undefined;
+  let closest = Infinity;
+  for (const other of livingUnits) {
+    if (other === entity || other.dead || other.activity !== 'attacking') continue;
+    const reach = entity.radius + other.radius - 0.015;
+    if (Math.abs(entity.position.x - other.position.x) >= reach
+      || Math.abs(entity.position.y - other.position.y) >= reach) continue;
+    if (!sameSide(state, entity.owner, other.owner)) continue;
+    const gap = distance(entity.position, other.position);
+    if (gap < reach && gap < closest) {
+      blocker = other;
+      closest = gap;
+    }
+  }
+  return blocker;
+}
+
+/** One deterministic sidestep around an engaged ally, preferring the tangent
+ * side that folds back toward the target and never entering a blocked tile. */
+function sidestepMelee(
+  state: GameState, grid: NavGrid, entity: Entity, blocker: Entity, target: Entity, speed: number,
+): void {
+  const from = { ...entity.position };
+  let ax = entity.position.x - blocker.position.x;
+  let ay = entity.position.y - blocker.position.y;
+  let length = Math.hypot(ax, ay);
+  if (length < 1e-9) {
+    const phase = entity.id * 2.399963229728653;
+    ax = Math.cos(phase); ay = Math.sin(phase); length = 1;
+  }
+  ax /= length; ay /= length;
+  const towardX = target.position.x - entity.position.x;
+  const towardY = target.position.y - entity.position.y;
+  const towardLength = Math.hypot(towardX, towardY) || 1;
+  const tangentX = -ay, tangentY = ax;
+  const fold = tangentX * towardX + tangentY * towardY;
+  const preferred = Math.abs(fold) < 1e-9 ? (entity.id % 2 ? 1 : -1) : Math.sign(fold);
+  const step = speed * TICK_SECONDS;
+  const attempt = (side: number): boolean => {
+    const dx = tangentX * side + towardX / towardLength * 0.1;
+    const dy = tangentY * side + towardY / towardLength * 0.1;
+    const norm = Math.hypot(dx, dy) || 1;
+    const before = { ...entity.position };
+    const destination = {
+      x: entity.position.x + dx / norm * step,
+      y: entity.position.y + dy / norm * step,
+    };
+    moveDirect(grid, entity, destination, speed);
+    return entity.position.x !== before.x || entity.position.y !== before.y;
+  };
+  if (!attempt(preferred)) attempt(-preferred);
+  if (locomotionObserver) notifyMotionObserver(locomotionObserver, state, {
+    entityId: entity.id, from, to: { ...entity.position }, budget: step, activity: entity.activity,
+  });
+}
+
+function updateAttacker(
+  state: GameState, grid: NavGrid, entity: Entity, getUnits: () => readonly Entity[],
+): void {
   if (entity.order.kind !== 'attack' && entity.order.kind !== 'attack-ground') return;
   // Everything below reads the *researched* rules. Reading the base ones here
   // is how a blacksmith upgrade could change `unitRulesFor` and change nothing
@@ -2307,6 +2436,24 @@ function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
     if (state.tick % 10 === 0) acquireAutomaticTarget(state, entity);
     return;
   }
+  const weaponRange = attackRange(state, entity, target);
+  if (state.meleeSpacingVersion && entity.activity !== 'attacking'
+    && entity.order.kind === 'attack' && weaponRange <= 0
+    && (isBuilding(target.kind) || !inRange(entity, target, weaponRange))) {
+    const slot = sharedMeleeApproachPoint(state, grid, entity, target, getUnits());
+    if (slot && distance(entity.position, slot) > 0.02) {
+      entity.activity = 'moving';
+      const approach = rules.attackApproach;
+      const gap = distance(entity.position, target.position);
+      if (approach && gap >= approach.minimumDistance && gap <= approach.maximumDistance) {
+        entity.attackApproachTarget = target.id;
+      }
+      const speed = rules.speed
+        * (approach && entity.attackApproachTarget === target.id ? approach.speedMultiplier : 1);
+      moveAlong(state, grid, entity, slot, speed);
+      return;
+    }
+  }
   if (entity.attackVolley) {
     const volley = entity.attackVolley;
     entity.activity = 'attacking';
@@ -2364,8 +2511,19 @@ function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
   // Losing hit tolerance pauses windup above; retasking discards it. This can
   // take longer than legacy moving swings against a fleeing target; it is
   // not a claim of calibrated native chase timing.
+  if (state.meleeSpacingVersion && entity.activity !== 'attacking'
+    && weaponRange <= 0) {
+    const blocker = overlappingEngagedAlly(state, entity, getUnits());
+    if (blocker) {
+      entity.activity = 'moving';
+      sidestepMelee(state, grid, entity, blocker, target, rules.speed);
+      return;
+    }
+  }
   if (state.attackMotionVersion) {
-    if ((coolingDown || (entity.attackWindup === undefined && !isBuilding(target.kind)))
+    const closingDuringCooldown = coolingDown
+      && (!state.meleeSpacingVersion || !isBuilding(target.kind));
+    if ((closingDuringCooldown || (entity.attackWindup === undefined && !isBuilding(target.kind)))
       && !inRange(entity, target, attackRange(state, entity, target))) {
       entity.activity = 'moving';
       moveAlong(state, grid, entity, target.position, rules.speed,
@@ -3399,7 +3557,14 @@ function updateAutoScout(state: GameState, grid: NavGrid, entity: Entity): void 
   }
 }
 
-function updateUnit(state: GameState, grid: NavGrid, entity: Entity, builderCounts: Map<number, number>, healedTargets: Set<number>): void {
+function updateUnit(
+  state: GameState,
+  grid: NavGrid,
+  entity: Entity,
+  builderCounts: Map<number, number>,
+  healedTargets: Set<number>,
+  getUnits: () => readonly Entity[],
+): void {
   rechargeFireCharge(state, entity);
   if (entity.charge !== undefined) {
     const alternate = unitRulesForEntity(state, entity).alternateAttack;
@@ -3467,7 +3632,7 @@ function updateUnit(state: GameState, grid: NavGrid, entity: Entity, builderCoun
     case 'trade': return updateTrader(state, grid, entity);
     case 'build': return updateBuilder(state, grid, entity, builderCounts);
     case 'attack':
-    case 'attack-ground': return updateAttacker(state, grid, entity);
+    case 'attack-ground': return updateAttacker(state, grid, entity, getUnits);
     case 'heal': return updateHealer(state, grid, entity, healedTargets);
     case 'repair': return updateRepairer(state, grid, entity);
     case 'garrison': return updateGarrisoner(state, grid, entity);
@@ -3963,6 +4128,24 @@ function stepGameBody(state: GameState): void {
   const healedTargets = new Set<number>();
   const movable: Entity[] = [];
   const starts: (Point & { activity: Entity['activity'] })[] = [];
+  let unitSnapshot: Entity[] | undefined;
+  let unitEntitiesRef = state.entities;
+  let unitEntitiesLen = state.entities.length;
+  const getUnits = (): readonly Entity[] => {
+    if (!unitSnapshot || state.entities !== unitEntitiesRef || state.entities.length < unitEntitiesLen) {
+      unitSnapshot = [];
+      unitEntitiesRef = state.entities;
+      for (const e of state.entities) if (!e.dead && isUnit(e.kind)) unitSnapshot.push(e);
+      unitEntitiesLen = state.entities.length;
+    } else if (state.entities.length > unitEntitiesLen) {
+      for (let i = unitEntitiesLen; i < state.entities.length; i++) {
+        const e = state.entities[i];
+        if (!e.dead && isUnit(e.kind)) unitSnapshot.push(e);
+      }
+      unitEntitiesLen = state.entities.length;
+    }
+    return unitSnapshot;
+  };
   for (const entity of [...state.entities]) {
     if (entity.dead) {
       entity.decayTicks = (entity.decayTicks ?? 0) - 1;
@@ -3978,7 +4161,7 @@ function stepGameBody(state: GameState): void {
     if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
     if (isUnit(entity.kind)) {
       if (state.movingSeparationVersion) starts.push({ ...entity.position, activity: entity.activity });
-      updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets);
+      updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets, getUnits);
       movable.push(entity);
     } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
       updateBuildingProduction(state, entity);
@@ -3987,6 +4170,21 @@ function stepGameBody(state: GameState): void {
       updateGarrison(state, entity);
       updateTower(state, entity);
     }
+  }
+  // A unit that boarded during updateUnit is off the map and inside its
+  // carrier; new matches exclude it (and the carrier's overlap with it) from
+  // this tick's separation. Older markers keep the legacy boarding-tick shove.
+  if (state.boardingSeparationVersion) {
+    const present = new Set(state.entities);
+    let kept = 0;
+    for (let i = 0; i < movable.length; i++) {
+      if (!present.has(movable[i])) continue;
+      movable[kept] = movable[i];
+      if (starts.length) starts[kept] = starts[i];
+      kept++;
+    }
+    movable.length = kept;
+    if (starts.length) starts.length = kept;
   }
   separateUnits(state, movable, gridFor, starts);
   // Passive regeneration also reaches transported/garrisoned units. A captured

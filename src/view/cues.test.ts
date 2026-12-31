@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { applyCommand, createGame, placementLegal, stepGame } from '../sim/game';
+import { FALLBACK_RULES } from '../sim/data';
+import { applyCommand, carryCapacityFor, createGame, placementLegal, stepGame } from '../sim/game';
+import { buildingRulesFor } from '../sim/rules';
 import type { Entity, GameState } from '../sim/types';
 import { ALERT_INTERVAL, RESEED_GRACE, createCueWatcher, pollCues, type Cue } from './cues';
 
@@ -283,6 +285,205 @@ describe('feedback cues', () => {
     // Long past the grace, and still nothing to say.
     expect(pollCues(watcher, state, 1, emptied + RESEED_GRACE + 5)).not.toContain('farm_depleted');
     expect(pollCues(watcher, state, 1, emptied + RESEED_GRACE + 30)).not.toContain('farm_depleted');
+  });
+
+  describe('distant farm emptying on a full farmer load (#408)', () => {
+    /**
+     * Build a completed second-ring farm 6 tiles from the Town Center so a
+     * final harvest that fills carry capacity takes ~2.25 seconds to walk home
+     * and bank before `reseedFarm` runs -- 4.5x `RESEED_GRACE` (0.5 s), while
+     * still inside the simulation's 3 s spent-farm corpse lifetime.
+     */
+    const setupBankingWalkFarm = (rules = FALLBACK_RULES, minRadius = 6, maxRadius = 6) => {
+      const state = createGame(57, rules);
+      state.players[1].wood = 2000;
+      state.players[1].food = 2000;
+      const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+      const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+
+      let farmAt: { x: number; y: number } | undefined;
+      for (let r = minRadius; r <= maxRadius && !farmAt; r += 0.5) {
+        for (let angle = 0; angle < Math.PI * 2; angle += Math.PI / 16) {
+          const candidate = {
+            x: Math.round((tc.position.x + Math.cos(angle) * r) * 2) / 2,
+            y: Math.round((tc.position.y + Math.sin(angle) * r) * 2) / 2,
+          };
+          if (placementLegal(state, 'farm', candidate, 'x', 1).ok) {
+            farmAt = candidate;
+            break;
+          }
+        }
+      }
+      expect(farmAt).toBeDefined();
+      expect(applyCommand(state, {
+        kind: 'build', player: 1, builderIds: [worker.id], building: 'farm', target: farmAt!,
+      }).ok).toBe(true);
+      for (let i = 0; i < 6000 && !state.entities.some(e => e.kind === 'farm' && e.buildProgress === undefined); i++) {
+        stepGame(state);
+      }
+      const farm = state.entities.find(e => e.kind === 'farm' && e.buildProgress === undefined)!;
+      for (let i = 0; i < 4000 && worker.activity !== 'gathering'; i++) stepGame(state);
+      expect(worker.activity).toBe('gathering');
+
+      // Leave 1 food on the crop and 1 slot in the farmer's arms so the next
+      // unit harvested both empties the farm and triggers the multi-second
+      // return walk to the Town Center before `reseedFarm`.
+      const capacity = carryCapacityFor(state, 1, 'farmer');
+      worker.carrying = { kind: 'food', amount: capacity - 1, task: 'farmer' };
+      worker.gatherProgress = 0.95;
+      farm.amount = 1;
+      return { state, farm, worker };
+    };
+
+    it('stays silent across a multi-second banking walk when auto-reseed is on and affordable', () => {
+      const { state, farm } = setupBankingWalkFarm();
+      const farmCost = buildingRulesFor(state, 1, 'farm').cost.wood;
+      state.players[1].autoReseedFarms = true;
+      // Exact wood for one reseed: paying for the new foundation drops wood to
+      // zero on the reseed tick itself, which must still not sound the alert.
+      state.players[1].wood = farmCost;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heard: Cue[] = [];
+      let emptiedAt: number | undefined;
+      let reseededAt: number | undefined;
+      for (let i = 0; i < 300; i++) {
+        stepGame(state);
+        const now = seconds(state);
+        if (farm.dead && emptiedAt === undefined) emptiedAt = now;
+        if (reseededAt === undefined && state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)) {
+          reseededAt = now;
+        }
+        heard.push(...pollCues(watcher, state, 1, now));
+      }
+
+      expect(emptiedAt).toBeDefined();
+      expect(reseededAt).toBeDefined();
+      expect(reseededAt! - emptiedAt!).toBeGreaterThan(RESEED_GRACE * 3);
+      expect(state.players[1].wood).toBe(0);
+      expect(heard).not.toContain('farm_depleted');
+    });
+
+    it('emits farm_depleted once when auto-reseed is on but wood is 1 short', () => {
+      const { state, farm } = setupBankingWalkFarm();
+      const farmCost = buildingRulesFor(state, 1, 'farm').cost.wood;
+      state.players[1].autoReseedFarms = true;
+      state.players[1].wood = farmCost - 1;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heard: Cue[] = [];
+      for (let i = 0; i < 300; i++) {
+        stepGame(state);
+        heard.push(...pollCues(watcher, state, 1, seconds(state)));
+      }
+
+      expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(false);
+      expect(heard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
+
+    it('emits farm_depleted once when auto-reseed is off even with ample wood', () => {
+      const { state, farm } = setupBankingWalkFarm();
+      state.players[1].autoReseedFarms = false;
+      state.players[1].wood = 500;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heard: Cue[] = [];
+      for (let i = 0; i < 300; i++) {
+        stepGame(state);
+        heard.push(...pollCues(watcher, state, 1, seconds(state)));
+      }
+
+      expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(false);
+      expect(heard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
+
+    it('emits farm_depleted if the returning farmer is retasked before banking', () => {
+      const { state, farm, worker } = setupBankingWalkFarm();
+      state.players[1].autoReseedFarms = true;
+      state.players[1].wood = 500;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heardBeforeStop: Cue[] = [];
+      let emptiedAt: number | undefined;
+      for (let i = 0; i < 200; i++) {
+        stepGame(state);
+        const now = seconds(state);
+        if (farm.dead && emptiedAt === undefined) emptiedAt = now;
+        heardBeforeStop.push(...pollCues(watcher, state, 1, now));
+        if (emptiedAt !== undefined && now - emptiedAt >= RESEED_GRACE + 0.5) break;
+      }
+      expect(emptiedAt).toBeDefined();
+      expect(heardBeforeStop).not.toContain('farm_depleted');
+
+      expect(applyCommand(state, { kind: 'stop', player: 1, entityIds: [worker.id] }).ok).toBe(true);
+      const heardAfterStop: Cue[] = [];
+      for (let i = 0; i < 40; i++) {
+        stepGame(state);
+        heardAfterStop.push(...pollCues(watcher, state, 1, seconds(state)));
+      }
+      expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(false);
+      expect(heardAfterStop.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
+
+    it('uses the player rules farm cost rather than a hardcoded 60 wood', () => {
+      const discounted = structuredClone(FALLBACK_RULES);
+      discounted.buildings.farm.cost.wood = 36;
+
+      const affordable = setupBankingWalkFarm(discounted);
+      affordable.state.players[1].autoReseedFarms = true;
+      affordable.state.players[1].wood = 36;
+      const affordableWatcher = createCueWatcher();
+      pollCues(affordableWatcher, affordable.state, 1, seconds(affordable.state));
+      const affordableHeard: Cue[] = [];
+      for (let i = 0; i < 300; i++) {
+        stepGame(affordable.state);
+        affordableHeard.push(...pollCues(affordableWatcher, affordable.state, 1, seconds(affordable.state)));
+      }
+      expect(affordableHeard).not.toContain('farm_depleted');
+
+      const short = setupBankingWalkFarm(discounted);
+      short.state.players[1].autoReseedFarms = true;
+      short.state.players[1].wood = 35;
+      const shortWatcher = createCueWatcher();
+      pollCues(shortWatcher, short.state, 1, seconds(short.state));
+      const shortHeard: Cue[] = [];
+      for (let i = 0; i < 300; i++) {
+        stepGame(short.state);
+        shortHeard.push(...pollCues(shortWatcher, short.state, 1, seconds(short.state)));
+      }
+      expect(shortHeard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
+
+    it('still emits farm_depleted if the spent farm expires before a remote farmer banks', () => {
+      const { state, farm } = setupBankingWalkFarm(FALLBACK_RULES, 7, 9);
+      state.players[1].autoReseedFarms = true;
+      state.players[1].wood = 500;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heard: Cue[] = [];
+      for (let i = 0; i < 400; i++) {
+        stepGame(state);
+        heard.push(...pollCues(watcher, state, 1, seconds(state)));
+      }
+
+      expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(false);
+      expect(heard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
   });
 
   it('calls the end of the match for the side it is watching', () => {

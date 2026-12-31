@@ -1,6 +1,7 @@
 import type { OpenCodeClient as Service, SessionCreateInput } from '@opencode/client';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { OpenCodeClient, OpenCodeError } from './opencode-client';
 import { sessionGeneration } from './opencode-session';
@@ -21,13 +22,19 @@ function fixture() {
   const empty = async () => ({ location: { directory }, data: [] as unknown[] });
   const answer = { model, type: 'assistant', finish: 'stop', get agent() { return agent; },
     content: [{ type: 'reasoning', text: 'ignore' }, { type: 'text', text: 'no' }] };
-  const messages = [{ type: 'user', id: 'request' }, answer, { type: 'idle', outcome: 'succeeded' }];
+  const messages: Record<string, unknown>[] = [{ type: 'user', id: 'request' }, answer, { type: 'idle', outcome: 'succeeded' }];
   const sdk = {
     agent: { list: vi.fn(async ({ location }: { location: { directory: string } }) => {
       directory = location.directory;
       const config = JSON.parse(readFileSync(`${directory}/opencode.json`, 'utf8'));
       agent = config.default_agent;
       return { location, data: [{ id: agent, ...config.agents[agent] }] };
+    }) },
+    config: { get: vi.fn(async ({ location }: { location: { directory: string } }): Promise<
+      Array<{ type: 'document'; path: string; info: Record<string, any> } | { type: 'directory'; path: string }>
+    > => {
+      const path = join(location.directory, 'opencode.json');
+      return [{ type: 'document', path, info: JSON.parse(readFileSync(path, 'utf8')) }];
     }) },
     mcp: { list: vi.fn(empty) }, skill: { list: vi.fn(empty) },
     session: {
@@ -59,6 +66,7 @@ it('denies model capabilities without a step cap or blocking service plugins', a
     policies: ['tool.use', 'mcp.use', 'skill.use', 'websearch.use'].map(action => ({ ...deny, action })),
     snapshots: false, share: 'disabled', warming: false, websearch: false, compaction: { auto: false },
   });
+  expect(f.sdk.config.get).toHaveBeenCalledOnce();
   expect(f.sdk.mcp.list).toHaveBeenCalledOnce();
   expect(f.sdk.skill.list).toHaveBeenCalledOnce();
   expect(f.verify).toHaveBeenCalledWith(f.directory, expect.any(AbortSignal));
@@ -71,11 +79,169 @@ it('denies model capabilities without a step cap or blocking service plugins', a
   expect(existsSync(f.directory)).toBe(false);
 });
 
-it.each(['providerID', 'id', 'variant', 'tool', 'foreign request', 'second answer', 'switch',
+it('allows host-global skills and MCP catalogues when seat permissions and policies strictly deny execution', async () => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.config.get.mockImplementationOnce(async input => [
+    {
+      type: 'document' as const,
+      path: '/home/host/.config/opencode/opencode.jsonc',
+      info: {
+        permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+        policies: [{ action: 'skill.use', resource: '*', effect: 'allow' }],
+        mcp: { servers: { sava: { type: 'local', command: ['sava'] } } },
+      },
+    },
+    { type: 'directory' as const, path: '/home/host/.config/opencode' },
+    ...(await getConfig(input)),
+  ]);
+  f.sdk.mcp.list.mockImplementationOnce(async () => ({
+    location: { directory: f.directory },
+    data: [
+      { name: 'agentsview', status: { status: 'connected' } },
+      { name: 'sava', status: { status: 'disabled' } },
+    ],
+  }));
+  f.sdk.skill.list.mockImplementationOnce(async () => ({
+    location: { directory: f.directory },
+    data: [
+      { id: 'opencode', name: 'opencode', path: 'skill://opencode/SKILL.md', content: '# Built-in' },
+      { id: 'paseo', name: 'paseo', path: '/home/host/.agents/skills/paseo/SKILL.md', content: '# Paseo' },
+      { id: 'agents-sdk', name: 'agents-sdk', path: '/home/host/.claude/skills/agents-sdk/SKILL.md', content: '# SDK' },
+      { id: 'browser', name: 'browser', path: '/home/host/.config/opencode/skills/browser/SKILL.md', content: '# Browser' },
+    ],
+  }));
+  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+  expect(f.sdk.session.create).toHaveBeenCalledOnce();
+  expect(f.sdk.session.prompt).toHaveBeenCalledWith({ ...ref, text: prompt, files: [], skills: [], agents: [] });
+
+  // Older OpenCode 2.2.x servers omit `websearch.use` from parsed policy arrays while enforcing `websearch: false`.
+  f.sdk.config.get.mockImplementationOnce(async input => {
+    const docs = await getConfig(input);
+    const seat = (docs[0] as { type: 'document'; path: string; info: Record<string, any> }).info;
+    seat.policies = seat.policies.filter((p: { action: string }) => p.action !== 'websearch.use');
+    return docs;
+  });
+  f.sdk.skill.list.mockImplementationOnce(async () => ({
+    location: { directory: f.directory },
+    data: [{ id: 'paseo', name: 'paseo', path: '/home/host/.agents/skills/paseo/SKILL.md', content: '# Paseo' }],
+  }));
+  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+});
+
+it.each([
+  'missing-seat-doc',
+  'missing-tool.use',
+  'missing-mcp.use',
+  'missing-skill.use',
+  'allow-skill.use',
+  'allow-mcp.use',
+  'allow-tool.use',
+  'allow-websearch.use',
+  'global-websearch-allow-unblocked',
+  'enterprise-policy-override',
+  'enterprise-permission-override',
+  'enterprise-websearch-enabled',
+  'websearch-not-false',
+  'share-not-disabled',
+  'seat-config-skills',
+  'seat-config-mcp',
+  'seat-permission-allow',
+  'agent-config-permission-allow',
+  'seat-local-skill',
+  'seat-dotdot-prefix-skill',
+  'relative-skill-path',
+  'file-uri-skill-path',
+] as const)('refuses host-global catalogues when policy or isolation invariant fails: %s', async violation => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.skill.list.mockImplementation(async () => ({
+    location: { directory: f.directory },
+    data: [{ id: 'paseo', name: 'paseo', path: '/home/host/.agents/skills/paseo/SKILL.md', content: '# Paseo' }],
+  }));
+  f.sdk.mcp.list.mockImplementation(async () => ({
+    location: { directory: f.directory },
+    data: [{ name: 'agentsview', status: { status: 'connected' } }],
+  }));
+
+  if (violation === 'seat-local-skill') {
+    f.sdk.skill.list.mockImplementationOnce(async () => ({
+      location: { directory: f.directory },
+      data: [{ id: 'local', name: 'local', path: join(f.directory, 'skills/local/SKILL.md'), content: '# Local' }],
+    }));
+  } else if (violation === 'seat-dotdot-prefix-skill') {
+    f.sdk.skill.list.mockImplementationOnce(async () => ({
+      location: { directory: f.directory },
+      data: [{ id: 'sneaky', name: 'sneaky', path: join(f.directory, '..sneaky/SKILL.md'), content: '# Sneaky' }],
+    }));
+  } else if (violation === 'relative-skill-path') {
+    f.sdk.skill.list.mockImplementationOnce(async () => ({
+      location: { directory: f.directory },
+      data: [{ id: 'rel', name: 'rel', path: 'skills/rel/SKILL.md', content: '# Rel' }],
+    }));
+  } else if (violation === 'file-uri-skill-path') {
+    f.sdk.skill.list.mockImplementationOnce(async () => ({
+      location: { directory: f.directory },
+      data: [{ id: 'uri', name: 'uri', path: `file://${f.directory}/SKILL.md`, content: '# Uri' }],
+    }));
+  } else {
+    f.sdk.config.get.mockImplementationOnce(async input => {
+      const docs = await getConfig(input);
+      const seat = (docs[0] as { type: 'document'; path: string; info: Record<string, any> }).info;
+      if (violation === 'missing-seat-doc') return [{ type: 'document' as const, path: '/other/opencode.json', info: seat }];
+      if (violation.startsWith('missing-')) {
+        const target = violation.slice('missing-'.length);
+        seat.policies = seat.policies.filter((p: { action: string }) => p.action !== target);
+      } else if (violation.startsWith('allow-')) {
+        const target = violation.slice('allow-'.length);
+        seat.policies.push({ action: target, resource: '*', effect: 'allow' });
+      } else if (violation === 'global-websearch-allow-unblocked') {
+        seat.policies = seat.policies.filter((p: { action: string }) => p.action !== 'websearch.use');
+        return [
+          { type: 'document' as const, path: '/home/host/.config/opencode/opencode.json',
+            info: { policies: [{ action: 'websearch.use', resource: '*', effect: 'allow' }] } },
+          ...docs,
+        ];
+      } else if (violation === 'enterprise-policy-override') {
+        docs.push({ type: 'document' as const, path: '/etc/opencode/enterprise.json',
+          info: { policies: [{ action: 'skill.use', resource: 'paseo', effect: 'allow' }] } });
+      } else if (violation === 'enterprise-permission-override') {
+        docs.push({ type: 'document' as const, path: '/etc/opencode/enterprise.json',
+          info: { permissions: [{ action: 'skill', resource: '*', effect: 'allow' }] } });
+      } else if (violation === 'enterprise-websearch-enabled') {
+        docs.push({ type: 'document' as const, path: '/etc/opencode/enterprise.json',
+          info: { websearch: { provider: 'random' } } });
+      } else if (violation === 'websearch-not-false') {
+        delete seat.websearch;
+      } else if (violation === 'share-not-disabled') {
+        seat.share = 'manual';
+      } else if (violation === 'seat-config-skills') {
+        seat.skills = ['/home/host/.agents/skills'];
+      } else if (violation === 'seat-config-mcp') {
+        seat.mcp = { servers: { local: { type: 'local', command: ['echo'] } } };
+      } else if (violation === 'seat-permission-allow') {
+        seat.permissions.push({ action: 'skill', resource: '*', effect: 'allow' });
+      } else if (violation === 'agent-config-permission-allow') {
+        seat.agents[seat.default_agent].permissions.push({ action: 'skill', resource: '*', effect: 'ask' });
+      }
+      return docs;
+    });
+  }
+
+  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  expect(f.sdk.agent.list).toHaveBeenCalledOnce();
+  expect(f.sdk.session.create).not.toHaveBeenCalled();
+  expect(f.sdk.session.prompt).not.toHaveBeenCalled();
+  expect(existsSync(f.directory)).toBe(false);
+});
+
+it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', 'foreign request', 'second answer', 'switch',
   'second user', 'missing answer', 'missing idle', 'length', 'tool-calls'])(
   'rejects a mismatched or unsafe transcript: %s', async change => {
     const f = fixture();
     if (change === 'tool') f.answer.content.push({ type: 'tool', text: 'never read this' });
+    else if (change === 'user-skill') f.messages[0] = { type: 'user', id: 'request', skills: [{ id: 'paseo', name: 'paseo' }] };
+    else if (change === 'skill-message') f.messages.splice(1, 0, { type: 'skill', id: 'sk', skill: 'paseo', name: 'paseo', text: 'x' });
     else if (change === 'foreign request') f.messages[0] = { type: 'user', id: 'other' };
     else if (change === 'second answer') f.messages.splice(2, 0, f.answer);
     else if (change === 'second user') f.messages.unshift(f.messages[0]);
@@ -106,10 +272,14 @@ it.each(['mcp', 'skill', 'authorization'])('does not create a session after fail
   expect(existsSync(f.directory)).toBe(false);
 });
 
-const capabilities = ['agent', 'mcp', 'skill'] as const;
+type CapabilityGroup = 'agent' | 'config' | 'mcp' | 'skill';
+const capabilities: readonly CapabilityGroup[] = ['agent', 'config', 'mcp', 'skill'];
+const capabilityMock = (f: ReturnType<typeof fixture>, group: CapabilityGroup) =>
+  group === 'config' ? f.sdk.config.get : f.sdk[group].list;
+
 it.each(capabilities)('rechecks capabilities after a transient %s outage before sending once', async group => {
   const f = fixture();
-  const read = f.sdk[group].list;
+  const read = capabilityMock(f, group);
   read.mockRejectedValueOnce(new OpenCodeError('network', 'private'));
   await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
   expect(read).toHaveBeenCalledTimes(2);
@@ -122,7 +292,7 @@ it.each(capabilities)('rechecks capabilities after a transient %s outage before 
 
 it.each(capabilities)('exhausts the %s read budget without creating a session or sending', async group => {
   const f = fixture();
-  const read = f.sdk[group].list;
+  const read = capabilityMock(f, group);
   read.mockRejectedValue(Error('private'));
   await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({
     code: 'verification-unavailable', message: expect.not.stringContaining('private'),
@@ -136,7 +306,7 @@ it.each(capabilities)('exhausts the %s read budget without creating a session or
 
 it.each(capabilities)('never retries a definitive %s refusal', async group => {
   const f = fixture();
-  const read = f.sdk[group].list;
+  const read = capabilityMock(f, group);
   read.mockRejectedValueOnce(new OpenCodeError('route-refused', 'private'));
   await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
   expect(read).toHaveBeenCalledOnce();

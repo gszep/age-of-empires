@@ -1,13 +1,18 @@
 import { readFileSync, existsSync } from 'node:fs';
-import { rulesFromManifest, type ContentManifest, type GameRules } from '../data';
-import { applyCommand, placementLegal, stepGame } from '../game';
+import { FALLBACK_RULES, rulesFromManifest, type ContentManifest, type GameRules } from '../data';
+import { applyCommand, createGame, placementLegal, stepGame } from '../game';
 import type { BuildingKind, Entity, GameState, ResourceKind } from '../types';
 
 
 export const MANIFEST_PATH = 'public/imported/aoe2/manifest.json';
-export const importedRules: GameRules | undefined = existsSync(MANIFEST_PATH)
-  ? rulesFromManifest(JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as ContentManifest)
+const manifest: ContentManifest | undefined = existsSync(MANIFEST_PATH)
+  ? JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as ContentManifest
   : undefined;
+/** The parsed publication itself, shared with the files that need to assert on
+ * the manifest rather than the rules derived from it: it is ~90 MB of JSON,
+ * and every reader that opens `MANIFEST_PATH` again pays for the parse again. */
+export const importedManifest = manifest;
+export const importedRules: GameRules | undefined = manifest ? rulesFromManifest(manifest) : undefined;
 export const AUDIO_PATH = 'public/imported/aoe2/audio/manifest.json';
 export const importedAudio: { audio: Record<string, unknown> } | undefined = existsSync(AUDIO_PATH)
   ? JSON.parse(readFileSync(AUDIO_PATH, 'utf8')) as { audio: Record<string, unknown> }
@@ -85,4 +90,34 @@ export function freeSpot(state: GameState, kind: BuildingKind, near: { x: number
     }
   }
   throw new Error(`no legal ${kind} placement near ${near.x},${near.y}`);
+}
+
+/** Pristine boards by rules and seed: generated once, then cloned per test. */
+const pristineBoards = new Map<GameRules, Map<number, GameState>>();
+
+/** A deep copy of a pristine board. `rules` is reattached by reference -- the
+ * sharing every createGame state built for the same rules already has, so the
+ * clone never pays to copy the imported rules -- and through the property's
+ * original slot, so a clone is byte-identical to a fresh createGame. */
+const cloneBoard = (pristine: GameState): GameState => {
+  const shared = pristine.rules;
+  pristine.rules = undefined as never;
+  try {
+    return { ...structuredClone(pristine), rules: shared };
+  } finally {
+    pristine.rules = shared;
+  }
+};
+
+/** The board `createGame(seed, rules)` would deal, without re-running mapgen
+ * for a seed this worker has already generated. Deterministic per (rules,
+ * seed), so each caller gets exactly the board the direct call used to build;
+ * a clone costs ~15 ms against ~180 ms of map generation. Callers mutate
+ * freely: the cached pristine is never handed out. */
+export function boardFor(seed: number, rules: GameRules = FALLBACK_RULES): GameState {
+  let bySeed = pristineBoards.get(rules);
+  if (!bySeed) pristineBoards.set(rules, bySeed = new Map());
+  let pristine = bySeed.get(seed);
+  if (!pristine) bySeed.set(seed, pristine = createGame(seed, rules));
+  return cloneBoard(pristine);
 }

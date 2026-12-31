@@ -15,6 +15,21 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
   const groundCamera = camera.clone();
   const terrain = pass(scene, groundCamera).setLayers(layers);
   terrain.updateBeforeType = 'render'; // debug readbacks can share a frame
+  const setSize = terrain.setSize.bind(terrain);
+  terrain.setSize = (width: number, height: number) => {
+    setSize(width, height);
+    const w = Math.max(1, Math.floor(terrain.renderTarget.width));
+    const h = Math.max(1, Math.floor(terrain.renderTarget.height));
+    if (terrain.renderTarget.width !== w || terrain.renderTarget.height !== h) {
+      terrain.renderTarget.setSize(w, h);
+    }
+  };
+  const updateBefore = terrain.updateBefore.bind(terrain);
+  terrain.updateBefore = frame => {
+    camera.updateMatrixWorld();
+    groundCamera.copy(camera);
+    updateBefore(frame);
+  };
   const ground = terrain.getTextureNode();
 
   // Default (black, strength 1). CombineTerrainSpriteSMP_ps SHDR 246–274,

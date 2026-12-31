@@ -31,8 +31,12 @@ function v14Hash(state: ReturnType<typeof createGame>) {
   // regenerate their hashes for a change unrelated to map generation.
   expect(state.attackMotionVersion).toBe(1);
   expect(state.movingSeparationVersion).toBe(2);
+  expect(state.boardingSeparationVersion).toBe(1);
+  expect(state.meleeSpacingVersion).toBe(1);
   delete state.attackMotionVersion;
   delete state.movingSeparationVersion;
+  delete state.boardingSeparationVersion;
+  delete state.meleeSpacingVersion;
   return checksumState(state);
 }
 it.each(Object.keys(frozen) as (keyof typeof frozen)[])('freezes generation0–3 of %s', map => {

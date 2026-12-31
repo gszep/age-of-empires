@@ -51,18 +51,69 @@ const VARIANT_TILES = 12;
  * 0.3 to 0.75 across the crest. Calibrated, on the ledger.
  */
 const STRENGTH = 0.4;
+/**
+ * Minimum 4-connected open-water component size that draws breaking surf
+ * (`WaveAnim_ps`). Owned `includes/water_preset.inc` sets `enable_waves 0`
+ * on `WATER_POND` (`enable_waves 1` on `WATER_DEFAULT`/`WATER_OCEAN`); 64
+ * tiles suppresses surf on inland ponds and puddles (Arabia 6-18, Black
+ * Forest 48-49, Islands 4-tile puddles) while keeping coastal surf on seas.
+ */
+export const MIN_SURF_TILES = 64;
+const ELEVATION_PIXELS = TILE_H / 2;
 
 type Side = '+x' | '-x' | '+y' | '-y';
 
 interface Quad {
-  /** The water tile's iso centre. */
+  /** The water tile's iso centre and four screen-rectangle corner lifts. */
   cx: number; cy: number;
+  lifts: [number, number, number, number];
   /** `diag` or `ortho` atlases. */
   family: 'diag' | 'ortho';
   /** Frame uv at the tile rectangle's corners: left-bottom, right-bottom, right-top, left-top, D3D v down. */
   uvs: [number, number][];
   phase: number;
   variant: number;
+}
+
+function cornerElevation(state: ReadonlyGameState, x: number, y: number): number {
+  let total = 0;
+  let count = 0;
+  for (const ty of [y - 1, y]) for (const tx of [x - 1, x]) {
+    if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) continue;
+    total += state.elevation?.[ty * state.width + tx] ?? 0;
+    count++;
+  }
+  return count ? total / count : 0;
+}
+
+function surfWaterMask(state: ReadonlyGameState): Uint8Array {
+  const { width, height, terrain } = state;
+  const seen = new Uint8Array(terrain.length);
+  const surf = new Uint8Array(terrain.length);
+  const component: number[] = [];
+  for (let start = 0; start < terrain.length; start++) {
+    if (seen[start] || !isOpenWater(terrain[start])) continue;
+    component.length = 0;
+    component.push(start);
+    seen[start] = 1;
+    for (let head = 0; head < component.length; head++) {
+      const index = component[head];
+      const x = index % width;
+      const y = (index - x) / width;
+      for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]] as const) {
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const next = ny * width + nx;
+        if (!seen[next] && isOpenWater(terrain[next])) {
+          seen[next] = 1;
+          component.push(next);
+        }
+      }
+    }
+    if (component.length >= MIN_SURF_TILES) {
+      for (const index of component) surf[index] = 1;
+    }
+  }
+  return surf;
 }
 
 /**
@@ -75,6 +126,7 @@ export function createFoam(state: ReadonlyGameState, assets?: ContentAssets): TH
   const atlases = [...foam.diag, ...foam.ortho].map(image => assets!.textures.get(image));
   if (atlases.some(t => !t)) return undefined;
   const { width, height, terrain } = state;
+  const surf = surfWaterMask(state);
   const at = (x: number, y: number): number | undefined =>
     x < 0 || y < 0 || x >= width || y >= height ? undefined : terrain[y * width + x];
   const land = (x: number, y: number): boolean => {
@@ -84,7 +136,7 @@ export function createFoam(state: ReadonlyGameState, assets?: ContentAssets): TH
   const quads: Quad[] = [];
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      if (!isOpenWater(at(x, y)!)) continue;
+      if (!surf[y * width + x]) continue;
       const sides = new Set<Side>();
       if (land(x + 1, y)) sides.add('+x');
       if (land(x - 1, y)) sides.add('-x');
@@ -105,6 +157,19 @@ export function createFoam(state: ReadonlyGameState, assets?: ContentAssets): TH
       ] as const;
       if (tucked.some(([a, b, p, q]) => sides.has(a) && sides.has(b) && (land(p[0], p[1]) || land(q[0], q[1])))) continue;
       const c = worldToIso(x + 0.5, y + 0.5);
+      // Extrapolate the water tile's corner-elevation plane to its 96x48
+      // screen rectangle so every shore edge midpoint matches createGround.
+      const hN = cornerElevation(state, x, y);
+      const hW = cornerElevation(state, x + 1, y);
+      const hS = cornerElevation(state, x + 1, y + 1);
+      const hE = cornerElevation(state, x, y + 1);
+      const hC = (hN + hW + hS + hE) / 4;
+      const lifts: [number, number, number, number] = [
+        (hW + hS - hC) * ELEVATION_PIXELS,
+        (hE + hS - hC) * ELEVATION_PIXELS,
+        (hE + hN - hC) * ELEVATION_PIXELS,
+        (hW + hN - hC) * ELEVATION_PIXELS,
+      ];
       // A coast rolls together: in the reference the foam along a stretch
       // is at one point of the roll, arrived here and mid-roll a few tiles
       // on. A tile's phase advances a fiftieth of the roll per tile along
@@ -123,9 +188,9 @@ export function createFoam(state: ReadonlyGameState, assets?: ContentAssets): TH
         if (!sides.has(a) || !sides.has(b)) continue;
         sides.delete(a);
         sides.delete(b);
-        quads.push({ cx: c.x, cy: c.y, family: 'ortho', phase, variant, uvs: orthoUvs(where) });
+        quads.push({ cx: c.x, cy: c.y, lifts, family: 'ortho', phase, variant, uvs: orthoUvs(where) });
       }
-      for (const side of sides) quads.push({ cx: c.x, cy: c.y, family: 'diag', phase, variant, uvs: diagUvs(side) });
+      for (const side of sides) quads.push({ cx: c.x, cy: c.y, lifts, family: 'diag', phase, variant, uvs: diagUvs(side) });
     }
   }
   if (!quads.length) return undefined;
@@ -137,7 +202,10 @@ export function createFoam(state: ReadonlyGameState, assets?: ContentAssets): TH
   for (const quad of quads) {
     const [hw, hh] = [TILE_W / 2, TILE_H / 2];
     const corners = [
-      [quad.cx - hw, quad.cy - hh], [quad.cx + hw, quad.cy - hh], [quad.cx + hw, quad.cy + hh], [quad.cx - hw, quad.cy + hh],
+      [quad.cx - hw, quad.cy - hh + quad.lifts[0]],
+      [quad.cx + hw, quad.cy - hh + quad.lifts[1]],
+      [quad.cx + hw, quad.cy + hh + quad.lifts[2]],
+      [quad.cx - hw, quad.cy + hh + quad.lifts[3]],
     ];
     // Which pair of atlases: diag 0-1 / 2-3, ortho 4-5 / 6-7.
     const kind = (quad.family === 'diag' ? 0 : 4) + quad.variant * 2;

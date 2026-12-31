@@ -28,7 +28,7 @@
  *   still applies, steps and records.
  */
 import { applyCommand, buildingFootprint, stepGame } from '../sim/game';
-import { createArmyGame, type ArmySeatSetup } from '../sim/army-scenario';
+import { createArmyGame, type ArmyScenarioOptions, type ArmySeatSetup } from '../sim/army-scenario';
 import { observe } from '../sim/observe';
 import { assertSeatInvariant, isOccupied, isSeat, occupiedSeats } from '../sim/army-teams';
 import { validateCommandForState } from '../protocol/validate';
@@ -106,6 +106,9 @@ export interface ArmyMatchOptions {
   readonly createStrategy: (seat: PlayerId) => Strategy;
   readonly seed?: number;
   readonly rules?: GameRules;
+  /** Optional launch settings (#380), handed to `createArmyGame` unchanged.
+   * Omitted keeps the default flat board, mode and population rules. */
+  readonly scenario?: ArmyScenarioOptions;
   readonly timeoutMs?: number;
   readonly decisionIntervalMs?: number;
   readonly decisionIntervalTicks?: number;
@@ -135,7 +138,7 @@ export class ArmyMatch {
     this.launchSeats = roster.seats.map(seat => ({ id: asSeat(seat.id), team: seat.team, civ: seat.civ }));
     this.humanSeats = humanSeatIds(roster).map(asSeat);
     this.modelSeats = liveModelSeatIds(roster).map(asSeat);
-    this.state = createArmyGame(this.seed, this.rules, this.launchSeats);
+    this.state = createArmyGame(this.seed, this.rules, this.launchSeats, options.scenario);
     // Seat/invariant binding: the launched state must occupy exactly the
     // roster's seats, in the same order, with both halves of every seat.
     const occupied = occupiedSeats(this.state).join(',');

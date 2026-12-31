@@ -309,6 +309,8 @@ describe('simulation', () => {
     // (The start is recorded here for the chase-replay test below.)
     delete state.attackMotionVersion;
     delete state.movingSeparationVersion;
+    delete state.boardingSeparationVersion;
+    delete state.meleeSpacingVersion;
     const prey = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const scout = state.entities.find(e => e.owner === 2 && e.kind === 'scout-cavalry')!;
     // Side by side in open ground, with the villager walking steadily away.

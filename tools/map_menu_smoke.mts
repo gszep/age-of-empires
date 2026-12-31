@@ -123,7 +123,7 @@ try {
   assert.equal((await query(solo, { type: 'snapshot' })).populationLimit, 25, 'map changes retain the selected ceiling');
   assert.equal((await query(solo, { type: 'snapshot' })).width, 392);
   await solo.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  const ground = await query(solo, { type: 'pixels', rect: [440, 320, 100, 100], match: '#18140c', tolerance: 2 });
+  const ground = await query(solo, { type: 'pixels', rect: [440, 320, 100, 100], match: '#000000', tolerance: 2 });
   assert(ground.matched < ground.pixels / 2, 'terrain exists around the new home on the larger map');
   await choose(solo, 'black-forest', 9);
   assert.equal((await query(solo, { type: 'snapshot' })).width, 120);
