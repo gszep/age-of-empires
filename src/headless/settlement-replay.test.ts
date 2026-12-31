@@ -20,7 +20,7 @@ function fixture() {
   return { rules, state, worker, target };
 }
 
-it.each([12, 13, 14] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
+it.each([12, 13, 14, 15] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
   const { rules, worker, target } = fixture();
   // A v12 launch config starts current rules; only recorded v12 playback is legacy.
   const { record } = await runMatch({ version: 12, seed: 321, maxTimeSeconds: 20 }, {
@@ -38,7 +38,7 @@ it.each([12, 13, 14] as const)('v%s replays a recorded Settlement reseed with ve
   expect(reseed).toBeDefined();
   const wire = JSON.parse(JSON.stringify({ ...record, version, result: { ...record.result, version } }));
   if (version < MATCH_FORMAT_VERSION) {
-    // Synthetic legacy control (not a frozen recording): omit the v14 marker,
+    // Synthetic legacy control (not a frozen recording): select historical markers,
     // execute the build, and reject reseed only in v12. Keep every command.
     const expected = createReplayGame(wire, rules);
     wire.checksums = [];

@@ -22,5 +22,6 @@ export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 
   if (record.version < 11) delete state.herdClaimVersion;
   if (record.version < 13) delete state.settlementReseedVersion;
   if (record.version < 14) delete state.farmMotionVersion;
+  if (record.version < 15) delete state.attackMotionVersion;
   return state;
 }

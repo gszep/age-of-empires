@@ -100,6 +100,8 @@ export interface EntityView {
   lastPosition?: { x: number; y: number };
   /** Screen anchor of the retained pose while a new unit frame is loading. */
   poseAnchor?: Point;
+  /** Last complete pose, distinct from an animation whose pages are pending. */
+  poseAnimation?: string;
 }
 
 /**
@@ -1165,6 +1167,16 @@ export function updateEntityView(
     return;
   }
 
+  // Interpolated position can finish the last pursuit step on the first
+  // stationary simulation tick. Show locomotion for that displayed movement,
+  // not the new strike pose. Legacy snapshots keep their presentation.
+  const anchor = elevatedWorldToIso(state, entity.position.x, entity.position.y);
+  const translating = (!!view.lastPosition
+    && (entity.position.x !== view.lastPosition.x || entity.position.y !== view.lastPosition.y))
+    || (!!view.poseAnchor && !!view.poseAnimation?.startsWith('attack')
+      && (anchor.x !== view.poseAnchor.x || anchor.y !== view.poseAnchor.y));
+  const presentation = state.attackMotionVersion && translating && entity.activity === 'attacking' && isUnit(entity.kind)
+    ? { ...entity, activity: 'moving' as const } : entity;
   // Track facing from movement.
   if (view.lastPosition) {
     const dx = entity.position.x - view.lastPosition.x;
@@ -1172,12 +1184,12 @@ export function updateEntityView(
     if (Math.abs(dx) + Math.abs(dy) > 1e-4) view.facing = Math.atan2(dy, dx);
   }
   view.lastPosition = { x: entity.position.x, y: entity.position.y };
-  if ((entity.activity === 'attacking' || entity.activity === 'gathering' || entity.activity === 'building') && 'targetId' in entity.order) {
+  if ((presentation.activity === 'attacking' || entity.activity === 'gathering' || entity.activity === 'building') && 'targetId' in entity.order) {
     const target = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId);
     if (target) view.facing = Math.atan2(target.position.y - entity.position.y, target.position.x - entity.position.x);
   }
 
-  const choice = chooseAnimation(state, entity);
+  const choice = chooseAnimation(state, presentation);
   // A snapshot from before the seed was kept has none; the roll still holds.
   const salt = state.matchSeed ?? 0;
   choice.key = artKey(assets, entity, choice.key, salt);
@@ -1355,9 +1367,16 @@ export function updateEntityView(
       const anim = imported!.animations[layer.animation], sheet = imported!.atlases[layer.animation];
       if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, view.facing, elapsed, false));
     }
-    const anchor = elevatedWorldToIso(state, entity.position.x, entity.position.y);
     if (!ready) {
       refreshEntityTextures(view, assets);
+      // Keep an unavailable transition atomic in position as well as layers:
+      // carrying a retained attack pose along the pursuit path reintroduces
+      // gliding even though the authoritative tick correctly says "moving".
+      // Other retained poses still follow movement as before (#287).
+      if (state.attackMotionVersion && view.poseAnimation?.startsWith('attack')) {
+        view.soundPose = undefined;
+        return;
+      }
       if (view.poseAnchor) {
         for (const piece of [view.body, view.color, view.shadow, view.outline,
           ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
@@ -1377,6 +1396,7 @@ export function updateEntityView(
       return;
     }
     view.poseAnchor = anchor;
+    view.poseAnimation = choice.name;
     clearOutlines();
   }
 

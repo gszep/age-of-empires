@@ -71,6 +71,7 @@ describe('manual-derived public score (#139)', () => {
     delete s.herdClaimVersion;
     delete s.settlementReseedVersion;
     delete s.farmMotionVersion;
+    delete s.attackMotionVersion;
     const commands: Command[] = [
       { kind: 'train', player: 1, buildingId: tc(s).id, unit: 'villager' },
       { kind: 'research', player: 1, buildingId: tc(s).id, tech: 'loom' },

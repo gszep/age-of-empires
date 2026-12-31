@@ -112,6 +112,41 @@ describe.each(modes)('%s specialists', (_mode, rules) => {
     expect(enemy.hp).toBe(enemy.maxHp);
   });
 
+  it.each([false, true])('keeps defended detonation in blast reach and preserves the legacy motion policy (legacy=%s)', legacy => {
+    const { state, put } = fixture(rules);
+    if (legacy) delete state.attackMotionVersion;
+    const petard = put('petard', 44.5, 41.5);
+    const house = put('house', 49.5, 41.5, 2);
+    const defender = put('villager', 47.5, 41.5, 2);
+    put('villager', 47.5, 38.5);
+    order(state, petard, house);
+    order(state, defender, petard);
+    let movingAttackTicks = 0;
+    for (let i = 0; i < 1500 && !petard.dead; i++) {
+      const before = [petard, defender].map(entity => ({ ...entity.position }));
+      stepGame(state);
+      for (const [index, entity] of [petard, defender].entries()) {
+        const moved = Math.hypot(entity.position.x - before[index].x, entity.position.y - before[index].y);
+        if (entity.activity === 'attacking' && moved > 1e-9) movingAttackTicks++;
+        if (!legacy && (entity.activity === 'attacking' || (entity === petard && petard.dead))) {
+          expect(moved, `stationary strike/detonation at tick ${state.tick}`).toBe(0);
+        }
+      }
+    }
+    expect(petard.dead).toBe(true);
+    expect(house.maxHp - house.hp).toBeGreaterThanOrEqual(500);
+    expect(defender.dead).toBe(true);
+    expect(Math.hypot(defender.position.x - petard.position.x, defender.position.y - petard.position.y))
+      .toBeLessThanOrEqual(unitRulesFor(state, 1, 'petard').blastRadius! + defender.radius);
+    if (!legacy) expect(movingAttackTicks).toBe(0);
+    else if (_mode === 'fallback') {
+      // Captured before this correction with the v15 marker absent.
+      expect(state.tick).toBe(133);
+      expect(movingAttackTicks).toBe(87);
+      expect(house.maxHp - house.hp).toBe(527);
+    }
+  });
+
   it.each(['battering-ram', 'capped-ram', 'siege-tower'] as const)('%s gains infantry speed, loses it on unload, and preserves converted snapshots', kind => {
     const { state, put } = fixture(rules);
     const carrier = put(kind);

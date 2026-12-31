@@ -20,8 +20,8 @@ it('replays the frozen pre-motion v13 farm through every original checksum', () 
   expect(replayRecord({ ...wire, version: 14 }).ok).toBe(false);
 });
 
-it('records fresh v14 farming, validates wire formats, and replays motion and every checksum', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(14);
+it('records fresh current-format farming, validates wire formats, and replays motion and every checksum', async () => {
+  expect(MATCH_FORMAT_VERSION).toBe(15);
   expect(PROTOCOL_VERSION).toBe(12);
   // Old launch configs still start current matches, not historical simulations.
   const config = { version: 13 as const, seed: frozen.seed, maxTimeSeconds: frozen.maxTimeSeconds };
@@ -32,8 +32,8 @@ it('records fresh v14 farming, validates wire formats, and replays motion and ev
     1: { decide: ({ observation }) => observation.time === 0 ? commands.map(c => c.command) : [] },
     2: { decide: () => [] },
   });
-  expect(record.version).toBe(14);
-  expect(result.version).toBe(14);
+  expect(record.version).toBe(MATCH_FORMAT_VERSION);
+  expect(result.version).toBe(MATCH_FORMAT_VERSION);
   expect(result.rejectedCommands).toEqual([]);
   expect(record.commands).toEqual(commands);
   const wire = JSON.parse(JSON.stringify(record)) as MatchRecord;
@@ -50,9 +50,9 @@ it('records fresh v14 farming, validates wire formats, and replays motion and ev
   })).toEqual({ ok: true, checked: 18 });
   expect(movingHarvestTicks).toBeGreaterThan(0);
   expect(replayRecord({ ...wire, version: 13 }).ok).toBe(false);
-  expect(validateMatchConfig({ ...config, version: 15 })).toBe(false);
-  expect(validateMatchRecord({ ...wire, version: 15 })).toBe(false);
-  expect(validateMatchResult({ ...result, version: 15 })).toBe(false);
-  expect(validRecordedMode(15, 'random-map')).toBe(false);
-  expect(replayRecord({ ...wire, version: 15 } as unknown as MatchRecord).ok).toBe(false);
+  expect(validateMatchConfig({ ...config, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
+  expect(validateMatchRecord({ ...wire, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
+  expect(validateMatchResult({ ...result, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
+  expect(validRecordedMode(MATCH_FORMAT_VERSION + 1, 'random-map')).toBe(false);
+  expect(replayRecord({ ...wire, version: MATCH_FORMAT_VERSION + 1 } as unknown as MatchRecord).ok).toBe(false);
 });

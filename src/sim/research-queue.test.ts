@@ -196,6 +196,7 @@ describe('research queueing (#293)', () => {
     delete legacyState.herdClaimVersion;
     delete legacyState.settlementReseedVersion;
     delete legacyState.farmMotionVersion;
+    delete legacyState.attackMotionVersion;
     delete legacyState.researchQueueVersion;
     // Original semantics: the first research is paid; busy second command is rejected.
     expect(applyCommand(legacyState, record.commands[0].command).ok).toBe(true);

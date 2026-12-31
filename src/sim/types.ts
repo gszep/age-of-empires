@@ -307,6 +307,8 @@ export interface GameState {
   settlementReseedVersion?: 1;
   /** New matches enable in-field farm motion during harvesting; absent in pre-v14 recordings/snapshots. */
   farmMotionVersion?: 1;
+  /** Absent in pre-v15 saves/replays: retain moving swings and legacy reload. */
+  attackMotionVersion?: 1;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping.
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
   mapgenVersion?: 1 | 2 | 3;

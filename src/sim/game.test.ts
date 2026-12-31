@@ -287,7 +287,7 @@ describe('simulation', () => {
     expect(attackersDealing(3)).toBe(single * 3);
   });
 
-  it('catches a target that is walking away from it', () => {
+  it('legacy moving swings catch a fleeing target on the original reload clock (#18)', () => {
     // Issue #18. A swing that is under way was thrown away the moment the
     // target drifted out of reach, and the next one started from nothing --
     // so a unit with a real windup could never land a blow on anything that
@@ -295,6 +295,10 @@ describe('simulation', () => {
     // in that time, which is further than the reach margin: it swung, lost
     // the swing, closed the gap, swung again, and never connected once.
     const state = createGame(91);
+    // v15 forbids translating while winding up/releasing. Its stationary
+    // strike/pursuit acceptance lives in attack-motion.test.ts; the historical
+    // 40-tick hits and single activity flip remain exact for old recordings.
+    delete state.attackMotionVersion;
     const prey = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const scout = state.entities.find(e => e.owner === 2 && e.kind === 'scout-cavalry')!;
     // Side by side in open ground, with the villager walking steadily away.

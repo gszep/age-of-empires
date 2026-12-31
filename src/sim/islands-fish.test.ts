@@ -47,12 +47,14 @@ it.each([
   delete state.herdClaimVersion;
   delete state.settlementReseedVersion;
   delete state.farmMotionVersion;
+  delete state.attackMotionVersion;
   expect(state).not.toHaveProperty('mapgenVersion');
   expect(checksumState(state)).toBe(initial);
   const preBiomes = createGame(seed, undefined, undefined, 'islands', undefined, undefined, undefined, 0, 0);
   delete preBiomes.herdClaimVersion;
   delete preBiomes.settlementReseedVersion;
   delete preBiomes.farmMotionVersion;
+  delete preBiomes.attackMotionVersion;
   expect(checksumState(preBiomes)).toBe(initial);
   const restored = JSON.parse(JSON.stringify(state));
   for (let i = 0; i < 20; i++) { stepGame(state); stepGame(restored); }

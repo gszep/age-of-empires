@@ -162,6 +162,7 @@ export function createGame(
     herdClaimVersion: 1,
     settlementReseedVersion: 1,
     farmMotionVersion: 1,
+    attackMotionVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
@@ -2147,6 +2148,11 @@ function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
     clearPath(entity);
     return;
   }
+  // v15 reload is elapsed time, including pursuit. Windup, unlike reload,
+  // is work performed only while standing in reach. Old recordings keep both
+  // their moving swings and their range-dependent reload clock.
+  const coolingDown = entity.attackCooldown !== undefined && entity.attackCooldown > 0;
+  if (state.attackMotionVersion && coolingDown) entity.attackCooldown! -= 1;
   // A small contact blast must cover the ordered target before it is spent.
   // The ordinary melee tolerance can exceed the petard's owned blast radius.
   const targetInBlast = !rules.detonateOnAttackOnly
@@ -2170,21 +2176,37 @@ function updateAttacker(state: GameState, grid: NavGrid, entity: Entity): void {
     moveAlong(state, grid, entity, target.position, speed, interactionRange(target) + attackRange(state, entity, target));
     return;
   }
-  // In reach -- but a target that is walking away has to be kept up with. The
-  // reach margin is tolerance for landing a blow, not a place to stand: a
-  // scout that stopped the moment it was inside the margin let the villager
-  // step back out of it between every swing, and took six seconds a hit
-  // against a two-second reload (issue #18). Closing to the weapon's own
-  // range keeps a melee unit in contact and leaves an archer at four tiles.
-  if (inRange(entity, target, attackRange(state, entity, target))) {
+  // v15: close to weapon range before starting a strike against a unit, even
+  // one currently standing: its activity can change during the windup. Only
+  // buildings are structurally immobile, so they permit a stationary start
+  // inside hit tolerance without spending extra approach ticks under fire.
+  // Existing windup may resume within tolerance against either target type.
+  // The blast-coverage and minimum-range guards above still apply.
+  // Losing hit tolerance pauses windup above; retasking discards it. This can
+  // take longer than legacy moving swings against a fleeing target; it is
+  // not a claim of calibrated native chase timing.
+  if (state.attackMotionVersion) {
+    if ((coolingDown || (entity.attackWindup === undefined && !isBuilding(target.kind)))
+      && !inRange(entity, target, attackRange(state, entity, target))) {
+      entity.activity = 'moving';
+      moveAlong(state, grid, entity, target.position, rules.speed,
+        interactionRange(target) + attackRange(state, entity, target));
+      return;
+    }
     clearPath(entity);
   } else {
-    moveAlong(state, grid, entity, target.position, rules.speed,
-      interactionRange(target) + attackRange(state, entity, target));
+    // Legacy #18 closes to weapon range even during windup/release. Keep
+    // this exact movement and clock for pre-v15 recordings/saved games.
+    if (inRange(entity, target, attackRange(state, entity, target))) {
+      clearPath(entity);
+    } else {
+      moveAlong(state, grid, entity, target.position, rules.speed,
+        interactionRange(target) + attackRange(state, entity, target));
+    }
   }
   entity.activity = 'attacking';
-  if (entity.attackCooldown !== undefined && entity.attackCooldown > 0) {
-    entity.attackCooldown -= 1;
+  if (coolingDown) {
+    if (!state.attackMotionVersion) entity.attackCooldown! -= 1;
     return;
   }
   // The bow a villager hunts with has its own reach, arrow and swing time.

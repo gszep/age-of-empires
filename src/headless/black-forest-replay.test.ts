@@ -40,7 +40,7 @@ it('replays the pre-bump v11 Black Forest recording without regenerating its has
 });
 
 it('accepts legacy launches but records/replays new Black Forest in the current format', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(14);
+  expect(MATCH_FORMAT_VERSION).toBe(15);
   for (let version = 1; version <= MATCH_FORMAT_VERSION; version++) {
     expect(validateMatchConfig({ version, seed: 7, map: 'black-forest' })).toBe(true);
     expect(validRecordedMode(version, version === 1 ? undefined : 'random-map')).toBe(true);

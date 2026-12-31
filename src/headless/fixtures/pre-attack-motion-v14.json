@@ -1,0 +1,166 @@
+{
+  "version": 14,
+  "seed": 91,
+  "rulesOrigin": "fallback",
+  "civilizations": {
+    "1": "open",
+    "2": "open"
+  },
+  "mode": "random-map",
+  "decideIntervalSeconds": 0.5,
+  "maxTimeSeconds": 80,
+  "commands": [
+    {
+      "tick": 0,
+      "command": {
+        "kind": "order",
+        "player": 1,
+        "entityIds": [
+          2
+        ],
+        "target": {
+          "x": 60.5,
+          "y": 60.5
+        }
+      }
+    },
+    {
+      "tick": 0,
+      "command": {
+        "kind": "order",
+        "player": 2,
+        "entityIds": [
+          10
+        ],
+        "target": {
+          "x": 59.5,
+          "y": 60.5
+        }
+      }
+    },
+    {
+      "tick": 1100,
+      "command": {
+        "kind": "order",
+        "player": 1,
+        "entityIds": [
+          2
+        ],
+        "target": {
+          "x": 100.5,
+          "y": 60.5
+        }
+      }
+    },
+    {
+      "tick": 1100,
+      "command": {
+        "kind": "order",
+        "player": 2,
+        "entityIds": [
+          10
+        ],
+        "target": {
+          "x": 60.5,
+          "y": 60.5
+        },
+        "targetId": 2
+      }
+    }
+  ],
+  "checksums": [
+    {
+      "tick": 100,
+      "hash": "2be922c2"
+    },
+    {
+      "tick": 200,
+      "hash": "24eec3a6"
+    },
+    {
+      "tick": 300,
+      "hash": "fd1ad044"
+    },
+    {
+      "tick": 400,
+      "hash": "c88df2c5"
+    },
+    {
+      "tick": 500,
+      "hash": "c0f3922a"
+    },
+    {
+      "tick": 600,
+      "hash": "68e1f1b6"
+    },
+    {
+      "tick": 700,
+      "hash": "37a77feb"
+    },
+    {
+      "tick": 800,
+      "hash": "05dd5e20"
+    },
+    {
+      "tick": 900,
+      "hash": "efa1d60f"
+    },
+    {
+      "tick": 1000,
+      "hash": "099b79dd"
+    },
+    {
+      "tick": 1100,
+      "hash": "fd7ddc15"
+    },
+    {
+      "tick": 1200,
+      "hash": "a1bcb223"
+    },
+    {
+      "tick": 1300,
+      "hash": "14aaf0c6"
+    },
+    {
+      "tick": 1400,
+      "hash": "802dd20a"
+    },
+    {
+      "tick": 1500,
+      "hash": "da8b633a"
+    },
+    {
+      "tick": 1600,
+      "hash": "211fae72"
+    }
+  ],
+  "result": {
+    "version": 14,
+    "mode": "random-map",
+    "seed": 91,
+    "timeSeconds": 80,
+    "players": {
+      "1": {
+        "food": 200,
+        "wood": 200,
+        "gold": 100,
+        "stone": 0,
+        "population": 3,
+        "entities": 4,
+        "age": 0,
+        "researched": []
+      },
+      "2": {
+        "food": 200,
+        "wood": 200,
+        "gold": 100,
+        "stone": 0,
+        "population": 4,
+        "entities": 5,
+        "age": 0,
+        "researched": []
+      }
+    },
+    "rejectedCommands": []
+  }
+}
