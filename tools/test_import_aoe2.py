@@ -45,7 +45,7 @@ def sld(stem: str) -> str:
 
 @lru_cache(maxsize=1)
 def extracted_content():
-    return extract(DAT, GRAPHICS, PALETTES, SPEC, json.loads(SOURCE.read_text()), STRINGS, uhd_dir=UHD)
+    return extract(DAT, GRAPHICS, PALETTES, SPEC, json.loads(SOURCE.read_text()), STRINGS, uhd_dir=UHD, _dat=_dat())
 
 
 @lru_cache(maxsize=1)

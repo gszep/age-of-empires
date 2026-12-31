@@ -1,8 +1,9 @@
-import type { Command } from '../sim/types';
+import type { Command, PlayerId } from '../sim/types';
 import type { RejectedCommand, StrategyInputMessage } from '../protocol/types';
 import type { Strategy } from '../headless/runner';
 import { OpenCodeError } from '../headless/opencode-client';
 import { validateCommand } from '../protocol/validate';
+import { isSeat } from '../sim/army-teams';
 import { TICK_SECONDS } from '../sim/data';
 
 export const MAX_LIVE_COMMANDS = 64;
@@ -60,6 +61,17 @@ export interface LiveControllerOptions {
   /** Optional additional simulation-time minimum for scripted routines. */
   decisionIntervalTicks?: number;
   onStatus?: (status: LiveControllerStatus) => void;
+  /** Command seat this controller speaks for (#374 army matches). Defaults
+   * to the legacy live P2 seat, so every existing caller is unchanged.
+   * Named commandSeat because the server's SharedLiveOptions.seat already
+   * means the live model's seat configuration. */
+  commandSeat?: PlayerId;
+  /** Scoped per-seat command gate for one batch. Defaults to the legacy
+   * two-player wire validator bound to the command seat — which refuses
+   * army seats 3..5, so an army match must inject its own state-scoped
+   * gate. The gate sees only the candidate command; callers bind their own
+   * state. */
+  validateCommand?: (command: Command) => boolean;
 }
 
 /** One out-of-band P2 request and one bounded batch; never awaited by a tick.
@@ -87,15 +99,21 @@ export class LiveController {
   private nextDecisionTick = 0;
   private readonly timeoutMs: number;
   private readonly intervalMs: number;
+  private readonly commandSeat: PlayerId;
+  private readonly validCommand: (command: Command) => boolean;
 
   constructor(private readonly options: LiveControllerOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.intervalMs = options.decisionIntervalMs ?? 1000;
+    this.commandSeat = options.commandSeat ?? 2;
+    this.validCommand = options.validateCommand
+      ?? (command => validateCommand(command) && command.player === this.commandSeat);
     const ticks = options.decisionIntervalTicks ?? 0;
-    if (!Number.isSafeInteger(ticks) || ticks < 0
+    if (!isSeat(this.commandSeat)
+      || !Number.isSafeInteger(ticks) || ticks < 0
       || !Number.isFinite(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 300_000
       || !Number.isFinite(this.intervalMs) || this.intervalMs < 100 || this.intervalMs > 60_000) {
-      throw new Error('Invalid live controller timeout or cadence');
+      throw new Error('Invalid live controller seat, timeout or cadence');
     }
   }
 
@@ -181,7 +199,7 @@ export class LiveController {
    * between decisions. Preserve authoritative semantic feedback for Strategy.
    */
   recordRejection(tick: number, command: Command, reason: string): void {
-    this.rejected.push({ time: tick * TICK_SECONDS, player: 2, command: structuredClone(command), reason });
+    this.rejected.push({ time: tick * TICK_SECONDS, player: this.commandSeat, command: structuredClone(command), reason });
   }
 
   async requestDecision(input: StrategyInputMessage, tick: number, generation: number): Promise<void> {
@@ -244,7 +262,7 @@ export class LiveController {
       if (epoch !== this.epoch || this.stopped || !this.active || this.failed) return;
       if (result === timeout) { fail('timeout'); return; }
       if (!Array.isArray(result) || result.length > MAX_LIVE_COMMANDS
-        || result.some(command => !validateCommand(command) || command.player !== 2)) {
+        || result.some(command => !this.validCommand(command))) {
         fail('invalid-command-batch'); return;
       }
       this.buffered = { generation, commands: structuredClone(result) };

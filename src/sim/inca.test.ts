@@ -195,7 +195,12 @@ describe('Inca simulation support', () => {
     expect(checksumState(resumed)).toBe(checksumState(state));
     const match = new SharedMatch(resumed);
     match.restart(199, 'arabia');
-    expect(checksumState(match.state)).toBe(checksumState(createGame(199, rules, sides)));
+    expect(match.state.players[1].autoReseedFarms).toBe(true);
+    expect(match.state.players[2].autoReseedFarms).toBe(true);
+    const expected = createGame(199, rules, sides);
+    expected.players[1].autoReseedFarms = true;
+    expected.players[2].autoReseedFarms = true;
+    expect(checksumState(match.state)).toBe(checksumState(expected));
     const idle = { decide: () => [] };
     const { record } = await runMatch({ version: 1, seed: 199, maxTimeSeconds: 5, civilizations: sides },
       { 1: idle, 2: idle }, rules);

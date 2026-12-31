@@ -134,7 +134,12 @@ describe('Inca XS llama grant', () => {
     const match = new SharedMatch(restored);
     match.restart(199, 'arabia');
     expect(llamas(match.state)).toHaveLength(1);
-    expect(checksumState(match.state)).toBe(checksumState(createGame(199, s.rules, sides)));
+    expect(match.state.players[1].autoReseedFarms).toBe(true);
+    expect(match.state.players[2].autoReseedFarms).toBe(true);
+    const expected = createGame(199, s.rules, sides);
+    expected.players[1].autoReseedFarms = true;
+    expected.players[2].autoReseedFarms = true;
+    expect(checksumState(match.state)).toBe(checksumState(expected));
     const idle = { decide: () => [] };
     const { record } = await runMatch({ version: 1, seed: 199, maxTimeSeconds: 5, civilizations: sides },
       { 1: idle, 2: idle }, s.rules);

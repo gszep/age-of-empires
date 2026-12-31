@@ -119,9 +119,10 @@ try {
     const button = await page.$eval('[data-command="set-gather-point"]', e => {
       const r = e.getBoundingClientRect();
       return { x: r.x + r.width / 2, y: r.y + r.height / 2,
-        cell: [...e.parentElement!.children].indexOf(e) + 1, title: (e as HTMLElement).title };
+        cell: [...e.parentElement!.children].indexOf(e) + 1,
+        label: e.getAttribute('aria-label') ?? '', title: e.getAttribute('title') };
     });
-    assert.equal(button.cell, 5); assert(button.title.includes('(T)'));
+    assert.equal(button.cell, 5); assert.equal(button.title, null); assert(button.label.includes('(T)'));
     await page.mouse.click(button.x, button.y);
   };
   await expectCursor('default');

@@ -1,6 +1,8 @@
 import { MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import type { GameRules } from './sim/data';
+import { hasSeat } from './sim/army-teams';
 import { createGame, GameSetupError } from './sim/game';
+import type { PlayerId } from './sim/types';
 
 /** Safe to display on the wire. Keep the original placement error local. */
 export class LaunchError extends Error {}
@@ -26,9 +28,25 @@ export function launchGame(setup: MatchSetup, rules: GameRules) {
   }
 }
 
+/** Fresh human-match defaults: automatic farm reseeding starts enabled for the
+ * human seats (#394), leaving core `createGame`/`launchGame`, headless runners,
+ * replays, and saved checkpoints untouched. */
+export function launchHumanGame(setup: MatchSetup, rules: GameRules, seats: readonly PlayerId[] = [1]) {
+  const launched = launchGame(setup, rules);
+  for (const seat of seats) {
+    if (hasSeat(launched.state.players, seat)) launched.state.players[seat].autoReseedFarms = true;
+  }
+  return launched;
+}
+
 /** The browser must not clear the current game or save a failed setup. */
-export function trySoloLaunch(setup: MatchSetup, rules: GameRules, report: (message: string) => void) {
-  try { return launchGame(setup, rules); }
+export function trySoloLaunch(
+  setup: MatchSetup,
+  rules: GameRules,
+  report: (message: string) => void,
+  seats: readonly PlayerId[] = [1],
+) {
+  try { return launchHumanGame(setup, rules, seats); }
   catch (error) {
     if (!(error instanceof LaunchError || error instanceof GameSetupError)) throw error;
     report(error.message);

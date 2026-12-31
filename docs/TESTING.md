@@ -16,7 +16,7 @@ named machine; report failures and skips separately. Human play is part of the
 | `npm run verify:full` | All Vitest tests and public typecheck/build, in parallel |
 | `npm run test:import` | Locked Python importer/source tests; needs owned inputs for fidelity coverage |
 | `npm run debug:smoke` | Real-browser gameplay checks on a private server |
-| `npm run verify:owned` | Full test/build, then importer tests and browser checks; stamps the commit checkpoint only on success |
+| `npm run verify:owned` | Full tests and public build, herding alone, importer tests (which can run alongside the build instead), browser checks last; stamps the commit checkpoint only on success |
 
 Logs, per-stage statuses and elapsed time are under
 `.local/verification/`; `.local/verify.ok.json` is only written on success. The
@@ -44,8 +44,30 @@ verification host) with file isolation intact. Explicit `--maxWorkers` and Vites
 environment overrides remain available. Vitest schedules by file, so the economy
 suite, the headless victory match and the herding seeds live in separate files;
 adding workers alone cannot accelerate a single serial test. Build and test use
-separate logs and both statuses must pass. Import and browser checks follow those
-stages.
+separate logs and both statuses must pass. Browser checks run only after all
+earlier stages pass.
+
+The owned importer tests are one more independent CPU stage (#378): on hosts
+with at least 16 logical CPUs and 24 GiB available they join the same parallel
+wave as the JavaScript tests and the public build, while constrained capacity,
+or a failed/unknown capacity probe, keeps the previous serial order (importer
+tests after the herding stage). `EMPIRES_VERIFY_IMPORT_PARALLEL=0|1` pins either
+schedule for apples-to-apples timing comparisons, and the receipt's `importWave`
+field records which one ran and why. Two supported overrides —
+`CIV_BUILDING_CONTENT` (written by `tools/test_building_roster.py`, read by
+`src/sim/buildings.test.ts`) and `CIV_BONUS_EXTRACT` (written by
+`tools/test_civilization_bonuses.py`, read by
+`src/sim/civilization-bonuses.test.ts`) — make the importer tests publish JSON
+that JS tests read while loading. Either override forces the serial schedule
+even when pinned parallel. Stage commands, assertions, timeouts and filters
+are unchanged, and both schedules require the same stages to pass.
+
+`tools/verify.test.ts` checks successful ordering, start-time stamps, logs and
+empty importer collection under both schedules. It injects failures in every
+stage of the serial schedule and in each of the three concurrent wave stages.
+It also checks that mid-wave interruption collects every started stage and
+that each shared export path forces serial execution. Fixtures clear inherited
+export paths in the child environment before setting their own overrides.
 
 The two herding comparison files (`src/sim/ai-herding*.test.ts`) each run two
 four-minute AI games per case: ~17 s unloaded but ~31 s under full-suite worker

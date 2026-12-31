@@ -2,11 +2,12 @@ import * as THREE from 'three/webgpu';
 import { attribute, floor, fract, smoothstep as smoothstepNode, texture as textureNode, uv, vec2 } from 'three/tsl';
 import { TILE_W, TILE_H, worldToIso, isoToWorld } from './iso';
 import { isOpenWater } from '../sim/mapgen';
-import { maskU, nativeMaskLayout, type ContentAssets, type ImportedTerrain } from './assets';
+import { isUnit } from '../sim/data';
+import { maskU, nativeMaskLayout, type ContentAssets, type ImportedEntity, type ImportedTerrain } from './assets';
 import { createFoam } from './foam';
 import { GROUND_FOG_ORDER } from './render-order';
 import { createWaterMaterial, surfaceOpacity, waterPresetFor } from './water';
-import type { GameState, ReadonlyGameState, PlayerId } from '../sim/types';
+import type { Entity, GameState, ReadonlyGameState, PlayerId } from '../sim/types';
 import { visibilityFor } from '../sim/army-teams';
 
 export { elevationAt } from '../sim/elevation';
@@ -667,12 +668,38 @@ export function createFootprint(half: number | { x: number; y: number }): THREE.
 }
 
 /**
- * AoE2 marks a selected building or resource by drawing its outline box on the
- * ground, not a circle: the DAT gives every non-unit an obstruction box
- * (`outline_size`, often a shade larger than the collision box) and the marker
- * is that box's iso diamond as a thin band.
+ * AoE2 marks a selected entity on the ground by its DAT obstruction shape:
+ * a round ring under a unit, or an outline box under a building, resource or
+ * carcass (`outline_size`, often a shade larger than the collision box). Both
+ * shapes draw a constant-width iso band so small units stay crisp at low zoom.
  */
-const SELECTION_OUTLINE_WIDTH = 2.5;
+export const SELECTION_OUTLINE_WIDTH = 2.5;
+export const SELECTION_RING_SCALE = 0.75;
+const SELECTION_RING_SEGMENTS = 32;
+const SELECTION_RING_MIN_RADIUS = 0.05;
+
+export interface SelectionMarker {
+  shape: 'round' | 'square';
+  half: { x: number; y: number };
+}
+
+/**
+ * Resolve the ground selection marker shape and half-extents (in tiles) from
+ * the imported DAT `selection` entry, falling back to the entity's footprint
+ * or collision radius in open-content mode. Both round and square markers read
+ * `outline`; dead carcasses take their corpse unit's `dead` entry when present.
+ */
+export function resolveSelectionMarker(
+  entity: Pick<Entity, 'kind' | 'dead' | 'radius' | 'footprint'>,
+  selection?: ImportedEntity['selection'],
+): SelectionMarker {
+  const imported = entity.dead ? selection?.dead ?? selection : selection;
+  const shape = imported?.shape ?? (isUnit(entity.kind) ? 'round' : 'square');
+  const half = imported
+    ? { x: imported.outline[0], y: imported.outline[1] }
+    : entity.footprint ?? { x: entity.radius, y: entity.radius };
+  return { shape, half };
+}
 
 /**
  * Inset a convex polygon around the origin by `width`: each edge is pushed
@@ -732,6 +759,47 @@ export function updateSelectionOutline(mesh: THREE.Mesh, half: { x: number; y: n
     put(outer[corner]); put(inner[next]); put(inner[corner]);
   }
   positions.needsUpdate = true;
+}
+
+export function createSelectionRing(color: number): THREE.Mesh {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(
+    new Float32Array(SELECTION_RING_SEGMENTS * 2 * 3 * 3), 3,
+  ));
+  return new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    color, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+  }));
+}
+
+/**
+ * Reshape a pooled round selection ring to `radiusTiles` (half-radius in
+ * tiles, projected onto the 2:1 iso ground plane at `TILE_W * 0.75`); a no-op
+ * while the clamped radius holds.
+ */
+export function updateSelectionRing(mesh: THREE.Mesh, radiusTiles: number): void {
+  const radius = Math.max(SELECTION_RING_MIN_RADIUS, Number.isFinite(radiusTiles) ? radiusTiles : 0);
+  if (mesh.userData.ringRadius === radius) return;
+  mesh.userData.ringRadius = radius;
+  const rx = radius * TILE_W * SELECTION_RING_SCALE;
+  const ry = rx * (TILE_H / TILE_W);
+  const outer = Array.from({ length: SELECTION_RING_SEGMENTS }, (_, index) => {
+    const angle = (index / SELECTION_RING_SEGMENTS) * Math.PI * 2;
+    return { x: rx * Math.cos(angle), y: ry * Math.sin(angle) };
+  });
+  // An ellipse's minimum radius of curvature at (±rx, 0) is ry² / rx;
+  // clamping below that keeps the inset polygon convex and cusp-free on tiny radii.
+  const width = Math.min(SELECTION_OUTLINE_WIDTH, (ry * ry / rx) * 0.8);
+  const inner = insetConvex(outer, width);
+  const positions = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  let vertex = 0;
+  const put = (point: { x: number; y: number }) => positions.setXYZ(vertex++, point.x, point.y, 0);
+  for (let segment = 0; segment < SELECTION_RING_SEGMENTS; segment++) {
+    const next = (segment + 1) % SELECTION_RING_SEGMENTS;
+    put(outer[segment]); put(outer[next]); put(inner[next]);
+    put(outer[segment]); put(inner[next]); put(inner[segment]);
+  }
+  positions.needsUpdate = true;
+  mesh.geometry.computeBoundingSphere();
 }
 
 export interface FogLayer {

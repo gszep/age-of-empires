@@ -44,8 +44,11 @@ try {
   await b.research(tc.id, 'castle-age'); await b.art(castle.id, 'castle');
   await b.select(castle.id);
   await b.page.waitForSelector('[data-command="train-dat-unit-40"]');
-  const button = await b.page.$eval('[data-command="train-dat-unit-40"]', e => ({ title: e.getAttribute('title'), icon: (e as HTMLElement).style.backgroundImage }));
-  assert(button.title?.includes('Cataphract')); assert(button.icon.includes(String(b.profile.entities['dat-unit-40'].iconId)));
+  const button = await b.page.$eval('[data-command="train-dat-unit-40"]', e => ({
+    label: e.getAttribute('aria-label'), title: e.getAttribute('title'), icon: (e as HTMLElement).style.backgroundImage,
+  }));
+  assert.equal(button.title, null);
+  assert(button.label?.includes('Cataphract')); assert(button.icon.includes(String(b.profile.entities['dat-unit-40'].iconId)));
   assert.equal(await b.page.$('[data-command="train-longbowman"]'), null);
   const cat = await b.train(castle.id, 'dat-unit-40'); await b.art(cat.id, 'dat-unit-40');
   const bank = await b.snapshot(), camel = await b.train(stable.id, 'dat-unit-329'); await b.art(camel.id, 'dat-unit-329');
@@ -105,6 +108,6 @@ try {
   console.log(`BYZANTINE SMOKE GREEN (${b.pending ? 'pending' : 'published enabled'}; Dromon/Fire Ship training and upgrades, Greek Fire original projectile identities and tower damage)`);
 } catch (error) {
   const state = await b.snapshot();
-  console.error('BYZANTINE DIAGNOSTIC', JSON.stringify({ preview: await b.page.evaluate(() => (window as any).__civProbe.preview()), buttons: await b.page.$$eval('[data-command]', nodes => nodes.map(e => ({ key: e.getAttribute('data-command'), title: e.getAttribute('title') }))), players: state.players, entities: state.entities }));
+  console.error('BYZANTINE DIAGNOSTIC', JSON.stringify({ preview: await b.page.evaluate(() => (window as any).__civProbe.preview()), buttons: await b.page.$$eval('[data-command]', nodes => nodes.map(e => ({ key: e.getAttribute('data-command'), label: e.getAttribute('aria-label') ?? e.getAttribute('title') }))), players: state.players, entities: state.entities }));
   throw error;
 } finally { await b.close(); }

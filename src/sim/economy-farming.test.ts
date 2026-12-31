@@ -4,6 +4,7 @@ import { checksumState } from './checksum';
 import { applyCommand, createGame, farmFoodAmountFor, rulesForPlayer, stepGame } from './game';
 import type { Entity, GameState } from './types';
 import { importedRules, run, villagerOf, freeSpot } from './test-helpers/economy';
+import { trySoloLaunch } from '../launch-game';
 
 
 describe('the mill technologies', () => {
@@ -274,5 +275,171 @@ describe('farms', () => {
     });
     run(state, 2000);
     expect(farm.dead).toBe(true);
+  });
+});
+
+describe('fresh solo human match default auto-reseeding (#394)', () => {
+  const soloState = (seed: number): GameState => {
+    const launched = trySoloLaunch({ map: 'arabia', seed }, FALLBACK_RULES, message => {
+      throw new Error(`unexpected launch error: ${message}`);
+    })!;
+    expect(launched.state.players[1].autoReseedFarms).toBe(true);
+    expect(launched.state.players[2].autoReseedFarms).toBeUndefined();
+    return launched.state;
+  };
+
+  const buildCompleteFarm = (state: GameState, villager: Entity, around = villager.position): Entity => {
+    const woodBefore = state.players[1].wood;
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    if (state.players[1].wood < price) state.players[1].wood = price;
+    const target = freeSpot(state, 'farm', around);
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target,
+    })).toEqual({ ok: true });
+    const farm = state.entities.filter(e => e.kind === 'farm' && e.owner === 1 && !e.dead).at(-1)!;
+    for (let i = 0; i < 4000 && farm.buildProgress !== undefined; i++) stepGame(state);
+    expect(farm.buildProgress).toBeUndefined();
+    state.players[1].wood = woodBefore;
+    return farm;
+  };
+
+  const buildCompleteMill = (state: GameState, villager: Entity): Entity => {
+    const woodBefore = state.players[1].wood;
+    state.players[1].wood = Math.max(woodBefore, 500);
+    const target = freeSpot(state, 'mill', villager.position);
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds: [villager.id], building: 'mill', target,
+    })).toEqual({ ok: true });
+    const mill = state.entities.find(e => e.kind === 'mill' && e.owner === 1 && !e.dead)!;
+    mill.buildProgress = undefined;
+    state.players[1].wood = woodBefore;
+    return mill;
+  };
+
+  it('reseeds once and pays exact wood on depletion without toggling at a mill', () => {
+    const state = soloState(394);
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    const villager = villagerOf(state);
+    const farm = buildCompleteFarm(state, villager);
+    const where = { ...farm.position };
+    farm.amount = 1;
+    state.players[1].wood = price;
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
+    })).toEqual({ ok: true });
+    for (let i = 0; i < 600 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    run(state, 5);
+    const sown = state.entities.filter(
+      e => e.kind === 'farm' && e.owner === 1 && !e.dead
+        && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01);
+    expect(sown).toHaveLength(1);
+    expect(state.players[1].wood).toBe(0);
+    expect(villager.order).toEqual({ kind: 'build', targetId: sown[0].id });
+  });
+
+  it('does not reseed or spend wood when one short of the farm wood price', () => {
+    const state = soloState(395);
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    const villager = villagerOf(state);
+    const farm = buildCompleteFarm(state, villager);
+    const where = { ...farm.position };
+    farm.amount = 1;
+    state.players[1].wood = price - 1;
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
+    })).toEqual({ ok: true });
+    for (let i = 0; i < 600 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    run(state, 40);
+    expect(state.entities.some(
+      e => e.kind === 'farm' && e.owner === 1 && !e.dead
+        && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01)).toBe(false);
+    expect(state.players[1].wood).toBe(price - 1);
+  });
+
+  it('reseeds only one of two simultaneously depleting plots when wood covers one', () => {
+    const state = soloState(396);
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    const [v1, v2] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const farm1 = buildCompleteFarm(state, v1);
+    const farm2 = buildCompleteFarm(state, v2, farm1.position);
+    expect(farm1.id).not.toBe(farm2.id);
+    // Stage both farmers directly on their respective plots with identical tiny
+    // remaining food so both plots deplete on the exact same tick.
+    farm1.amount = 0.01;
+    farm2.amount = 0.01;
+    v1.position = { ...farm1.position };
+    v2.position = { ...farm2.position };
+    v1.carrying = undefined;
+    v2.carrying = undefined;
+    state.players[1].wood = price;
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [v1.id], target: farm1.position, targetId: farm1.id,
+    })).toEqual({ ok: true });
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [v2.id], target: farm2.position, targetId: farm2.id,
+    })).toEqual({ ok: true });
+    let tick1 = -1, tick2 = -1;
+    for (let i = 0; i < 60 && (tick1 < 0 || tick2 < 0); i++) {
+      stepGame(state);
+      if (tick1 < 0 && farm1.dead) tick1 = state.tick;
+      if (tick2 < 0 && farm2.dead) tick2 = state.tick;
+    }
+    expect(tick1).toBeGreaterThan(0);
+    expect(tick2).toBe(tick1);
+    run(state, 10);
+    const replacementFarms = state.entities.filter(
+      e => e.kind === 'farm' && e.owner === 1 && !e.dead && e.id !== farm1.id && e.id !== farm2.id);
+    expect(replacementFarms).toHaveLength(1);
+    expect(state.players[1].wood).toBe(0);
+    const builders = [v1, v2].filter(v => v.order.kind === 'build' && v.order.targetId === replacementFarms[0].id);
+    expect(builders).toHaveLength(1);
+  });
+
+  it('honors explicit toggle off (never charged) and re-enables on toggle back on', () => {
+    const state = soloState(397);
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    const [v1, v2] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const mill = buildCompleteMill(state, v2);
+    expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: false }))
+      .toEqual({ ok: true });
+    expect(state.players[1].autoReseedFarms).toBe(false);
+
+    const farm1 = buildCompleteFarm(state, v1);
+    const where1 = { ...farm1.position };
+    farm1.amount = 1;
+    state.players[1].wood = price * 4;
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [v1.id], target: farm1.position, targetId: farm1.id,
+    })).toEqual({ ok: true });
+    for (let i = 0; i < 600 && !farm1.dead; i++) stepGame(state);
+    expect(farm1.dead).toBe(true);
+    run(state, 20);
+    expect(state.entities.some(
+      e => e.kind === 'farm' && e.owner === 1 && !e.dead
+        && Math.hypot(e.position.x - where1.x, e.position.y - where1.y) < 0.01)).toBe(false);
+    expect(state.players[1].wood).toBe(price * 4);
+
+    // Toggle back ON: next depleting farm reseeds and pays once.
+    expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true }))
+      .toEqual({ ok: true });
+    expect(state.players[1].autoReseedFarms).toBe(true);
+    const farm2 = buildCompleteFarm(state, v1);
+    const where2 = { ...farm2.position };
+    farm2.amount = 1;
+    state.players[1].wood = price * 4;
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [v1.id], target: farm2.position, targetId: farm2.id,
+    })).toEqual({ ok: true });
+    for (let i = 0; i < 600 && !farm2.dead; i++) stepGame(state);
+    expect(farm2.dead).toBe(true);
+    run(state, 5);
+    const sown = state.entities.filter(
+      e => e.kind === 'farm' && e.owner === 1 && !e.dead
+        && Math.hypot(e.position.x - where2.x, e.position.y - where2.y) < 0.01);
+    expect(sown).toHaveLength(1);
+    expect(state.players[1].wood).toBe(price * 3);
+    expect(v1.order).toEqual({ kind: 'build', targetId: sown[0].id });
   });
 });

@@ -1,5 +1,5 @@
 import { applyCommand, stepGame } from '../sim/game';
-import { launchGame } from '../launch-game';
+import { launchHumanGame } from '../launch-game';
 import { exampleAiCommands } from '../sim/ai';
 import { observe } from '../sim/observe';
 import { assertSeatInvariant, isOccupied } from '../sim/army-teams';
@@ -62,9 +62,9 @@ export class SharedMatch {
     mode: GameMode = this.state.mode ?? 'random-map', populationLimit = this.state.populationLimit,
     wonderVictory = this.state.wonderVictory, randomSeed?: true): void {
     // Finish generation before touching live work, pending orders or setup.
-    const next = launchGame({ map, seed, civilizations, ...(randomSeed ? { randomSeed } : {}),
+    const next = launchHumanGame({ map, seed, civilizations, ...(randomSeed ? { randomSeed } : {}),
       ...(mode === 'regicide' ? { mode } : {}), ...(populationLimit !== undefined ? { populationLimit } : {}),
-      ...(wonderVictory ? { wonderVictory: true } : {}) }, this.state.rules);
+      ...(wonderVictory ? { wonderVictory: true } : {}) }, this.state.rules, this.liveController ? [1] : [1, 2]);
     this.liveController?.reset(this.settings.generation + 1);
     this.state = next.state;
     this.setup = next.setup;

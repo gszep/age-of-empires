@@ -21,7 +21,7 @@
     "test:live-agent": "RUN_LIVE_AGENT=1 tsx src/headless/live-agent.ts",
     "tools:setup": "tools/bootstrap.sh",
     "import:aoe2": "tools/import_aoe2.sh",
-    "test:import": "uv run --locked python -m unittest discover -s tools -p 'test_*.py' -v"
+    "test:import": "uv run --locked python tools/run_import_tests.py"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

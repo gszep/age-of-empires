@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { connectSharedMatch } from './client';
 import { SHARED_VERSION } from './protocol';
+import { createGame } from '../sim/game';
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
@@ -56,4 +57,33 @@ it.each([4, 6, 7, SHARED_VERSION + 1])('rejects incompatible host version %s ins
   await expect(connectSharedMatch(resume, notice)).rejects.toThrow('version mismatch');
   expect(notice).toHaveBeenCalledWith(expect.stringContaining('version mismatch'));
   expect(resume).not.toHaveBeenCalled();
+});
+
+it.each([
+  { label: 'ordinary shared host', liveSeat: undefined, expectedSeats: [1, 2] },
+  { label: 'live P2 shared host', liveSeat: { providerID: 'openai', modelID: 'test' }, expectedSeats: [1] },
+])('passes human default seats $expectedSeats to P1 initialState for $label (#394)', async ({ liveSeat, expectedSeats }) => {
+  vi.stubGlobal('location', { search: '', href: 'http://localhost/' });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ enabled: true, version: SHARED_VERSION, player: 1, liveSeat })));
+  const state = createGame(394);
+  class MockSocket {
+    static OPEN = 1;
+    readyState = MockSocket.OPEN;
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'join') {
+        this.onmessage?.({ data: JSON.stringify({ type: 'snapshot', state, settings: { paused: true, speed: 2, generation: 0 } }) });
+      }
+    }
+    close() {}
+  }
+  vi.stubGlobal('WebSocket', MockSocket);
+  vi.stubGlobal('MessageChannel', class { port1 = { onmessage: undefined }; port2 = { postMessage() {} }; });
+  const initialState = vi.fn(() => state);
+  const client = await connectSharedMatch(initialState);
+  expect(client).toBeDefined();
+  expect(initialState).toHaveBeenCalledWith(expectedSeats);
 });

@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
-import { worldToIso } from './iso';
-import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, blendInfluences, blendMasksFor, blendModeFor, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createTerrainPatch, insetConvex, updateSelectionOutline } from './world';
+import { TILE_H, TILE_W, worldToIso } from './iso';
+import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, SELECTION_OUTLINE_WIDTH, SELECTION_RING_SCALE, blendInfluences, blendMasksFor, blendModeFor, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createSelectionRing, createTerrainPatch, insetConvex, resolveSelectionMarker, updateSelectionOutline, updateSelectionRing } from './world';
 import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
 import { maskU, type ContentAssets } from './assets';
@@ -62,6 +62,166 @@ describe('updateSelectionOutline', () => {
     updateSelectionOutline(mesh, { x: 1.6, y: 1.6 });
     updateSelectionOutline(mesh, { x: 2, y: 0.5 });
     expectCorner(mesh, 0, { x: -2, y: -0.5 });
+  });
+});
+
+describe('resolveSelectionMarker', () => {
+  it('uses imported outline radii for round units rather than collision radius or a 0.4 floor', () => {
+    const villager = resolveSelectionMarker(
+      { kind: 'villager', dead: false, radius: 0.2 },
+      { shape: 'round', outline: [0.2, 0.2] },
+    );
+    const sheep = resolveSelectionMarker(
+      { kind: 'sheep', dead: false, radius: 0.3 },
+      { shape: 'round', outline: [0.3, 0.3] },
+    );
+    const scout = resolveSelectionMarker(
+      { kind: 'scout-cavalry', dead: false, radius: 0.25 },
+      { shape: 'round', outline: [0.4, 0.4] },
+    );
+    const ram = resolveSelectionMarker(
+      { kind: 'battering-ram', dead: false, radius: 0.45 },
+      { shape: 'round', outline: [0.8, 0.8] },
+    );
+    expect(villager).toEqual({ shape: 'round', half: { x: 0.2, y: 0.2 } });
+    expect(sheep).toEqual({ shape: 'round', half: { x: 0.3, y: 0.3 } });
+    expect(scout).toEqual({ shape: 'round', half: { x: 0.4, y: 0.4 } });
+    expect(ram).toEqual({ shape: 'round', half: { x: 0.8, y: 0.8 } });
+    expect(scout.half.x / villager.half.x).toBeCloseTo(2, 6);
+    expect(ram.half.x / scout.half.x).toBeCloseTo(2, 6);
+    expect(sheep.half.x / villager.half.x).toBeCloseTo(1.5, 6);
+  });
+
+  it('falls back to entity.radius without a 0.4 floor when no imported selection exists', () => {
+    expect(resolveSelectionMarker({ kind: 'villager', dead: false, radius: 0.2 }))
+      .toEqual({ shape: 'round', half: { x: 0.2, y: 0.2 } });
+    expect(resolveSelectionMarker({ kind: 'scout-cavalry', dead: false, radius: 0.25 }))
+      .toEqual({ shape: 'round', half: { x: 0.25, y: 0.25 } });
+    expect(resolveSelectionMarker({ kind: 'house', dead: false, radius: 1, footprint: { x: 1, y: 1 } }))
+      .toEqual({ shape: 'square', half: { x: 1, y: 1 } });
+    expect(resolveSelectionMarker({ kind: 'resource', dead: false, radius: 0.5 }))
+      .toEqual({ shape: 'square', half: { x: 0.5, y: 0.5 } });
+  });
+
+  it('keeps dead carcass selection overrides and non-square gate outlines', () => {
+    const boarSelection = {
+      shape: 'round' as const,
+      outline: [0.5, 0.5] as [number, number],
+      dead: { shape: 'square' as const, outline: [0.5, 0.5] as [number, number] },
+    };
+    expect(resolveSelectionMarker({ kind: 'boar', dead: false, radius: 0.5 }, boarSelection))
+      .toEqual({ shape: 'round', half: { x: 0.5, y: 0.5 } });
+    expect(resolveSelectionMarker({ kind: 'boar', dead: true, radius: 0.5 }, boarSelection))
+      .toEqual({ shape: 'square', half: { x: 0.5, y: 0.5 } });
+    expect(resolveSelectionMarker(
+      { kind: 'sheep', dead: true, radius: 0.3 },
+      { shape: 'round', outline: [0.3, 0.3] },
+    )).toEqual({ shape: 'round', half: { x: 0.3, y: 0.3 } });
+    expect(resolveSelectionMarker(
+      { kind: 'palisade-gate', dead: false, radius: 1, footprint: { x: 1, y: 0.5 } },
+      { shape: 'square', outline: [1, 0.5] },
+    )).toEqual({ shape: 'square', half: { x: 1, y: 0.5 } });
+  });
+});
+
+describe('updateSelectionRing', () => {
+  const ringExtents = (mesh: THREE.Mesh) => {
+    const positions = mesh.geometry.getAttribute('position');
+    let maxX = 0;
+    let maxY = 0;
+    for (let index = 0; index < positions.count; index++) {
+      maxX = Math.max(maxX, Math.abs(positions.getX(index)));
+      maxY = Math.max(maxY, Math.abs(positions.getY(index)));
+    }
+    return { rx: maxX, ry: maxY };
+  };
+
+  it('builds exact 2:1 iso ellipse outer semi-axes and constant band width across unit sizes', () => {
+    const mesh = createSelectionRing(0xf5f0dc);
+    const material = mesh.material as THREE.MeshBasicMaterial;
+    expect(material.side).toBe(THREE.DoubleSide);
+    expect(material.depthTest).toBe(false);
+    expect(material.depthWrite).toBe(false);
+    expect(material.transparent).toBe(true);
+
+    const diameters: Record<number, { rx: number; ry: number }> = {};
+    for (const radius of [0.2, 0.3, 0.4, 0.8]) {
+      updateSelectionRing(mesh, radius);
+      const expectedRx = radius * TILE_W * SELECTION_RING_SCALE;
+      const expectedRy = expectedRx * (TILE_H / TILE_W);
+      const extents = ringExtents(mesh);
+      expect(extents.rx).toBeCloseTo(expectedRx, 3);
+      expect(extents.ry).toBeCloseTo(expectedRy, 3);
+      diameters[radius] = extents;
+
+      const positions = mesh.geometry.getAttribute('position');
+      const segments = positions.count / 6;
+      for (let segment = 0; segment < segments; segment++) {
+        const base = segment * 6;
+        const o0 = { x: positions.getX(base), y: positions.getY(base) };
+        const o1 = { x: positions.getX(base + 1), y: positions.getY(base + 1) };
+        const i1 = { x: positions.getX(base + 2), y: positions.getY(base + 2) };
+        const i0 = { x: positions.getX(base + 5), y: positions.getY(base + 5) };
+        // Constant perpendicular band width on every segment, including villager (0.2).
+        expect(lineDistance(i0, o0, o1)).toBeCloseTo(SELECTION_OUTLINE_WIDTH, 3);
+        expect(lineDistance(i1, o0, o1)).toBeCloseTo(SELECTION_OUTLINE_WIDTH, 3);
+        // Inner vertices stay strictly inside the outer ellipse with positive radius.
+        expect(Math.hypot(i0.x, i0.y)).toBeGreaterThan(0);
+        expect(Math.hypot(i0.x, i0.y)).toBeLessThan(Math.hypot(o0.x, o0.y));
+        expect((i0.x / expectedRx) ** 2 + (i0.y / expectedRy) ** 2).toBeLessThan(1);
+        // Both triangles in every segment are wound counter-clockwise.
+        const area1 = (o1.x - o0.x) * (i1.y - o0.y) - (o1.y - o0.y) * (i1.x - o0.x);
+        const area2 = (i1.x - o0.x) * (i0.y - o0.y) - (i1.y - o0.y) * (i0.x - o0.x);
+        expect(area1).toBeGreaterThan(0);
+        expect(area2).toBeGreaterThan(0);
+      }
+    }
+    expect(diameters[0.4].rx / diameters[0.2].rx).toBeCloseTo(2, 5);
+    expect(diameters[0.8].rx / diameters[0.4].rx).toBeCloseTo(2, 5);
+    expect(diameters[0.3].rx / diameters[0.2].rx).toBeCloseTo(1.5, 5);
+  });
+
+  it('clamps band width safely on tiny or degenerate radii without inverting triangles', () => {
+    const mesh = createSelectionRing(0xffffff);
+    for (const radius of [0, -1, Number.NaN, 0.05, 0.1]) {
+      updateSelectionRing(mesh, radius);
+      const extents = ringExtents(mesh);
+      expect(extents.rx).toBeGreaterThan(0);
+      expect(extents.ry).toBeCloseTo(extents.rx * (TILE_H / TILE_W), 3);
+      const positions = mesh.geometry.getAttribute('position');
+      for (let tri = 0; tri < positions.count; tri += 3) {
+        const ax = positions.getX(tri), ay = positions.getY(tri);
+        const bx = positions.getX(tri + 1), by = positions.getY(tri + 1);
+        const cx = positions.getX(tri + 2), cy = positions.getY(tri + 2);
+        expect((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)).toBeGreaterThan(0);
+      }
+      for (let segment = 0; segment < positions.count / 6; segment++) {
+        const base = segment * 6;
+        const ox = positions.getX(base), oy = positions.getY(base);
+        const ix = positions.getX(base + 5), iy = positions.getY(base + 5);
+        expect(Math.hypot(ix, iy)).toBeGreaterThan(0);
+        expect(Math.hypot(ix, iy)).toBeLessThan(Math.hypot(ox, oy));
+      }
+    }
+  });
+
+  it('reshapes when a pooled ring moves between scout and villager and skips redundant updates', () => {
+    const mesh = createSelectionRing(0xffffff);
+    const positions = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+    updateSelectionRing(mesh, 0.4);
+    expect(ringExtents(mesh).rx).toBeCloseTo(0.4 * TILE_W * SELECTION_RING_SCALE, 3);
+    const scoutVersion = positions.version;
+    updateSelectionRing(mesh, 0.4);
+    expect(positions.version).toBe(scoutVersion);
+
+    updateSelectionRing(mesh, 0.2);
+    expect(ringExtents(mesh).rx).toBeCloseTo(0.2 * TILE_W * SELECTION_RING_SCALE, 3);
+    expect(positions.version).toBeGreaterThan(scoutVersion);
+    expect(mesh.geometry.boundingSphere?.radius).toBeCloseTo(0.2 * TILE_W * SELECTION_RING_SCALE, 2);
+
+    updateSelectionRing(mesh, 0.4);
+    expect(ringExtents(mesh).rx).toBeCloseTo(0.4 * TILE_W * SELECTION_RING_SCALE, 3);
+    expect(mesh.geometry.boundingSphere?.radius).toBeCloseTo(0.4 * TILE_W * SELECTION_RING_SCALE, 2);
   });
 });
 
@@ -159,10 +319,16 @@ describe('meshes that lie on the ground', () => {
   it('never leaves a clockwise ground quad on the culled side', () => {
     const assets = groundAssets();
     const ground = createGround(createGame(11), assets);
+    const ring = createSelectionRing(0xffffff);
+    updateSelectionRing(ring, 0.2);
+    const outline = createSelectionOutline(0xffffff);
+    updateSelectionOutline(outline, { x: 1.5, y: 1.5 });
     const meshes: [string, THREE.Mesh][] = [
       ['ground', ground.children[0] as THREE.Mesh],
       ['farm patch', createTerrainPatch(assets, 'farm', 1.5)!],
       ['footprint', createFootprint(1.5)],
+      ['selection outline', outline],
+      ['selection ring', ring],
     ];
     for (const [name, mesh] of meshes) {
       expect(mesh, `${name} was not built`).toBeDefined();
@@ -619,6 +785,9 @@ describe('meshes that lie on the ground', () => {
     // If the projection's handedness ever changes again this test fails
     // first, and the one above becomes a check of nothing rather than
     // silently passing.
+    const ring = createSelectionRing(0xffffff);
+    updateSelectionRing(ring, 0.2);
     expect(winding(createFootprint(1.5))).toBeGreaterThan(0);
+    expect(winding(ring)).toBeGreaterThan(0);
   });
 });

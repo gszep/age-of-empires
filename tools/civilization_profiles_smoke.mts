@@ -186,8 +186,11 @@ try {
     await page.waitForSelector(`[data-command="train-${own}"]`);
     assert.equal(await page.$(`[data-command="train-${foreign}"]`), null);
     const profile = civ === 'britons' ? manifest : manifest.civilizations.franks;
-    const button = await page.$eval(`[data-command="train-${own}"]`, e => ({ title: e.getAttribute('title'), icon: (e as HTMLElement).style.backgroundImage }));
-    assert.match(button.title ?? '', new RegExp(profile.entities[own].text.name));
+    const button = await page.$eval(`[data-command="train-${own}"]`, e => ({
+      label: e.getAttribute('aria-label'), title: e.getAttribute('title'), icon: (e as HTMLElement).style.backgroundImage,
+    }));
+    assert.equal(button.title, null, 'command buttons use in-game help without native title');
+    assert.match(button.label ?? '', new RegExp(profile.entities[own].text.name));
     assert(button.icon?.includes(String(profile.entities[own].iconId)), JSON.stringify(button));
     await click(`train-${own}`);
     await runUntil((s, kind) => s.entities.some((e: any) => e.owner === 1 && e.kind === kind), own);

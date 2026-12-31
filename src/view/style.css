@@ -137,6 +137,8 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   image-rendering: pixelated;
 }
 .command-button:disabled { filter: grayscale(0.9) brightness(0.6); cursor: default; }
+.command-button[data-status="researching"]:disabled { outline: calc(2px * var(--ui-scale)) solid rgba(255, 217, 102, 0.85); }
+.command-button[data-status="queued"]:disabled { outline: calc(2px * var(--ui-scale)) solid rgba(214, 194, 142, 0.65); }
 .command-button:not(:disabled):hover { filter: brightness(1.2); }
 .command-button:not(:disabled):active { filter: brightness(0.85); }
 .command-button.active { outline: calc(3px * var(--ui-scale)) solid #ffd966; }
@@ -144,6 +146,127 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   position: absolute; right: 8%; bottom: 4%;
   font-size: calc(26px * var(--text-scale));
   color: #ffe9a8; text-shadow: 0 0 3px #000;
+}
+
+/* #392: in-game command help panel anchored left above the bottom HUD. */
+#command-tooltip {
+  position: fixed;
+  z-index: 3;
+  pointer-events: none;
+  max-width: min(440px, calc(100vw - 20px));
+  max-height: calc(100vh - 20px);
+  overflow: hidden;
+  padding: 10px 13px;
+  background: rgba(12, 10, 7, 0.92);
+  border: 1px solid rgba(178, 146, 84, 0.78);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 232, 178, 0.14);
+  color: #f3ead2;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-weight: normal;
+  font-size: clamp(12.5px, calc(30px * var(--text-scale)), 15.5px);
+  line-height: 1.38;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#hud.reference-fonts #command-tooltip {
+  font-family: 'AoE2 HUD', Georgia, 'Times New Roman', serif;
+  font-weight: normal;
+}
+#command-tooltip[hidden] { display: none !important; }
+.command-tooltip-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 10px;
+  row-gap: 4px;
+}
+.command-tooltip-title {
+  font-weight: bold;
+  font-size: 1.06em;
+  color: #faf1dc;
+}
+.command-tooltip-costs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-weight: bold;
+  font-size: 0.96em;
+}
+.command-tooltip-cost {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #f3ead2;
+}
+.command-tooltip-cost.short { color: #f48f7e; }
+.command-tooltip-icon {
+  display: inline-block;
+  width: 1.12em;
+  height: 1.12em;
+  flex: none;
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+}
+.command-tooltip-swatch {
+  display: inline-block;
+  width: 0.65em;
+  height: 0.65em;
+  border-radius: 50%;
+  flex: none;
+}
+.command-tooltip-swatch.resource-food { background: #d95d74; }
+.command-tooltip-swatch.resource-wood { background: #4f9e59; }
+.command-tooltip-swatch.resource-gold { background: #e4bd47; }
+.command-tooltip-swatch.resource-stone { background: #a9b2bc; }
+.command-tooltip-status {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 8px;
+  border-left: 2px solid rgba(244, 177, 131, 0.85);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 0.95em;
+}
+.command-tooltip-status.tone-locked { color: #f6b692; border-left-color: #f48f7e; }
+.command-tooltip-status.tone-active { color: #ffe082; border-left-color: #ffd966; }
+.command-tooltip-status.tone-queued { color: #e5d5a5; border-left-color: #c9b478; }
+.command-tooltip-status-line { overflow-wrap: anywhere; }
+.command-tooltip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #e9dfc7;
+}
+.command-tooltip-paragraph { overflow-wrap: anywhere; }
+.command-tooltip-upgrades {
+  color: #b5a78b;
+  font-style: italic;
+  font-size: 0.94em;
+  overflow-wrap: anywhere;
+}
+.command-tooltip-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 2px;
+  color: #f3ead2;
+  font-size: 0.95em;
+}
+.command-tooltip-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.command-tooltip-hotkey {
+  color: #d6c28e;
+  font-size: 0.92em;
+  padding-top: 2px;
+  border-top: 1px solid rgba(178, 146, 84, 0.28);
 }
 
 #selection-panel {
@@ -544,7 +667,13 @@ canvas.battlefield { display: block; position: absolute; inset: 0; }
   width: calc(85px * var(--ui-scale)); height: calc(87px * var(--ui-scale));
   font-size: 0;
   border: var(--native-button-border) solid var(--native-border-color);
-  background: var(--menu-close-icon), var(--native-button-normal) center / 100% 100%;
+  /* The X is the first layer, scaled to fit and centred rather than left at
+     its default auto size, where the tall cross overflowed the button and
+     cropped to a single diagonal stroke (#390). The button layer behind it
+     still fills the hitbox, and hover/pressed swap only the images. */
+  background:
+    var(--menu-close-icon) center / contain no-repeat,
+    var(--native-button-normal) center / 100% 100%;
 }
 #menu-dialog.native-pause .menu-close:hover,
 #menu-dialog.native-pause .menu-close:focus-visible {

@@ -56,7 +56,12 @@ describe('one household match', () => {
       host.restart(setup.seed, setup.map, undefined, undefined, undefined, undefined, setup.randomSeed);
       const guest = JSON.parse(JSON.stringify(host.snapshot()));
       expect(guest.setup).toMatchObject(setup);
-      expect(synchronizationHash(guest.state)).toBe(synchronizationHash(createGame(guest.setup.seed)));
+      expect(guest.state.players[1].autoReseedFarms).toBe(true);
+      expect(guest.state.players[2].autoReseedFarms).toBe(true);
+      const expected = createGame(guest.setup.seed);
+      expected.players[1].autoReseedFarms = true;
+      expected.players[2].autoReseedFarms = true;
+      expect(synchronizationHash(guest.state)).toBe(synchronizationHash(expected));
       return guest.setup;
     };
     const first = start({ map: 'arabia', ...launchSeed() });
@@ -76,7 +81,12 @@ describe('one household match', () => {
     }
     host.restart(7, 'black-forest');
     expect(host.state.mapgenVersion).toBe(4);
-    expect(synchronizationHash(host.state)).toBe(synchronizationHash(createGame(7, undefined, undefined, 'black-forest')));
+    expect(host.state.players[1].autoReseedFarms).toBe(true);
+    expect(host.state.players[2].autoReseedFarms).toBe(true);
+    const expected = createGame(7, undefined, undefined, 'black-forest');
+    expected.players[1].autoReseedFarms = true;
+    expected.players[2].autoReseedFarms = true;
+    expect(synchronizationHash(host.state)).toBe(synchronizationHash(expected));
   });
   it.each([0, 2] as const)('preserves Islands fish generation %s over two-client JSON/rejoin; restart uses current', version => {
     const state = createGame(95, undefined, undefined, 'islands', undefined, undefined, undefined, version);
@@ -92,7 +102,12 @@ describe('one household match', () => {
     }
     host.restart(95, 'islands');
     expect(host.state.mapgenVersion).toBe(2);
-    expect(synchronizationHash(host.state)).toBe(synchronizationHash(createGame(95, undefined, undefined, 'islands')));
+    expect(host.state.players[1].autoReseedFarms).toBe(true);
+    expect(host.state.players[2].autoReseedFarms).toBe(true);
+    const expected = createGame(95, undefined, undefined, 'islands');
+    expected.players[1].autoReseedFarms = true;
+    expected.players[2].autoReseedFarms = true;
+    expect(synchronizationHash(host.state)).toBe(synchronizationHash(expected));
   });
 
   it.each([false, true])('preserves idle trebuchet policy through two-client JSON/rejoin, but restarts current (legacy=%s)', legacy => {
@@ -210,5 +225,54 @@ describe('one household match', () => {
     const message = host.advance();
     expect(message.type === 'tick' && message.commands).toEqual([]);
     expect(host.state.entities.find(e => e.id === tc.id)?.dead).not.toBe(true);
+  });
+
+  it('defaults auto-reseed for both seats on non-live restart and only P1 on live restart (#394)', () => {
+    const shared = new SharedMatch(createGame(42));
+    shared.restart(394, 'arabia');
+    expect(shared.state.players[1].autoReseedFarms).toBe(true);
+    expect(shared.state.players[2].autoReseedFarms).toBe(true);
+    const expectedBoth = createGame(394);
+    expectedBoth.players[1].autoReseedFarms = true;
+    expectedBoth.players[2].autoReseedFarms = true;
+    expect(synchronizationHash(shared.state)).toBe(synchronizationHash(expectedBoth));
+
+    const controller = new LiveController({ createStrategy: () => ({ decide: () => [] }) });
+    try {
+      const live = new SharedMatch(createGame(42), undefined, controller);
+      live.restart(394, 'arabia');
+      expect(live.state.players[1].autoReseedFarms).toBe(true);
+      expect(live.state.players[2].autoReseedFarms).toBeUndefined();
+      const expectedLive = createGame(394);
+      expectedLive.players[1].autoReseedFarms = true;
+      expect(synchronizationHash(live.state)).toBe(synchronizationHash(expectedLive));
+    } finally { controller.stop(); }
+  });
+
+  it('keeps an explicit auto-reseed opt-out synchronized across ticks and late rejoin (#394)', () => {
+    const host = new SharedMatch(createGame(42));
+    host.humanTwo = true;
+    host.restart(394, 'arabia');
+    const clients: GameState[] = [1, 2].map(() => JSON.parse(JSON.stringify(host.snapshot())).state);
+    // Place completed mills for both players via authoritative state setup, then toggle P1 off via command.
+    for (const state of [host.state, ...clients]) {
+      const rule = state.rules.buildings.mill;
+      state.entities.push({
+        id: 9001, kind: 'mill', owner: 1, position: { x: 40, y: 40 },
+        hp: rule.hp, maxHp: rule.hp, radius: rule.radius, activity: 'idle', order: { kind: 'idle' },
+      });
+    }
+    const rejected: string[] = [];
+    host.enqueue(1, { kind: 'reseed', player: 1, buildingId: 9001, enabled: false }, reason => rejected.push(reason));
+    for (let i = 0; i < 120; i++) {
+      follow(host, ...clients);
+      if (i === 50) clients[1] = JSON.parse(JSON.stringify(host.snapshot())).state;
+    }
+    expect(rejected).toEqual([]);
+    for (const state of [host.state, ...clients]) {
+      expect(state.players[1].autoReseedFarms).toBe(false);
+      expect(state.players[2].autoReseedFarms).toBe(true);
+      expect(synchronizationHash(state)).toBe(synchronizationHash(host.state));
+    }
   });
 });

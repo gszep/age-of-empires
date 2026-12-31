@@ -244,8 +244,10 @@ export interface PlayerState {
   retainedHousing?: number;
   /**
    * Whether a villager whose farm goes fallow sows it again on the spot,
-   * paying the farm's wood. Off until enabled at a Mill or, in v13+ matches,
-   * an Inca Settlement. Player-wide: losing the venue does not clear it.
+   * paying the farm's wood. Off by default in core `createGame`/`launchGame`,
+   * enabled at creation for fresh human seats (`launchHumanGame`, #394), and
+   * toggled at a Mill or, in v13+ matches, an Inca Settlement. Player-wide:
+   * losing the venue does not clear it.
    */
   autoReseedFarms?: boolean;
   /** Raw resources spent on completed research; absent legacy counters = 0. */

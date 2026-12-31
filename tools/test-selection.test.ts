@@ -163,6 +163,29 @@ describe('actual reverse graph selection', () => {
     write('src/data.json', '{');
     await expectFull(['src/leaf.ts'], /uncertain/);
   });
+  it('resolves relative CSS imports in reverse without marking importers opaque, and fails closed on missing or symlinked CSS', async () => {
+    write('src/panel.css', '.panel { color: #f3ead2; }');
+    write('src/unrelated.css', '.other { display: block; }');
+    write('src/barrel.ts', 'import "./panel.css"; export { value } from "./leaf";');
+    write('src/unrelated.ts', 'import "./unrelated.css"; export const value = 1;');
+    // Unrelated TS change does not pull in unrelated CSS importer.
+    expect(await select(['src/leaf.ts'])).toMatchObject({ full: false, tests: ['src/affected.test.ts', ...critical] });
+    // Editing an imported CSS file selects its importer's tests without bailing to full.
+    expect(await select(['src/panel.css'])).toMatchObject({ full: false, tests: ['src/affected.test.ts', ...critical] });
+    // Untraced CSS @import fails closed to full.
+    write('src/panel.css', '@import "./unrelated.css";');
+    await expectFull(['src/leaf.ts'], /css @import/);
+    await expectFull(['src/panel.css'], /css @import/);
+    // Missing CSS import fails closed to full.
+    write('src/panel.css', '.panel { color: #f3ead2; }');
+    write('src/barrel.ts', 'import "./missing.css"; export { value } from "./leaf";');
+    await expectFull(['src/leaf.ts'], /unresolved module \.\/missing\.css/);
+    // Symlinked CSS fails closed to full.
+    symlinkSync('panel.css', resolve(root, 'src/link.css'));
+    git('add', 'src/link.css');
+    write('src/barrel.ts', 'import "./link.css"; export { value } from "./leaf";');
+    await expectFull(['src/leaf.ts'], /unresolved module \.\/link\.css/);
+  });
   it('discovers spec, JS, JSX, TSX and module-format tests too', async () => {
     const extra = ['src/a.spec.tsx', 'src/b.test.mts', 'tools/c.spec.mjs', 'src/d.test.jsx', 'src/e.test.cts'];
     for (const file of extra) write(file, `import "${file.startsWith('tools/') ? '../src/' : './'}leaf";`);

@@ -72,11 +72,11 @@ try {
   await page.screenshot({ path: join(OUT, 'harbour.png') });
   await query({ type: 'select', ids: [ships[0].id] });
   await sleep(800);
-  const buttons = await page.evaluate(() => [...document.querySelectorAll('.command-button')].map(b => (b as HTMLElement).title));
+  const buttons = await page.evaluate(() => [...document.querySelectorAll('.command-button')].map(b => b.getAttribute('aria-label') || (b as HTMLElement).title));
   console.log('ship buttons', buttons);
   await query({ type: 'select', ids: [dock.id] });
   await sleep(800);
-  console.log('dock buttons', await page.evaluate(() => [...document.querySelectorAll('.command-button')].map(b => (b as HTMLElement).title)));
+  console.log('dock buttons', await page.evaluate(() => [...document.querySelectorAll('.command-button')].map(b => b.getAttribute('aria-label') || (b as HTMLElement).title)));
   const name = await page.evaluate(() => document.querySelector('#selection-panel, .selection-panel')?.textContent?.slice(0, 120));
   console.log('selection', name);
   await page.screenshot({ path: join(OUT, 'harbour-dock.png') });

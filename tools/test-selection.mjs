@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { relative, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
@@ -13,6 +13,7 @@ export const criticalTests = [
   'src/protocol/protocol.test.ts',
 ];
 const source = /\.[cm]?[jt]sx?$/;
+const stylesheet = /\.css$/;
 const test = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const fixture = /(?:^|\/)(?:__[^/]+__|fixtures?|helpers?|support|generated|test-utils|test-stubs)(?:\/|\.)|(?:config|setup|test-helper)\.[cm]?[jt]sx?$/i;
 const currentDocs = /^docs\/(?:status|handoff|backlog|overnight)\.md$/;
@@ -114,19 +115,31 @@ function graph(root, files, seeds) {
         if (specifier !== 'vitest') opaque.add(file);
         continue;
       }
-      const found = ts.resolveModuleName(specifier, resolve(root, file), parsed.options, ts.sys, cache).resolvedModule;
-      if (!found) throw new Error(`unresolved module ${specifier} from ${file}`);
-      if (found.isExternalLibraryImport) { opaque.add(file); continue; }
-      const local = relative(root, found.resolvedFileName).replaceAll('\\', '/');
-      if (!files.has(local) || !lstatSync(resolve(root, local)).isFile())
-        throw new Error(`missing or unknown dependency: ${local}`);
+      let local;
+      if (specifier.startsWith('.') && stylesheet.test(specifier)) {
+        const candidate = resolve(dirname(resolve(root, file)), specifier);
+        const rel = relative(root, candidate).replaceAll('\\', '/');
+        if (rel.startsWith('../') || rel === '..' || !files.has(rel) || !existsSync(candidate) || !lstatSync(candidate).isFile())
+          throw new Error(`unresolved module ${specifier} from ${file}`);
+        local = rel;
+      } else {
+        const found = ts.resolveModuleName(specifier, resolve(root, file), parsed.options, ts.sys, cache).resolvedModule;
+        if (!found) throw new Error(`unresolved module ${specifier} from ${file}`);
+        if (found.isExternalLibraryImport) { opaque.add(file); continue; }
+        local = relative(root, found.resolvedFileName).replaceAll('\\', '/');
+        if (!files.has(local) || !lstatSync(resolve(root, local)).isFile())
+          throw new Error(`missing or unknown dependency: ${local}`);
+      }
       if (!reverse.has(local)) reverse.set(local, new Set());
       reverse.get(local).add(file);
       if (source.test(local)) {
         if (/\.d\.[cm]?ts$/.test(local)) throw new Error(`runtime hidden by declaration: ${local}`);
         pending.add(local);
       } else if (local.endsWith('.json')) JSON.parse(readFileSync(resolve(root, local), 'utf8'));
-      else opaque.add(file); // Other non-code loaders may have implicit inputs.
+      else if (stylesheet.test(local)) {
+        if (/@import\b/i.test(readFileSync(resolve(root, local), 'utf8')))
+          throw new Error(`css @import not traced: ${local}`);
+      } else opaque.add(file); // Other non-code loaders may have implicit inputs.
     }
   }
   return { reverse, opaque };
@@ -150,8 +163,10 @@ export async function selectTests({ root = process.cwd(), changed, base = 'origi
         throw new Error(`unknown, deleted or non-regular path: ${file}`);
       if (currentDocs.test(file)) return fullSelection(`current-claims consumer: ${file}`);
       if (/^docs\/.*\.md$/.test(file)) continue;
-      if (!file.startsWith('src/') || !source.test(file) || fixture.test(file))
+      if (!file.startsWith('src/') || !(source.test(file) || stylesheet.test(file)) || fixture.test(file))
         return fullSelection(`configuration, tool, fixture, asset or unknown input: ${file}`);
+      if (stylesheet.test(file) && /@import\b/i.test(readFileSync(resolve(root, file), 'utf8')))
+        return fullSelection(`css @import not traced: ${file}`);
     }
     const globals = [...files].filter(file => /(?:^|\/)[^/]*config\.[cm]?[jt]s$/.test(file) || file === 'src/test-setup.ts');
     // Start with ALL tests, not just changed tests; otherwise opaque consumers and
@@ -164,7 +179,7 @@ export async function selectTests({ root = process.cwd(), changed, base = 'origi
     // ordinary document is unprovable. Real-repo docs therefore usually go full.
     if (docs.length && opaque.size) return fullSelection('documentation may be consumed by opaque runtime inputs');
     const selected = new Set(critical);
-    const implicit = changed.some(file => source.test(file)) ? reach(opaque, reverse) : new Set();
+    const implicit = changed.some(file => source.test(file) || stylesheet.test(file)) ? reach(opaque, reverse) : new Set();
     for (const file of tests) if (reached.has(file) || implicit.has(file)) selected.add(file);
     return { full: false, reason: docs.length ? 'unconsumed ordinary docs; critical tests' : 'dependency graph + opaque consumers + critical tests', tests: [...selected].sort() };
   } catch (error) {

@@ -54,11 +54,11 @@ try {
   await sleep(600);
   const buttons = await page.evaluate(() => [...document.querySelectorAll('.command-button')]
     .map(button => ({
-      title: button.title,
+      label: button.getAttribute('aria-label') || button.title,
       art: getComputedStyle(button).backgroundImage !== 'none',
     })));
   for (const button of buttons) {
-    console.log(`${button.art ? 'art   ' : 'NO ART'} ${button.title}`);
+    console.log(`${button.art ? 'art   ' : 'NO ART'} ${button.label}`);
   }
 
   // The minimap's own pixels: which colours it is actually drawing.

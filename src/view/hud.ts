@@ -6,12 +6,14 @@
  */
 import { materialUrl, iconUrl, ownedIconUrl, type ImportedHotkey, type PlayerColors, type UiAssets } from './assets';
 import { placeCommands } from './command-grid';
+import { CommandTooltip, formatCommandAriaLabel, type CommandHelp, type CommandHelpStatKind } from './command-help';
 import { widgetBox } from './layout';
 import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
 import { SetupScreen } from './setup-screen';
 import { launchSeed } from '../match-setup';
 import { Minimap, type MinimapColorMode, type MinimapFilter } from './minimap';
+import { wireMinimapPointer } from './map-input';
 import { DiplomacyDialog, type TributeDraft } from './diplomacy';
 import { TechTreeDialog } from './techtree';
 import './techtree.css';
@@ -23,7 +25,7 @@ import { POPULATION_LIMITS } from '../sim/population';
 import { WONDER_YEARS } from '../sim/wonder';
 import { AGE_SDF_TREATMENT, COUNTER_SDF_TREATMENT, SDFLabels, type SDFTreatment, type Tint } from './sdf-text';
 import { WonderPanel } from './wonder';
-import type { GameState, PlayerId, Point, ReadonlyGameState } from '../sim/types';
+import type { GameState, PlayerId, Point, ReadonlyGameState, ResourceKind } from '../sim/types';
 import { seatValue } from '../sim/army-teams';
 
 /**
@@ -65,6 +67,10 @@ export interface CommandButton {
   slot?: number;
   /** The reference's tooltip for it, already plain text, shown under the label. */
   help?: string;
+  /** Structured in-game hover help rendered above the command panel (#392). */
+  tooltip?: CommandHelp;
+  /** Optional status marker for disabled next-age / research states. */
+  statusKind?: 'locked' | 'researching' | 'queued';
   hotkey?: string;
   binding?: ImportedHotkey;
   icon?: string; // css background url
@@ -115,8 +121,20 @@ export interface HudCallbacks {
   onCancelTraining(buildingId: number, index: number): void;
   onCancelResearch?(buildingId: number, index: number): void;
   onMinimapNavigate(point: Point): void;
-  /** The flare button, then a minimap click: signal that spot (canvas point). */
+  /** The flare button, then one click on the minimap: signal that spot
+   * (canvas point). The consumer disarms the flare only when the spot is on
+   * the map — the same guard as movement; an off-board click keeps it armed.
+   * A click on the map itself drops the same flare without this callback
+   * (#389). */
   onFlare(point: Point): void;
+  /** The flare button's armed state changed. Arming it is the newest armed
+   * intent: main clears its own armed command modes, so only one intent is
+   * ever armed (#391 review). */
+  onFlareArmed(armed: boolean): void;
+  /** A right press on the minimap: order the selected owned units to that
+   * ground spot (canvas point), Shift queueing like a press on the map
+   * (#391). Never navigates, drags or opens a context menu. */
+  onMinimapOrder(point: Point, queue: boolean): void;
   onSelectIdleVillager(): void;
   onMenu(action: 'resume' | 'restart' | 'pause' | 'quit'): void;
   onReplayFile(record: unknown): void;
@@ -148,6 +166,9 @@ export class Hud {
   options: OptionsDialog;
   private palette = 'default';
   private commandGrid!: HTMLElement;
+  private commandTooltip!: CommandTooltip;
+  private lastCommandLayout = '';
+  private lastSelectionIdentity = '';
   private selectionPanel!: HTMLElement;
   private resourceValues: Record<string, HTMLElement> = {};
   private sdfLabels: SDFLabels;
@@ -167,8 +188,9 @@ export class Hud {
   private buttons = new Map<string, HTMLButtonElement>();
   private lastCommandSignature = '';
   private lastQueueSignature = '';
-  /** The flare button was pressed: the next minimap click drops one. */
-  private flareArmed = false;
+  /** The flare button was pressed: the next valid left click drops one, on
+   * the map or the minimap (#389). */
+  private flareArm = false;
   /** Whether the score panel is up; the player-stats ribbon toggles it. */
   private scoresShown = true;
   private onResize = (): void => this.applyScale();
@@ -283,6 +305,7 @@ export class Hud {
 
   /** Detach every DOM node and listener this HUD owns (hot reload rebuilds it). */
   destroy(): void {
+    this.commandTooltip?.destroy();
     this.sdfLabels.destroy();
     this.options.close();
     this.closeLab();
@@ -368,10 +391,11 @@ export class Hud {
       </div>
       <div id="bottombar-strip" class="panel"></div>
       <div id="command-panel" class="panel"><div id="command-grid"></div></div>
+      <div id="command-tooltip" role="tooltip" hidden></div>
       <div id="selection-panel" class="panel"><div id="civ-emblem"></div><div id="selection-content"></div><div id="training-active"></div><div id="training-queue"></div></div>
       <div id="map-panel" class="panel">
         <canvas id="minimap-canvas" width="240" height="130"></canvas>
-        <button class="map-button" data-widget="ButtonFlare" data-map="flare" title="Flare: click the minimap to signal a spot"></button>
+        <button class="map-button" data-widget="ButtonFlare" data-map="flare" title="Flare: click the map or the minimap to signal a spot"></button>
         <button class="map-button active" data-widget="ButtonPlayer" data-map="players" title="Show or hide the player scores"></button>
         <button class="map-button" data-widget="ButtonColor" data-map="color" title="Minimap colour mode: Color"></button>
         <button class="map-button" data-widget="ButtonFilter" data-map="filter" title="Minimap display filter: All"></button>
@@ -417,6 +441,7 @@ export class Hud {
       button.title = this.strings.options ?? 'Options';
       if (!button.classList.contains('menu-button')) button.textContent = button.title;
       button.addEventListener('click', () => {
+        this.commandTooltip?.hide();
         this.callbacks.onSound('button_ui'); this.toggleMenu(false); this.callbacks.onOptions?.();
       });
     }
@@ -463,6 +488,30 @@ export class Hud {
       this.resourceValues[resource] = this.root.querySelector(`[data-value="${resource}"]`)!;
     }
     this.commandGrid = this.root.querySelector('#command-grid')!;
+    this.commandTooltip = new CommandTooltip(
+      this.root.querySelector<HTMLElement>('#command-tooltip')!,
+      this.root.querySelector<HTMLElement>('#command-panel')!,
+      this.commandGrid,
+      {
+        resourceIcon: (resource: ResourceKind) => {
+          const cap = resource[0].toUpperCase() + resource.slice(1);
+          return materialUrl(this.ui, `StatIcons${cap}`) ?? materialUrl(this.ui, `Resource${cap}`);
+        },
+        statIcon: (kind: CommandHelpStatKind) => {
+          const materials: Record<CommandHelpStatKind, string> = {
+            hp: 'StatIconsHp',
+            damage: 'StatIconsDamage',
+            pierceAttack: 'StatIconsPierceAttack',
+            armor: 'StatIconsArmor',
+            pierceArmor: 'StatIconsRange-Armor',
+            range: 'StatIconsRange',
+            garrison: 'StatIconsGarrison',
+          };
+          return materialUrl(this.ui, materials[kind]);
+        },
+      },
+      () => this.menuOpen || this.modalOpen,
+    );
     this.selectionPanel = this.root.querySelector('#selection-content')!;
     this.messageBox = this.root.querySelector('#game-message')!;
     this.menuDialog = this.root.querySelector('#menu-dialog')!;
@@ -532,13 +581,19 @@ export class Hud {
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
     this.root.addEventListener('click', event => {
       const target = event.target as HTMLElement;
-      const command = target.closest<HTMLElement>('[data-command]')?.dataset.command;
+      const commandButton = target.closest<HTMLElement>('[data-command]');
+      if (commandButton && (commandButton as HTMLButtonElement).disabled) return;
+      const command = commandButton?.dataset.command;
+      if (command === 'diplomacy' || command === 'techtree' || command === 'objectives' || command === 'market-tribute') {
+        this.commandTooltip?.hide();
+      }
       if (command === 'idle-villager') this.callbacks.onSelectIdleVillager();
       else if (command) this.callbacks.onCommand(command, event.shiftKey);
       const map = target.closest<HTMLElement>('[data-map]')?.dataset.map;
       if (map === 'flare') {
-        this.flareArmed = !this.flareArmed;
-        target.closest<HTMLElement>('[data-map]')!.classList.toggle('active', this.flareArmed);
+        this.flareArm = !this.flareArm;
+        target.closest<HTMLElement>('[data-map]')!.classList.toggle('active', this.flareArm);
+        this.callbacks.onFlareArmed(this.flareArm);
         return;
       }
       // The ribbon beside the minimap (`ButtonPlayer`, the player-stats
@@ -604,30 +659,36 @@ export class Hud {
       }
     });
     const minimapCanvas = this.root.querySelector<HTMLCanvasElement>('#minimap-canvas')!;
-    const navigate = (event: PointerEvent) => {
-      const rect = minimapCanvas.getBoundingClientRect();
-      const x = (event.clientX - rect.left) / rect.width * minimapCanvas.width;
-      const y = (event.clientY - rect.top) / rect.height * minimapCanvas.height;
-      this.callbacks.onMinimapNavigate({ x, y });
-    };
-    minimapCanvas.addEventListener('pointerdown', event => {
-      // An armed flare takes the click instead of the camera.
-      if (this.flareArmed) {
-        this.flareArmed = false;
-        this.root.querySelector('[data-map="flare"]')?.classList.remove('active');
-        const rect = minimapCanvas.getBoundingClientRect();
-        this.callbacks.onFlare({
-          x: (event.clientX - rect.left) / rect.width * minimapCanvas.width,
-          y: (event.clientY - rect.top) / rect.height * minimapCanvas.height,
-        });
-        return;
-      }
-      navigate(event);
-      const move = (moveEvent: PointerEvent) => navigate(moveEvent);
-      const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
-      addEventListener('pointermove', move);
-      addEventListener('pointerup', up);
+    // The minimap's pointer rules (#391, #389) live in map-input.ts, where
+    // they can be regression-tested without a booted page.
+    wireMinimapPointer(minimapCanvas, {
+      navigate: point => this.callbacks.onMinimapNavigate(point),
+      order: (point, queue) => this.callbacks.onMinimapOrder(point, queue),
+      flare: point => {
+        if (!this.flareArm) return false;
+        // onFlare spends the arm only when the spot is on the map; a
+        // refused press keeps it armed for the next click (#389 review).
+        this.callbacks.onFlare(point);
+        return true;
+      },
     });
+  }
+
+  /** Disarm the flare button and clear its pressed styling; true when one
+   * was armed. A click whose spot is on the map — on either surface (#389) —
+   * Escape, or a newer armed intent consumes it; an off-board press leaves
+   * it armed. */
+  consumeFlare(): boolean {
+    if (!this.flareArm) return false;
+    this.flareArm = false;
+    this.root.querySelector('[data-map="flare"]')?.classList.remove('active');
+    return true;
+  }
+
+  /** True while the flare button is armed: the next valid left click on the
+   * map or the minimap drops it (#389). */
+  get flareArmed(): boolean {
+    return this.flareArm;
   }
 
   /** Uniform HUD scale from the 3840x2160 widget reference space. */
@@ -724,6 +785,7 @@ export class Hud {
     const scale = Math.max(0.24, Math.min(innerHeight / 2160, innerWidth / REFERENCE_WIDTH));
     this.root.style.setProperty('--ui-scale', String(scale));
     this.sdfLabels.resize(scale, devicePixelRatio);
+    this.commandTooltip?.reposition();
   }
 
   configureMapMenu(
@@ -799,6 +861,7 @@ export class Hud {
 
   toggleMenu(open?: boolean): void {
     const wantOpen = open ?? this.menuDialog.classList.contains('hidden');
+    if (wantOpen) this.commandTooltip?.hide();
     this.menuDialog.classList.toggle('hidden', !wantOpen);
     // The lab surface hangs off the pause dialog; a closed pause menu never
     // leaves it stranded open behind an invisible dialog.
@@ -906,6 +969,7 @@ export class Hud {
    * labelled entry and, before a match, from the start screen's Single
    * Player — never a native in-game menu action. */
   openLab(): void {
+    this.commandTooltip?.hide();
     this.setup.open();
   }
 
@@ -946,6 +1010,7 @@ export class Hud {
 
   /** Errors that need acknowledgement use the owned generic OK modal. */
   showPopup(text: string): void {
+    this.commandTooltip?.hide();
     const popup = this.root.querySelector<HTMLDialogElement>('#popup-dialog')!;
     popup.querySelector('#popup-message')!.textContent = text;
     popup.querySelector('button')!.textContent = this.strings.ok ?? 'OK';
@@ -976,6 +1041,7 @@ export class Hud {
 
   confirmDelete(text: string, yes = 'Yes', no = 'No'): Promise<ConfirmationResult> {
     if (this.confirmationOpen) return Promise.resolve('aborted');
+    this.commandTooltip?.hide();
     const dialog = this.root.querySelector<HTMLDialogElement>('#confirm-dialog')!;
     dialog.querySelector('#confirm-message')!.textContent = text;
     buttonText(dialog.querySelector<HTMLElement>('[data-answer="yes"]')!, yes);
@@ -995,39 +1061,74 @@ export class Hud {
     });
   }
 
+  private applyCommandButton(element: HTMLButtonElement, button: CommandButton, blank: string): void {
+    element.disabled = !button.enabled;
+    element.removeAttribute('title');
+    element.setAttribute('aria-label', formatCommandAriaLabel(button));
+    if (button.statusKind) element.dataset.status = button.statusKind;
+    else delete element.dataset.status;
+    element.classList.toggle('active', Boolean(button.active));
+    element.style.backgroundImage = button.icon ? `${button.icon}, ${blank}` : blank;
+    const existingKey = element.querySelector<HTMLElement>('.hotkey');
+    if (button.hotkey) {
+      const label = button.hotkey.toUpperCase();
+      if (existingKey) {
+        existingKey.textContent = label;
+      } else {
+        const key = document.createElement('span');
+        key.className = 'hotkey';
+        key.textContent = label;
+        element.appendChild(key);
+      }
+    } else if (existingKey) {
+      existingKey.remove();
+    }
+  }
+
+  hideCommandTooltip(): void {
+    this.commandTooltip?.hide();
+  }
+
   setCommands(buttons: CommandButton[]): void {
     const signature = JSON.stringify(buttons);
     if (signature === this.lastCommandSignature) return;
     this.lastCommandSignature = signature;
-    this.commandGrid.innerHTML = '';
-    this.buttons.clear();
+    const placed = placeCommands(buttons);
+    const layout = placed.map(button => button?.id ?? '').join('|');
     const blank = this.texture('ButtonCmdIconNormal');
-    // Every cell is rendered, empty ones as a spacer, so a button's cell is
-    // its position on screen and not its rank in the list.
-    for (const button of placeCommands(buttons)) {
-      if (!button) {
-        const spacer = document.createElement('div');
-        spacer.className = 'command-cell';
-        this.commandGrid.appendChild(spacer);
-        continue;
+    if (layout === this.lastCommandLayout && this.commandGrid.childElementCount === placed.length) {
+      for (const button of placed) {
+        if (!button) continue;
+        const element = this.buttons.get(button.id);
+        if (element) this.applyCommandButton(element, button, blank);
       }
-      const element = document.createElement('button');
-      element.className = 'command-button';
-      element.dataset.command = button.id;
-      element.disabled = !button.enabled;
-      element.title = `${button.label}${button.hotkey ? ` (${button.hotkey.toUpperCase()})` : ''}`
-        + (button.help ? `\n\n${button.help}` : '');
-      if (button.active) element.classList.add('active');
-      element.style.backgroundImage = button.icon ? `${button.icon}, ${blank}` : blank;
-      if (button.hotkey) {
-        const key = document.createElement('span');
-        key.className = 'hotkey';
-        key.textContent = button.hotkey.toUpperCase();
-        element.appendChild(key);
+    } else {
+      this.lastCommandLayout = layout;
+      this.commandGrid.replaceChildren();
+      this.buttons.clear();
+      // Every cell is rendered, empty ones as a spacer, so a button's cell is
+      // its position on screen and not its rank in the list.
+      for (const button of placed) {
+        if (!button) {
+          const spacer = document.createElement('div');
+          spacer.className = 'command-cell';
+          this.commandGrid.appendChild(spacer);
+          continue;
+        }
+        const element = document.createElement('button');
+        element.type = 'button';
+        element.className = 'command-button';
+        element.dataset.command = button.id;
+        this.applyCommandButton(element, button, blank);
+        element.addEventListener('pointerenter', () => this.commandTooltip.showFor(button.id));
+        element.addEventListener('pointerleave', () => {
+          if (this.commandTooltip.activeCommandId === button.id) this.commandTooltip.hide();
+        });
+        this.commandGrid.appendChild(element);
+        this.buttons.set(button.id, element);
       }
-      this.commandGrid.appendChild(element);
-      this.buttons.set(button.id, element);
     }
+    this.commandTooltip.sync(placed);
   }
 
   /**
@@ -1045,6 +1146,15 @@ export class Hud {
   }
 
   setSelection(info: SelectionInfo | undefined): void {
+    const selectionIdentity = !info
+      ? ''
+      : info.members
+        ? `g:${info.members.map(m => m.id).join(',')}`
+        : `s:${info.name}:${info.icon ?? ''}`;
+    if (selectionIdentity !== this.lastSelectionIdentity) {
+      this.lastSelectionIdentity = selectionIdentity;
+      this.commandTooltip?.hide();
+    }
     this.setTrainingQueue(info?.trainingQueue, info?.progress?.name !== undefined);
     const activeFill = this.root.querySelector<HTMLElement>('.production-progress');
     if (activeFill) activeFill.style.width = `${Math.max(0, Math.min(1, info?.progress?.fraction ?? 0)) * 100}%`;
@@ -1273,6 +1383,7 @@ export class Hud {
   }
 
   showEnd(victory: boolean): void {
+    this.commandTooltip?.hide();
     this.resolveConfirmation?.('aborted');
     this.closePopup();
     placeEndScreen(this.root, this.ui, victory);

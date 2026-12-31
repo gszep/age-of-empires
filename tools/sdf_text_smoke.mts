@@ -20,7 +20,7 @@ if (ui) { ui.base = '/__sdf/assets/'; if (params.has('before')) delete ui.sdfFon
   if (params.has('broken')) ui.sdfFont.pages = ['absent.png']; }
 const noop = () => {};
 const hud = new Hud(document.body, ui, { onCommand: noop, onSelectMember: noop, onCancelTraining: noop,
-  onMinimapNavigate: noop, onFlare: noop, onSelectIdleVillager: noop, onMenu: noop, onReplayFile: noop,
+  onMinimapNavigate: noop, onFlare: noop, onFlareArmed: noop, onMinimapOrder: noop, onSelectIdleVillager: noop, onMenu: noop, onReplayFile: noop,
   onSound: noop, onStartMatch: () => false });
 const state = createGame(92);
 const status = { workers: {wood:0, food:0, gold:0, stone:0}, villagers:3, idle:3,

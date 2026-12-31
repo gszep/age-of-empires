@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LiveController, MAX_LIVE_COMMANDS, type LiveControllerStatus } from './live-controller';
 import type { Strategy } from '../headless/runner';
 import type { StrategyInputMessage } from '../protocol/types';
-import type { Command } from '../sim/types';
+import type { Command, PlayerId } from '../sim/types';
 import { createGame } from '../sim/game';
 import { observe } from '../sim/observe';
+import { TICK_SECONDS } from '../sim/data';
 import { MatchGrant } from '../agents/protocol';
 import { opencodeStrategy } from '../headless/opencode-strategy';
 import { OpenCodeClient } from '../headless/opencode-client';
@@ -303,5 +304,58 @@ describe('LiveController', () => {
     for (const timeoutMs of [0, -1, NaN, Infinity, 300_001]) {
       expect(() => new LiveController({ createStrategy, timeoutMs })).toThrow('timeout');
     }
+  });
+
+  it('speaks for an explicit army seat through the injected scoped gate and attributes rejections to that seat', async () => {
+    const command3: Command = { kind: 'stop', player: 3, entityIds: [7] };
+    const inputs: StrategyInputMessage[] = [];
+    let round = 0;
+    const controller = new LiveController({
+      commandSeat: 3,
+      validateCommand: command => command.player === 3,
+      createStrategy: () => ({
+        decide: snapshot => { inputs.push(snapshot); return round++ === 0 ? [command3] : []; },
+      }),
+    });
+    await controller.requestDecision(input, 0, 0);
+    expect(controller.dequeueCommands(1, 0)).toEqual([command3]);
+    controller.recordRejection(5, command3, 'no owned units matched');
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 6, 0);
+    // Rejection feedback names the controller's own seat, not the legacy P2.
+    expect(inputs[1].rejected).toEqual([{
+      time: 5 * TICK_SECONDS, player: 3, command: command3, reason: 'no owned units matched',
+    }]);
+    controller.stop();
+  });
+
+  it('refuses army-seat batches without a scoped gate, and a scoped gate never lets a seat speak for another', async () => {
+    const statuses: LiveControllerStatus[] = [];
+    // The default gate stays the legacy two-player wire validator: seats 3..5
+    // are refused with no fallback admission; a scoped gate is what admits them.
+    const legacy = new LiveController({
+      createStrategy: () => ({ decide: () => [{ kind: 'stop', player: 3, entityIds: [1] }] }),
+      onStatus: status => statuses.push(status),
+    });
+    await legacy.requestDecision(input, 0, 0);
+    expect(legacy.dequeueCommands(1, 0)).toEqual([]);
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
+    legacy.stop();
+    const spoofer = new LiveController({
+      commandSeat: 4,
+      validateCommand: command => command.player === 4,
+      createStrategy: () => ({ decide: () => [{ kind: 'stop', player: 2, entityIds: [1] }] }),
+      onStatus: status => statuses.push(status),
+    });
+    await spoofer.requestDecision(input, 0, 0);
+    expect(spoofer.dequeueCommands(1, 0)).toEqual([]);
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
+    spoofer.stop();
+    expect(() => new LiveController({
+      commandSeat: 9 as unknown as PlayerId, createStrategy: () => ({ decide: () => [] }),
+    })).toThrow('seat');
+    expect(() => new LiveController({
+      createStrategy: () => ({ decide: () => [] }), decisionIntervalMs: 0,
+    })).toThrow('cadence');
   });
 });

@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { launchGame, trySoloLaunch } from './launch-game';
+import { launchGame, launchHumanGame, trySoloLaunch } from './launch-game';
 import { launchSeed, MAX_MAP_SEED } from './match-setup';
 import { batchSeeds } from './headless/batch';
-import { prepareMatch } from './headless/runner';
+import { prepareMatch, replayRecord, runMatch } from './headless/runner';
 import { FALLBACK_RULES as rules } from './sim/data';
 import { createGame } from './sim/game';
 import { checksumState } from './sim/checksum';
@@ -28,7 +28,11 @@ it('solo keeps a rejected pin and wraps a random launch without drawing again', 
   expect(draw).toHaveBeenCalledTimes(1);
   expect(setup.seed).toBe(MAX_MAP_SEED);
   expect(next.setup).toEqual({ map, seed: 1, randomSeed: true });
-  expect(checksumState(next.state)).toBe(checksumState(createGame(1, rules, undefined, map)));
+  expect(next.state.players[1].autoReseedFarms).toBe(true);
+  expect(next.state.players[2].autoReseedFarms).toBeUndefined();
+  const expected = createGame(1, rules, undefined, map);
+  expected.players[1].autoReseedFarms = true;
+  expect(checksumState(next.state)).toBe(checksumState(expected));
   expect(report).toHaveBeenCalledTimes(1);
 });
 
@@ -70,4 +74,47 @@ it('resolves random batch seeds before swapping sides and skips a failed candida
   vi.spyOn(relics, 'placeMapRelics').mockImplementationOnce(fail);
   expect(batchSeeds(2, undefined, { map }, rules)).toEqual([352, 353]);
   expect(batchSeeds(2, 351, { map }, rules)).toEqual([351, 352]);
+});
+
+it('enables auto-reseed only on fresh human launches while keeping core, headless and replay defaults off (#394)', async () => {
+  const core = createGame(394, rules);
+  const launched = launchGame({ map: 'arabia', seed: 394 }, rules);
+  expect(core.players[1].autoReseedFarms).toBeUndefined();
+  expect(core.players[2].autoReseedFarms).toBeUndefined();
+  expect(launched.state.players[1].autoReseedFarms).toBeUndefined();
+  expect(launched.state.players[2].autoReseedFarms).toBeUndefined();
+  expect(checksumState(launched.state)).toBe(checksumState(core));
+
+  const humanDefault = launchHumanGame({ map: 'arabia', seed: 394 }, rules);
+  expect(humanDefault.state.players[1].autoReseedFarms).toBe(true);
+  expect(humanDefault.state.players[2].autoReseedFarms).toBeUndefined();
+  const expectedP1 = createGame(394, rules);
+  expectedP1.players[1].autoReseedFarms = true;
+  expect(checksumState(humanDefault.state)).toBe(checksumState(expectedP1));
+
+  // Unoccupied seat ids are ignored without inventing seat keys.
+  const humanBoth = launchHumanGame({ map: 'arabia', seed: 394 }, rules, [1, 2, 3]);
+  expect(humanBoth.state.players[1].autoReseedFarms).toBe(true);
+  expect(humanBoth.state.players[2].autoReseedFarms).toBe(true);
+  expect(Object.hasOwn(humanBoth.state.players, 3)).toBe(false);
+  const expectedBoth = createGame(394, rules);
+  expectedBoth.players[1].autoReseedFarms = true;
+  expectedBoth.players[2].autoReseedFarms = true;
+  expect(checksumState(humanBoth.state)).toBe(checksumState(expectedBoth));
+
+  const solo = trySoloLaunch({ map: 'arabia', seed: 394 }, rules, () => { throw new Error('unexpected error'); })!;
+  expect(solo.state.players[1].autoReseedFarms).toBe(true);
+  expect(solo.state.players[2].autoReseedFarms).toBeUndefined();
+  expect(checksumState(solo.state)).toBe(checksumState(expectedP1));
+
+  // Headless runner and replay remain byte-identical with auto-reseed unset.
+  const idle = { decide: () => [] };
+  const { record } = await runMatch({ version: 2, seed: 394, maxTimeSeconds: 5 }, { 1: idle, 2: idle }, rules);
+  let sawState = false;
+  expect(replayRecord(JSON.parse(JSON.stringify(record)), rules, state => {
+    sawState = true;
+    expect(state.players[1].autoReseedFarms).toBeUndefined();
+    expect(state.players[2].autoReseedFarms).toBeUndefined();
+  })).toEqual({ ok: true, checked: 1 });
+  expect(sawState).toBe(true);
 });

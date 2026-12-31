@@ -73,7 +73,8 @@ try {
   assert.equal(initial.entities.find((e: any) => e.id === worker.id).maxHp, 80);
   await query({ type: 'select', ids: [tc.id] });
   await page.waitForSelector('[data-command="train-villager"]');
-  assert.match(await page.$eval('[data-command="train-villager"]', e => e.getAttribute('title') ?? ''), /75/);
+  assert.equal(await page.$eval('[data-command="train-villager"]', e => e.getAttribute('title')), null);
+  assert.match(await page.$eval('[data-command="train-villager"]', e => e.getAttribute('aria-label') ?? ''), /75/);
   assert.equal(await page.$('[data-command="research-feudal-age"]'), null, 'opponent research does not leak into the command grid');
   await page.locator('[data-command="train-villager"]').click();
   const queued = await query({ type: 'snapshot' });
@@ -95,7 +96,8 @@ try {
   await query({ type: 'select', ids: [worker.id] });
   await page.locator('[data-command="page-economic"]').click();
   await page.waitForSelector('[data-command="build-house"]');
-  assert.match(await page.$eval('[data-command="build-house"]', e => e.getAttribute('title') ?? ''), /7/);
+  assert.equal(await page.$eval('[data-command="build-house"]', e => e.getAttribute('title')), null);
+  assert.match(await page.$eval('[data-command="build-house"]', e => e.getAttribute('aria-label') ?? ''), /7/);
   const before = await query({ type: 'snapshot' });
   await page.locator('[data-command="build-house"]').click();
   const screen = await page.evaluate(at => (window as any).__civilizationProbe.screen(at), target);

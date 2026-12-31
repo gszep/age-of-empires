@@ -29,7 +29,7 @@ interface ChecksumMismatch {
 
 /** Absence of a shared endpoint is a standalone host; failure of one is not.
  * Keep startup pending until discovery recovers, just like socket reconnects. */
-async function sharedConfiguration(notice?: (text: string) => void): Promise<{ version: number; player: PlayerId } | undefined> {
+async function sharedConfiguration(notice?: (text: string) => void): Promise<{ version: number; player: PlayerId; liveSeat?: unknown } | undefined> {
   for (;;) {
     try {
       const response = await fetch('/__match/config', { cache: 'no-store' });
@@ -252,7 +252,11 @@ export class SharedClient {
   }
 }
 
-export async function connectSharedMatch(initialState?: () => GameState | undefined, notice?: (text: string) => void, setup?: MatchSetup): Promise<SharedClient | undefined> {
+export async function connectSharedMatch(
+  initialState?: (seats: readonly PlayerId[]) => GameState | undefined,
+  notice?: (text: string) => void,
+  setup?: MatchSetup,
+): Promise<SharedClient | undefined> {
   // An independent browser match for solo play and QA, even on the shared host.
   if (new URLSearchParams(location.search).get('solo') === '1') return;
   const config = await sharedConfiguration(notice);
@@ -266,6 +270,7 @@ export async function connectSharedMatch(initialState?: () => GameState | undefi
   const player: PlayerId = requested === '2' ? 2 : requested === '1' ? 1 : config.player;
   const client = new SharedClient(player);
   client.onNotice = notice;
-  await client.connect(player === 1 ? initialState?.() : undefined, player === 1 ? setup : undefined);
+  const seats: readonly PlayerId[] = config.liveSeat ? [1] : [1, 2];
+  await client.connect(player === 1 ? initialState?.(seats) : undefined, player === 1 ? setup : undefined);
   return client;
 }

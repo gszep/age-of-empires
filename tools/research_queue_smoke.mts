@@ -71,7 +71,11 @@ try {
     assert.equal(both.purse[key], initial.purse[key] - researchCostFor(state, 1, 'loom')[key] - researchCostFor(state, 1, second)[key]);
   }
   assert.equal(await page.$('[data-command="research-loom"]'), null, 'active duplicate excluded');
-  assert.equal(await page.$(`[data-command="research-${second}"]`), null, 'waiting duplicate excluded');
+  if (second === 'feudal-age') {
+    assert.equal(await page.$eval(`[data-command="research-${second}"]`, e => (e as HTMLButtonElement).disabled), true, 'queued next age stays visible and disabled');
+  } else {
+    assert.equal(await page.$(`[data-command="research-${second}"]`), null, 'waiting duplicate excluded');
+  }
   receipt.portraits = await page.$$eval(`${active}, ${waiting}`, buttons => buttons.map(b => ({
     title: b.getAttribute('title'), index: (b as HTMLElement).dataset.index, image: getComputedStyle(b).backgroundImage,
   })));

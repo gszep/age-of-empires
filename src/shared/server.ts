@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Plugin } from 'vite';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS } from '../sim/data';
-import { launchGame, LaunchError } from '../launch-game';
+import { launchHumanGame, LaunchError } from '../launch-game';
 import { launchSeed, validGameMode, validMatchSetup } from '../match-setup';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
@@ -62,7 +62,11 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         // Fallback for a guest joining before player one. A saved host
         // never depends on the success of an unrelated random launch.
         const civilizations = profile ? { 1: rules.civilization.key, 2: profile } : undefined;
-        const initial = launchGame({ map: 'arabia', ...launchSeed(), ...(civilizations ? { civilizations } : {}) }, rules);
+        const initial = launchHumanGame(
+          { map: 'arabia', ...launchSeed(), ...(civilizations ? { civilizations } : {}) },
+          rules,
+          liveController ? [1] : [1, 2],
+        );
         match = new SharedMatch(initial.state, initial.setup, liveController);
       } else {
         let saved;
