@@ -3,6 +3,7 @@ import { availableParallelism } from 'node:os';
 import { configDefaults, defineConfig } from 'vitest/config';
 import { gameCompression } from './tools/vite-compression';
 import { gameWatchScope } from './tools/vite-watch';
+import { maxTestWorkers } from './tools/vitest-workers';
 import { agentsPagePlugin } from './src/agents/server/plugin';
 
 /**
@@ -82,13 +83,15 @@ export default defineConfig({
     exclude: [...configDefaults.exclude, '.claude/**', '.local/**'],
     testTimeout: 30_000,
     setupFiles: ['./src/test-setup.ts'],
-    // About one worker per physical core (at least four), capped at eight to
+    // About one worker per physical core (at least four), capped at sixteen to
     // leave room for play and build. On the 6-core/12-thread verification host, 8 SMT
     // workers made 18 s owned simulations take ~25 s of their 30 s clock; 6
     // workers kept them at 17-20 s for +20 s suite wall time (#299).
+    // Raising the cap 8→16 changes nothing there (the half-of-threads term
+    // still picks 6) and lets a 32-core host run 16 instead of 8.
     // File isolation remains enabled; CLI/env worker overrides still work.
     minWorkers: 1,
-    maxWorkers: Math.min(8, availableParallelism(), Math.max(4, Math.ceil(availableParallelism() / 2))),
+    maxWorkers: maxTestWorkers(availableParallelism()),
   },
   // Public deployments must never package locally converted Microsoft assets.
   // The viewer automatically uses its open fallback when this directory is absent.

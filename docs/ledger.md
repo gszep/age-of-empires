@@ -1,5 +1,31 @@
 # Ledger of approximations
 
+## Scout Auto Scout (#387)
+
+- **Owned sources:** `depot_813781/resources/_common/dat/hotkeys.json` maps
+  `AUTO_SCOUT` (`button_action_list: [213]`, string `19350`) to `G` (Definitive),
+  `P` (Classic), `F` (HD) and `L` (Left-handed); `IconAction075` provides the
+  compass-rose action icon. Pinned DAT `trait` bit `16` (`0x10`) marks the
+  eligible scout families (Scout Cavalry 448, Light Cavalry 546, Hussar 441,
+  Eagle line 751–753, Winged Hussar 1707, and Inca Champi Scout line
+  2550/2588/2552/2554). Official AoE2DE patch notes (#35584, #111772, #153015)
+  establish manual-order takeover with no resumption, eligibility for trained
+  scouts, and idle-only activation in the Stop slot.
+- **Chosen Lab exploration policy, not DE's internal heuristic:** `sim/auto-scout.ts`
+  builds a walkability grid strictly from the owning player's explored tiles,
+  terrain on explored tiles, visible/allied static obstacles, and fogged memory
+  snapshots (never reading unexplored terrain or hidden entities). A deterministic
+  8-connected BFS selects reachable explored frontier tiles (falling back to
+  shoreline/barrier vision frontiers when no direct walkable frontier remains),
+  scoring by BFS distance, heading continuity, unexplored neighbor count, and a
+  multi-scout target spread penalty, with tile-index tie-breaking and zero extra
+  RNG. Unreachable targets are recorded in a bounded per-order backoff list so
+  scouts stop cleanly rather than oscillating on impassable edges. Native DE's
+  exact path-choosing heuristic and unexplored-sector weighting are not claimed.
+  Eligibility is checked via a static DAT-ID/kind/class/startingScout predicate
+  so existing `FALLBACK_RULES` checkpoint hashes stay unchanged without a full
+  asset re-import.
+
 ## Opt-in army scenario, fixed teams and conquest (#374)
 
 **Chosen Lab policy, awaiting native calibration:** seats on the same explicit team
@@ -1538,7 +1564,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Context cursor bindings | owned native CUR files, actual header dimensions/hotspots; bindings follow the first selected unit's pure order plan, defensive targeting or a producer's rally command. Build/repair/unload modes take precedence; unsupported repair targets use CSS `not-allowed` | images/hotspots **owned** from `resources/_common/cursors`; selecting the `32x32` filename family and mapping current actions/group priority are **inferred** integration, not a recovered DE cursor-state table. `flag32x32.cur` is actually 48×48 with hotspot (9,43); convert is (15,15). Missing assets use the ordinary CSS cursor | `import_ui.py`, `view/cursors.ts`, `game.ts` `resolveUnitOrder`/`planContextCommand`, `main.ts` | #51 |
 | Remembered Gaia interaction | hover/picking/selection read last-seen positions and metadata instead of hidden live objects; a vanished remembered target falls back to moving to the clicked last-seen location | **chosen** integration with existing authoritative visibility/memory; prevents the old picker bypass for unseen Gaia from leaking through new cursor feedback. Stale-target movement is a project UX fallback, not a measured DE command-resolution rule | `view/selection.ts` `contextTargets`, `main.ts`, `game.ts` `applyCommand` | #51 |
 | Selecting units over farms | left-click selects the nearest eligible living unit when the distance picker would otherwise choose a farm; context orders/cursors retain the crop target | Ability to manually select the villager is **human-requested** (#289). Farm-only priority is a **chosen** picking policy consistent with the ground patch under unit art, not a recovered native hit-test algorithm. Retains the existing radius-adjusted distance and 0.9-tile tolerance, visibility/interpolation, and distance-based carcass/ordinary-building picking. Owned and fallback browser clicks cover the villager, exposed field, Shift selection and right-click gathering | `view/selection.ts` `pickTarget`, `main.ts`, `tools/farm_selection_smoke.mts` | #289 |
-| Sprite shadow profile/composition | imported Default `shadow_strength` (1.0), black `shadow_color`. Building masks accumulate over ground before applying the owned clamp/double; other sprites retain direct alpha blending | Profile and shader operation **owned**; working in sRGB **measured** on towers. Retaining source-over coverage accumulation, reusing Default for every biome and limiting the new pass to buildings are **inferred**. [Calibration and remaining overlap error](shadow-overlap-calibration.md#building-shadow-transfer-379). No separate TC multiplier | `building-shadows.ts`, `sprites.ts` `configureShadow`, `import_content.py` `shadow_profile` | #379, #149 |
+| Sprite shadow profile/composition | imported Default `shadow_strength` (1.0), black `shadow_color`. Ground-casting sprite masks (buildings, trees, units, resources, ships, remembered fog snapshots, rally flags and scatter) accumulate transmission over ground before applying the owned clamp/double in sRGB | Profile and shader operation **owned**; working in sRGB **measured** on towers. Retaining source-over coverage accumulation and reusing Default for every biome are **inferred**. [Calibration and remaining overlap error](shadow-overlap-calibration.md#building-shadow-transfer-379). No separate TC, tree or unit multiplier | `building-shadows.ts`, `sprites.ts` `configureShadow`, `import_content.py` `shadow_profile` | #379, #395, #396, #149 |
 | World terrain hillshade | `+dx-dy` over shared corner heights, applied to base terrain and blend overlays; existing strength 0.035, base 0.82, normalized-altitude contribution 0.16 and clamp 0.68–1 retained | Direction **human/reference-informed** by the 2026-09-22 editor capture (index records orientation only; original bytes/height grid unavailable). Strength/altitude/clamp remain **chosen**, not DE shader equivalence. Owned `TerrainSolid_vs/ps` transform/sample the tile; `TerrainAttributes_ps` samples `g_LightmapTexture` into output zw, and `CombineTerrainSpriteSMP_ps` names base/ambient/diffuse lighting. Our vertex shade is not that lightmap/compositor. **Measured** normalized linear-sRGB 5×5 world crops at 2/3 native projection scale: imported right faces 0.946/0.948, left 0.809/0.809; before correction front faces were both ≈0.949. The unshaded identical-geometry/UV draw cancels texture variation; no absolute reference RGB calibration is claimed | `world.ts` `createGround`, `tools/world_relief_smoke.mts` | #160; full composite #149 |
 | Selection outline width and colour, scene background | 2.5 px constant-width iso band (shared by square outlines and round rings, clamped on tiny rings below tip curvature radius), `0xf5f0dc`, `0x18140c` | chosen | `main.ts`, `world.ts` | #377 |
 | Round selection ring radius | DAT `selection.outline` half-extents (fallback `entity.radius`, 0.05-tile guard, no 0.4 floor) projected at `0.75 * TILE_W` horizontal / `TILE_H / TILE_W` vertical | outline radii **owned** from DAT `outline_size_x/_y` (fallback `entity.radius`); `0.75 * TILE_W` projection scale, band width and colour remain **chosen** approximations, not measured DE pixel parity | `main.ts`, `world.ts` | #377 |
@@ -1546,6 +1572,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Which build targets take the seed-sowing graphic | the farm | inferred (engine rule) | `sprites.ts` | — |
 | Resource cheat key | `Ctrl+Alt+R` adds 1000 of each resource to the local player; solo only | 1000 per resource matches AoE2's remembered `cheese steak jimmy's`/`lumberjack`/`robin hood`/`rock on` codes (**inferred**, not read from owned files). The key is **chosen**: every F-key and Alt+R are bound in the owned hotkey profiles, and there is no chat to type codes into (#138). Not in the protocol schema, so shared servers and agents reject it | `main.ts`, `game.ts` `cheat-resources` | — |
 | Farm construction stages | under construction a farm shows `Farm Cnst1/2/3` (terrains 29/30/31, `g_fc1-3`) for build progress below 1/3, below 2/3 and the rest, then `Farm1` (7) | terrains and textures **owned**; the farm's `foundation_terrain_id` is 7 and the DAT gives no stage thresholds, so equal thirds are **inferred** | `sprites.ts` `farmTerrainSlot`, `import-spec.json` | #296 |
+| Spent/fallow farm plots | harvest-depleted farms (`dead && hp > 0 && amount <= 0 && buildProgress === undefined`) keep a view-only fallow patch for 180 game seconds, drawing `farm-dead` (terrain 8, `g_fm2`) if imported or `farm-construction` (`g_fc1`) with dry-earth tint `0xc4c0b6` otherwise, and clearing when overlapped by a visible living building | DAT unit 357 (`FARM_D`) owns `foundation_terrain_id = 8` (`Farm2`, `g_fm2`, string 4711 `"Farm, Dead"`) and type-12 lifetime 180 s; because `farm-dead` is not yet in the deployed manifest, reusing `g_fc1` with tint `0xc4c0b6` and tracking the 180 s plot view-side (keeping simulation state, saves and replay checksums unchanged) is **chosen** | `view/fallow-farms.ts`, `view/sprites.ts`, `view/world.ts`, `main.ts` | #393 |
 | Farm furrow pitch | `FARM_TILES_PER_SPAN = 10` (twelve furrows across) | **human** ("approx 12"); `terrain_dimensions` shown not to mean tiles per span | `world.ts` | — |
 | Farm furrow orientation | quarter turn | human ("amend by 90 degrees"), retired by the handedness flip | `world.ts` | — |
 | Fog edge softness | `FOG_EDGE_INNER/OUTER` 0.425/0.575 | chosen, then halved by eye | `world.ts` | — |

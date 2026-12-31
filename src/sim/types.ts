@@ -71,7 +71,9 @@ export type Order =
   /** A unit walking into its own side's building to shelter there. */
   | { kind: 'garrison'; targetId: number }
   | { kind: 'cross-wall'; targetId: number }
-  | { kind: 'unload'; target: Point };
+  | { kind: 'unload'; target: Point }
+  /** Continuous deterministic exploration using only player-known fog. */
+  | { kind: 'auto-scout'; target?: Point; heading?: Point; failed?: number[] };
 
 export interface Entity {
   id: number;
@@ -424,6 +426,8 @@ export type Command =
       orientation?: 'x' | 'y' }
   | { kind: 'rally'; player: PlayerId; buildingId: number; target: Point; targetId?: number }
   | { kind: 'stop'; player: PlayerId; entityIds: number[] }
+  /** Start Auto Scout on owned scout-line units; cancelled immediately by stop or any manual order. */
+  | { kind: 'auto-scout'; player: PlayerId; entityIds: number[] }
   | { kind: 'research'; player: PlayerId; buildingId: number; tech: string }
   /** Toggle player-wide farm re-sowing at an owned Mill or Inca Settlement (v13+ matches). */
   | { kind: 'reseed'; player: PlayerId; buildingId: number; enabled: boolean }

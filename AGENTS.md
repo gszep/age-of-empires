@@ -78,7 +78,7 @@ npm run verify:owned > .local/verify-owned.log 2>&1
 - Verification builds with `OPEN_CONTENT_ONLY=1`: do not copy the local owned
   asset tree into `dist` on every check. Owned checks still read source depots and
   `public/`. Per-stage logs/timings are under `.local/verification/`.
-- Vitest uses about one worker per physical core (4–8), a 30 s test timeout, and a
+- Vitest uses about one worker per physical core (4–16), a 30 s test timeout, and a
   macrotask yield after each test. CPU contention can otherwise report a worker
   RPC failure after every assertion passed. `--maxWorkers=1` now overrides the
   default; `VITEST_MAX_FORKS`/`VITEST_MAX_THREADS` still work for checkpoint runs.

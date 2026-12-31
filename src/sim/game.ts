@@ -31,6 +31,8 @@ import { placeMapRelics } from './relic-placement';
 import relicReference from './refdata/relic-placement.json';
 import { applyTreason, livingKings, matchOver, placeRegicideStart } from './regicide';
 import { createVisibility, isEntityVisible, updateVisibility } from './visibility';
+import { buildKnownNavGrid, canAutoScout, pickAutoScoutTarget, targetStillReveals } from './auto-scout';
+export { canAutoScout } from './auto-scout';
 import type {
   AnimalKind, BuildingKind, Command, Entity, GameState, Order, PlayerId, Point, Projectile, ResourceKind,
   UnitKind, ReadonlyGameState, DeepReadonly, GameMode,
@@ -650,26 +652,29 @@ function farmAvailable(state: GameState, farm: Entity, gatherer: Entity): boolea
   return !farmer || farmer.id === gatherer.id;
 }
 
-function isGatherable(state: GameState, entity: Entity, gatherer: Entity, claimAbandonedFarm = false): boolean {
+function isGatherable(state: GameState, entity: Entity, gatherer: Entity, explicit = false): boolean {
   // A boat gathers fish and nothing else; a villager casts for fish from the
   // bank as it picks a bush, and its reach is what decides which fish.
   if (gatherer.kind !== 'villager' && gatherer.kind !== 'fishing-ship') return false;
   if (gatherer.kind === 'fishing-ship') return (isFishNode(entity) || (entity.kind === 'fish-trap'
     && entity.owner === gatherer.owner && entity.buildProgress === undefined && farmAvailable(state, entity, gatherer)))
     && !entity.dead && (entity.amount ?? 0) > 0;
-  if (entity.kind === 'resource') return true;
+  if (entity.kind === 'resource') return !entity.dead && (entity.amount ?? 0) > 0;
   if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) {
-    // A carcass is food for whoever reaches it. A live herdable is food only
-    // for the player it has walked over to; a live deer or boar has to be
+    // A carcass is food for whoever reaches it. A live herdable is food for
+    // its owner, and an explicit player/rally order may also walk a villager
+    // over to claim and gather an unclaimed Gaia herdable; automatic
+    // continuation stays on already-owned herds. A live deer or boar has to be
     // hunted down first.
     if ((entity.amount ?? 0) <= 0) return false;
     if (entity.dead) return true;
-    return rulesForPlayer(state, entity.owner).units[entity.kind].herdRange !== undefined && entity.owner === gatherer.owner;
+    return rulesForPlayer(state, entity.owner).units[entity.kind].herdRange !== undefined
+      && (entity.owner === gatherer.owner || (explicit && entity.owner === 0));
   }
   // Owned help26149 permits explicit abandoned-farm capture. Automatic target
   // searches keep their existing own-farm policy. Reservations span owners.
   return entity.kind === 'farm' && (entity.owner === gatherer.owner
-    || (claimAbandonedFarm && !sameSide(state, entity.owner, gatherer.owner)))
+    || (explicit && !sameSide(state, entity.owner, gatherer.owner)))
     && !entity.dead && entity.buildProgress === undefined && (entity.amount ?? 0) > 0
     && farmAvailable(state, entity, gatherer);
 }
@@ -821,7 +826,11 @@ export function planContextCommand(
     targetId: hostile ? targetEntity!.id : undefined };
   const building = own.find(e => isBuilding(e.kind) && e.buildProgress === undefined
     && trainableUnitsAt(state, player, e.kind as BuildingKind).length > 0);
-  if (building) return { kind: 'rally', player, buildingId: building.id, target, targetId: targetEntity?.id };
+  if (building) return {
+    kind: 'rally', player, buildingId: building.id,
+    target: targetEntity ? { ...targetEntity.position } : target,
+    ...(targetEntity ? { targetId: targetEntity.id } : {}),
+  };
   return undefined;
 }
 
@@ -860,6 +869,37 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     const player = state.players[command.player];
     for (const resource of ['food', 'wood', 'gold', 'stone'] as const) player[resource] += 1000;
     return { ok: true };
+  }
+
+  if (command.kind === 'auto-scout') {
+    let matched = 0;
+    for (const entity of state.entities) {
+      if (entity.dead || !command.entityIds.includes(entity.id) || entity.owner !== command.player) continue;
+      if (!canAutoScout(state, entity)) continue;
+      matched++;
+      if (entity.order.kind === 'auto-scout') continue;
+      if (entity.bellReturn) entity.bellReturn = undefined;
+      entity.attackWindup = undefined;
+      entity.autoUnpackSuppressed = undefined;
+      entity.attackApproachTarget = undefined;
+      entity.attackVolley = undefined;
+      entity.attackWeapon = undefined;
+      entity.orderQueue = undefined;
+      entity.fishingPosition = undefined;
+      entity.order = { kind: 'auto-scout' };
+      clearPath(entity);
+      const next = pickAutoScoutTarget(state, entity);
+      if (next) {
+        entity.order = { kind: 'auto-scout', target: next.target, heading: next.heading };
+        entity.path = findPath(next.grid, entity.position, next.target);
+        entity.pathGoal = { ...next.target };
+        entity.stuckTicks = 0;
+        entity.activity = 'moving';
+      } else {
+        becomeIdle(entity);
+      }
+    }
+    return matched ? { ok: true } : rejected('no owned scout matched');
   }
 
   if (command.kind === 'order' || command.kind === 'stop') {
@@ -917,6 +957,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       // an order.
       entity.attackWindup = undefined;
       if (command.kind === 'stop') {
+        const wasAutoScout = entity.order.kind === 'auto-scout';
         entity.autoUnpackSuppressed = undefined;
         entity.attackApproachTarget = undefined;
         entity.attackVolley = undefined;
@@ -925,7 +966,8 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
         entity.activity = 'idle';
         entity.orderQueue = undefined;
         entity.fishingPosition = undefined;
-      } else if (command.queue && entity.order.kind !== 'idle') {
+        if (wasAutoScout) clearPath(entity);
+      } else if (command.queue && entity.order.kind !== 'idle' && entity.order.kind !== 'auto-scout') {
         // Shift-click: fall in behind what it is doing. Only a unit already
         // busy has anything to queue behind -- an idle one takes the order
         // now, which is what a player expects of the first click of a route.
@@ -1205,7 +1247,26 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   if (command.kind === 'rally') {
     const building = state.entities.find(e => e.id === command.buildingId && e.owner === command.player && !e.dead);
     if (!building || !isBuilding(building.kind)) return rejected(`building ${command.buildingId} is not owned`);
-    building.rally = { target: { ...command.target }, targetId: command.targetId };
+    if (!(Number.isFinite(command.target?.x) && Number.isFinite(command.target?.y))) {
+      return rejected('target is not a point');
+    }
+    let target: Point = { ...command.target };
+    if (command.targetId !== undefined) {
+      const live = state.entities.find(e => e.id === command.targetId && (!e.dead || isCarcass(e)));
+      const remembered = state.visibility[command.player].memory[command.targetId];
+      if (!live && remembered?.owner !== 0) {
+        return rejected(`target ${command.targetId} does not exist`);
+      }
+      if (live && isEntityVisible(state, command.player, live)) {
+        if (live.kind === 'resource' && (live.amount ?? 0) <= 0) {
+          return rejected(`target ${command.targetId} does not exist`);
+        }
+        target = { ...live.position };
+      } else if (remembered?.owner === 0) {
+        target = { x: remembered.x, y: remembered.y };
+      }
+    }
+    building.rally = command.targetId !== undefined ? { target, targetId: command.targetId } : { target };
     return { ok: true };
   }
 
@@ -1845,9 +1906,12 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   // the whole array for every ordinary tree/mineral gatherer (#167).
   let assigned = state.entities.find(e => e.id === assignedId);
   // A crop/herd may have changed hands while its worker was walking.
-  if (assigned && !assigned.dead && assigned.owner !== entity.owner && sameSide(state, assigned.owner, entity.owner)) {
-    becomeIdle(entity);
-    return;
+  if (assigned && !assigned.dead && assigned.owner !== entity.owner) {
+    if (sameSide(state, assigned.owner, entity.owner)
+      || (isAnimal(assigned.kind, rulesForPlayer(state, assigned.owner)) && assigned.owner !== 0)) {
+      becomeIdle(entity);
+      return;
+    }
   }
   const assignedFarm = assigned && (assigned.kind === 'farm' || assigned.kind === 'fish-trap') ? assigned : undefined;
   if (assignedFarm && !farmAvailable(state, assignedFarm, entity)) {
@@ -1968,7 +2032,10 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
 
   // AoE2 turns a herdable into a carcass the moment a villager works it: the
   // sheep stops walking about and the food comes off the body.
-  if (isAnimal(node.kind, rulesForPlayer(state, node.owner)) && !node.dead) kill(state, node);
+  if (isAnimal(node.kind, rulesForPlayer(state, node.owner)) && !node.dead) {
+    if (node.owner !== entity.owner) { becomeIdle(entity); return; }
+    kill(state, node);
+  }
 
   entity.activity = 'gathering';
   if (entity.kind === 'fishing-ship') entity.fishingPosition = { ...entity.position };
@@ -3262,6 +3329,76 @@ function updateTower(state: GameState, entity: Entity): void {
   }
 }
 
+function updateAutoScout(state: GameState, grid: NavGrid, entity: Entity): void {
+  if (entity.order.kind !== 'auto-scout') return;
+  if (!canAutoScout(state, entity)) { becomeIdle(entity); return; }
+  const rules = unitRulesForEntity(state, entity);
+  const currentOrder = () => entity.order as Extract<Order, { kind: 'auto-scout' }>;
+  const writeOrder = (target: Point | undefined, heading: Point | undefined, failed: number[] | undefined): void => {
+    entity.order = {
+      kind: 'auto-scout',
+      ...(target ? { target } : {}),
+      ...(heading ? { heading } : {}),
+      ...(failed?.length ? { failed } : {}),
+    };
+  };
+  const pickNext = (excludeVisibleNow: boolean): boolean => {
+    const failed = currentOrder().failed;
+    const next = pickAutoScoutTarget(state, entity, { excludeVisibleNow });
+    if (!next) return false;
+    writeOrder(next.target, next.heading, failed);
+    entity.path = findPath(next.grid, entity.position, next.target);
+    entity.pathGoal = { ...next.target };
+    entity.stuckTicks = 0;
+    return true;
+  };
+  const markFailed = (point: Point): void => {
+    const tile = tileOf(point);
+    if (tile.x < 0 || tile.y < 0 || tile.x >= state.width || tile.y >= state.height) return;
+    const idx = tile.y * state.width + tile.x;
+    const prev = currentOrder();
+    const list = prev.failed ? [...prev.failed] : [];
+    if (!list.includes(idx) && list.length < 256) list.push(idx);
+    writeOrder(prev.target, prev.heading, list);
+  };
+
+  const initial = currentOrder();
+  if (!initial.target) {
+    if (!pickNext(false)) { becomeIdle(entity); return; }
+  } else if ((entity.stuckTicks ?? 0) >= 20) {
+    markFailed(initial.target);
+    if (!pickNext(false)) { becomeIdle(entity); return; }
+  } else if (state.tick % 10 === 0 && !targetStillReveals(state, entity, initial.target)) {
+    if (!pickNext(false)) { becomeIdle(entity); return; }
+  }
+
+  const target = currentOrder().target!;
+  const before = { ...entity.position };
+  entity.activity = 'moving';
+  let moveGrid = grid;
+  const goalChanged = !entity.pathGoal
+    || Math.abs(entity.pathGoal.x - target.x) > 0.5 || Math.abs(entity.pathGoal.y - target.y) > 0.5;
+  const nextBlocked = entity.path?.length
+    ? isBlocked(grid.routing ?? grid, Math.floor(entity.path[0].x), Math.floor(entity.path[0].y))
+    : false;
+  if (goalChanged || nextBlocked || !entity.path || (entity.stuckTicks ?? 0) > 30) {
+    const known = buildKnownNavGrid(state, entity.owner as PlayerId, restrictionOf(rulesForPlayer(state, entity.owner), entity));
+    moveGrid = { width: grid.width, height: grid.height, blocked: grid.blocked, routing: known };
+  }
+  if (moveAlong(state, moveGrid, entity, target, rules.speed)) {
+    if (distance(entity.position, target) > 0.6) markFailed(target);
+    if (!pickNext(true)) {
+      if (distance(before, entity.position) <= 1e-9) {
+        becomeIdle(entity);
+      } else {
+        const cur = currentOrder();
+        writeOrder(undefined, cur.heading, cur.failed);
+        clearPath(entity);
+      }
+    }
+  }
+}
+
 function updateUnit(state: GameState, grid: NavGrid, entity: Entity, builderCounts: Map<number, number>, healedTargets: Set<number>): void {
   rechargeFireCharge(state, entity);
   if (entity.charge !== undefined) {
@@ -3325,6 +3462,7 @@ function updateUnit(state: GameState, grid: NavGrid, entity: Entity, builderCoun
       if (moveAlong(state, grid, entity, entity.order.target, rules.speed)) becomeIdle(entity);
       return;
     }
+    case 'auto-scout': return updateAutoScout(state, grid, entity);
     case 'gather': return updateGatherer(state, grid, entity);
     case 'trade': return updateTrader(state, grid, entity);
     case 'build': return updateBuilder(state, grid, entity, builderCounts);
@@ -3362,6 +3500,29 @@ function spawnFree(
 }
 
 /**
+ * Resolve a building's rally destination and optional target entity, tracking
+ * visible moving objects (such as sheep) while preserving fog privacy and safe
+ * ground fallback when the target vanishes or leaves sight.
+ */
+function resolveRally(state: GameState, building: Entity): { point: Point; target?: Entity } | undefined {
+  if (!building.rally) return undefined;
+  const targetId = building.rally.targetId;
+  if (targetId === undefined) return { point: building.rally.target };
+  const live = state.entities.find(e => e.id === targetId && (!e.dead || isCarcass(e)));
+  const owner = isOccupied(state, building.owner) ? building.owner : undefined;
+  const remembered = owner !== undefined ? state.visibility[owner].memory[targetId] : undefined;
+  if (live && owner !== undefined && isEntityVisible(state, owner, live)) {
+    if (live.kind === 'resource' && (live.amount ?? 0) <= 0) return { point: building.rally.target };
+    return { point: live.position, target: live };
+  }
+  const fallbackPoint = remembered?.owner === 0 ? { x: remembered.x, y: remembered.y } : building.rally.target;
+  if (live && live.kind === 'resource' && live.owner === 0 && (live.amount ?? 0) > 0) {
+    return { point: fallbackPoint, target: live };
+  }
+  return { point: fallbackPoint };
+}
+
+/**
  * Where a freshly trained unit appears. It leaves by the side facing its rally
  * point, or by the screen-bottom corner when none is set, and sweeps outward
  * from there for a clear spot: a building against the map edge would otherwise
@@ -3372,9 +3533,10 @@ function spawnPoint(
 ): Point {
   // Screen depth grows with x+y, so (1,1) is the corner nearest the viewer.
   let direction: Point = { x: 1, y: 1 };
-  if (building.rally) {
-    const dx = building.rally.target.x - building.position.x;
-    const dy = building.rally.target.y - building.position.y;
+  const rally = resolveRally(state, building);
+  if (rally) {
+    const dx = rally.point.x - building.position.x;
+    const dy = rally.point.y - building.position.y;
     if (Math.abs(dx) + Math.abs(dy) > 1e-6) direction = { x: dx, y: dy };
   }
   const preferred = Math.atan2(direction.y, direction.x);
@@ -3408,8 +3570,8 @@ function spawnTrainedUnit(state: GameState, building: Entity, kind: UnitKind, pa
     && (building.garrison?.length ?? 0) < capacity) {
     unit.position = { ...building.position };
     if (building.townBell && kind === 'villager') {
-      const target = state.entities.find(e => e.id === building.rally?.targetId);
-      if (building.rally && target?.id !== building.id) assignOrder(state, unit, building.rally.target, target);
+      const rally = resolveRally(state, building);
+      if (rally && rally.target?.id !== building.id) assignOrder(state, unit, rally.point, rally.target);
       unit.bellReturn = { townCenterId: building.id, order: structuredClone(unit.order) };
       becomeIdle(unit);
     }
@@ -3419,12 +3581,8 @@ function spawnTrainedUnit(state: GameState, building: Entity, kind: UnitKind, pa
   }
   // Overflow appears outside rather than disappearing or walking into itself.
   if (building.rally?.targetId === building.id) return;
-  if (building.rally) {
-    const target = building.rally.targetId
-      ? state.entities.find(e => e.id === building.rally!.targetId)
-      : undefined;
-    assignOrder(state, unit, building.rally.target, target);
-  }
+  const rally = resolveRally(state, building);
+  if (rally) assignOrder(state, unit, rally.point, rally.target);
 }
 
 /** Fixed-point activation preserves DAT count gates and completion order. */

@@ -45,6 +45,11 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   (T)** explicitly arms the flag cursor for a left-click destination; Escape or
   right-click cancels that mode. The right-click rally shortcut still works
   without entering the mode.
+- Select an owned idle **Scout Cavalry** (including trained scouts, Light Cavalry,
+  Hussars, and Inca Champi scouts) and use **Auto Scout** in the Stop slot (`G`
+  under Definitive hotkeys) to continuously explore reachable unexplored ground.
+  Pressing **Stop** or issuing any manual right-click order immediately cancels
+  Auto Scout and hands back control without resuming after arrival.
 - **Shift + right-click** falls in behind what a unit is already doing rather
   than replacing it, so you can lay a route or a run of jobs in one go. What is
   queued is the click, not the order it became: a waypoint onto a tree somebody

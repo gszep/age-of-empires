@@ -38,7 +38,7 @@ iteration optimization, not permission to suppress a known failure.
 
 ## Parallelism and fixtures
 
-Vitest uses about one worker per physical core (at least four, at most eight; half
+Vitest uses about one worker per physical core (at least four, at most sixteen; half
 the logical CPUs, since SMT workers slowed 18 s simulations to ~25 s on the 6-core
 verification host) with file isolation intact. Explicit `--maxWorkers` and Vitest
 environment overrides remain available. Vitest schedules by file, so the economy

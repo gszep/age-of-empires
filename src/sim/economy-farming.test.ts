@@ -276,6 +276,41 @@ describe('farms', () => {
     run(state, 2000);
     expect(farm.dead).toBe(true);
   });
+
+  it('distinguishes harvest depletion (hp > 0, amount 0) from delete/combat destruction and unblocks replacement', () => {
+    const state = createGame(393);
+    const villager = villagerOf(state);
+    state.players[1].wood = 500;
+    const spot = freeSpot(state, 'farm', villager.position);
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: spot,
+    })).toEqual({ ok: true });
+    const farm = state.entities.find(e => e.kind === 'farm')!;
+    for (let i = 0; i < 4000 && farm.buildProgress !== undefined; i++) stepGame(state);
+    farm.amount = 1;
+    applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
+    });
+    for (let i = 0; i < 400 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    expect(farm.hp).toBeGreaterThan(0);
+    expect(farm.amount).toBe(0);
+    expect(farm.buildProgress).toBeUndefined();
+
+    // JSON round-trip preserves depletion metadata and deterministic checksum.
+    const restored: GameState = { ...JSON.parse(JSON.stringify({ ...state, rules: undefined })), rules: state.rules };
+    expect(checksumState(restored)).toBe(checksumState(state));
+
+    // A second farm built right on the depleted spot is immediately legal even during the corpse window.
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: spot,
+    })).toEqual({ ok: true });
+    const replacement = state.entities.find(e => e.kind === 'farm' && !e.dead)!;
+    // Deleting the replacement sets hp to 0, clearly distinct from harvest depletion.
+    expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [replacement.id] })).toEqual({ ok: true });
+    expect(replacement.dead).toBe(true);
+    expect(replacement.hp).toBe(0);
+  });
 });
 
 describe('fresh solo human match default auto-reseeding (#394)', () => {

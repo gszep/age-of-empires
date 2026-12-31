@@ -71,7 +71,7 @@ describe('headless matches', () => {
       { version: 1, seed: 7, maxTimeSeconds: 2400, decideIntervalSeconds: 5 },
       {
         1: { decide: () => [] },
-        2: subprocessStrategy('npx tsx src/headless/builtin-strategy-cli.ts', 30_000),
+        2: subprocessStrategy('node --import tsx src/headless/builtin-strategy-cli.ts', 30_000),
       },
     );
     expect(result.winner).toBe(2);
@@ -108,7 +108,7 @@ describe('headless matches', () => {
     const { record } = await runMatch(
       { version: 1, seed: 2, maxTimeSeconds: 0.2 },
       {
-        1: subprocessStrategy('npx tsx src/headless/delayed-strategy-fixture.ts', { mode: 'deadline', deadlineMs: 5 }),
+        1: subprocessStrategy('node --import tsx src/headless/delayed-strategy-fixture.ts', { mode: 'deadline', deadlineMs: 5 }),
         2: { decide: () => [] },
       },
     );
@@ -139,7 +139,7 @@ describe('headless matches', () => {
     const { record } = await runMatch(
       { version: 1, seed: 4, maxTimeSeconds: 0.05 },
       {
-        1: mcpStrategy({ command: 'npx', args: ['tsx', 'src/headless/mcp-fixture-server.ts'], timeoutMs: 30_000 }),
+        1: mcpStrategy({ command: 'node', args: ['--import', 'tsx', 'src/headless/mcp-fixture-server.ts'], timeoutMs: 30_000 }),
         2: { decide: () => [] },
       },
     );

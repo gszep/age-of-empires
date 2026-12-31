@@ -4,12 +4,12 @@ import type { EntityView } from './sprites';
 
 // The opaque ground leaves alpha free for transmission. Preserve the existing
 // source-over accumulation (1 - coverage), but don't darken RGB until all
-// building masks have landed: the native ceiling applies to their combined mask.
-const GROUND = 1;
+// ground-shadow masks have landed: the native ceiling applies to their combined mask.
+export const GROUND_SHADOW_LAYER = 1;
 
 export function buildingShadowPass(scene: THREE.Scene, camera: THREE.OrthographicCamera) {
   const layers = new THREE.Layers();
-  layers.set(GROUND);
+  layers.set(GROUND_SHADOW_LAYER);
   // Three keys render lists by (scene, camera); don't overwrite the list
   // of bodies and overlays while rendering the ground.
   const groundCamera = camera.clone();
@@ -31,18 +31,33 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
   resolve.onBeforeRender = () => { groundCamera.copy(camera); };
   scene.add(resolve);
 
+  function includeMesh(mesh: THREE.Mesh) {
+    if (mesh.layers.mask === layers.mask) return;
+    mesh.layers.set(GROUND_SHADOW_LAYER);
+    const meshMaterial = mesh.material as THREE.MeshBasicMaterial;
+    meshMaterial.blending = THREE.CustomBlending;
+    meshMaterial.blendSrc = meshMaterial.blendSrcAlpha = THREE.ZeroFactor;
+    meshMaterial.blendDst = THREE.OneFactor;
+    meshMaterial.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+    meshMaterial.needsUpdate = true;
+  }
+
   function include(view: EntityView) {
-    view.patch?.layers.set(GROUND);
+    view.patch?.layers.set(GROUND_SHADOW_LAYER);
     for (const piece of [view.shadow, ...(view.annexShadows ?? []), ...(view.layerShadows ?? [])]) {
-      const mesh = piece.mesh;
-      if (mesh.layers.mask === layers.mask) continue;
-      mesh.layers.set(GROUND);
-      const material = mesh.material as THREE.MeshBasicMaterial;
-      material.blending = THREE.CustomBlending;
-      material.blendSrc = material.blendSrcAlpha = THREE.ZeroFactor;
-      material.blendDst = THREE.OneFactor;
-      material.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+      includeMesh(piece.mesh);
     }
   }
-  return { include, setGround: (group: THREE.Group) => group.traverse(object => object.layers.set(GROUND)) };
+
+  function includeScatter(group: THREE.Group) {
+    group.traverse(object => {
+      if (object instanceof THREE.Mesh && object.userData.shadow) includeMesh(object);
+    });
+  }
+
+  return {
+    include,
+    includeScatter,
+    setGround: (group: THREE.Group) => group.traverse(object => object.layers.set(GROUND_SHADOW_LAYER)),
+  };
 }

@@ -4,6 +4,7 @@ import { checksumState } from './checksum';
 import { buildNavGrid, findPath } from './nav';
 import { isOpenWater } from './mapgen';
 import { boxDistance, inNeutralArea } from './relic-placement';
+import { cachedGame } from './test-helpers/game-cache';
 import type { GameState, Point } from './types';
 
 const tile = (s: GameState, p: Point) => Math.floor(p.y) * s.width + Math.floor(p.x);
@@ -11,14 +12,24 @@ const relics = (s: GameState) => s.entities.filter(e => e.kind === 'relic');
 
 describe('source-backed tiny-map relic policies', () => {
   it('retains the zero-seed alias across the independent start-position stream', () => {
-    expect(checksumState(createGame(0))).toBe(checksumState(createGame(1)));
+    // Both sides still regenerate (each is a first use of its key, so the
+    // assertion keeps comparing two independent creations); only seed 1's
+    // board is recorded, because the constraint loop below replays it.
+    expect(checksumState(createGame(0)))
+      .toBe(checksumState(cachedGame('random-map|arabia|1', () => createGame(1))));
   });
   // Separate tests keep the existing per-test clock; each checks outcomes,
   // not a duplicate of the policy's candidate filter.
   for (const map of ['arabia', 'black-forest', 'islands']) {
     for (let first = 1; first <= 50; first += 10) it(`${map}: constraints on seeds ${first}–${first + 9}`, () => {
       for (let seed = first; seed < first + 10; seed++) {
-        const s = createGame(seed, undefined, undefined, map), rs = relics(s);
+        // Seed 1's arabia board is already recorded by the zero-seed alias
+        // test above; every other (map, seed) here is generated exactly once,
+        // so replaying anything else would only add clone overhead.
+        const s = map === 'arabia' && seed === 1
+          ? cachedGame('random-map|arabia|1', () => createGame(seed, undefined, undefined, map))
+          : createGame(seed, undefined, undefined, map);
+        const rs = relics(s);
         expect(rs, `seed ${seed}`).toHaveLength(map === 'black-forest' ? 4 : 5);
         const homes = [1, 2].map(owner => s.entities.find(e => e.kind === 'town-center' && e.owner === owner)!);
         const trees = s.entities.filter(e => e.node === 'tree');

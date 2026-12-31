@@ -216,6 +216,7 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
 export function fillScatter(
   group: THREE.Group, assets: ContentAssets | undefined, state: ReadonlyGameState,
   player: PlayerId = 1, reveal = false,
+  extraCovered?: readonly { x: number; y: number; radius: number }[],
 ): void {
   if (!assets) return;
   const visibility = visibilityFor(state, player);
@@ -238,6 +239,7 @@ export function fillScatter(
     const radius = rulesForPlayer(state, remembered.owner).buildings[remembered.kind].radius;
     cover(remembered.x, remembered.y, radius, radius);
   }
+  for (const plot of extraCovered ?? []) cover(plot.x, plot.y, plot.radius, plot.radius);
   for (const child of group.children) {
     const tile = child.userData.tile as number;
     if (!reveal && !visibility.explored[tile]) { child.visible = false; continue; }

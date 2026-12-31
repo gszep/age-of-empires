@@ -11,6 +11,7 @@ import { unitRulesForEntity } from '../sim/rules';
 import { hasGarrisonFlag } from '../sim/garrison';
 import { corpseAgeSeconds, swingSeconds } from '../sim/game';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
+import { isDepletedFarm } from './fallow-farms';
 import { contourLayerOrder, groundLayerOrder, projectileLayerOrder, rallyLayerOrder, spriteLayerOrder } from './render-order';
 import { worldToIso, isoDepth, TILE_H } from './iso';
 import type { Entity, GameState, Point, Projectile, ReadonlyGameState, DeepReadonly } from '../sim/types';
@@ -1046,14 +1047,26 @@ export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyG
 }
 
 const FARM_CONSTRUCTION_SLOTS = ['farm-construction', 'farm-construction-2', 'farm-construction-3'];
+export const FALLOW_FARM_SLOT = 'farm-dead';
+/** Weathered dry-earth multiplier applied only when falling back to
+ * `farm-construction` (`g_fc1`) because `farm-dead` (`g_fm2`) is absent. */
+export const FALLOW_FARM_FALLBACK_TINT = 0xc4c0b6;
+export { isDepletedFarm };
+
+/** Prefer owned `Farm2` (`farm-dead`) when imported, otherwise bare ploughed `farm-construction`. */
+export function fallowFarmTerrainSlot(terrain: ContentAssets['terrain'] | undefined): string {
+  return terrain?.[FALLOW_FARM_SLOT] ? FALLOW_FARM_SLOT : FARM_CONSTRUCTION_SLOTS[0];
+}
 
 /**
  * A farm going up steps through the DAT's three `Farm Cnst` terrains (29-31)
  * before its grown `Farm1`. The DAT does not say when each stage shows; equal
  * thirds of build progress are inferred (ledger). Imports without the later
- * stages keep the first.
+ * stages keep the first. A spent farm draws `farm-dead` when imported, or the
+ * bare first-stage furrows tinted dry/weathered otherwise (#393).
  */
 export function farmTerrainSlot(entity: Entity, terrain: ContentAssets['terrain'] | undefined): string {
+  if (isDepletedFarm(entity)) return fallowFarmTerrainSlot(terrain);
   if (entity.buildProgress === undefined) return 'farm';
   const stage = Math.min(2, Math.max(0, Math.floor(entity.buildProgress * 3)));
   for (let index = stage; index > 0; index--) {
@@ -1062,10 +1075,16 @@ export function farmTerrainSlot(entity: Entity, terrain: ContentAssets['terrain'
   return FARM_CONSTRUCTION_SLOTS[0];
 }
 
-/** Farms swap between the construction stages and the grown terrain slot. */
+function applyPatchTint(patch: THREE.Mesh, tint: number): void {
+  const materials = Array.isArray(patch.material) ? patch.material : [patch.material];
+  for (const entry of materials) (entry as THREE.MeshBasicMaterial).color.setHex(tint);
+}
+
+/** Farms swap between the construction stages, grown crops and spent fallow plots. */
 function updateFarmView(
   view: EntityView, assets: ContentAssets | undefined, state: ReadonlyGameState, entity: Entity,
 ): void {
+  const fallow = isDepletedFarm(entity);
   const slot = farmTerrainSlot(entity, assets?.terrain);
   const at = { x: entity.position.x - entity.radius, y: entity.position.y - entity.radius };
   const origin = `${at.x},${at.y}`;
@@ -1090,8 +1109,11 @@ function updateFarmView(
   if (!view.patch) return;
   const iso = worldToIso(entity.position.x - entity.radius, entity.position.y - entity.radius);
   view.patch.position.set(iso.x, iso.y + interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS, 0);
-  view.patch.renderOrder = groundLayerOrder(200, isoDepth(entity.position.x, entity.position.y));
-  view.patch.visible = !entity.dead;
+  // Sit below live/building farms (200) and ground fog (900) so neighbouring
+  // crops cleanly overlap a spent border and explored fog dims fallow soil.
+  view.patch.renderOrder = groundLayerOrder(fallow ? 190 : 200, isoDepth(entity.position.x, entity.position.y));
+  applyPatchTint(view.patch, fallow && slot !== FALLOW_FARM_SLOT ? FALLOW_FARM_FALLBACK_TINT : 0xffffff);
+  view.patch.visible = !entity.dead || fallow;
 }
 
 function updateGarrisonFlags(
@@ -1257,7 +1279,11 @@ export function updateEntityView(
     applyFrame(view.body, assets, deathEffect.atlas, frame, position, 0xffffff, raise);
     view.body.mesh.renderOrder = spriteLayerOrder(depth, 9);
     if (elapsed >= duration) view.body.mesh.visible = false;
-    for (const piece of [view.shadow, view.color, view.outline]) piece.mesh.visible = false;
+    for (const piece of [view.shadow, view.color, view.outline]) {
+      piece.mesh.visible = false;
+      piece.pendingTexture = undefined;
+      piece.textureImage = undefined;
+    }
     return;
   }
   // An attack plays once per swing, on the simulation's own clock: the frame
@@ -1304,7 +1330,11 @@ export function updateEntityView(
     // drawing its living self there is worse than drawing nothing (issue #12).
     if (entity.dead) {
       for (const piece of [view.body, view.color, view.shadow, view.outline, ...view.annexes, ...view.annexColors,
-        ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) piece.mesh.visible = false;
+        ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
+        piece.mesh.visible = false;
+        piece.pendingTexture = undefined;
+        piece.textureImage = undefined;
+      }
       return;
     }
     if (locomotion && motion) {
@@ -1454,6 +1484,8 @@ export function updateEntityView(
     configureShadow(view.shadow, assets);
   } else {
     view.shadow.mesh.visible = false;
+    view.shadow.pendingTexture = undefined;
+    view.shadow.textureImage = undefined;
   }
 
   applyFrame(view.body, assets, atlas, frameIndex, position, tint, raise);
@@ -1510,6 +1542,11 @@ export function updateEntityView(
     view.annexes.push(piece); view.annexColors.push(colorPiece);
     view.group.add(piece.mesh, colorPiece.mesh);
   }
+  for (const piece of view.layerShadows ?? []) {
+    piece.mesh.visible = false;
+    piece.pendingTexture = undefined;
+    piece.textureImage = undefined;
+  }
   if (imported?.animationLayers) {
     view.layerShadows ??= []; view.layerOutlines ??= [];
     while (view.layerShadows.length < view.annexes.length) {
@@ -1517,7 +1554,6 @@ export function updateEntityView(
       view.layerShadows.push(shadow); view.layerOutlines.push(outline);
       view.group.add(shadow.mesh, outline.mesh);
     }
-    for (const piece of view.layerShadows) piece.mesh.visible = false;
     if (isBuilding(entity.kind)) {
       view.layerDamage ??= [];
       while (view.layerDamage.length < view.annexes.length) {

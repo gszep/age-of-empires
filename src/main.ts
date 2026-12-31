@@ -3,7 +3,7 @@ import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
-import { TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, civHas, gameTimeSeconds, isCarcass, isRepairable, placementLegal, planContextCommand, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAutoScout, civHas, gameTimeSeconds, isCarcass, isRepairable, placementLegal, planContextCommand, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type AttackValue, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
@@ -17,7 +17,7 @@ import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, Un
 import { visibilityFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
-import { contextTargets, pickTarget, sameKindOnScreen } from './view/selection';
+import { contextTargets, pickTarget, rallyFlagPosition, sameKindOnScreen, spriteHitBoxes, type ClickTarget } from './view/selection';
 import { clearSession, loadSession, loadSessionSetup, saveSession } from './dev-session';
 import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import { matchOver, TREASON_GOLD } from './sim/regicide';
@@ -32,7 +32,7 @@ import { objectivesAvailable, objectivesModel } from './view/objectives';
 import { civilizationRules } from './sim/civilizations';
 import { profileArtKey, renderShotPosition } from './view/sprites';
 import { sharedMotionTime } from './view/unit-motion';
-import { gridKey, placeCommands } from './view/command-grid';
+import { gridKey, placeCommands, unitStopSlotButton } from './view/command-grid';
 import {
   buildingHelpStats,
   costEntriesFor,
@@ -60,6 +60,7 @@ import { detectEffectTriggers, type ViewSnapshot } from './view/effect-triggers'
 import { loadPreferences, normalizePreferences, savePreferences, type Preferences } from './view/preferences';
 import { commandHotkey, hotkeyLabel, matchesHotkey } from './view/hotkeys';
 import { WorldSounds, type SoundPose } from './view/world-sounds';
+import { FallowFarmTracker, fallowFarmEntity, isDepletedFarm } from './view/fallow-farms';
 import { Hud, type CommandButton, type SelectionInfo } from './view/hud';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
 
@@ -237,7 +238,7 @@ let revealMap = false;
  * farm-reseed ring lit and unlit.
  */
 const ACTION_ICON = {
-  attackGround: 60,
+  attackGround: 60, autoScout: 75,
   cancel: 0, ungarrison: 2, stop: 3, pack: 12, unpack: 13, buildEconomic: 30, buildMilitary: 31, repair: 33,
   reseedOn: 70, reseedOff: 71,
 } as const;
@@ -348,6 +349,7 @@ buildingShadows?.setGround(ground);
 scene.add(ground);
 // The aesthetic scatter: picture only, placed by the view from the board.
 let scatter = createScatter(game, assets);
+buildingShadows?.includeScatter(scatter);
 scene.add(scatter);
 let fog = view.createFog(game, localPlayer);
 scene.add(fog.mesh);
@@ -764,6 +766,7 @@ function resetMatchView(): void {
   ended = false;
   shownAge = game.players[localPlayer].age;
   knownOwnUnits = new Set();
+  fallowFarms.reset();
   cueWatcher = createCueWatcher();
   constructionCues = new ConstructionCues();
   worldSounds = new WorldSounds();
@@ -873,6 +876,18 @@ function runUiCommand(id: string, shift = false): void {
   }
   if (id === 'stop') {
     if (selection.length) applyCommand(game, { kind: 'stop', player: localPlayer, entityIds: selection.map(e => e.id) });
+    return;
+  }
+  if (id === 'auto-scout') {
+    const scouts = selection.filter(e => canAutoScout(game, e));
+    if (!scouts.length) return;
+    const result = applyCommand(game, { kind: 'auto-scout', player: localPlayer, entityIds: scouts.map(e => e.id) });
+    if (!result.ok) { reject(result.reason); return; }
+    if (!shared && !scouts.some(e => e.order.kind === 'auto-scout')) {
+      hud.showMessage('Nothing left to explore');
+    } else {
+      acknowledge('move');
+    }
     return;
   }
   if (id.startsWith('train-')) {
@@ -987,8 +1002,15 @@ function screenToWorld(clientX: number, clientY: number): Point {
 }
 
 function pickEntity(point: Point, intent: 'selection' | 'context' = 'context'): Entity | undefined {
+  const screen = {
+    iso: elevatedWorldToIso(game, point.x, point.y),
+    bounds: ({ entity, remembered }: ClickTarget) => {
+      const entityView = views.get(remembered ? `m${entity.id}` : `e${entity.id}`);
+      return entityView ? spriteHitBoxes(entityView) : undefined;
+    },
+  };
   return pickTarget(contextTargets(game, localPlayer, revealMap), point, intent,
-    entity => renderPosition(entity as Entity)) as Entity | undefined;
+    entity => renderPosition(entity as Entity), screen) as Entity | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1099,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
       for (const buildingId of ids) {
         if (!ownSelected().some(e => e.id === buildingId)) continue;
         const result = applyCommand(game, { kind: 'rally', player: localPlayer, buildingId,
-          target: point, ...(target ? { targetId: target.id } : {}) });
+          target: target ? { ...target.position } : point, ...(target ? { targetId: target.id } : {}) });
         if (!result.ok) reject(result.reason);
         else accepted = true;
       }
@@ -1241,6 +1263,7 @@ function updateContextCursor(): void {
  * Units this player has that were not there a frame ago. Owned units are
  * always visible, so a new id is one that finished training.
  */
+const fallowFarms = new FallowFarmTracker();
 let cueWatcher = createCueWatcher();
 let constructionCues = new ConstructionCues();
 let worldSounds = new WorldSounds();
@@ -1496,9 +1519,17 @@ function currentCommands(): CommandButton[] {
       });
     }
   }
-  if (selection.some(e => isUnit(e.kind))) {
-    buttons.push({ id: 'stop', label: 'Stop', slot: GRID_SLOT.stop, enabled: true, icon: hud.actionIcon(ACTION_ICON.stop) });
-  }
+  const stopOrScout = unitStopSlotButton(
+    selection.filter(e => isUnit(e.kind)),
+    e => canAutoScout(game, e),
+    {
+      slot: GRID_SLOT.stop,
+      stopIcon: hud.actionIcon(ACTION_ICON.stop),
+      autoScoutIcon: hud.actionIcon(ACTION_ICON.autoScout),
+      autoScoutLabel: messages.autoScout,
+    },
+  );
+  if (stopOrScout) buttons.push(stopOrScout);
   if (selection.some(e => isUnit(e.kind) && !!((unitRulesForEntity(game, e).abilityFlags ?? 0) & 8))) {
     const title = messages.attackGround ?? 'Attack Ground';
     const parsed = parseHelpMarkup(messages.attackGroundHelp, title);
@@ -1684,7 +1715,7 @@ function currentCommands(): CommandButton[] {
   return placeCommands(buttons).flatMap((button, index) => {
     if (!button) return [];
     const actions: Record<string, number> = { 'page-economic': 116, 'page-military': 115, repair: 31,
-      stop: 5, pack: 110, unpack: 111, 'attack-ground': 23, 'set-gather-point': 51, 'town-bell': 163,
+      stop: 5, 'auto-scout': 213, pack: 110, unpack: 111, 'attack-ground': 23, 'set-gather-point': 51, 'town-bell': 163,
       ungarrison: selection.some(e => e.kind === 'monk') ? 159
         : selection.some(e => e.kind === 'transport-ship') ? 7
           : selection.some(e => e.kind === 'battering-ram' || e.kind === 'capped-ram') ? 172 : 78 };
@@ -1927,6 +1958,7 @@ function selectionInfo(): SelectionInfo | undefined {
     details.push(`${garrisonCount(entity)}${capacity ? `/${capacity}` : ''} garrisoned`);
   }
   if (entity.carrying) details.push(`Carrying ${entity.carrying.amount} ${entity.carrying.kind}`);
+  if (entity.owner === localPlayer && entity.order.kind === 'auto-scout') details.push('Auto-scouting');
   if (entity.owner === localPlayer && entity.relics?.length) details.push(`Relics: ${entity.relics.length}`);
   if (entity.owner === localPlayer && entity.kind === 'monk') details.push(`Faith: ${Math.floor(entity.faith ?? 100)}%`);
   if (entity.owner === localPlayer && isUnit(entity.kind)) {
@@ -2032,6 +2064,7 @@ function syncScene(time: number): void {
   const soundPoses = new Map<number, SoundPose>();
   for (const entity of game.entities) {
     if (!entityVisible(entity)) continue;
+    if (isDepletedFarm(entity)) continue;
     if (!revealMap && entity.owner === 0 && !isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
       // Gaia in unseen tiles is handled through memory below.
       continue;
@@ -2052,7 +2085,7 @@ function syncScene(time: number): void {
     }
     const sample = shared?.renderPosition(entity) ?? entity.position;
     view.updateEntityView(entityView, assets, game, entity, time, undefined, sample, motionTime);
-    if (isBuilding(entity.kind)) buildingShadows?.include(entityView);
+    buildingShadows?.include(entityView);
     if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
       && isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
       soundPoses.set(entity.id, entityView.soundPose);
@@ -2086,7 +2119,7 @@ function syncScene(time: number): void {
       };
       entityView = view.createEntityView(assets, fake);
       view.updateEntityView(entityView, assets, game, fake, 0, !!remembered.hasGarrison);
-      if (isBuilding(fake.kind)) buildingShadows?.include(entityView);
+      buildingShadows?.include(entityView);
       view.dimFogSnapshot(entityView);
       views.set(key, entityView);
       scene.add(entityView.group);
@@ -2098,6 +2131,9 @@ function syncScene(time: number): void {
   for (const entity of game.entities) {
     if (entity.dead || !entity.rally || entity.owner !== localPlayer) continue;
     if (!selectedIds.includes(entity.id)) continue;
+    const flagPoint = rallyFlagPosition(game, localPlayer, entity, revealMap,
+      target => renderPosition(target as Entity));
+    if (!flagPoint) continue;
     const key = `f${entity.id}`;
     wanted.add(key);
     let flagView = views.get(key);
@@ -2106,9 +2142,10 @@ function syncScene(time: number): void {
       views.set(key, flagView);
       scene.add(flagView.group);
     }
-    view.updateFlagView(flagView, assets, entity.owner, entity.rally.target, time, interpolatedElevationAt(
-      game, entity.rally.target.x, entity.rally.target.y,
+    view.updateFlagView(flagView, assets, entity.owner, flagPoint, time, interpolatedElevationAt(
+      game, flagPoint.x, flagPoint.y,
     ) * ELEVATION_PIXELS);
+    buildingShadows?.include(flagView);
   }
 
   // Keep simulation timing/progress separate from the visual launch anchor.
@@ -2162,6 +2199,23 @@ function syncScene(time: number): void {
     );
   }
 
+  // Spent/fallow farm plots: view-only ground patches kept past the 3 s dead
+  // entity window and cleared immediately when replaced by a visible building.
+  const activeFallow = fallowFarms.sync(game, localPlayer, revealMap, time);
+  for (const plot of activeFallow) {
+    const key = `fallow-${plot.id}`;
+    wanted.add(key);
+    let entityView = views.get(key);
+    const synthetic = fallowFarmEntity(plot);
+    if (!entityView) {
+      entityView = view.createEntityView(assets, synthetic);
+      views.set(key, entityView);
+      scene.add(entityView.group);
+    }
+    view.updateEntityView(entityView, assets, game, synthetic, time);
+    buildingShadows?.include(entityView);
+  }
+
   for (const [key, entityView] of views) {
     if (!wanted.has(key)) {
       retireEntityView(entityView);
@@ -2196,7 +2250,7 @@ function syncScene(time: number): void {
   // Contours for units something else is drawing in front of, once every
   // piece this frame has been placed.
   view.updateOcclusion(views, game);
-  fillScatter(scatter, assets, game, localPlayer, revealMap);
+  fillScatter(scatter, assets, game, localPlayer, revealMap, activeFallow);
 
   // Selection markers from reusable pools: rings under units, footprint
   // outlines on the ground under buildings and resources (`selectionMarker`).
@@ -2506,6 +2560,7 @@ function rebuildPresentation(): void {
   scene.remove(scatter);
   disposeObject(scatter);
   scatter = createScatter(game, assets);
+  buildingShadows?.includeScatter(scatter);
   scene.add(scatter);
 
   scene.remove(fog.mesh);

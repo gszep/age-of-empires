@@ -41,3 +41,50 @@ export function placeCommands<T extends { slot?: number }>(buttons: T[]): (T | u
   }
   return cells;
 }
+
+export interface UnitStopSlot {
+  id: 'stop' | 'auto-scout';
+  label: string;
+  help?: string;
+  slot: number;
+  enabled: true;
+  icon?: string;
+}
+
+/**
+ * Resolve the shared Stop / Auto Scout slot (AoE2DE Update 153015):
+ * owned idle scout selections show Auto Scout in the Stop cell; any busy or
+ * non-scout unit selection keeps Stop so the player can always halt motion.
+ */
+export function unitStopSlotButton<T extends { order: { kind: string } }>(
+  units: readonly T[],
+  canScout: (unit: T) => boolean,
+  options: {
+    slot: number;
+    stopIcon?: string;
+    autoScoutIcon?: string;
+    autoScoutLabel?: string;
+    autoScoutHelp?: string;
+  },
+): UnitStopSlot | undefined {
+  if (!units.length) return undefined;
+  const hasScout = units.some(canScout);
+  const allIdle = units.every(unit => unit.order.kind === 'idle');
+  if (hasScout && allIdle) {
+    return {
+      id: 'auto-scout',
+      label: options.autoScoutLabel ?? 'Auto Scout',
+      help: options.autoScoutHelp ?? 'Automatically explore the map. Stop or any manual order takes over immediately.',
+      slot: options.slot,
+      enabled: true,
+      icon: options.autoScoutIcon,
+    };
+  }
+  return {
+    id: 'stop',
+    label: 'Stop',
+    slot: options.slot,
+    enabled: true,
+    icon: options.stopIcon,
+  };
+}

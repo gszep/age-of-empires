@@ -140,10 +140,12 @@ try {
   const bare = await capture(shadowSamples.points);
   await page.evaluate(id => { (window as any).__treeContext.views.get(`e${id}`).shadow.mesh.material.visible = true; }, tree.id);
   const linear = (v: number) => v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4;
-  const shadowError = shadowed.map((rgb, i) => Math.abs((1 - linear(rgb[1]) / linear(bare[i][1])) - shadowSamples.alpha[i] * shadowSamples.strength));
+  const shadowError = shadowed.map((rgb, i) => Math.abs(
+    (1 - rgb[1] / bare[i][1]) - 2 * Math.min(0.375, shadowSamples.alpha[i] * shadowSamples.strength),
+  ));
   const meanShadowError = shadowError.reduce((a, b) => a + b, 0) / shadowError.length;
-  console.log(`visible shadow: ${shadowError.length} ground samples, mean linear-alpha error ${meanShadowError.toFixed(4)} against owned mask × strength ${shadowSamples.strength}`);
-  assert(meanShadowError < 0.04, 'visible shadows use the owned mask strength without extra attenuation');
+  console.log(`visible shadow: ${shadowError.length} ground samples, mean sRGB clamp-double error ${meanShadowError.toFixed(4)} against owned mask × strength ${shadowSamples.strength}`);
+  assert(meanShadowError < 0.04, 'visible tree shadows match the native sRGB clamp-and-double transfer');
   assert.equal((await query({ type: 'sim' })).synchronizationHash, pausedHash, 'render comparisons do not change visibility or simulation state');
 
   await page.keyboard.press('F4');

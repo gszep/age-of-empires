@@ -44,6 +44,8 @@ export interface DebugContext {
   camera: THREE.Camera;
   views: Map<string, {
     body?: { mesh?: { visible?: boolean } };
+    patch?: { visible?: boolean };
+    patchSlot?: string;
     animationState?: string;
     frameIndex?: number;
     facing: number;
@@ -121,7 +123,7 @@ export function installDebug(context: DebugContext): void {
     const position = context.renderPosition?.(entity) ?? entity.position;
     const screen = toScreen(position.x, position.y);
     const canvas = context.renderer.domElement;
-    const view = context.views.get(`e${entity.id}`);
+    const view = context.views.get(`e${entity.id}`) ?? context.views.get(`fallow-${entity.id}`);
     const material = view?.color.mesh?.material as { color?: { getHexString(): string } } | undefined;
     // The player-colour pieces shade the owner's hue through the imported
     // palette ramp, so the hue is the view's, not a flat material colour. The
@@ -152,12 +154,17 @@ export function installDebug(context: DebugContext): void {
       training: entity.training?.kind,
       queued: queuedCount(entity),
       order: entity.order.kind,
-      rally: entity.rally && { x: round(entity.rally.target.x), y: round(entity.rally.target.y) },
+      rally: entity.rally && {
+        x: round(entity.rally.target.x),
+        y: round(entity.rally.target.y),
+        ...(entity.rally.targetId !== undefined ? { targetId: entity.rally.targetId } : {}),
+      },
       selected: context.selectedIds().includes(entity.id),
       screen: { x: Math.round(screen.x), y: Math.round(screen.y) },
       onScreen: screen.x >= 0 && screen.x < canvas.clientWidth && screen.y >= 0 && screen.y < canvas.clientHeight,
       rendered: view !== undefined,
       bodyVisible: view?.body?.mesh?.visible ?? false,
+      ...(view?.patchSlot ? { patchSlot: view.patchSlot, patchVisible: view.patch?.visible ?? false } : {}),
       layersVisible: Number(!!view?.body?.mesh?.visible) + (view?.annexes?.filter(p => p.mesh?.visible).length ?? 0),
       animation: view?.animationState,
       frame: view?.frameIndex,

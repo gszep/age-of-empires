@@ -417,7 +417,7 @@
               "heal",
               "convert",
               "repair",
-              "garrison", "unload", "cross-wall", "relic"
+              "garrison", "unload", "cross-wall", "relic", "auto-scout"
             ]
           },
           "garrisoned": {

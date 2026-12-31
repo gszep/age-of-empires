@@ -7,8 +7,25 @@ import { random01, seedFrom } from './random';
 import type { Entity, GameState } from './types';
 
 const seeds = [7, 42, 352, 1213];
-const game = (seed: number, version: 3 | 4 = 4) =>
-  createGame(seed, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
+/** Reused seeds keep one immutable template; each caller gets its own copy so
+ * orders and ticks behave exactly as on a freshly generated board while the
+ * identical map generation is not repeated. One-off seeds are not retained. */
+const templates = new Map<string, GameState>();
+const cloneState = (template: GameState): GameState => {
+  const { rules, ...dynamic } = template;
+  return { ...structuredClone(dynamic), rules };
+};
+const game = (seed: number, version: 3 | 4 = 4) => {
+  const key = `${version}:${seed}`;
+  const template = templates.get(key);
+  if (template) return cloneState(template);
+  const fresh = createGame(seed, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
+  if (version === 4 && seeds.includes(seed)) {
+    templates.set(key, fresh);
+    return cloneState(fresh);
+  }
+  return fresh;
+};
 const tileOf = (s: GameState, e: Entity) => Math.floor(e.position.y) * s.width + Math.floor(e.position.x);
 const wood = (s: GameState) => s.entities.filter(e => e.resourceKind === 'wood');
 
@@ -76,6 +93,8 @@ function metrics(s: GameState) {
       Math.hypot(e.position.x - tc.position.x, e.position.y - tc.position.y) <= 10).length),
   };
 }
+/** Pure metrics of an immutable v4 template, shared by the two read-only cases. */
+const freshMetrics = new Map<number, ReturnType<typeof metrics>>();
 
 describe('Black Forest v4 outcome', () => {
   it('finishes a connected, rotationally paired game even when neither pond fits', () => {
@@ -86,8 +105,8 @@ describe('Black Forest v4 outcome', () => {
       // Close the legal band, not the wet roll, occupancy checks or placement
       // callbacks. The full 120×120 initialization still has to succeed.
       pond.avoidance = pond.distance;
-      const s = game(352);
-      expect(checksumState(s)).toBe(checksumState(game(352)));
+      const s = createGame(352, undefined, undefined, 'black-forest');
+      expect(checksumState(s)).toBe(checksumState(createGame(352, undefined, undefined, 'black-forest')));
       expect(s.terrain.some(isOpenWater)).toBe(false);
       expect(s.terrain).not.toContain(TERRAIN_BEACH);
       expect(s.entities.some(e => e.node === 'shore-fish')).toBe(false);
@@ -153,9 +172,10 @@ describe('Black Forest v4 outcome', () => {
   });
 
   it('varies crossings by seed, rather than recolouring the old lane', () => {
-    expect(new Set(seeds.map(seed => metrics(game(seed)).crossing.join(','))).size).toBeGreaterThanOrEqual(3);
-    for (const seed of seeds) {
-      const s = game(seed);
+    const states = seeds.map(seed => ({ seed, s: game(seed) }));
+    for (const { seed, s } of states) freshMetrics.set(seed, metrics(s));
+    expect(new Set(seeds.map(seed => freshMetrics.get(seed)!.crossing.join(','))).size).toBeGreaterThanOrEqual(3);
+    for (const { seed, s } of states) {
       const [a, b] = [1, 2].map(owner => s.entities.find(e => e.kind === 'villager' && e.owner === owner)!.position);
       const path = findPath(buildNavGrid(s), a, b)!;
       expect(path.length).toBeGreaterThan(0);
@@ -168,7 +188,9 @@ describe('Black Forest v4 outcome', () => {
   });
 
   it('retains dense forest, terrain/elevation detail, nearby fair wood and optional ponds', () => {
-    const comparisons = seeds.map(seed => ({ seed, old: metrics(game(seed, 3)), fresh: metrics(game(seed)) }));
+    const comparisons = seeds.map(seed => ({
+      seed, old: metrics(game(seed, 3)), fresh: freshMetrics.get(seed) ?? metrics(game(seed)),
+    }));
     console.log(JSON.stringify(comparisons));
     expect(comparisons.some(c => c.fresh.water > 0)).toBe(true);
     expect(comparisons.some(c => c.fresh.water === 0)).toBe(true);

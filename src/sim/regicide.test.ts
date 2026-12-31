@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyCommand, canGarrison, createGame, stepGame, trainableUnitsAt, useLegacyTrebuchetTargeting } from './game';
 import { FALLBACK_RULES } from './data';
-import { checksumState } from './checksum';
+import { canonicalSnapshot, checksumState } from './checksum';
 import { useLegacyScore } from './score';
 import { useLegacyPacking } from './packing';
 import { useLegacySiphons } from './fire-charge';
@@ -14,10 +14,26 @@ import { runMatch, replayRecord } from '../headless/runner';
 import { SharedMatch } from '../shared/match';
 import { validMatchSetup } from '../match-setup';
 import { buildNavGrid, findPath } from './nav';
+import { cachedGame } from './test-helpers/game-cache';
 import type { Entity, GameState, PlayerId, UnitKind } from './types';
 
-const game = (map = 'arabia', seed = 130, generation?: 0 | GameState['mapgenVersion']) =>
+// Recorded starts, replayed to later callers (src/sim/test-helpers/game-cache):
+// - black-forest generation labels 0–2 alias one byte-identical board
+//   (createGame only branches at ≥3, the v3 marker, and ≥4, the detailed
+//   forest; the alias test at the top of the suite pins that), so the policy
+//   loop below generates label 0 once and labels 1–2 replay it;
+// - the shared default start (arabia, seed 130) backs the mode-isolation and
+//   King-survival tests below.
+// Every other (map, seed, generation) in this file is generated exactly once,
+// so recording it would only hold memory and add clone overhead.
+const start = (map: string, seed: number, generation?: 0 | GameState['mapgenVersion']) =>
   createGame(seed, structuredClone(FALLBACK_RULES), undefined, map, 'regicide', undefined, undefined, generation);
+const game = (map = 'arabia', seed = 130, generation?: 0 | GameState['mapgenVersion']) =>
+  map === 'black-forest' && generation !== undefined && generation < 3
+    ? cachedGame(`regicide|black-forest|${seed}|0`, () => start('black-forest', seed, 0))
+    : map === 'arabia' && seed === 130 && generation === undefined
+      ? cachedGame('regicide|arabia|130', () => start('arabia', 130))
+      : start(map, seed, generation);
 const king = (s: GameState, p: PlayerId) => s.entities.find(e => e.kind === 'king' && e.owner === p)!;
 const castle = (s: GameState, p: PlayerId) => s.entities.find(e => e.kind === 'castle' && e.owner === p)!;
 function run(s: GameState, ticks: number) { for (let i = 0; i < ticks; i++) stepGame(s); }
@@ -32,11 +48,27 @@ function order(s: GameState, a: Entity, b: Entity) {
 }
 
 describe('Regicide starts and mode isolation', () => {
+  it('aliases black-forest generation labels 0–2 to one board (pins the cached replays)', () => {
+    // createGame only branches for Black Forest at generation ≥3 (the v3
+    // marker) and ≥4 (the detailed forest); labels 0–2 run identical code on
+    // identical inputs. Pin that byte-for-byte at both ends of the seed
+    // range: the policy loop below replays the recorded label-0 board for
+    // labels 1 and 2, and this fails loudly if a future policy ever splits
+    // them (the replayed boards would then be the wrong boards).
+    for (const seed of [1, 50]) {
+      const zero = canonicalSnapshot(game('black-forest', seed, 0));
+      const fresh = (generation: 1 | 2) => canonicalSnapshot(createGame(
+        seed, structuredClone(FALLBACK_RULES), undefined, 'black-forest', 'regicide', undefined, undefined, generation));
+      expect(fresh(1)).toBe(zero);
+      expect(fresh(2)).toBe(zero);
+    }
+  });
   for (const map of ['arabia', 'black-forest', 'islands']) for (let first = 1; first <= 50; first += 10) {
     const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4] : [undefined];
     it.each(policies)(`${map} seeds ${first}–${first + 9}, generation %s: ten villagers, King, legal separated Castle and source bands`, generation => {
       for (let seed = first; seed < first + 10; seed++) {
         const s = game(map, seed, generation);
+        const grid = buildNavGrid(s); // owner-independent: one grid per board, not one per player
         for (const owner of [1, 2] as const) {
           const units = s.entities.filter(e => e.owner === owner && (e.kind === 'villager' || e.kind === 'king'));
           expect(units.filter(e => e.kind === 'villager')).toHaveLength(10);
@@ -82,7 +114,7 @@ describe('Regicide starts and mode isolation', () => {
           }
           expect(units.every(e => Math.abs(e.position.x - c.position.x) >= c.radius + e.radius || Math.abs(e.position.y - c.position.y) >= c.radius + e.radius)).toBe(true);
           expect(canGarrison(s, k, c)).toBe(true);
-          const path = findPath(buildNavGrid(s), k.position, c.position);
+          const path = findPath(grid, k.position, c.position);
           expect(path).toBeDefined();
           const end = path!.at(-1) ?? k.position;
           expect(Math.max(Math.abs(end.x - c.position.x), Math.abs(end.y - c.position.y)),
@@ -95,7 +127,11 @@ describe('Regicide starts and mode isolation', () => {
     });
   }
   it.each(['arabia', 'black-forest', 'islands', 'painted-proof', 'senlac', 'windsor'])('%s preserves seeded starts and JSON continuation', map => {
-    const a = game(map), b = game(map);
+    // Both sides regenerate: this checksum line is the determinism check (two
+    // replays would compare a clone with itself), and no later caller reuses
+    // these boards, so recording them would only add clone overhead.
+    const a = createGame(130, structuredClone(FALLBACK_RULES), undefined, map, 'regicide');
+    const b = createGame(130, structuredClone(FALLBACK_RULES), undefined, map, 'regicide');
     expect(livingKings(a)).toHaveLength(2); expect(checksumState(a)).toBe(checksumState(b));
     const copy = JSON.parse(JSON.stringify(a)) as GameState; run(a, 4); run(copy, 4);
     expect(checksumState(copy)).toBe(checksumState(a));
