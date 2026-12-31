@@ -1,5 +1,52 @@
 # Ledger of approximations
 
+## Opt-in army scenario and allied vision (#374)
+
+**Inferred, awaiting native calibration:** seats on the same explicit team
+share current line of sight and exploration from allied entities from tick zero.
+Each occupied seat still owns separate fog arrays and last-seen memory; allies'
+resources, orders, research and cargo remain private in observations. This is
+not evidence of DE's exact team-vision timing, research requirements or diplomacy.
+No treaty changes or historical explored-map merging are implemented.
+
+**Chosen test scenario, not native map generation:** `createArmyGame` places
+legal starts on a fixed flat grass board with a ring of town centres and fixed
+resource offsets. It uses existing simulation rules, not an RMS approximation.
+Legacy `createGame` never opts into this. Team victory/defeat and hostility are
+not implemented: combat still treats other owners as opponents and conquest
+still checks seats 1 and 2. Do not expose this foundation as a playable team
+match until those contracts, controllers and a versioned N-seat record are added.
+
+## Displayed unit travel (#381)
+
+**Chosen, not measured:** turn at 720° per game second on the shortest
+world-space arc while stationary or within 11.25° of travel. Larger moving
+turns align immediately rather than walking backwards. Maximum moving error:
+11.25° in world space before projection and atlas-row rounding. The native
+per-second limit is a lead, not a calibrated value. Current-format views
+ignore roundoff up to 0.000001 tiles. Normal tick steps and their shared
+interpolation pass through unchanged. Corrections use resolved walking speed
+`v`, up to `2v` above two ticks of error or catching a continuing walker.
+The shared correction clock stays within the last applied tick interval,
+including accelerated drains. A shot seen at release from a displaced shooter
+interpolates from its displayed anchor to the first clear flight endpoint
+over one solo tick or half a nominal shared tick (to allow 2× playback).
+Any subsequent step can be intercepted, so no launch offset survives that
+first segment. Contacts on release bypass the correction entirely. Neither
+impact location nor release time changes.
+For a fixed target, distance `D` closes within `D/v` game seconds rounded
+up to a frame (0.24 tiles at 0.8 tiles/s: at most 0.30 s). Only count
+time with locomotion loaded and outside the authoritative release tick.
+Cold locomotion can only continue inside the travel cone. Otherwise the last
+complete pose holds until the first frame at 0.25 game seconds or beyond
+1/3 tile from the authoritative position, then snaps there. Credit at most
+two ticks of waiting on resumption. Deployed forms, death and units missing *all* applicable
+walk art snap to the corrected position without interpolating a stationary
+pose. Fresh views and replacement snapshots snap;
+if an entire boarding and landing falls between renders, a displacement
+over one tile beyond possible travel is treated as a discontinuity.
+These are presentation policies, not simulation, replay or DAT changes.
+
 ## Local checksum-mismatch receipt (#332)
 
 **Chosen diagnostic policy:** keep only the latest host/client checksum mismatch
@@ -17,6 +64,28 @@ retention, payloads or upload behavior. This adapter adds no DAT/RMS/XS value,
 gameplay timing or compatibility marker. See the
 [comparison and evidence limits](aoe2de-binary-learnings.md).
 
+## Walking separation (#373, #371, #365; match format 16)
+
+**Lab approximation, not native collision response.** The static evidence for
+separate overlap/path contact and group destinations does not establish how
+DE resolves a pile each tick. The #333 measurements below sampled arrival,
+not travel. A shared tile path can keep even separately ordered, equal-speed
+units exactly coincident until then.
+
+`movingSeparationVersion` selects a sweep over the proposed unit discs. Pairs
+of the same owner moving in the same general direction steer; opposing traffic can pass through.
+Idle units and gatherers settle together, not against passing traffic. Use the
+sum of radii for contact, with a 1e-6 tile ID/golden-angle bias
+to split a tie without RNG. Sum corrections before applying them. Limit steering
+to a quarter-stride contribution and retain 95–100% of the intended step;
+settling, including the last approach step, spends at most one walking step.
+These are chosen limits. Separation cannot enter another blocked tile and
+does not move a strike. Gathering can continue while stepping apart, with the
+walk activity on that tick. This is soft contact: tight spaces, opposing paths
+and already engaged units can still overlap. It is not a formation, a guarantee
+of melee spacing, or new pathfinding. Formats 1–15 and marker-less saves keep
+the original stationary pair loop, including its landing jumps.
+
 ## Deterministic formation slots evaluation (#333, 2026-10-17)
 
 **Evaluated, not adopted:** Deterministic line/column formation slots remain unimplemented. A full evaluation (docs/formation-slots-evaluation.md) measured the current baseline with the harness (seed 42, flat map: 0.60–1.08 tiles maximum arrival radius across 9/12/25-unit, mixed-radii, reverse and 50-tile groups) and concluded that current golden-angle collision separation already produces compact 2D arrivals. Formation slots alone would introduce a breaking change without recovering native behavior or delivering selectable formation modes (box/line/staggered/flank), slowest-member speed limiting, or garrison-formation preservation. Better alternatives include:
@@ -24,7 +93,7 @@ gameplay timing or compatibility marker. See the
 - Implementing slowest-member speed limiting (Issue #54 motion/formation)
 - Preserving garrison-formation positions on ungarrison (Issue #54 garrison)
 
-**Current system remains:** nav.ts `separateUnits` (lines 427–456) applies entity-ID-based golden-angle perturbation (1e-6 tile offset) to collision normals, avoiding axis-only tie-breaks. Contact distance is the sum of unit radii. No formation version gate is added; old and new matches use the same separation. A deterministic evaluation harness exists at `tools/formation_slots_eval.mts` for future measurements if conditions change.
+**Through format 15:** nav.ts `separateUnits` applies entity-ID-based golden-angle perturbation (1e-6 tile offset) to collision normals, avoiding axis-only tie-breaks. Contact distance is the sum of unit radii. A deterministic evaluation harness exists at `tools/formation_slots_eval.mts`.
 
 ## Herdable claim owner ruling (#308/#330, 2026-10-13)
 
@@ -1322,7 +1391,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Starting town-center pads | At match generation, level only tiles inside each player TC footprint to its centre tile's authored level; never mutate baked source arrays or terraform later construction | **chosen** minimal playability edit. Windsor's original starts span levels 0–1 and 1–2, violating owned TC `hill_mode` 2; Senlac and current generated starts already pass. Renderer, fog and combat receive the resulting authoritative grid before the initial visibility pass | `game.ts` `createGame`, `elevation.ts` `levelStartingFootprint` | #176 |
 | Elevation combat | post-armour damage ×1.25 downhill, ×0.75 uphill, ×1 on equal ground; retains fractional HP, including multiplying the existing minimum damage; projectile origin versus each victim's impact-time tile level | **inferred** base multipliers from [community Elevation article](https://ageofempires.fandom.com/wiki/Elevation#Age_of_Empires_II). Owned tutorial 73020 confirms higher-ground advantage. XS `cAttributeElevationBonusHigher/Lower` (211/212) and `ElevationDamageHigher/Lower` (272/273) are modifiers: Gaia/Britons/Franks all zero in the pinned DAT; Tatar effect adds 0.25 to 211 and Georgian effect adds −0.15 to 273. Those are not the base rule. Launch-point lifetime, victim-at-impact timing, fractional survey comparisons and minimum-damage ordering are inferred integration, not runtime-measured; civilisation modifiers remain #123 | `sim/elevation.ts`, `game.ts` | #134 |
 | Generated hills | Arabia non-extreme global roll; Black Forest clearing/forest passes; mirrored cost-grown footprints eroded inward into one-level eight-neighbour terraces, preserving a four-tile starting square; independent seed stream | Heights/counts/chances **owned** from `Arabia.rms` 265–278/897–925 and `Black_Forest.rms` 298–315; flat baseline 2 from help 30534, normalized to zero. **Chosen** growth/erosion, 100×100 quota scaling inherited from this generator, start protection and independent stream. Actual RMS spawn placeholders/biome-specific spawn elevation and engine `cleanElevation` are not reproduced; maxima are ceilings, not guaranteed peaks. Water remains flat; surveys are untouched; ordinary slopes retain existing traversal and LOS, cliffs require explicit geometry/obstructions | `mapgen.ts` `generateHills` | #134 |
-| Stationary collision tie-break | add a 1e-6-tile, entity-id/golden-angle perturbation to collision normals; contact distance remains the sum of unit radii | **chosen** numerical symmetry breaking for #83's reproduced arrival line, not DE formation geometry. Inspected owned `selection_group_def.json` (selection categories) and `hotkeys.json` (box/line/staggered/flank actions 84–87); neither specifies collision resolution. Uses existing DAT-backed radii and no simulation RNG; explicit formation slots remain unimplemented | `nav.ts` `separateUnits` | #83 |
+| Stationary collision tie-break (through v15) | add a 1e-6-tile, entity-id/golden-angle perturbation to collision normals; contact distance remains the sum of unit radii | **chosen** numerical symmetry breaking for #83's reproduced arrival line, not DE formation geometry. Inspected owned `selection_group_def.json` (selection categories) and `hotkeys.json` (box/line/staggered/flank actions 84–87); neither specifies collision resolution. Uses existing DAT-backed radii and no simulation RNG; explicit formation slots remain unimplemented | `nav.ts` `separateUnits` | #83 |
 | Remaining DAT movement/foundation/combat fields | audited values, not silently supported rules | `dead_fish.min_collision_size_multiplier`, general foundation terrain/rubble, armed-idle art, reaction flags, target-unit conversion modifiers, generic friendly-fire scaling and full 19-entry slope shapes remain unconsumed. Source values do not establish exact runtime semantics. Garrison/audio/terrain passability and plants have since gained consumers; see `docs/dat-field-audit.md` and `tools/README.md` for the current matrix and exceptions | importer/runtime audit only | #54 |
 | Starting resources | 200 food / 200 wood / 100 gold / 200 stone | game setting (the reference's Standard); the DAT's `civs[1].resources[0..3]` are 0 | `data.ts` `rulesFromManifest` | #109 |
 | Herdable claim rule | claimed by whoever comes within its line of sight | inferred rule; the distance is the DAT's `line_of_sight` (3) | `data.ts` `animal`, `game.ts` | — |
@@ -1394,7 +1463,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Mirror-symmetric board | exact mirror | chosen divergence; the paired batch rests on it | `mapgen.ts` | — |
 | Land versus terrain clumping defaults | omitted land factors use 8 for player lands and resource islets; terrain/elevation growth retains 20; explicit factors are preserved | **Owned** TC Random Map Scripting Guide LAND/TERRAIN_GENERATION definitions. Its historical land range 1–15 is not imposed on modern RMS, which explicitly uses 22 for Islands homes. The shared cost-growth/phase adapter remains reconstructed; guide contract comparison and source hash are in `docs/map-generation-design.md` | `mapgen.ts`, `mapgen-defaults.test.ts` | #56 |
 | Candidate spacing enforcement | live exclusion masks for forest/pond seed scans and opening-group anchors; reserve after accepted placement | Fixes array reassignment during `for…of`. Preserves existing **inferred** square geometry: exclude only when both axis distances are strictly below the margin; exact boundary allowed. Existing spacing values, scan order and mirroring remain; no new native-RMS parity claim. Seeds now produce different woods/resources where exclusions previously failed; depleted candidate bands stop without violating spacing | `mapgen.ts`, `mapgen-spacing.test.ts`; private before/after browser comparisons | #90 |
-| Black Forest seed 7 | one far-gold pair dropped | chosen compromise | `mapgen.ts` | — |
+| Black Forest v4 | Paired rotated starts, weighted lanes, forest/ground variants, up to five starting trees, optional ponds and shore fish | **Owned** `Black_Forest.rms` 185872 (SHA256 `84c8adf1844cccd1687691d9d75eb77fe24d551dc5ea4420fbf30ad82ebf7482`): random placement, 50% pond branch, 48 tiles per clump before cleaning, spacing 1, clumping 15, terrain passes, forest costs 6/8/6, two neritic passes; `includes/stragglers.inc`. **Adapter:** only the Europe temperate terrain subset; constrained uniform start and 180° pairing, inherited land/relief and opening resources (not native bonus resources, seasons or wildlife), growth masks, four-way routing over forest and spawn costs with reflected 3-wide clearance, ponds in the 14–26 square band after routing, existing beach 2 rather than theme 52, home-facing cardinal fish banks and square actor exclusion. When space runs out, keep legal tree pairs and omit both ponds if a complete clump cannot fit. Not native RNG, placement distribution, mask or actor-area parity. The old seed 7 far-gold shortfall is historical. Fresh Black Forest starts and format 15 records explicitly carry generation 4. Without that marker, formats 12–15 and old spectator starts retain v3; earlier recordings keep their original dispatch. | `mapgen.ts`, `game.ts`, `replay.ts`, `black-forest-v4.test.ts`, `black-forest-pond-play.test.ts` | #366 |
 | Straggler clearance, neutral wood counts | scaled from the script | chosen | `mapgen.ts` | — |
 | Water-masking depth chain | applied as the converged rule (shallow ≤ 5 tiles) | chosen; the include grows clumps | `mapgen.ts` | #95 |
 | Single land tiles at sea | dropped | chosen (no RMS evidence) | `mapgen.ts` | — |
@@ -1419,7 +1488,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 
 | What | Shipped as | Source | Where | Issue |
 |---|---|---|---|---|
-| Sprite page residency | 512 MiB soft budget, 60 s warm grace, 120 s idle expiry, 1 s sweep; scene requests override the budget, terrain/water pinned | **chosen** application memory policy, not DE runtime constants. #170's normal-gathering soak increased grace from 10 s: 586 → 44 evictions over seven-minute windows, at 1,051 → 1,459 MiB resident sprite data. Owned x2 dimensions supply byte estimates. Off-camera and remembered art remain active. Living units hold their previous complete pose during cold frame loads (#287), still following position/elevation/depth; first appearance waits for body, colour, shadow and composite layers together. This is a **chosen** asynchronous presentation policy, not an inferred native animation rule; owned frame timing continues and optional contours load independently. Other expired art may be absent during PNG reload. Compressed upload remains #163 | `sprite-residency.ts`, `sprites.ts` | #152, #170, #287 |
+| Sprite page residency | 512 MiB soft budget, 60 s warm grace, 120 s idle expiry, 1 s sweep; scene requests override the budget, terrain/water pinned | **chosen** application memory policy, not DE runtime constants. #170's normal-gathering soak increased grace from 10 s: 586 → 44 evictions over seven-minute windows, at 1,051 → 1,459 MiB resident sprite data. Owned x2 dimensions supply byte estimates. Off-camera and remembered art remain active. Living units hold their previous complete pose during cold frame loads (#287); retained locomotion follows position/elevation/depth, stationary poses hold their anchor (#381). First appearance waits for body, colour, shadow and composite layers together. This is a **chosen** asynchronous presentation policy, not an inferred native animation rule; owned frame timing continues and optional contours load independently. Other expired art may be absent during PNG reload. Compressed upload remains #163 | `sprite-residency.ts`, `sprites.ts` | #152, #170, #287 |
 | Order-flash cadence and colour | 0.2 s on/off for 1.2 s, marker colour | chosen; `unit_selection_color_1/2` hold palette 0, no widget | `main.ts` `ORDER_FLASH_*` | — |
 | Occlusion contour threshold | ≥ half the sprite's box covered | chosen (stands in for the per-pixel test) | `sprites.ts` `HIDDEN_FRACTION` | — |
 | World render-pass ordering | existing pass bases with each old within-pass depth/piece key mapped by `k / (1 + abs(k))`; bodies/scatter, projectiles, contours and rally flags cannot cross into other passes or placement overlays | **chosen** rendering implementation, extending the existing ground-layer policy rather than recovering the DE compositor. Relative body/piece ordering is preserved; piece offsets belong inside the bounded key. Near/far owned readbacks agree (321 Galley / 147 villager blue pixels), placement overlays cover every opaque contour sample, camera round trips and fog checks pass | `render-order.ts`, `sprites.ts`, `scatter.ts`; full reference compositor remains #149 | #238 |

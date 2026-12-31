@@ -78,6 +78,7 @@ export class SetupScreen {
               <input id="map-seed" name="seed" type="number" min="1" max="4294967295" step="1" inputmode="numeric" placeholder="Random">
               <button type="button" id="random-map-seed" data-map-label="randomSeed">Random</button>
             </div>
+            <output id="current-map-seed"></output>
           </section>
         </div>
         <p id="map-host-note" hidden>Ysgramor starts shared matches.</p>

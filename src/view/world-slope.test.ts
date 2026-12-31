@@ -127,7 +127,9 @@ describe('sprite slope anchors (#350)', () => {
     }
     const view = createEntityView(assets, entity), frames = new Set<number>();
     const before = synchronizationHash(state);
-    const positions = [.74, .75, .76, .99, 1, 1.01];
+    // Cross the seam at walking speed (0.8 tiles/s), not a correction that
+    // would deliberately leave the displayed anchor behind the sample.
+    const positions = [.74, .75, .76, .84, .92, .99, 1, 1.01];
     positions.forEach((x, i) => {
       const drawn = { ...entity, position: { x, y: .25 } };
       for (let repeat = 0; repeat < 4; repeat++) {
@@ -191,8 +193,9 @@ describe('sprite slope anchors (#350)', () => {
     expect(view.damage!.mesh.visible).toBe(false); expect(view.damage!.mesh.position).toEqual(hidden);
   });
 
-  it('retains a cold pose without height lag or accumulating offsets, then resumes its animation', () => {
+  it.each([false, true])('retains a cold pose at its displayed height without accumulating offsets, then resumes its animation (legacy=%s)', legacy => {
     const state = terrain(), assets = walkingAssets(), art = assets.entities.villager;
+    if (legacy) delete state.attackMotionVersion;
     const entity = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
     entity.position = { x: .7, y: .25 };
     const view = createEntityView(assets, entity);
@@ -204,13 +207,20 @@ describe('sprite slope anchors (#350)', () => {
       updateEntityView(view, assets, state, entity, .11);
       for (const [piece, key] of [[view.body, 'idle'], [view.shadow, 'idle-shadow'], [view.color, 'idle-playercolor']] as const) {
         expect(piece.mesh.visible).toBe(true);
-        expect(hotspot(piece.mesh, art.atlases[key], 0).y).toBeCloseTo(elevatedWorldToIso(state, x, .25).y, 10);
+        // A retained idle pose used to slide across this slope. Only the
+        // legacy presentation follows the raw sample before the walk loads.
+        expect(hotspot(piece.mesh, art.atlases[key], 0).y).toBeCloseTo(elevatedWorldToIso(state, legacy ? x : .7, .25).y, 10);
       }
     }
     assets.textures.set('walk-shadow', texture);
     updateEntityView(view, assets, state, entity, .22);
     expect(view.body.textureImage).toBe('walk'); expect(view.frameIndex).toBe(1);
-    expect(hotspot(view.shadow.mesh, art.atlases['walk-shadow'], 1).y)
+    if (!legacy) {
+      expect(hotspot(view.shadow.mesh, art.atlases['walk-shadow'], 1).y)
+        .toBeCloseTo(elevatedWorldToIso(state, .86, .25).y, 10);
+      updateEntityView(view, assets, state, entity, .32);
+    }
+    expect(hotspot(view.shadow.mesh, art.atlases['walk-shadow'], view.frameIndex!).y)
       .toBeCloseTo(elevatedWorldToIso(state, 1.01, .25).y, 10);
   });
 

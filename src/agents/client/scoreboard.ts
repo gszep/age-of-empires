@@ -1,6 +1,7 @@
 import { AGE_NAMES, isUnit, isAnimal } from '../../sim/data';
 import { calculateScore } from '../../sim/score';
 import { rulesForPlayer } from '../../sim/civilizations';
+import { seatValue } from '../../sim/army-teams';
 import type { ReadonlyGameState, PlayerId } from '../../sim/types';
 
 export interface SpectatorStats {
@@ -18,7 +19,7 @@ export interface SpectatorStats {
 
 /** Live unit counts include nested cargo; population and housing remain sim-owned. */
 export function spectatorStats(state: ReadonlyGameState, player: PlayerId): SpectatorStats {
-  const p = state.players[player];
+  const p = seatValue(state.players, player);
   const rules = rulesForPlayer(state, player);
   let villagers = 0;
   let military = 0;

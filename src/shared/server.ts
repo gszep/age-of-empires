@@ -4,11 +4,12 @@ import { resolve } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Plugin } from 'vite';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS } from '../sim/data';
-import { createGame } from '../sim/game';
-import { validGameMode, validMatchSetup } from '../match-setup';
+import { launchGame, LaunchError } from '../launch-game';
+import { launchSeed, validGameMode, validMatchSetup } from '../match-setup';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
+import { assertSeatInvariant } from '../sim/army-teams';
 import { validateCommand } from '../protocol/validate';
 import { observe, describeObservation } from '../sim/observe';
 import type { PlayerId } from '../sim/types';
@@ -16,7 +17,7 @@ import { SharedMatch } from './match';
 import { SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage } from './protocol';
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
-import { LiveController, type LiveControllerOptions } from './live-controller';
+import { LiveController, type LiveControllerOptions, type LiveControllerStatus } from './live-controller';
 
 /** EX_CONFIG: retrying cannot repair a saved match; leave it for its owner. */
 export class SharedCheckpointError extends Error {
@@ -27,7 +28,11 @@ export class SharedCheckpointError extends Error {
   }
 }
 
-export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '.local/shared-match.json'), liveControllerOptions?: LiveControllerOptions): Plugin {
+export interface SharedLiveOptions extends LiveControllerOptions {
+  seat?: { providerID: string; modelID: string; requestLimit: number; requestsUsed(): number; civilization?: string };
+}
+
+export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '.local/shared-match.json'), liveControllerOptions?: SharedLiveOptions): Plugin {
   let cleanup: (() => void) | undefined;
   return {
     name: 'household-match',
@@ -37,16 +42,25 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       const rules = existsSync(manifest) ? rulesFromManifest(JSON.parse(readFileSync(manifest, 'utf8'))) : FALLBACK_RULES;
       const rulesHash = createHash('sha256').update(JSON.stringify(rules)).digest('hex');
       const checkpoint = checkpointPath;
+      let phase: LiveControllerStatus['phase'] | 'idle' = 'idle';
       const liveController = liveControllerOptions ? new LiveController({
         ...liveControllerOptions,
         onStatus(status) {
+          phase = status.phase === 'discarded' ? 'idle' : status.phase;
           if (status.phase === 'failed') broadcast({ type: 'error', reason: `Live player 2: ${status.reason}` });
           liveControllerOptions.onStatus?.(status);
         },
       }) : undefined;
-      const match = new SharedMatch(createGame(42, rules), { map: 'arabia', seed: 42 }, liveController);
+      let match: SharedMatch;
+      const profile = liveControllerOptions?.seat?.civilization;
       let pristine = !existsSync(checkpoint);
-      if (existsSync(checkpoint)) {
+      if (pristine) {
+        // Fallback for a guest joining before player one. A saved host
+        // never depends on the success of an unrelated random launch.
+        const civilizations = profile ? { 1: rules.civilization.key, 2: profile } : undefined;
+        const initial = launchGame({ map: 'arabia', ...launchSeed(), ...(civilizations ? { civilizations } : {}) }, rules);
+        match = new SharedMatch(initial.state, initial.setup, liveController);
+      } else {
         let saved;
         try { saved = JSON.parse(readFileSync(checkpoint, 'utf8')); }
         catch (error) {
@@ -58,7 +72,12 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
           || !validPopulationLimit(saved.state?.populationLimit) || !validWonderVictory(saved.state?.wonderVictory)) {
           throw new SharedCheckpointError(checkpoint, 'uses different rules/version');
         }
-        match.state = { ...saved.state, rules };
+        try { assertSeatInvariant(saved.state, true); }
+        catch { throw new SharedCheckpointError(checkpoint, 'has an invalid seat reference'); }
+        match = new SharedMatch({ ...saved.state, rules }, undefined, liveController);
+        if (profile && match.state.players[2].civilization !== profile) {
+          throw new SharedCheckpointError(checkpoint, 'uses an incompatible live player 2 civilization');
+        }
         match.settings = saved.settings;
         match.humanTwo = liveController ? false : saved.humanTwo;
         match.setup = validMatchSetup(saved.setup) ? saved.setup : undefined;
@@ -109,7 +128,13 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       server.middlewares.use('/__match/config', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
-        res.end(JSON.stringify({ enabled: true, player: 1, version: SHARED_VERSION }));
+        const seat = liveControllerOptions?.seat;
+        const liveSeat = seat && {
+          providerID: seat.providerID, modelID: seat.modelID,
+          phase: liveController?.failureReason ? 'failed' : phase,
+          requestsUsed: seat.requestsUsed(), requestLimit: seat.requestLimit,
+        };
+        res.end(JSON.stringify({ enabled: true, player: 1, version: SHARED_VERSION, liveSeat }));
       });
       const upgrade = (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
         const url = new URL(req.url ?? '/', 'http://localhost');
@@ -132,9 +157,14 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 if (resume && validMatchSetup(message.setup)
                   && ((message.setup.mode ?? 'random-map') !== (resume.mode ?? 'random-map')
                     || message.setup.populationLimit !== resume.populationLimit || !!message.setup.wonderVictory !== !!resume.wonderVictory)) { error('Inconsistent game setup metadata'); return; }
+                if (pristine && player === 1 && profile && resume && resume.players?.[2]?.civilization !== profile) {
+                  error('Live player 2 requires Britons'); return;
+                }
                 if (pristine && player === 1 && resume && Number.isInteger(resume.tick)
                   && Array.isArray(resume.entities) && resume.players && resume.visibility
                   && createHash('sha256').update(JSON.stringify(resume.rules)).digest('hex') === rulesHash) {
+                  try { assertSeatInvariant(resume, true); }
+                  catch { error('Invalid seat reference in resume'); return; }
                   match.state = { ...resume, rules };
                   match.setup = validMatchSetup(message.setup) ? message.setup : undefined;
                 }
@@ -161,12 +191,15 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 if (message.paused === false) sendLiveFailure(ws);
               } else if (message.type === 'restart' && player === 1) {
                 if (!validMatchSetup(message)) { error('Invalid map or seed'); return; }
-                match.restart(message.seed, message.map, message.civilizations, message.mode ?? 'random-map', message.populationLimit, message.wonderVictory);
+                if (profile && message.civilizations && message.civilizations[2] !== profile) {
+                  error('Live player 2 requires Britons'); return;
+                }
+                match.restart(message.seed, message.map, message.civilizations, message.mode ?? 'random-map', message.populationLimit, message.wonderVictory, message.randomSeed);
                 updateLiveActivity();
                 broadcast(match.snapshot());
                 save();
               }
-            } catch { error('Invalid match message'); }
+            } catch (cause) { error(cause instanceof LaunchError ? cause.message : 'Invalid match message'); }
           });
           ws.on('close', () => {
             if (!players.has(ws)) return;

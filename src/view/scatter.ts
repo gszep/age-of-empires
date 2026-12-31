@@ -22,6 +22,7 @@ import { random01, seedFrom } from '../sim/random';
 import { isBuilding } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
 import type { GameState, ReadonlyGameState, PlayerId } from '../sim/types';
+import { visibilityFor } from '../sim/army-teams';
 import { atlasPage, spriteTexture, type Atlas, type ContentAssets, type ImportedTerrain } from './assets';
 import { isoDepth, worldToIso } from './iso';
 import { interpolatedElevationAt, ELEVATION_PIXELS, FOG_EXPLORED } from './world';
@@ -217,7 +218,7 @@ export function fillScatter(
   player: PlayerId = 1, reveal = false,
 ): void {
   if (!assets) return;
-  const visibility = state.visibility[player];
+  const visibility = visibilityFor(state, player);
   // Cover plants under known foundations/farms without leaking unseen enemy
   // construction or demolition through a change in remembered decoration.
   const covered = new Set<number>();

@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as regicide from '../sim/regicide';
+import { launchSeed } from '../match-setup';
 import { applyCommand, createGame, stepGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
 import { createReplayGame } from '../sim/replay';
@@ -52,6 +54,32 @@ function collector(): { events: AgentMatchEvent[]; listener: (event: AgentMatchE
 }
 
 describe('agent match host', () => {
+  it('publishes only the accepted seed and preserves the previous result on a failed pin', async () => {
+    const { host, transport } = hostWith(call => textWire(JSON.stringify({ type: 'commands', time: call.time, commands: [] })));
+    const place = vi.spyOn(regicide, 'placeRegicideStart');
+    const fail = () => { throw new Error('forced castle exhaustion'); };
+    const draw = vi.spyOn(Math, 'random').mockReturnValueOnce(350.5 / 0xffffffff);
+    const choice = launchSeed();
+    draw.mockRestore();
+    const accepted = 352;
+    const request = spec({ ...choice, map: 'black-forest', mode: 'regicide', maxTimeSeconds: .1 });
+    try {
+      place.mockImplementationOnce(fail);
+      await host.start(request);
+      await host.waitForMatch();
+      const previous = host.snapshot()!;
+      expect(previous.start.seed).toBe(accepted);
+      expect(previous.record!.seed).toBe(accepted);
+      expect(previous.record!.result.seed).toBe(accepted);
+      expect(previous.start.initialChecksum).toBe(checksumState(createReplayGame(previous.record!)));
+      expect(transport.calls).toHaveLength(2);
+      place.mockImplementationOnce(fail);
+      await expect(host.start({ ...request, randomSeed: undefined, seed: 352 })).rejects.toThrow('seed 352');
+      expect(host.snapshot()).toEqual(previous);
+      expect(transport.calls).toHaveLength(2);
+    } finally { place.mockRestore(); }
+  });
+
   it('trains a new villager for each player using prompt-only observations', async () => {
     // This provider receives only the prompt. It never reads base, entityId,
     // createGame, or call.player/time when choosing a command.
@@ -71,6 +99,8 @@ describe('agent match host', () => {
     expect(record.result.rejectedCommands).toEqual([]);
     for (const call of transport.calls) {
       const initial = promptObservation(call.prompt);
+      // This host's recording format is still two-player, unlike sim observations.
+      if (initial.player !== 1 && initial.player !== 2) throw new Error('unexpected host seat');
       expect(record.result.players[initial.player].population).toBe(initial.population + 1);
       expect(record.result.players[initial.player].food).toBeLessThan(initial.food);
     }

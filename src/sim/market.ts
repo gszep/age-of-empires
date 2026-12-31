@@ -1,13 +1,14 @@
 import { playerAttributeFor } from './rules';
 import type { Command, GameState, PlayerId, ResourceKind } from './types';
 import type { CommandResult } from './game';
+import { hasSeat, isOccupied, seatValue } from './army-teams';
 
 export type Commodity = Exclude<ResourceKind, 'gold'>;
 export const COMMODITIES: Commodity[] = ['wood', 'food', 'stone'];
 // Closed-engine price curve, explicitly inferred in the ledger. DAT owns fees.
 const INITIAL_PRICES = { wood: 100, food: 100, stone: 130 };
 const bounded = (price: number) => Math.max(20, Math.min(10000, price));
-export const hasMarket = (state: GameState, owner: PlayerId) => state.entities.some(e =>
+export const hasMarket = (state: GameState, owner: PlayerId) => hasSeat(state.players, owner) && state.entities.some(e =>
   e.kind === 'market' && e.owner === owner && !e.dead && e.buildProgress === undefined);
 
 /** Pure quote: bulk orders advance each 100-unit lot's price before the next. */
@@ -31,7 +32,7 @@ export function tributeFee(state: GameState, owner: PlayerId, amount: number): n
  * not against a potentially stale dialog/shared snapshot. Integer fee rounding
  * leaves at most the indivisible remainder in the sender's stockpile. */
 export function maximumTribute(state: GameState, owner: PlayerId, resource: ResourceKind): number {
-  let low = 0, high = Math.floor(state.players[owner][resource]);
+  let low = 0, high = Math.floor(seatValue(state.players, owner)[resource]);
   while (low < high) {
     const mid = low + Math.ceil((high - low) / 2);
     if (mid + tributeFee(state, owner, mid) <= state.players[owner][resource]) low = mid;
@@ -42,6 +43,7 @@ export function maximumTribute(state: GameState, owner: PlayerId, resource: Reso
 
 export function applyMarketCommand(state: GameState, command: Extract<Command, { kind: 'exchange' | 'tribute' | 'tribute-batch' }>): CommandResult {
   const no = (reason: string): CommandResult => ({ ok: false, reason });
+  if (!isOccupied(state, command.player)) return no('unknown player');
   const player = state.players[command.player];
   if (command.kind === 'exchange') {
     if (!COMMODITIES.includes(command.resource) || !['buy', 'sell'].includes(command.side)
@@ -57,7 +59,7 @@ export function applyMarketCommand(state: GameState, command: Extract<Command, {
     state.marketPrices = quote.prices;
     return { ok: true };
   }
-  if (![1, 2].includes(command.recipient) || command.recipient === command.player) return no('invalid tribute');
+  if (!isOccupied(state, command.recipient) || command.recipient === command.player) return no('invalid tribute');
   if (!hasMarket(state, command.player)) return no('tribute needs a completed market');
   const recipient = state.players[command.recipient];
   const amounts = command.kind === 'tribute' ? { [command.resource]: command.amount } : command.amounts;

@@ -231,6 +231,100 @@ The join script needs only Node, not npm dependencies. `MATCH_HOST` overrides
 the default `https://ysgramor.tail6e864b.ts.net:5173`; `MATCH_ASSETS` is the
 public directory containing `imported/`; `PORT` defaults to 5174.
 
+### Owner only: human player 1 versus live player 2
+
+This is a foreground replacement for the **Ysgramor** host, not a lobby
+setting. Use a verified, installed release containing the live launcher.
+Wait for both players to leave, close any auto-reconnecting tabs, and check
+that the owner's OpenCode service is already running. Confirm the account's
+subscription, spending and overage settings yourself before authorizing
+requests: **an OAuth sign-in is not proof of subscription-only billing**.
+Only use the trusted household route: anyone who can join as player 1 can
+use the authorized budget. The Artemis gateway still selects player 2,
+which is now reserved.
+
+Run in a Bash terminal on Ysgramor. This example authorizes up to **10**
+strategic reviews. It uses the installed release and a separate, new save directory,
+not the service's household checkpoint. Do not put these options in the
+unit: an automatic process restart would give the model a fresh budget.
+
+```bash
+(
+  set -eu
+  unit=open-empires-shared.service
+  cd "$(systemctl --user show "$unit" -p WorkingDirectory --value)"
+  test -f release.json && test -f src/shared/live-host.ts || exit 1
+  opencode service status
+  save=$(mktemp -d "$PWD/.local/live-XXXXXXXX")
+  echo "Live save: $save/match.json"
+  systemctl --user stop "$unit"
+  MATCH_CHECKPOINT="$save/match.json" MATCH_PORT=5173 \
+    MATCH_LIVE_MODEL='openai/gpt-6-astra#high' MATCH_LIVE_AUTHORIZE=1 \
+    MATCH_LIVE_LIMIT=10 MATCH_LIVE_INTERVAL_MS=5000 MATCH_LIVE_TIMEOUT_MS=30000 \
+    node node_modules/tsx/dist/cli.mjs tools/shared-host.mts
+)
+```
+
+Wait for **live player 2 reserved**. In a fresh browser session open
+**http://localhost:5173/** on Ysgramor (no `?solo=1`). Joining an unpaused
+match starts decisions. `GET /__match/config` now includes `liveSeat` with
+`providerID`, `modelID`, `phase`, `requestsUsed` and `requestLimit`. Check it
+from another terminal with `curl -fsS http://127.0.0.1:5173/__match/config`.
+An error or exhausted budget leaves player 2 idle, never replaced by the
+built-in AI. Pause, reconnect and in-game restart do not refill the budget.
+
+**Return to normal:** close the live tab, press Ctrl+C in the foreground
+terminal, then run the following (also after a refused start). Reload the
+usual household links. The saved two-human match and service unit are unchanged.
+
+```bash
+systemctl --user start open-empires-shared.service
+systemctl --user is-active open-empires-shared.service
+curl -fsS http://127.0.0.1:5173/__match/config  # no liveSeat
+```
+
+With no `MATCH_LIVE_*` variables the launcher does not contact OpenCode.
+Otherwise `MATCH_LIVE_MODEL=provider/model` (optional `#variant`),
+`MATCH_LIVE_AUTHORIZE=1` and `MATCH_LIVE_LIMIT=1…4096` are mandatory.
+Optional interval: 100–60000 ms; timeout: 1–300000 ms.
+Use decimal integers. Invalid options or failed checks stop
+startup with exit 78 before the listener opens.
+
+The default `MATCH_LIVE_STRATEGY=grove` selects Britons for player 2
+and requires that profile in the installed release. Keep player 2 Britons
+on restart. Grove runs a local routine every three game seconds, using its
+opening while the first model review is pending. Only strategic reviews
+spend the cap (normally every 120 game seconds, sooner under threat).
+Its default minimum wall interval is 100 ms and timeout is 24000 ms.
+To ask the model for individual commands instead, add
+`MATCH_LIVE_STRATEGY=direct` to the same environment assignments above
+the `node` command. Direct mode spends one request per decision and defaults
+to 1000 ms interval and 30000 ms timeout. Neither switches strategies on error.
+
+The host discovers, never starts, the local OpenCode service. It requires
+one enabled chat model matching the exact model and provider IDs. Only
+`openai`, `anthropic` and `google-ai-plan` are allowed. The provider must
+resolve to the same integration ID, with at least one connection and **all**
+connections healthy OAuth sign-ins. A key, environment connection or mixed
+methods on that integration disqualify it. Google's separate `google`
+(Gemini API key) route is refused even if it reports OAuth. Display names
+and editable account labels play no part in admission.
+
+The host checks the same service that will generate the reply at startup,
+before creating each strategy (including on restart), and before every
+subsequent decision. A failed check prevents that request, reports a terminal
+player-2 error and leaves the seat reserved. It cannot recall a request
+already sent. Do not change account or provider settings during a match:
+checking and sending are separate operations.
+
+The credentials that matter belong to **the OpenCode service**. The host
+does not read credential files or know the service's full environment.
+As a secondary precaution it rejects key-, token- or secret-like variable
+names for OpenAI, Anthropic/Claude and Google/Gemini in the launcher
+environment (even empty) and in environment connections reported by the
+service. These checks cannot see account-side overage settings, prove a
+plan tier, or guarantee how a request will be billed.
+
 ### Private cross-machine acceptance
 
 `tools/shared_smoke.mts` defaults to its private local host 5201/gateway 5202 and

@@ -1,5 +1,6 @@
 import { isBuilding, isUnit, TICK_SECONDS, TICKS_PER_SECOND } from './data';
 import { unitRulesForEntity } from './rules';
+import { seatValue } from './army-teams';
 import type { Entity, GameState, Point, Projectile } from './types';
 
 /** Replay initialization only. Marker-less snapshots already select this policy. */
@@ -21,6 +22,7 @@ export function rechargeFireCharge(state: GameState, unit: Entity): void {
 
 /** Inferred bounded policy: an extra aimed projectile on a ready normal swing. */
 export function releaseFireCharge(state: GameState, unit: Entity, target: Entity, aim: Point): void {
+  if (unit.owner !== 0) seatValue(state.players, unit.owner);
   const rules = fireChargeOf(state, unit);
   // Native #242: a researched Fire Ship keeps charge while damaging a Dock,
   // but spends it against a Transport. Use the generic building category, not

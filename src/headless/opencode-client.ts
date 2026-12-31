@@ -1,12 +1,12 @@
 /**
  * OpenCode V2 client boundary for live agent matches (#352).
  *
- * Only the two stateless V2 endpoints this backend needs are used, per the
+ * Match clients use only two stateless V2 endpoints, per the
  * verified V2 contract: GET /api/model replies `{location, data: Model.Info[]}`
  * and POST /api/experimental/generate/text takes `{prompt, model: Model.Ref}`
  * and replies `{data: {text}}`. Session, shell, file, credential and PTY
- * routes are deliberately not reachable through this module, so nothing built
- * on it can expose OpenCode session tools to a spectator route.
+ * routes are deliberately not reachable through this module. Household admission
+ * additionally reads provider routing and connection methods (not values).
  *
  * Everything that leaves this module is sanitized: model summaries copy only
  * allowlisted fields, and every failure is a typed `OpenCodeError` whose
@@ -297,13 +297,39 @@ export function officialClientTransport(client: ReturnType<typeof OpenCode.make>
  * thrown for the caller to surface. The endpoint's credentials stay inside
  * the generated client and are never exposed or logged.
  */
-export async function discoverOpenCodeClient(): Promise<OpenCodeClient> {
+async function discoverService() {
   const endpoint = await callTransport(() => Service.discover(), 10_000, undefined);
   if (!endpoint) {
     throw new OpenCodeError('unavailable', 'no healthy registered OpenCode service found');
   }
-  return new OpenCodeClient(officialClientTransport(OpenCode.make({
+  return OpenCode.make({
     baseUrl: endpoint.url,
     headers: Service.headers(endpoint),
-  })));
+  });
+}
+
+export async function discoverOpenCodeClient(): Promise<OpenCodeClient> {
+  return new OpenCodeClient(officialClientTransport(await discoverService()));
+}
+
+/** Keep routing checks and generation on the same service. Never consult
+ * editable account labels or the credential API. Return only route IDs and
+ * connection methods/status, never provider settings, headers or values. */
+export async function discoverHouseholdClient() {
+  const service = await discoverService();
+  return {
+    client: new OpenCodeClient(officialClientTransport(service)),
+    route: (providerID: string, signal: AbortSignal) => callTransport(async bounded => {
+      const { data: provider } = await service.provider.get({ providerID }, { signal: bounded });
+      const { data } = await service.integration.list(undefined, { signal: bounded });
+      return {
+        providerID: provider.id, integrationID: provider.integrationID, disabled: provider.activation === 'disabled',
+        integrations: data.map(({ id, connections }) => ({
+          id, connections: connections.map(connection => connection.type === 'credential'
+            ? { type: connection.type, method: connection.method, status: connection.status === undefined ? undefined : 'unavailable' }
+            : { type: connection.type, name: connection.name }),
+        })),
+      };
+    }, 10_000, signal),
+  };
 }

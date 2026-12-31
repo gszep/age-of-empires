@@ -3,6 +3,7 @@
 import { isBuilding, isUnit, type Cost } from './data';
 import { buildingRulesForEntity, unitRulesForEntity } from './rules';
 import type { DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState } from './types';
+import { seatValue } from './army-teams';
 
 export interface ScoreBreakdown {
   military: number;
@@ -37,7 +38,7 @@ export function assetScore(state: ReadonlyGameState, entity: DeepReadonly<Entity
 }
 
 export function calculateScore(state: ReadonlyGameState, player: PlayerId): ScoreBreakdown {
-  const p = state.players[player];
+  const p = seatValue(state.players, player);
   let economy = resourceValue(p) / 10;
   let society = 0;
   let military = p.scoreKilledValue ?? 0;
@@ -56,7 +57,7 @@ export function calculateScore(state: ReadonlyGameState, player: PlayerId): Scor
     }
   };
   visit(state.entities);
-  const explored = state.visibility[player].explored.reduce((sum, tile) => sum + tile, 0);
+  const explored = seatValue(state.visibility, player).explored.reduce((sum, tile) => sum + tile, 0);
   const technology = (p.scoreSpentOnResearch ?? 0) / 5
     + (state.width * state.height > 0 ? explored * 1000 / (state.width * state.height) : 0);
   // Retain fractions internally; only the public total is displayed as an

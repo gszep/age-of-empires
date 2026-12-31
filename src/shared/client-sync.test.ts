@@ -15,6 +15,7 @@ class Socket {
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
   sent: object[] = [];
+  close = vi.fn();
   constructor() { Socket.current = this; }
   send(text: string): void { this.sent.push(JSON.parse(text)); }
   receive(message: HostMessage): void { this.onmessage?.({ data: JSON.stringify(message) }); }
@@ -59,6 +60,20 @@ it('keeps matching JSON-wire command playback free of mismatch evidence', async 
   expect(client.stats.lastChecksumMismatch).toBeUndefined();
   expect(synchronizationHash(client.state)).toBe(synchronizationHash(host));
   expect(socket.sent).toEqual([{ type: 'join', version: SHARED_VERSION }, { type: 'ready' }]);
+});
+
+it('declines a malformed reset before replacing or acknowledging the current world', async () => {
+  const host = createGame(123);
+  const { client, socket } = await join(host);
+  const current = client.state, notice = vi.fn();
+  client.onNotice = notice;
+  host.entities[0].owner = 3;
+  socket.receive({ type: 'snapshot', state: host, settings });
+  expect(socket.close).toHaveBeenCalledOnce();
+  expect(notice).toHaveBeenCalledWith('Invalid seat reference in snapshot');
+  expect(client.state).toBe(current);
+  expect(client.stats.snapshots).toBe(1);
+  expect(socket.sent).toHaveLength(2);
 });
 
 it('captures divergence before clearing queued ticks and retains it through recovery', async () => {

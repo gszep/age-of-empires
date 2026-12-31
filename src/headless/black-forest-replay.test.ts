@@ -40,7 +40,7 @@ it('replays the pre-bump v11 Black Forest recording without regenerating its has
 });
 
 it('accepts legacy launches but records/replays new Black Forest in the current format', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(15);
+  expect(MATCH_FORMAT_VERSION).toBe(16);
   for (let version = 1; version <= MATCH_FORMAT_VERSION; version++) {
     expect(validateMatchConfig({ version, seed: 7, map: 'black-forest' })).toBe(true);
     expect(validRecordedMode(version, version === 1 ? undefined : 'random-map')).toBe(true);
@@ -51,9 +51,20 @@ it('accepts legacy launches but records/replays new Black Forest in the current 
   expect(record.version).toBe(MATCH_FORMAT_VERSION); expect(result.version).toBe(MATCH_FORMAT_VERSION);
   expect(validateMatchRecord(record)).toBe(true); expect(validateMatchResult(result)).toBe(true);
   const wire = JSON.parse(JSON.stringify(record));
-  expect(replayRecord(wire, undefined, state => expect(state.mapgenVersion).toBe(3)))
+  expect(wire.mapgenVersion).toBe(4);
+  expect(createReplayGame(record).attackMotionVersion).toBe(1);
+  expect(replayRecord(wire, undefined, state => expect(state.mapgenVersion).toBe(4)))
     .toEqual({ ok: true, checked: record.checksums.length });
+  expect(replayRecord({ ...wire, mapgenVersion: undefined }).ok).toBe(false);
   expect(replayRecord({ ...wire, version: 11 }).ok).toBe(false);
+  expect(validateMatchRecord({ ...wire, version: 11 })).toBe(false);
+  const invalidV14 = { ...wire, version: 14, result: { ...wire.result, version: 14 } };
+  expect(validateMatchRecord(invalidV14)).toBe(false);
+  expect(replayRecord(invalidV14)).toMatchObject({ ok: false, checked: 0 });
+  expect(() => createReplayGame(invalidV14)).toThrow('invalid recorded map generation');
+  expect(validateMatchRecord({ ...wire, map: 'arabia' })).toBe(false);
+  expect(validateMatchRecord({ ...wire, mapgenVersion: 5 })).toBe(false);
+  expect(() => createReplayGame({ ...wire, version: 11 })).toThrow('invalid recorded map generation');
   expect(validateMatchConfig({ version: MATCH_FORMAT_VERSION + 1, seed: 7 })).toBe(false);
   expect(validateMatchRecord({ ...wire, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);
   expect(validateMatchResult({ ...result, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);

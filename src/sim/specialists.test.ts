@@ -115,6 +115,7 @@ describe.each(modes)('%s specialists', (_mode, rules) => {
   it.each([false, true])('keeps defended detonation in blast reach and preserves the legacy motion policy (legacy=%s)', legacy => {
     const { state, put } = fixture(rules);
     if (legacy) delete state.attackMotionVersion;
+    if (legacy) delete state.movingSeparationVersion;
     const petard = put('petard', 44.5, 41.5);
     const house = put('house', 49.5, 41.5, 2);
     const defender = put('villager', 47.5, 41.5, 2);

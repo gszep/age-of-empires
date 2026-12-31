@@ -21,6 +21,7 @@
  */
 import { applyCommand, createGame, stepGame } from '../../sim/game';
 import { checksumState } from '../../sim/checksum';
+import { createReplayGame } from '../../sim/replay';
 import { FALLBACK_RULES, TICK_SECONDS } from '../../sim/data';
 import { matchOver } from '../../sim/regicide';
 import type { GameState } from '../../sim/types';
@@ -119,6 +120,7 @@ export class MatchView {
     if (!this.snapshot) return;
     switch (event.type) {
       case 'command':
+        if (event.command.player !== 1 && event.command.player !== 2) throw new Error('unknown player');
         this.view.players[event.command.player].commands += 1;
         this.view.commands += 1;
         if (!this.state) break;
@@ -131,6 +133,7 @@ export class MatchView {
         this.view.timeSeconds = event.timeSeconds;
         break;
       case 'decision': {
+        if (event.player !== 1 && event.player !== 2) throw new Error('unknown player');
         const player = this.view.players[event.player];
         if (event.phase === 'begin') { player.usage += 1; player.thinking = true; }
         if (event.phase === 'end') { player.thinking = false; player.last = 'ok'; }
@@ -192,7 +195,10 @@ export class MatchView {
     this.pending = { commands: [], applied: 0, checksums: new Map(), failures: 0, checked: 0 };
     // Orders include rejected commands. Only this prefix and command deltas
     // are authoritative: decision notifications can straddle a reconnect.
-    for (const { command } of snapshot.commands) this.view.players[command.player].commands += 1;
+    for (const { command } of snapshot.commands) {
+      if (command.player !== 1 && command.player !== 2) throw new Error('unknown player');
+      this.view.players[command.player].commands += 1;
+    }
     if (snapshot.start.rulesOrigin !== FALLBACK_RULES.origin) {
       this.view.viewError = 'rules-mismatch';
       this.view.viewErrorMessage = `match uses '${snapshot.start.rulesOrigin}' rules; this page only renders '${FALLBACK_RULES.origin}' matches`;
@@ -202,8 +208,21 @@ export class MatchView {
     const state = createGame(
       snapshot.start.seed, FALLBACK_RULES, snapshot.start.civilizations, snapshot.start.map,
       snapshot.start.mode, snapshot.start.populationLimit, snapshot.start.wonderVictory,
+      snapshot.start.mapgenVersion ?? 3,
     );
-    const initial = checksumState(state);
+    let initial = checksumState(state);
+    // v15 starts, with or without an explicit generation, predate steering.
+    if (initial !== snapshot.start.initialChecksum) {
+      delete state.movingSeparationVersion;
+      initial = checksumState(state);
+    }
+    // Both v14 and early v15 sent unversioned starts with a v3 ceiling.
+    // Try the pre-attack-motion recipe only for those starts, and require
+    // the same exact checksum before accepting any commands.
+    if (snapshot.start.mapgenVersion === undefined && initial !== snapshot.start.initialChecksum) {
+      delete state.attackMotionVersion;
+      initial = checksumState(state);
+    }
     if (initial !== snapshot.start.initialChecksum) {
       this.view.viewError = 'checksum-mismatch';
       this.view.viewErrorMessage = `initial checksum mismatch: rebuilt ${initial}, expected ${snapshot.start.initialChecksum}`;
@@ -215,6 +234,16 @@ export class MatchView {
     // Late join: the prefix is already recorded; replay it exactly.
     this.pending.commands = snapshot.commands.map(entry => ({ tick: entry.tick, command: entry.command }));
     if (snapshot.record !== undefined) {
+      // A view reconstructed from start metadata must also export the same
+      // replay recipe. Matching terminal hashes alone cannot detect a missing
+      // generation marker copied alongside v4 hashes into an invalid record.
+      try {
+        if (checksumState(createReplayGame(snapshot.record, FALLBACK_RULES)) !== snapshot.start.initialChecksum) {
+          this.pending.failures += 1;
+        }
+      } catch {
+        this.pending.failures += 1;
+      }
       for (const entry of snapshot.record.checksums) this.pending.checksums.set(entry.tick, entry.hash);
     }
     this.advanceTo(snapshot.tick);

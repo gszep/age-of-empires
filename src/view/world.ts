@@ -7,6 +7,7 @@ import { createFoam } from './foam';
 import { GROUND_FOG_ORDER } from './render-order';
 import { createWaterMaterial, surfaceOpacity, waterPresetFor } from './water';
 import type { GameState, ReadonlyGameState, PlayerId } from '../sim/types';
+import { visibilityFor } from '../sim/army-teams';
 
 export { elevationAt } from '../sim/elevation';
 
@@ -887,7 +888,7 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   mesh.renderOrder = GROUND_FOG_ORDER;
 
   const update = (current: ReadonlyGameState) => {
-    const visibility = current.visibility[player];
+    const visibility = visibilityFor(current, player);
     for (let index = 0, out = 0; index < size; index++, out += 2) {
       flags[out] = visibility.visible[index] ? 255 : 0;
       flags[out + 1] = visibility.explored[index] ? 255 : 0;

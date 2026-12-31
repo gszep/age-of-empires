@@ -3,6 +3,7 @@ import { random01, seedFrom } from './random';
 import { buildNavGrid } from './nav';
 import reference from './refdata/regicide.json';
 import type { Command, Entity, GameState, PlayerId, Point, ReadonlyGameState } from './types';
+import { hasSeat } from './army-teams';
 
 /** Owned localization28408/41112. Exact lifetime/blink cadence are inferred;
  * the inspected owned text only says “a few seconds” and “flashing X”. */
@@ -25,12 +26,14 @@ export function livingKings(state: ReadonlyGameState): { id: number; owner: Play
 
 /** A separate information channel; it does not change fog or reveal passengers. */
 export function treasonMarkers(state: ReadonlyGameState, player: PlayerId) {
+  if (!hasSeat(state.players, player)) return [];
   if (state.mode !== 'regicide' || (state.treasonUntil?.[player] ?? 0) <= state.tick) return [];
   return livingKings(state).filter(k => k.owner !== player);
 }
 
 export function applyTreason(state: GameState, command: Extract<Command, { kind: 'treason' }>) {
   const no = (reason: string) => ({ ok: false as const, reason });
+  if (!hasSeat(state.players, command.player)) return no('unknown player');
   if (state.mode !== 'regicide') return no('Treason is only available in Regicide');
   const castle = state.entities.find(e => e.id === command.castleId && e.owner === command.player
     && e.kind === 'castle' && !e.dead && e.buildProgress === undefined);

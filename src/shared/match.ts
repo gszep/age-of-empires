@@ -1,6 +1,8 @@
-import { applyCommand, createGame, stepGame } from '../sim/game';
+import { applyCommand, stepGame } from '../sim/game';
+import { launchGame } from '../launch-game';
 import { exampleAiCommands } from '../sim/ai';
 import { observe } from '../sim/observe';
+import { assertSeatInvariant, isOccupied } from '../sim/army-teams';
 import { synchronizationHash } from './checksum';
 import type { Command, GameMode, GameState, PlayerId } from '../sim/types';
 import { DEFAULT_GAME_SPEED, type HostMessage, type MatchSettings } from './protocol';
@@ -12,11 +14,17 @@ export class SharedMatch {
   settings: MatchSettings = { paused: false, speed: DEFAULT_GAME_SPEED, generation: 0 };
   humanTwo = false;
   private pending: { player: PlayerId; command: Command; reject: (reason: string) => void }[] = [];
-  constructor(public state: GameState, public setup?: MatchSetup, readonly liveController?: LiveController) {}
+  constructor(public state: GameState, public setup?: MatchSetup, readonly liveController?: LiveController) {
+    // The live strategy and its wire contract are still strictly legacy P2.
+    assertSeatInvariant(state, !!liveController);
+  }
 
   enqueue(player: PlayerId, command: Command, reject: (reason: string) => void): void {
     if (player === 2 && this.liveController) { reject('Player 2 is controlled by a live agent'); return; }
     if (command.player !== player) { reject('This order belongs to the other player'); return; }
+    if (!isOccupied(this.state, player) || ('recipient' in command && !isOccupied(this.state, command.recipient))) {
+      reject('unknown player'); return;
+    }
     this.pending.push({ player, command, reject });
   }
 
@@ -52,12 +60,14 @@ export class SharedMatch {
 
   restart(seed: number, map: string, civilizations = { 1: this.state.players[1].civilization, 2: this.state.players[2].civilization },
     mode: GameMode = this.state.mode ?? 'random-map', populationLimit = this.state.populationLimit,
-    wonderVictory = this.state.wonderVictory): void {
-    // On restart, clear any buffered live agent commands and cancel in-flight requests
+    wonderVictory = this.state.wonderVictory, randomSeed?: true): void {
+    // Finish generation before touching live work, pending orders or setup.
+    const next = launchGame({ map, seed, civilizations, ...(randomSeed ? { randomSeed } : {}),
+      ...(mode === 'regicide' ? { mode } : {}), ...(populationLimit !== undefined ? { populationLimit } : {}),
+      ...(wonderVictory ? { wonderVictory: true } : {}) }, this.state.rules);
     this.liveController?.reset(this.settings.generation + 1);
-    this.state = createGame(seed, this.state.rules, civilizations, map, mode, populationLimit, wonderVictory);
-    this.setup = { map, seed, civilizations, ...(mode === 'regicide' ? { mode } : {}),
-      ...(populationLimit !== undefined ? { populationLimit } : {}), ...(wonderVictory ? { wonderVictory: true } : {}) };
+    this.state = next.state;
+    this.setup = next.setup;
     this.pending = [];
     this.settings = { ...this.settings, paused: false, generation: this.settings.generation + 1 };
   }

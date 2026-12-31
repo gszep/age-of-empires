@@ -4,11 +4,24 @@ import { validPopulationLimit } from './sim/population';
 import { validWonderVictory } from './sim/wonder';
 
 /** Match-launch metadata, separate from authoritative state and replay hashes. */
-export interface MatchSetup { map: string; seed: number; mode?: GameMode; populationLimit?: number; wonderVictory?: boolean; civilizations?: { 1: string; 2: string } }
+export interface MatchSetup { map: string; seed: number; randomSeed?: true; mode?: GameMode; populationLimit?: number; wonderVictory?: boolean; civilizations?: { 1: string; 2: string } }
 export const validGameMode = (mode: unknown): mode is GameMode | undefined => mode === undefined || mode === 'random-map' || mode === 'regicide';
 export const validRecordedMode = (version: unknown, mode: unknown): boolean => version === 1 ? mode === undefined
-  : (version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8 || version === 9 || version === 10 || version === 11 || version === 12 || version === 13 || version === 14 || version === 15) && (mode === 'random-map' || mode === 'regicide');
+  : (version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8 || version === 9 || version === 10 || version === 11 || version === 12 || version === 13 || version === 14 || version === 15 || version === 16) && (mode === 'random-map' || mode === 'regicide');
 export const MAX_MAP_SEED = 0xffffffff;
+
+/** Draw once at launch, never in simulation, replay, join or resume. Store the
+ * actual input, not the mixed matchSeed or the advancing simulation RNG. */
+export function launchSeed(explicit?: number): Pick<MatchSetup, 'seed' | 'randomSeed'> {
+  return explicit === undefined
+    ? { seed: 1 + Math.floor(Math.random() * MAX_MAP_SEED), randomSeed: true }
+    : { seed: explicit };
+}
+
+/** Older saved setups have no provenance, so keep their restart deterministic. */
+export function restartSetup(setup: MatchSetup): MatchSetup {
+  return setup.randomSeed ? { ...setup, ...launchSeed() } : setup;
+}
 
 export function validMatchSetup(value: unknown): value is MatchSetup {
   if (!value || typeof value !== 'object') return false;
@@ -17,6 +30,7 @@ export function validMatchSetup(value: unknown): value is MatchSetup {
     && validGameMode(setup.mode)
     && validPopulationLimit(setup.populationLimit)
     && validWonderVictory(setup.wonderVictory)
+    && (setup.randomSeed === undefined || setup.randomSeed === true)
     && typeof setup.seed === 'number' && Number.isInteger(setup.seed) && setup.seed > 0 && setup.seed <= MAX_MAP_SEED
     && (setup.civilizations === undefined || (!!setup.civilizations && typeof setup.civilizations === 'object'
       && [1, 2].every(player => typeof setup.civilizations![player as 1 | 2] === 'string'

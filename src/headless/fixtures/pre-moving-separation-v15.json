@@ -1,0 +1,135 @@
+{
+  "version": 15,
+  "seed": 91,
+  "rulesOrigin": "fallback",
+  "civilizations": {
+    "1": "open",
+    "2": "open"
+  },
+  "mode": "random-map",
+  "decideIntervalSeconds": 0.5,
+  "maxTimeSeconds": 60,
+  "commands": [
+    {
+      "tick": 0,
+      "command": {
+        "kind": "order",
+        "player": 1,
+        "entityIds": [
+          2
+        ],
+        "target": {
+          "x": 60.5,
+          "y": 60.5
+        }
+      }
+    },
+    {
+      "tick": 0,
+      "command": {
+        "kind": "order",
+        "player": 1,
+        "entityIds": [
+          3
+        ],
+        "target": {
+          "x": 60.5,
+          "y": 60.5
+        }
+      }
+    },
+    {
+      "tick": 0,
+      "command": {
+        "kind": "order",
+        "player": 1,
+        "entityIds": [
+          4
+        ],
+        "target": {
+          "x": 60.5,
+          "y": 60.5
+        }
+      }
+    }
+  ],
+  "checksums": [
+    {
+      "tick": 100,
+      "hash": "5fded992"
+    },
+    {
+      "tick": 200,
+      "hash": "87066a1c"
+    },
+    {
+      "tick": 300,
+      "hash": "d59174dc"
+    },
+    {
+      "tick": 400,
+      "hash": "498fb9eb"
+    },
+    {
+      "tick": 500,
+      "hash": "f6809d96"
+    },
+    {
+      "tick": 600,
+      "hash": "1c9b49c9"
+    },
+    {
+      "tick": 700,
+      "hash": "65c79ee4"
+    },
+    {
+      "tick": 800,
+      "hash": "5345ee33"
+    },
+    {
+      "tick": 900,
+      "hash": "ea3f8c77"
+    },
+    {
+      "tick": 1000,
+      "hash": "f83c83a1"
+    },
+    {
+      "tick": 1100,
+      "hash": "916b1dff"
+    },
+    {
+      "tick": 1200,
+      "hash": "e546fea1"
+    }
+  ],
+  "result": {
+    "version": 15,
+    "mode": "random-map",
+    "seed": 91,
+    "timeSeconds": 60,
+    "players": {
+      "1": {
+        "food": 200,
+        "wood": 200,
+        "gold": 100,
+        "stone": 0,
+        "population": 4,
+        "entities": 5,
+        "age": 0,
+        "researched": []
+      },
+      "2": {
+        "food": 200,
+        "wood": 200,
+        "gold": 100,
+        "stone": 0,
+        "population": 4,
+        "entities": 5,
+        "age": 0,
+        "researched": []
+      }
+    },
+    "rejectedCommands": []
+  }
+}

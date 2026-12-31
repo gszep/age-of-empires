@@ -40,13 +40,15 @@ export interface OpenCodeLiveOptions {
   decisionIntervalMs?: number;
   /** Status telemetry callback. */
   onStatus?: LiveControllerOptions['onStatus'];
+  /** Counts grant claims, not routine executions between strategic reviews. */
+  onRequest?: (used: number) => void;
 }
 
 /**
  * Validate that the chosen model exists in the client's catalogue, is enabled,
  * and is a chat model. Throws OpenCodeError if unavailable, disabled, or type mismatch.
  */
-async function validateModel(
+export async function validateModel(
   client: OpenCodeClient,
   model: OpenCodeModelRef,
   signal: AbortSignal,
@@ -59,12 +61,13 @@ async function validateModel(
     throw new OpenCodeError('unavailable', 'Could not reach OpenCode service to validate model');
   }
 
-  const entry = catalogue.find(e => e.id === model.id && e.providerID === model.providerID);
+  const matches = catalogue.filter(e => e.id === model.id && e.providerID === model.providerID);
+  const [entry] = matches;
   if (!entry) {
     throw new OpenCodeError('model-not-found', `Model ${model.id} not found in catalogue`);
   }
-  if (entry.enabled === false) {
-    throw new OpenCodeError('unsupported-model', `Model ${model.id} is disabled`);
+  if (matches.length !== 1 || entry.enabled !== true) {
+    throw new OpenCodeError('unsupported-model', 'Expected one explicitly enabled model');
   }
   if (entry.type !== undefined && entry.type !== 'chat') {
     throw new OpenCodeError('unsupported-model', `Model ${model.id} is not a chat model`);
@@ -113,6 +116,7 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
         if (!match.live || match.signal.aborted) throw new OpenCodeError('aborted', 'Strategy stopped');
         checkBudget();
         requestsUsed++;
+        options.onRequest?.(requestsUsed);
       },
       end() {
         match.end();

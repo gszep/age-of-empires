@@ -105,14 +105,18 @@ describe('authoritative elevation', () => {
     expect(high.maxHp - high.hp).toBe(mode === 'miss' ? 0 : 6);
   });
 
-  it.each(['arabia', 'black-forest'])('%s generates deterministic, mirrored, traversable hill terraces', map => {
+  it.each([
+    ['arabia', undefined], ['black-forest', 3], ['black-forest', undefined],
+  ] as const)('%s (generation %s) generates deterministic, mirrored, traversable hill terraces', (map, version) => {
     for (const seed of [1, 7, 42]) {
-      const state = createGame(seed, FALLBACK_RULES, undefined, map);
+      const generate = () => createGame(seed, FALLBACK_RULES, undefined, map, undefined, undefined, undefined, version);
+      const state = generate();
       expect(state.elevation.some(level => level > 0)).toBe(true);
-      expect(checksumState(createGame(seed, FALLBACK_RULES, undefined, map))).toBe(checksumState(state));
+      expect(checksumState(generate())).toBe(checksumState(state));
       for (let y = 0; y < state.height; y++) for (let x = 0; x < state.width; x++) {
         const level = elevationAt(state, x, y);
-        expect(level).toBe(elevationAt(state, state.width - 1 - x, y));
+        const oppositeY = state.mapgenVersion === 4 ? state.height - 1 - y : y;
+        expect(level).toBe(elevationAt(state, state.width - 1 - x, oppositeY));
         for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
           expect(Math.abs(level - elevationAt(state, x + dx, y + dy))).toBeLessThanOrEqual(1);
         }

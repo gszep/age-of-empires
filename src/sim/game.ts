@@ -12,6 +12,7 @@ import { updateGates } from './gates';
 import { elevationAt, elevationAllowsPlacement, elevationDamageMultiplier, levelStartingFootprint } from './elevation';
 import {
   buildNavGrid, distance, entityGrid, findPath, halfExtent, isBlocked, separateUnits, terrainLayer, tileOf, type NavGrid,
+  hasSeparationObserver, motionObserverBoundaryActive, notifyMotionObserver, withMotionObserverErrors,
 } from './nav';
 import { random01, seedFrom } from './random';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, combine, hitPointsAfterEffect, inheritConvertedUnit, playerAttributeFor, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity, withRulesCache } from './rules';
@@ -34,10 +35,44 @@ import type {
   AnimalKind, BuildingKind, Command, Entity, GameState, Order, PlayerId, Point, Projectile, ResourceKind,
   UnitKind, ReadonlyGameState, DeepReadonly, GameMode,
 } from './types';
+import { assertSeatInvariant, hasSeat, isOccupied, occupiedSeats, seatRecords, seatValue } from './army-teams';
 
 
 export type CommandResult = { ok: true } | { ok: false; reason: string };
 const rejected = (reason: string): CommandResult => ({ ok: false, reason });
+
+/** Diagnostic only: committed movement after terrain/obstacle rollback, with the actual budget. */
+export interface LocomotionStep {
+  entityId: number;
+  from: Readonly<Point>;
+  to: Readonly<Point>;
+  budget: number;
+  activity: Entity['activity'];
+}
+export type LocomotionObserver = (state: Readonly<GameState>, event: LocomotionStep) => void;
+let locomotionObserver: LocomotionObserver | undefined;
+/** Passive, synchronous, module-local instrumentation; never serialized. */
+export function setLocomotionObserver(observer: LocomotionObserver | undefined): LocomotionObserver | undefined {
+  const previous = locomotionObserver;
+  locomotionObserver = observer;
+  return previous;
+}
+
+/** Explicit lifecycle relocation; no endpoint-position inference is needed by diagnostics. */
+export interface UnitTeleport {
+  entityId: number;
+  carrierId: number;
+  from: Readonly<Point>;
+  to: Readonly<Point>;
+  reason: 'board' | 'unload' | 'wall-unload';
+}
+export type UnitTeleportObserver = (state: Readonly<GameState>, event: UnitTeleport) => void;
+let unitTeleportObserver: UnitTeleportObserver | undefined;
+export function setUnitTeleportObserver(observer: UnitTeleportObserver | undefined): UnitTeleportObserver | undefined {
+  const previous = unitTeleportObserver;
+  unitTeleportObserver = observer;
+  return previous;
+}
 
 /** Buildings that offer farm reseeding (owner observation #321: native Inca Settlement
  * offers reseed like the Mill, enabling Inca auto-farm management). */
@@ -49,10 +84,22 @@ export function offersFarmReseed(kind: string, state: Pick<GameState, 'settlemen
     && (kind === 'mill' || state.settlementReseedVersion === 1);
 }
 
+/** The flat army opening only needs the ordinary starting-entity path.
+ * Do not expose the engine's partial-entity overrides to scenario callers. */
+export function addStartingEntity(
+  state: GameState, kind: Entity['kind'], owner: PlayerId, position: Point,
+  base: { hp: number; radius: number; cost?: Cost },
+): Entity {
+  if (!isOccupied(state, owner)) throw new Error(`unknown player ${owner}`);
+  return addEntity(state, kind, owner, position, base);
+}
+
 function addEntity(
   state: GameState, kind: Entity['kind'], owner: Entity['owner'], position: Point,
-  base: { hp: number; radius: number; cost?: Cost }, extra: Partial<Entity> = {},
+  base: { hp: number; radius: number; cost?: Cost }, extra: Partial<Omit<Entity, 'owner'>> = {},
 ): Entity {
+  if (Object.hasOwn(extra, 'owner')) throw new Error('entity owner override is not allowed');
+  if (owner !== 0) seatValue(state.players, owner);
   const entity: Entity = {
     id: state.nextId++, kind, owner, position: { ...position }, hp: base.hp,
     maxHp: base.hp, radius: base.radius, activity: 'idle', order: { kind: 'idle' },
@@ -121,33 +168,49 @@ function freeSpot(state: GameState, at: Point): boolean {
     entity.dead || !isUnit(entity.kind) || distance(at, entity.position) >= 0.5 + entity.radius));
 }
 
+/** A different seed cannot repair an invalid launch configuration. */
+export class GameSetupError extends Error {}
+
 export function createGame(
   seed = 42, rules: GameRules = FALLBACK_RULES,
-  civilizations: Record<PlayerId, string> = { 1: rules.civilization.key, 2: rules.civilization.key },
+  civilizations: { 1: string; 2: string } = { 1: rules.civilization.key, 2: rules.civilization.key },
   map = 'arabia', mode: GameMode = 'random-map', populationLimit?: number, wonderVictory?: boolean,
   // Replay callers must choose before generating, not delete a marker afterwards.
-  mapgenVersion: 0 | 1 | 2 | 3 | undefined = undefined,
+  mapgenVersion: 0 | 1 | 2 | 3 | 4 | undefined = undefined,
   gridSpawnVersion: 0 | 1 = 1,
 ): GameState {
   // Preserve callers explicitly selecting pre-v10 placement while omitting
   // the map policy: their historical generation ceiling was Islands(v2).
-  // Ordinary new games use v3; replay callers select each boundary explicitly.
-  const generation = mapgenVersion ?? (gridSpawnVersion === 0 ? 2 : 3);
-  if (!validWonderVictory(wonderVictory)) throw new Error(`invalid Wonder victory setting ${wonderVictory}`);
-  if (!validPopulationLimit(populationLimit)) throw new Error(`invalid population limit ${populationLimit}`);
-  if (mode !== 'random-map' && mode !== 'regicide') throw new Error(`unknown game mode ${mode}`);
+  // Ordinary new Black Forest games use v4; replay callers select explicitly.
+  const generation = mapgenVersion ?? (gridSpawnVersion === 0 ? 2 : 4);
+  if (!validWonderVictory(wonderVictory)) throw new GameSetupError(`invalid Wonder victory setting ${wonderVictory}`);
+  if (!validPopulationLimit(populationLimit)) throw new GameSetupError(`invalid population limit ${populationLimit}`);
+  if (mode !== 'random-map' && mode !== 'regicide') throw new GameSetupError(`unknown game mode ${mode}`);
   // A civilisation label is not a ruleset; both players must resolve before
   // generating the map or spending any resources.
   for (const player of [1, 2] as const) {
     if (!civilizationRules(rules, civilizations[player])) {
-      throw new Error(`civilisation ${civilizations[player]} is not loaded for player ${player}`);
+      throw new GameSetupError(`civilisation ${civilizations[player]} is not loaded for player ${player}`);
     }
   }
   const descriptor = MAPS[map];
-  if (!descriptor) throw new Error(`unknown map type ${map}`);
+  if (!descriptor) throw new GameSetupError(`unknown map type ${map}`);
   const width = descriptor.baked?.width ?? MAP_TILES;
   const height = descriptor.baked?.height ?? MAP_TILES;
   const start = startFor(width, height);
+  const detailedForest = map === 'black-forest' && generation >= 4;
+  if (detailedForest) {
+    // Black_Forest.rms185872 requests random_placement (SHA84c8adf…f7482);
+    // the owned TC RMS guide's PLAYER_SETUP defines random player placement,
+    // not a distribution. Our bounded two-player adapter samples legal
+    // origins, protecting the source base_size14 and avoidance6, and rotates
+    // the other start180° for exact fairness. This is not native RNG parity.
+    const rng = { seed: seedFrom((seed || 1) ^ 0xbf57a47) };
+    const base = descriptor.land!.baseSize;
+    const right = Math.floor(width / 2) - Math.ceil(descriptor.land!.clearance / 2) - base;
+    start.x = base + Math.floor(random01(rng) * (right - base + 1));
+    start.y = base + Math.floor(random01(rng) * (height - 2 * base + 1));
+  }
   if (map === 'arabia') {
     const radius = relicReference.arabia.startRadius;
     const rng = { seed: seedFrom((seed || 1) ^ 0x57a47) };
@@ -163,29 +226,31 @@ export function createGame(
     settlementReseedVersion: 1,
     farmMotionVersion: 1,
     attackMotionVersion: 1,
+    movingSeparationVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
+      : map === 'black-forest' && generation >= 4 ? { mapgenVersion: 4 as const }
       : map === 'black-forest' && generation >= 3 ? { mapgenVersion: 3 as const } : {}),
     ...(wonderVictory ? { wonderVictory: true } : {}),
     ...(populationLimit !== undefined ? { populationLimit } : {}),
     ...(mode === 'regicide' ? { mode } : {}),
     rules, seed: seedFrom(seed || 1), matchSeed: seedFrom(seed || 1), tick: 0, nextId: 1, width, height,
     entities: [], projectiles: [], terrain: [], elevation: [],
-    players: {
-      1: {
-        id: 1, civilization: civilizations[1], ...civilizationRules(rules, civilizations[1])!.startingResources,
-        age: 0, researched: [], population: 0, populationCap: 0,
-      },
-      2: {
-        id: 2, civilization: civilizations[2], ...civilizationRules(rules, civilizations[2])!.startingResources,
-        age: 0, researched: [], population: 0, populationCap: 0,
-      },
-    },
+    // Exactly seats 1 and 2, in this order: legacy snapshots and checksums
+    // stay byte-identical, and seats 3..5 stay absent until an army match
+    // explicitly occupies them (#374).
+    players: seatRecords([1, 2], player => ({
+      id: player, civilization: civilizations[player],
+      ...civilizationRules(rules, civilizations[player])!.startingResources,
+      age: 0, researched: [], population: 0, populationCap: 0,
+    })),
     visibility: undefined as never,
   };
   state.visibility = createVisibility(state);
-  const mirror = (point: Point): Point => ({ x: state.width - point.x, y: point.y });
+  const mirror = (point: Point): Point => ({
+    x: state.width - point.x, y: detailedForest ? state.height - point.y : point.y,
+  });
 
   for (const player of [1, 2] as PlayerId[]) {
     const rules = rulesForPlayer(state, player);
@@ -259,13 +324,15 @@ export function createGame(
   activateAutomaticTechnologies(state);
   recalculatePopulation(state);
   updateVisibility(state);
+  assertSeatInvariant(state, true);
   return state;
 }
 
 export const gameTimeSeconds = (state: GameState): number => state.tick * TICK_SECONDS;
 
-function recalculatePopulation(state: GameState): void {
-  const population: Record<PlayerId, number> = { 1: 0, 2: 0 };
+export function recalculatePopulation(state: GameState): void {
+  const seats = occupiedSeats(state);
+  const population = seatRecords(seats, () => 0);
   const count = (entities: Entity[]) => {
     for (const e of entities) {
       if (e.dead) continue;
@@ -276,7 +343,7 @@ function recalculatePopulation(state: GameState): void {
     }
   };
   count(state.entities);
-  for (const player of [1, 2] as PlayerId[]) {
+  for (const player of seats) {
     const rules = rulesForPlayer(state, player);
     state.players[player].population = population[player];
     const housing = rules.startingPopulationCap + (state.players[player].retainedHousing ?? 0) + state.entities
@@ -288,7 +355,7 @@ function recalculatePopulation(state: GameState): void {
 
 /** The first resource a price cannot be met in, in the reference's own order. */
 export function shortfall(state: GameState, player: PlayerId, cost: Cost): ResourceKind | undefined {
-  const p = state.players[player];
+  const p = seatValue(state.players, player);
   for (const resource of ['food', 'wood', 'stone', 'gold'] as ResourceKind[]) {
     if (p[resource] < cost[resource]) return resource;
   }
@@ -323,6 +390,7 @@ export function civHas(
   state: GameState, player: PlayerId,
   table: 'technologies' | 'units' | 'buildings', datId: number | undefined,
 ): boolean {
+  if (!hasSeat(state.players, player)) return false;
   const civilization = civilizationRules(state.rules, state.players[player].civilization)?.civilization;
   if (!civilization) return false;
   if (datId === undefined) return true;
@@ -338,7 +406,7 @@ const civNameOf = (state: GameState, player: PlayerId): string =>
  * unit rather than adding a second one beside it.
  */
 export function upgradedAway(state: GameState, player: PlayerId, kind: string): boolean {
-  for (const key of state.players[player].researched) {
+  for (const key of seatValue(state.players, player).researched) {
     for (const upgrade of technologyFor(rulesForPlayer(state, player), key)?.upgrades ?? []) {
       if (upgrade.from === kind) return true;
     }
@@ -738,6 +806,7 @@ export function trainableUnitsAt(state: GameState, player: PlayerId, building: B
 export function planContextCommand(
   state: GameState, player: PlayerId, selection: Entity[], target: Point, targetEntity?: Entity, queue = false,
 ): Command | undefined {
+  if (!hasSeat(state.players, player)) return undefined;
   const own = selection.filter(e => !e.dead && e.owner === player);
   const units = own.filter(e => isUnit(e.kind));
   if (units.length) return { kind: 'order', player, entityIds: units.map(e => e.id), target,
@@ -755,11 +824,19 @@ export function planContextCommand(
 }
 
 export function applyCommand(state: GameState, command: Command): CommandResult {
-  if (!civilizationRules(state.rules, state.players[command.player]?.civilization)) {
+  if (unitTeleportObserver && !motionObserverBoundaryActive()) {
+    return withMotionObserverErrors(() => applyCommand(state, command));
+  }
+  // The player limit itself: a seat with no player record is not in this
+  // match. Legacy games refuse 3..5 exactly as before, and an army match
+  // (#374) accepts exactly the seats its roster dealt a start — no player
+  // number passes without state behind it, so widening the `PlayerId`
+  // union grants nothing on its own.
+  if (!isOccupied(state, command.player)) return rejected('unknown player');
+  if (!civilizationRules(state.rules, state.players[command.player].civilization)) {
     return rejected(`civilisation is not loaded for player ${command.player}`);
   }
   if (matchOver(state)) return rejected('match is over');
-  if (command.player !== 1 && command.player !== 2) return rejected('unknown player');
   if (command.kind === 'attack-ground') {
     if (!state.players[command.player] || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
       || command.target.x < 0 || command.target.y < 0 || command.target.x >= state.width || command.target.y >= state.height) return rejected('target is not on the map');
@@ -1245,6 +1322,15 @@ function moveTowardOnGround(state: GameState, entity: Entity, target: Point, spe
 
 function moveAlong(state: GameState, grid: NavGrid, entity: Entity, destination: Point, speed: number, directRange = 0): boolean {
   speed += infantryCrewCount(state, entity) * (unitRulesForEntity(state, entity).infantryCrew?.speed ?? 0);
+  if (!locomotionObserver) return moveAlongStep(state, grid, entity, destination, speed, directRange);
+  const from = { ...entity.position };
+  const arrived = moveAlongStep(state, grid, entity, destination, speed, directRange);
+  notifyMotionObserver(locomotionObserver, state, { entityId: entity.id, from, to: { ...entity.position },
+    budget: speed * TICK_SECONDS, activity: entity.activity });
+  return arrived;
+}
+
+function moveAlongStep(state: GameState, grid: NavGrid, entity: Entity, destination: Point, speed: number, directRange: number): boolean {
   // Final approach straight at an interaction target whose footprint blocks
   // the grid; the caller's range check stops movement at its edge.
   if (directRange > 0 && distance(entity.position, destination) <= directRange) {
@@ -1854,7 +1940,10 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
 
   // Claim only when work starts, never on hover or a remote/queued order.
   // Keep the original crop and HP; the new owner's upgrades apply on reseed.
-  if (node.kind === 'farm' && node.owner !== entity.owner) node.owner = entity.owner;
+  if (node.kind === 'farm' && node.owner !== entity.owner) {
+    if (entity.owner !== 0) seatValue(state.players, entity.owner);
+    node.owner = entity.owner;
+  }
 
   // AoE2 turns a herdable into a carcass the moment a villager works it: the
   // sheep stops walking about and the food comes off the body.
@@ -1906,6 +1995,8 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     // Only actual displacement selects walk art and movement-derived facing.
     // Arrival's final (possibly short) step is still a walking tick.
     if (distance(before, entity.position) > 1e-9) entity.activity = 'moving';
+    if (locomotionObserver) notifyMotionObserver(locomotionObserver, state, { entityId: entity.id, from: before, to: { ...entity.position },
+      budget: speed * TICK_SECONDS, activity: entity.activity });
   }
 
   // A worked-out farm is consumed, as in AoE2 where it must be rebuilt.
@@ -2410,6 +2501,7 @@ function updateWallUnloader(state: GameState, grid: NavGrid, carrier: Entity): v
   carrier.activity = 'attacking';
   clearPath(carrier);
   const released: Entity[] = [];
+  const teleports: UnitTeleport[] | undefined = unitTeleportObserver ? [] : undefined;
   for (const unit of carrier.garrison ?? []) {
     const otherAxis = axis === 'x' ? 'y' : 'x';
     for (const offset of [0, -0.5, 0.5]) {
@@ -2418,15 +2510,18 @@ function updateWallUnloader(state: GameState, grid: NavGrid, carrier: Entity): v
         [otherAxis]: wall.position[otherAxis] + offset * half[otherAxis] };
       if (!spawnFree(state, landing, unit.radius, restrictionOf(rulesForPlayer(state, unit.owner), unit), unit.owner)
         || released.some(other => distance(other.position, landing) < other.radius + unit.radius)) continue;
+      const from = unitTeleportObserver ? { ...unit.position } : undefined;
       unit.position = landing;
       becomeIdle(unit);
       state.entities.push(unit);
       released.push(unit);
+      if (from) teleports!.push({ entityId: unit.id, carrierId: carrier.id, from, to: { ...landing }, reason: 'wall-unload' });
       break;
     }
   }
   carrier.garrison = carrier.garrison?.filter(unit => !released.includes(unit));
   if (!carrier.garrison?.length) { carrier.garrison = undefined; becomeIdle(carrier); }
+  if (teleports) for (const event of teleports) notifyMotionObserver(unitTeleportObserver!, state, event);
 }
 
 /**
@@ -2540,9 +2635,13 @@ function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void
   becomeIdle(entity);
   entity.orderQueue = undefined;
   entity.path = undefined;
+  const from = unitTeleportObserver ? { ...entity.position } : undefined;
   entity.position = { ...building.position };
   state.entities = state.entities.filter(e => e.id !== entity.id);
   (building.garrison ??= []).push(entity);
+  if (from) notifyMotionObserver(unitTeleportObserver!, state, {
+    entityId: entity.id, carrierId: building.id, from, to: { ...entity.position }, reason: 'board',
+  });
 }
 
 /**
@@ -2568,6 +2667,10 @@ function updateGarrison(state: GameState, building: Entity): void {
  * places round its footprint, in a fixed order so a replay agrees.
  */
 export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
+  if (unitTeleportObserver && !motionObserverBoundaryActive()) {
+    return withMotionObserverErrors(() => ungarrisonAll(state, building));
+  }
+  const teleports: UnitTeleport[] | undefined = unitTeleportObserver ? [] : undefined;
   const inside = building.garrison ?? [];
   if (isUnit(building.kind) && unitRulesForEntity(state, building).transportCapacity) {
     const released: Entity[] = [];
@@ -2581,13 +2684,16 @@ export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
         if (spawnFree(state, at, unit.radius, restrictionOf(rulesForPlayer(state, unit.owner), unit), unit.owner)) landing = at;
       }
       if (!landing) continue;
+      const from = unitTeleportObserver ? { ...unit.position } : undefined;
       unit.position = landing;
       becomeIdle(unit);
       state.entities.push(unit);
       released.push(unit);
+      if (from) teleports!.push({ entityId: unit.id, carrierId: building.id, from, to: { ...landing }, reason: 'unload' });
     }
     building.garrison = inside.filter(unit => !released.includes(unit));
     if (!building.garrison.length) building.garrison = undefined;
+    if (teleports) for (const event of teleports) notifyMotionObserver(unitTeleportObserver!, state, event);
     return released;
   }
   if (!inside.length) return [];
@@ -2610,15 +2716,18 @@ export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
       }
     }
     if (!spot) continue;
+    const from = unitTeleportObserver ? { ...unit.position } : undefined;
     unit.position = { x: spot.x, y: spot.y };
     unit.gatherProgress = 0;
     unit.activity = 'idle';
     unit.order = { kind: 'idle' };
     state.entities.push(unit);
     released.push(unit);
+    if (from) teleports!.push({ entityId: unit.id, carrierId: building.id, from, to: { ...unit.position }, reason: 'unload' });
   }
   building.garrison = inside.filter(unit => !released.includes(unit));
   if (!building.garrison.length) building.garrison = undefined;
+  if (teleports) for (const event of teleports) notifyMotionObserver(unitTeleportObserver!, state, event);
   return released;
 }
 
@@ -2767,6 +2876,7 @@ function releaseAttack(
       shot.blastAttackLevel ?? 2, attacks, target.id, shooter.owner, shooter.position, shot.ignoresArmor, shot.blastDamage, shooter.owner);
     return;
   }
+  if (shooter.owner !== 0) seatValue(state.players, shooter.owner);
   // A shot is aimed once and then flies. Without Ballistics it goes to where
   // the target stands at the moment of release, which is why a unit that keeps
   // walking is missed; with it, to where the target will be.
@@ -2795,7 +2905,7 @@ function releaseAttack(
   }
   state.projectiles.push({
     id: state.nextId++,
-    owner: shooter.owner as PlayerId,
+    owner: shooter.owner,
     position: { ...shooter.position },
     origin: { ...shooter.position },
     targetId: target.id,
@@ -3297,7 +3407,7 @@ function spawnTrainedUnit(state: GameState, building: Entity, kind: UnitKind, pa
 
 /** Fixed-point activation preserves DAT count gates and completion order. */
 export function activateAutomaticTechnologies(state: GameState): void {
-  for (const owner of [1, 2] as const) {
+  for (const owner of occupiedSeats(state)) {
     const rules = rulesForPlayer(state, owner);
     const nodes = rules.civilizationBonuses?.nodes;
     if (!nodes) continue;
@@ -3578,6 +3688,7 @@ function updateAnimals(state: GameState): void {
       // earlier claimant; the minimum slot above only breaks an unclaimed tie.
       if (claimant && animal.owner !== claimant
         && (!contested || newGaiaClaim)) {
+        seatValue(state.players, claimant);
         animal.owner = claimant;
         becomeIdle(animal);
       }
@@ -3646,6 +3757,7 @@ function stepGameBody(state: GameState): void {
   const builderCounts = new Map<number, number>();
   const healedTargets = new Set<number>();
   const movable: Entity[] = [];
+  const starts: Point[] = [];
   for (const entity of [...state.entities]) {
     if (entity.dead) {
       entity.decayTicks = (entity.decayTicks ?? 0) - 1;
@@ -3659,6 +3771,7 @@ function stepGameBody(state: GameState): void {
       continue;
     }
     if (isUnit(entity.kind)) {
+      if (state.movingSeparationVersion) starts.push({ ...entity.position });
       updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets);
       movable.push(entity);
     } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
@@ -3669,7 +3782,7 @@ function stepGameBody(state: GameState): void {
       updateTower(state, entity);
     }
   }
-  separateUnits(state, movable, gridFor);
+  separateUnits(state, movable, gridFor, starts);
   // Passive regeneration also reaches transported/garrisoned units. A captured
   // Berserk retains its source rule; the capturing player's civ is irrelevant.
   for (const entity of entitiesWithGarrison(state.entities)) {
@@ -3779,5 +3892,8 @@ function stepGameBody(state: GameState): void {
 }
 
 export function stepGame(state: GameState): void {
+  if (locomotionObserver || unitTeleportObserver || hasSeparationObserver()) {
+    return withMotionObserverErrors(() => withRulesCache(() => stepGameBody(state)));
+  }
   withRulesCache(() => stepGameBody(state));
 }

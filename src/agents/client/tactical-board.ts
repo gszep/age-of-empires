@@ -1,10 +1,11 @@
-import type { ReadonlyGameState } from '../../sim/types';
+import type { ReadonlyGameState, SeatMap } from '../../sim/types';
+import { seatValue } from '../../sim/army-teams';
 import { isAnimal, isBuilding, OPEN_WATER_TERRAINS } from '../../sim/data';
 import { ARABIA_BIOMES, ARABIA_BIOMES_LEGACY } from '../../sim/mapgen';
 
 // Deliberately schematic, fully revealed spectator palette (not owned game art).
 const BACKGROUND = '#0e191c';
-const PLAYER = { 1: '#4b7fe2', 2: '#e2534b' } as const;
+const PLAYER: SeatMap<string> = { 1: '#4b7fe2', 2: '#e2534b' };
 // Living trees must stay distinct from the fixed terrain beneath a cleared patch.
 const RESOURCE = { wood: '#659759', food: '#bb8293', gold: '#d4b868', stone: '#abb4b6' };
 const forestTiles = new Set([...ARABIA_BIOMES, ...ARABIA_BIOMES_LEGACY]
@@ -102,7 +103,7 @@ export function drawTacticalBoard(
           ctx.fillRect(sx - size / 2, sy - size / 2, size, size);
           continue;
         }
-        ctx.fillStyle = PLAYER[entity.owner];
+        ctx.fillStyle = seatValue(PLAYER, entity.owner);
         ctx.beginPath();
         if (building) {
           const size = entity.kind === 'town-center' ? 9 : 7;

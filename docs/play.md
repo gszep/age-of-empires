@@ -98,11 +98,19 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   (AoE2's four resource cheat codes, in one key). Unlike `F4` it is a real
   simulation command, so it changes the match. It works in solo play only;
   shared-play servers and agents refuse it.
-- **F10 → Game Settings** selects any supported map. Enter a **Seed** to
-  reproduce a board, or press **Random** for a fresh seed, then **Start Game**.
-  Changing a field alone leaves the current match running. The chosen map and
-  seed are remembered; **Restart** repeats them. In shared play, Ysgramor
-  controls these settings and Artemis sees the selected values.
+- **F10 → Game Setup (Lab)** shows the current board's seed to both players.
+  **Start Game** draws a fresh seed when the field is blank (**Random** clears
+  it). Type a seed to reproduce a board with the same map, settings, rules and
+  generator. Editing alone does not change the live game. **Restart** rolls
+  again for a random match, but repeats an explicit seed or an older saved
+  setup without a random flag. In shared play only Ysgramor starts matches.
+  The host sends one resolved number to both players and saves it in the
+  checkpoint. Rejoining or restarting the service resumes that board.
+- If a random board cannot be generated, the game tries the next seed, up
+  to four attempts in total, wrapping from 4294967295 to 1. The displayed
+  and recorded seed is the one that worked. A typed seed, URL pin or replay
+  is never substituted. A failed restart reports the error and leaves the
+  current match intact. A failed solo link offers a new random launch.
 - **Population** in Game Settings chooses a match ceiling from 25 through500
   (the native selector's choices). Houses still provide population space, up to
   that ceiling; civilisation bonuses such as Gothic Imperial+10 apply separately.
@@ -131,9 +139,17 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   **OK** pays the whole draft atomically; Clear/Cancel discard it. Coinage and
   Banking reduce fees. Current opposing teams are locked; relation controls
   and Allied Victory are read-only. Replay viewing cannot pay tribute.
-- `?seed=` still works for direct links (`?seed=3` has a pond in a wood around
-  tile 11,62). The first visit defaults to Arabia, seed 42; later visits use
-  the last chosen setup unless the URL overrides it.
+- `?solo=1&map=black-forest&seed=352` pins a solo board. Without a pin, a
+  fresh game uses the last map (initially Arabia), not the last seed. The
+  browser stores the launch number in setup preferences and dev saves.
+  A saved household game takes precedence over a joining browser's URL.
+- On **Match observer**, leave **Next seed** blank for a new draw at each start.
+  The live seed appears beside the tick and in the downloaded recording.
+  `npm run match` also draws unless given `--seed`; `npm run batch` chooses a
+  starting seed unless given `--seed-start` and keeps each swapped pair on
+  one board. Results and replay files contain the actual seed. The programmatic
+  match API still requires a seed. Use the recording, not just the seed, to
+  replay orders or reproduce a historical generation.
 - `?map=` in the URL picks the board: `islands` (one island each, sea
   between; the shore and the water are where terrain blending shows best),
   `black-forest`, `senlac` (the real ground

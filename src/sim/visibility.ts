@@ -7,6 +7,7 @@ import { isBuilding, isUnit, lingersInFog } from './data';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity } from './rules';
 import { rulesForPlayer } from './civilizations';
 import { hasGarrisonFlag } from './garrison';
+import { alliedSeats, isOccupied, occupiedSeats, seatRecords, seatsAllied, seatValue } from './army-teams';
 import type { BuildingKind, Entity, GameState, PlayerId } from './types';
 
 export interface RememberedEntity {
@@ -34,10 +35,12 @@ export interface PlayerVisibility {
 
 export function createVisibility(state: GameState): Record<PlayerId, PlayerVisibility> {
   const size = state.width * state.height;
-  return {
-    1: { explored: new Array(size).fill(0), visible: new Array(size).fill(0), memory: {} },
-    2: { explored: new Array(size).fill(0), visible: new Array(size).fill(0), memory: {} },
-  };
+  // One fog per occupied seat, ascending: legacy games get exactly seats 1
+  // and 2 in this order (snapshots and checksums unchanged); an army match
+  // (#374) gets one per roster seat.
+  return seatRecords(occupiedSeats(state), () => ({
+    explored: new Array(size).fill(0), visible: new Array(size).fill(0), memory: {},
+  }));
 }
 
 export function lineOfSightOf(state: GameState, entity: Entity): number {
@@ -85,14 +88,19 @@ export function updateVisibility(state: GameState): void {
   // Keep both the index and refresh marks local to this invocation: commands
   // can remove/claim entities between updates in the same tick (#165).
   let livingById: Map<number, Entity> | undefined;
-  for (const player of [1, 2] as PlayerId[]) {
-    const visibility = state.visibility[player];
+  for (const player of occupiedSeats(state)) {
+    const visibility = seatValue(state.visibility, player);
     const refreshed = new Set<number>();
     visibility.visible.fill(0);
+    const allies = state.armies ? new Set(alliedSeats(state, player)) : undefined;
     const spies = state.mode !== 'regicide' && (playerAttributeFor(state, player, 'spies') ?? 0) > 0;
     for (const entity of state.entities) {
       const spying = spies && entity.owner !== 0 && entity.owner !== player;
-      if (entity.dead || (entity.owner !== player && !spying)) continue;
+      // Allies share vision in an army match (#374): an ally's line of
+      // sight reveals and explores tiles for this player exactly as an
+      // owned unit's does.
+      const allied = entity.owner !== 0 && allies?.has(entity.owner);
+      if (entity.dead || (entity.owner !== player && !allied && !spying)) continue;
       if (spying) {
         const at = tileIndex(state, Math.floor(entity.position.x), Math.floor(entity.position.y));
         visibility.visible[at] = 1; visibility.explored[at] = 1;
@@ -135,7 +143,10 @@ export function updateVisibility(state: GameState): void {
         continue;
       }
       if (entity.dead) continue;
-      if (!isEntityVisible(state, player, entity)) continue;
+      // The observer and its fog were checked once above. Avoid revalidating
+      // them twice per tree per tick, without weakening public sight queries.
+      if (!(entity.owner !== 0 && allies?.has(entity.owner))
+        && !tileVisible(state, visibility, entity.position.x, entity.position.y)) continue;
       if (!lingersInFog(rulesForPlayer(state, entity.owner), entity)) continue;
       remember(state, player, entity);
       refreshed.add(entity.id);
@@ -161,16 +172,25 @@ export function updateVisibility(state: GameState): void {
 }
 
 export function isTileVisible(state: GameState, player: PlayerId, x: number, y: number): boolean {
+  return isOccupied(state, player) && tileVisible(state, state.visibility[player], x, y);
+}
+
+function tileVisible(state: GameState, visibility: PlayerVisibility, x: number, y: number): boolean {
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return false;
-  return state.visibility[player].visible[tileIndex(state, Math.floor(x), Math.floor(y))] === 1;
+  return visibility.visible[tileIndex(state, Math.floor(x), Math.floor(y))] === 1;
 }
 
 export function isTileExplored(state: GameState, player: PlayerId, x: number, y: number): boolean {
+  if (!isOccupied(state, player)) return false;
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return false;
   return state.visibility[player].explored[tileIndex(state, Math.floor(x), Math.floor(y))] === 1;
 }
 
 export function isEntityVisible(state: GameState, player: PlayerId, entity: Entity): boolean {
+  if (!isOccupied(state, player)) return false;
   if (entity.owner === player) return true;
-  return isTileVisible(state, player, entity.position.x, entity.position.y);
+  // What an ally owns is always in this player's picture (#374): the ally
+  // sees its own things, and allied vision is shared.
+  if (state.armies && entity.owner !== 0 && seatsAllied(state, player, entity.owner)) return true;
+  return tileVisible(state, state.visibility[player], entity.position.x, entity.position.y);
 }

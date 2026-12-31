@@ -355,7 +355,7 @@ export interface MapDescriptor {
    * Marker-less Islands retain the old, inverted near-land constraint.
    */
   fish?: {
-    shore: { tiles?: number; spacing: number };
+    shore: { tiles?: number; spacing: number; passes?: number };
     deep: { kind: NodeKind; desertKind?: NodeKind; tiles: number; spacing: number; zoneDistance: number }[];
   };
   /** The connection between the two clearings, cut through the wood. */
@@ -363,6 +363,8 @@ export interface MapDescriptor {
   playerForest?: ForestSpec;
   neutral?: NeutralSpec;
   ponds?: PondSpec;
+  /** Black Forest places paired ponds in a clearing band, not in woods. */
+  clearingPond?: { avoidance: number; distance: number; tiles: number };
   /** Owned RMS elevation passes. Heights are relative to the flat baseline;
    * counts are whole-board quotas at this generator's 100x100 reference size. */
   hills?: { ground: 'land' | 'forest' | 'clearing'; levels: {
@@ -470,6 +472,21 @@ export const BLACK_FOREST: MapDescriptor = {
   opening: ARABIA.opening,
 };
 
+/** #366 v4: bounded temperate Black_Forest.rms185872 adapter, NOT Arabia
+ * biomes. The seven-theme/season roll, terrain masks and actor-area engine
+ * remain unsupported. Keep BLACK_FOREST above frozen for recordings0–3.
+ * Source SHA256:84c8adf1844cccd1687691d9d75eb77fe24d551dc5ea4420fbf30ad82ebf7482.
+ * Uses PALAEARCTIC_EUROPE_TEMPERATE constants, existing mirrored growth and
+ * hill adapters. Connections use source costs, not an invented wavy road. */
+const BLACK_FOREST_V4: MapDescriptor = {
+  ...BLACK_FOREST,
+  clearingPond: { avoidance: 14, distance: 26, tiles: 48 },
+  // RMS BASE_FOREST over the clearing:128 tiles and6 clumps/player.
+  // Reuse the existing avoid-start fade adapter (not native actor areas).
+  neutral: { forest: { tiles: 128, clumps: 6 }, stragglers: 0, avoid: { radius: 18, fade: 10 } },
+  fish: { shore: { spacing: 20, passes: 2 }, deep: [] },
+};
+
 /**
  * Islands is Arabia with the base terrain set to water: one land per player
  * carved out of the sea, dressed in a biome, wooded, and shored by the
@@ -545,7 +562,7 @@ export interface MapgenContext {
   width: number;
   height: number;
   /** 1 selects Arabia's eleven biomes; 2 corrects Islands fish zone clearance. */
-  mapgenVersion?: 1 | 2 | 3;
+  mapgenVersion?: 1 | 2 | 3 | 4;
   /** Tile centre free of the edge and of every footprint already placed.
    * The board has no terrain yet when this is asked, so a water node is the
    * generator's own business: it reads its terrain before asking. */
@@ -834,6 +851,7 @@ function paintBiome(
  * The current Black Forest descriptor uses the185872 RMS contract; marker-less
  * states keep the complete48987 land parameters, not a mutable current copy. */
 export function descriptorForMapgen(descriptor: MapDescriptor, version?: MapgenContext['mapgenVersion']): MapDescriptor {
+  if (descriptor === BLACK_FOREST && version === 4) return BLACK_FOREST_V4;
   return descriptor === BLACK_FOREST && version !== 3
     ? { ...descriptor, land: legacyBlackForestReference.land }
     : descriptor;
@@ -844,6 +862,10 @@ export function generateMap(
   mirror: (p: Point) => Point,
 ): { terrain: number[]; elevation: number[]; landIds: number[] } {
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
+  const forestV4 = descriptor === BLACK_FOREST_V4;
+  // Black_Forest.rms rolls POND_GENERATION before land generation. Keep that
+  // decision independent of the number of RNG draws made growing the lands.
+  const forestPonds = forestV4 && randInt({ seed: ctx.rng.seed }, 100) < 50;
   // One biome per match, rolled before anything is laid so the base ground is
   // already the biome's own. A baked survey board names no biomes: its ground
   // is the geography.
@@ -1044,7 +1066,7 @@ export function generateMap(
       // Its tiles are reserved against objects -- a gold lump square in the one
       // corridor between the clearings would be a wall until somebody mined it.
       const roadHalf = Math.floor((descriptor.road?.width ?? 3) / 2);
-      for (let x = Math.floor(start.x); x < ctx.width - Math.floor(start.x); x++) {
+      for (let x = Math.floor(start.x); !forestV4 && x < ctx.width - Math.floor(start.x); x++) {
         for (let dy = -roadHalf; dy <= roadHalf; dy++) {
           const tile = (Math.floor(start.y) + dy) * ctx.width + x;
           if (x < halfWidth) mask[tile] = 0; // the mirror carves the other half
@@ -1130,6 +1152,8 @@ export function generateMap(
   }
 
   cleanMask(mask, ctx.width, ctx.height, (x, y) => freeBoth(x, y) && onDryLand(x, y));
+
+  if (forestV4) detailBlackForest(ctx, mask, terrain, reserved, starts, mirror, forestPonds);
 
   // Ponds, carved out of the woods before the trees go in. They decide play
   // -- a pond is ground nothing walks on and a wood with fewer trees -- so
@@ -1242,9 +1266,11 @@ export function generateMap(
     const here = tileCentre(tile % ctx.width, Math.floor(tile / ctx.width));
     plant(here);
     plant(mirror(here));
-    terrain[tile] = biome?.forest ?? TERRAIN_FOREST;
+    const forestTerrain = forestV4 && [10, 19, 89].includes(terrain[tile])
+      ? terrain[tile] : biome?.forest ?? TERRAIN_FOREST;
+    terrain[tile] = forestTerrain;
     const other = mirror(here);
-    terrain[Math.floor(other.y) * ctx.width + Math.floor(other.x)] = biome?.forest ?? TERRAIN_FOREST;
+    terrain[Math.floor(other.y) * ctx.width + Math.floor(other.x)] = forestTerrain;
   }
 
   // The dressing goes on once the woods are down, so a pass that paints over
@@ -1267,6 +1293,25 @@ export function generateMap(
     return false;
   };
   let stragglers = 0;
+  if (forestV4) {
+    // includes/stragglers.inc: five/player, min distance5, find_closest,
+    // spacing4 and forest avoidance2. Tile shuffle ties use the board RNG.
+    const order = candidateOrder(ctx, start, 12).sort((a, b) =>
+      Math.hypot(a % ctx.width + 0.5 - start.x, Math.floor(a / ctx.width) + 0.5 - start.y)
+      - Math.hypot(b % ctx.width + 0.5 - start.x, Math.floor(b / ctx.width) + 0.5 - start.y));
+    const chosen: Point[] = [];
+    for (const tile of order) {
+      if (chosen.length === 5) break;
+      const x = tile % ctx.width, y = Math.floor(tile / ctx.width), here = tileCentre(x, y);
+      if (tooClose(starts, x, y, 5) || nearTree(x, y) || !freeBoth(x, y)
+        || chosen.some(p => Math.hypot(p.x - here.x, p.y - here.y) < 4)) continue;
+      chosen.push(here);
+      mask[tile] = 1;
+      ctx.place('tree', here); ctx.place('tree', mirror(here));
+    }
+    // Exhaustion leaves the same number of legal stragglers on each side;
+    // never relax spacing or discard a playable board for a missing pair.
+  }
   for (const tile of neutral ? candidateOrderBox(ctx, 0, 0, halfWidth - 1, ctx.height - 1) : []) {
     if (stragglers >= neutral!.stragglers) break;
     const x = tile % ctx.width;
@@ -1339,6 +1384,7 @@ export function generateMap(
   if (descriptor.fish) {
     const fishCtx: MapgenContext = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xf15_4) } };
     const scale = (ctx.width * ctx.height) / 10_000;
+    const fishActorArea = new Uint8Array(terrain.length);
     const dealFish = (kind: NodeKind, count: number, spacing: number, ok: (tile: number) => boolean) => {
       const sides = (ctx.nodes ?? FALLBACK_RULES.nodes)[kind].placementSideTerrain;
       const sideAllows = (x: number, y: number): boolean => !sides?.length || [-1, 0, 1].some(dy =>
@@ -1346,6 +1392,14 @@ export function generateMap(
           && x + dx >= 0 && x + dx < ctx.width && y + dy >= 0 && y + dy < ctx.height
           && sides.includes(terrain[(y + dy) * ctx.width + x + dx])));
       const order = candidateOrderBox(fishCtx, 0, 0, ctx.width - 1, ctx.height - 1);
+      if (forestV4) {
+        // Select the home-facing bank first. This is a supported-placement
+        // constraint, not a new fishing rule: the source's arbitrary shore
+        // scan can put the first fish on the far bank of an irregular pond.
+        const fromHome = (tile: number) => Math.hypot(
+          tile % ctx.width + 0.5 - start.x, Math.floor(tile / ctx.width) + 0.5 - start.y);
+        order.sort((a, b) => fromHome(a) - fromHome(b));
+      }
       // The spacing is kept as a mask of tiles too close to one already
       // placed: filtering the candidate list under a `for...of` would leave
       // the iteration on the unfiltered array.
@@ -1353,12 +1407,26 @@ export function generateMap(
       let left = count;
       for (const tile of order) {
         if (left <= 0) break;
+        if (forestV4 && (tile % ctx.width >= halfWidth || fishActorArea[tile])) continue;
         if (tooNear[tile] || !OPEN_WATER.has(terrain[tile]) || !ok(tile)) continue;
         const x = tile % ctx.width;
         const y = Math.floor(tile / ctx.width);
         const here = tileCentre(x, y);
-        if (!sideAllows(x, y) || !ctx.free(here)) continue;
+        // Our villagers cannot cast across a diagonal-only bank. Keep v4's
+        // supported shore-fish subset on a cardinal shore, without changing
+        // the frozen Islands placement or inferring new gathering mechanics.
+        if (forestV4 && !STEPS.some(([dx, dy]) => {
+          const nx = x + dx, ny = y + dy;
+          return nx >= 0 && ny >= 0 && nx < ctx.width && ny < ctx.height
+            && !OPEN_WATER.has(terrain[ny * ctx.width + nx]);
+        })) continue;
+        if (!sideAllows(x, y) || !ctx.free(here) || (forestV4 && !ctx.free(mirror(here)))) continue;
         ctx.place(kind, here);
+        if (forestV4) {
+          ctx.place(kind, mirror(here));
+          // Source actor_area1200 radius2 persists across the two passes.
+          excludeAround(fishActorArea, ctx.width, x, y, 3);
+        }
         for (let dy = 1 - spacing; dy < spacing; dy++) {
           for (let dx = 1 - spacing; dx < spacing; dx++) {
             const nx = x + dx;
@@ -1369,7 +1437,9 @@ export function generateMap(
         left--;
       }
     };
-    dealFish('shore-fish', descriptor.fish.shore.tiles ?? Infinity, descriptor.fish.shore.spacing, () => true);
+    for (let pass = 0; pass < (descriptor.fish.shore.passes ?? 1); pass++) {
+      dealFish('shore-fish', descriptor.fish.shore.tiles ?? Infinity, descriptor.fish.shore.spacing, () => true);
+    }
     for (const school of descriptor.fish.deep) {
       // The guide defines this as clearance from other zones, not a maximum
       // distance FROM land. Keep the existing full-square stencil (an adapter,
@@ -1386,6 +1456,137 @@ export function generateMap(
   }
 
   return { terrain, elevation, landIds };
+}
+
+/** v4's supported Black Forest passes. Work on the scanning half and reflect
+ * every change. Native RMS has independent lands; exact mirroring and the
+ * four-neighbour shortest-path rasterizer are our existing fairness adapter,
+ * not a claim of byte-identical native generation. */
+function detailBlackForest(
+  ctx: MapgenContext, forest: Uint8Array, terrain: number[], reserved: Uint8Array,
+  starts: Point[], mirror: (p: Point) => Point, ponds: boolean,
+): void {
+  const half = Math.floor(ctx.width / 2), area = terrain.length;
+  const local = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xbf004) } };
+  const reflect = (tile: number) => {
+    const p = mirror(tileCentre(tile % ctx.width, Math.floor(tile / ctx.width)));
+    return Math.floor(p.y) * ctx.width + Math.floor(p.x);
+  };
+  for (let y = 0; y < ctx.height; y++) for (let x = 0; x < half; x++) {
+    const tile = y * ctx.width + x;
+    terrain[tile] = terrain[reflect(tile)] = forest[tile] ? 10 : 0;
+  }
+  // RMS terrain passes939–984. Counts scale with groups; percentages apply
+  // to the eligible terrain, as in the existing growth adapter. No Arabia pass.
+  for (const [paint, over, percent, clumps, clumping] of [
+    [19, 10, 10, 48, 20], [89, 10, 4, 64, 20], [19, 10, 2, 256, 20],
+    [5, 0, 8, 32, -10], [100, 0, 4, 24, 20], [3, 0, 4, 24, 20],
+  ]) {
+    const order = candidateOrderBox(local, 0, 0, half - 1, ctx.height - 1)
+      .filter(tile => terrain[tile] === over);
+    const seeds = order.slice(0, Math.max(1, Math.round(clumps * area / 10_000 / 2)))
+      .map(tile => ({ x: tile % ctx.width, y: Math.floor(tile / ctx.width) }));
+    const paintMask = new Uint8Array(area);
+    growClumps(local, paintMask, seeds, Math.round(order.length * percent / 100),
+      (x, y) => x < half && terrain[y * ctx.width + x] === over, clumping);
+    for (let tile = 0; tile < area; tile++) {
+      if (paintMask[tile]) terrain[tile] = terrain[reflect(tile)] = paint;
+    }
+  }
+
+  // Source connection costs: base forest6, variantA8, variantB6, spawn1.
+  // Find the whole route: with rotated starts a half-route to an arbitrary
+  // seam tile would no longer meet its partner. Reflection reserves both
+  // equal-cost paths if tie-breaking chooses an asymmetric one.
+  const from = Math.floor(starts[0].y) * ctx.width + Math.floor(starts[0].x);
+  const to = Math.floor(starts[1].y) * ctx.width + Math.floor(starts[1].x);
+  const distance = new Float64Array(area).fill(Infinity);
+  const parent = new Int32Array(area).fill(-1);
+  const queue = new Frontier();
+  distance[from] = 0;
+  queue.push(from % ctx.width, Math.floor(from / ctx.width), 0);
+  // Both bounded starts are inside this connected rectangle. Every interior
+  // tile has finite cost (including forest), so the goal is always reached.
+  while (queue.size) {
+    const p = queue.pop()!, tile = p.y * ctx.width + p.x;
+    if (p.cost !== distance[tile]) continue;
+    if (tile === to) break;
+    for (const [dx, dy] of STEPS) {
+      const x = p.x + dx, y = p.y + dy;
+      if (x < 1 || x >= ctx.width - 1 || y < 2 || y >= ctx.height - 2) continue;
+      const next = y * ctx.width + x;
+      const cost = p.cost + ([10, 19, 89].includes(terrain[next]) ? terrain[next] === 19 ? 8 : 6 : 1);
+      if (cost >= distance[next]) continue;
+      distance[next] = cost; parent[next] = tile; queue.push(x, y, cost);
+    }
+  }
+  for (let tile = to; tile !== -1; tile = parent[tile]) {
+    const x = tile % ctx.width, y = Math.floor(tile / ctx.width);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx >= ctx.width || ny < 0 || ny >= ctx.height) continue;
+      const at = ny * ctx.width + nx;
+      for (const i of [at, reflect(at)]) {
+        if (forest[i] || [10, 19, 89].includes(terrain[i])) terrain[i] = 5;
+        forest[i] = 0; reserved[i] = 1;
+      }
+    }
+  }
+
+  // RMS50% POND_GENERATION, one48-tile clump per player, avoidance14,
+  // inner distance26 and spacing1. Its placeholder/avoidance painting is
+  // represented by this bounded clearing band, not Arabia's forest ponds.
+  if (!ponds) return;
+  const { avoidance, distance: outer, tiles: quota } = BLACK_FOREST_V4.clearingPond!;
+  const onClearing = (x: number, y: number): boolean => {
+    if (x < 2 || x >= half - 2 || y < 2 || y >= ctx.height - 2) return false;
+    if (tooClose(starts, x, y, avoidance) || !tooClose(starts, x, y, outer)) return false;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const tile = (y + dy) * ctx.width + x + dx;
+      if (forest[tile] || reserved[tile]) return false;
+    }
+    return true;
+  };
+  // Prefer the inner part of the source14–26 band, retaining shuffled ties:
+  // a useful pond should not require a walk around its far bank to get food.
+  const pondOrder = candidateOrderBox(local, 2, 2, half - 3, ctx.height - 3);
+  const fromHome = (tile: number) => Math.hypot(
+    tile % ctx.width + 0.5 - starts[0].x, Math.floor(tile / ctx.width) + 0.5 - starts[0].y);
+  pondOrder.sort((a, b) => fromHome(a) - fromHome(b));
+  // The crossing and the start exclusion can split the band into pockets
+  // (seed 46). A clump grows cardinally; skip entire undersized components
+  // before spending any growth draws, not the pond or its tile quota.
+  const seen = new Uint8Array(area);
+  const seed = pondOrder.find(tile => {
+    if (seen[tile] || !onClearing(tile % ctx.width, Math.floor(tile / ctx.width))) return false;
+    const component = [tile];
+    seen[tile] = 1;
+    for (let i = 0; i < component.length; i++) {
+      const x = component[i] % ctx.width, y = Math.floor(component[i] / ctx.width);
+      for (const [dx, dy] of STEPS) {
+        const next = (y + dy) * ctx.width + x + dx;
+        if (seen[next] || !onClearing(x + dx, y + dy)) continue;
+        seen[next] = 1;
+        if (component.push(next) === quota) return true;
+      }
+    }
+    return false;
+  });
+  // The pond is optional. Commit both halves only after a full clump fits:
+  // no partial water, stranded fish, or changes to the shared RNG on failure.
+  if (seed === undefined) return;
+  const water = new Uint8Array(area);
+  const count = growClumps(local, water,
+    [{ x: seed % ctx.width, y: Math.floor(seed / ctx.width) }], quota, onClearing, 15);
+  if (count !== quota) return;
+  // As with woods, clean the grown terrain before object placement. Otherwise
+  // a single dry pinhole inside the pond can masquerade as a fishable bank.
+  cleanMask(water, ctx.width, ctx.height, onClearing);
+  for (let tile = 0; tile < area; tile++) if (water[tile]) {
+    for (const i of [tile, reflect(tile)]) {
+      terrain[i] = TERRAIN_WATER; reserved[i] = 1; forest[i] = 0;
+    }
+  }
 }
 
 /** Cost-grown hill footprints, then inward terraces with at most one level

@@ -19,6 +19,20 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it('declines saved worlds with unoccupied owners or mismatched fog keys', () => {
+  const state = createGame(42);
+  saveSession(state);
+  expect(loadSession(state.rules)).toBeDefined();
+  const owner = state.entities[0].owner;
+  state.entities[0].owner = 3;
+  saveSession(state);
+  expect(loadSession(state.rules)).toBeUndefined();
+  state.entities[0].owner = owner;
+  state.visibility[3] = state.visibility[1];
+  saveSession(state);
+  expect(loadSession(state.rules)).toBeUndefined();
+});
+
 it.each([13, 14] as const)('resumes v%s farming through dev and shared JSON snapshots without upgrading its policy', version => {
   const record = { ...frozenFarm, version } as MatchRecord;
   const state = createReplayGame(record);

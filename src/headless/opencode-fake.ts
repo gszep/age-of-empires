@@ -5,7 +5,8 @@
  * exercised for real, and hanging calls honor their abort signal exactly like
  * a cancelled network request.
  */
-import type { PlayerId } from '../sim/types';
+import type { PlayerId, SeatMap } from '../sim/types';
+import { seatValue } from '../sim/army-teams';
 import type { PlayerObservation } from '../protocol/types';
 import type { OpenCodeModelRef, OpenCodeTransport } from './opencode-client';
 
@@ -60,11 +61,11 @@ export function declaredError(tag: string, message: string, extra: Record<string
  * prompt identifies the player and decision time, so the scripted model
  * answers with a genuinely applicable command for that player.
  */
-export function stopCommandReply(entityIdFor: Record<PlayerId, number>) {
+export function stopCommandReply(entityIdFor: SeatMap<number>) {
   return (call: RecordedCall): unknown => textWire(JSON.stringify({
     type: 'commands',
     time: call.time,
-    commands: [{ kind: 'stop', player: call.player, entityIds: [entityIdFor[call.player]] }],
+    commands: [{ kind: 'stop', player: call.player, entityIds: [seatValue(entityIdFor, call.player)] }],
   }));
 }
 

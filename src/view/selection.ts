@@ -6,6 +6,7 @@
  */
 import { isAnimal, isBuilding, isUnit, NODE_OF_RESOURCE } from '../sim/data';
 import { isCarcass } from '../sim/game';
+import { visibilityFor } from '../sim/army-teams';
 import type { DeepReadonly, Entity, PlayerId, Point, ReadonlyGameState, UnitKind } from '../sim/types';
 
 type ClickTarget = { entity: DeepReadonly<Entity>; remembered: boolean };
@@ -40,7 +41,7 @@ export function pickTarget(
  * Snapshot positions must not be interpolated through a hidden live entity.
  */
 export function* contextTargets(state: ReadonlyGameState, player: PlayerId, reveal = false): Generator<ClickTarget> {
-  const visibility = state.visibility[player];
+  const visibility = visibilityFor(state, player);
   const visible = (at: Point) => visibility.visible[Math.floor(at.y) * state.width + Math.floor(at.x)] === 1;
   const live = new Set<number>();
   for (const entity of state.entities) {

@@ -9,10 +9,11 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { FALLBACK_RULES, rulesFromManifest, type GameRules } from '../sim/data';
-import { runMatch, type Strategy } from './runner';
+import { prepareMatch, type Strategy } from './runner';
 import { builtinNoSmithStrategy, builtinStrategy, mcpStrategy, subprocessStrategy, websocketStrategy } from './strategies';
 import { validateMatchConfig, explain } from '../protocol/validate';
 import type { MatchConfig } from '../protocol/types';
+import { launchSeed } from '../match-setup';
 
 function parseArgs(argv: string[]): Record<string, string> {
   const args: Record<string, string> = {};
@@ -46,7 +47,8 @@ try {
   console.error('usage: npm run match -- [--seed n] [--population-limit 25..500] [--p1 builtin|idle|cmd:...] [--p2 ...] [--max-time s] [--interval s] [--out file] [--replay file]');
   process.exit(2);
 }
-const config: MatchConfig = { version: 2, seed: Number(args.seed ?? 1) };
+const choice = launchSeed(args.seed === undefined ? undefined : Number(args.seed));
+const config: MatchConfig = { version: 2, seed: choice.seed };
 if (args['max-time']) config.maxTimeSeconds = Number(args['max-time']);
 if (args.interval) config.decideIntervalSeconds = Number(args.interval);
 if (args.map) config.map = args.map;
@@ -68,10 +70,11 @@ const rules: GameRules = args.data !== 'fallback' && existsSync(manifestPath)
   : FALLBACK_RULES;
 console.error(`rules: ${rules.origin}`);
 
-const { result, record } = await runMatch(config, {
+const play = prepareMatch(config, rules, choice.randomSeed);
+const { result, record } = await play({
   1: strategyFor(args.p1 ?? 'builtin'),
   2: strategyFor(args.p2 ?? 'builtin'),
-}, rules);
+});
 if (args.replay) writeFileSync(args.replay, `${JSON.stringify(record)}\n`);
 
 const output = JSON.stringify(result, null, 2);

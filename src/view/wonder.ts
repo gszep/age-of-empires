@@ -1,4 +1,5 @@
-import type { PlayerId, ReadonlyGameState } from '../sim/types';
+import type { PlayerId, ReadonlyGameState, SeatMap } from '../sim/types';
+import { seatValue } from '../sim/army-teams';
 import { wonderCountdowns, WONDER_YEARS, WONDER_YEAR_TICKS } from '../sim/wonder';
 import { iconUrl, materialUrl, type UiAssets } from './assets';
 import { widgetBox } from './layout';
@@ -30,7 +31,8 @@ export class WonderPanel {
     this.root = document.createElement('div'); this.root.id = 'wonder-countdowns'; parent.prepend(this.root);
   }
 
-  update(state: ReadonlyGameState, self: PlayerId, names: Record<PlayerId, string>): void {
+  update(state: ReadonlyGameState, self: PlayerId, names: SeatMap<string>): void {
+    seatValue(state.players, self);
     const timers = wonderCountdowns(state);
     const current = new Map<number, { owner: PlayerId; counting: boolean }>();
     if (state.wonderVictory) for (const e of state.entities) {
@@ -41,16 +43,16 @@ export class WonderPanel {
       const old = this.known.get(e.id);
       if (!old && e.buildProgress !== undefined) this.message(e.owner === self
         ? this.strings.wonderStartedSelf ?? 'You have started building a Wonder!'
-        : (this.strings.wonderStartedOther ?? '%s started building a Wonder!').replace('%s', names[e.owner]));
+        : (this.strings.wonderStartedOther ?? '%s started building a Wonder!').replace('%s', seatValue(names, e.owner)));
       if (counting && !old?.counting) this.message((e.owner === self
         ? this.strings.wonderCompletedSelf ?? 'You completed a Wonder. You will win if it stands for %d years!'
         : this.strings.wonderCompletedEnemy ?? '%s completed a Wonder. You will lose if it stands for %d years!')
-        .replace('%s', names[e.owner]).replace('%d', String(WONDER_YEARS)));
+        .replace('%s', seatValue(names, e.owner)).replace('%d', String(WONDER_YEARS)));
     }
     if (this.known) for (const [id, old] of this.known) {
       if (!current.has(id) && !state.winner && !state.draw) this.message(old.owner === self
         ? this.strings.wonderDestroyedSelf ?? 'Your Wonder was destroyed!'
-        : (this.strings.wonderDestroyedOther ?? "%s's Wonder was destroyed!").replace('%s', names[old.owner]));
+        : (this.strings.wonderDestroyedOther ?? "%s's Wonder was destroyed!").replace('%s', seatValue(names, old.owner)));
     }
     this.known = current;
     // The native panel has player banners. Show that side's earliest standing
@@ -90,9 +92,9 @@ export class WonderPanel {
       button.querySelector('.wonder-years')!.textContent = String(years);
       button.querySelector('.wonder-unit')!.textContent = this.strings.wonderYears ?? 'Years';
       button.querySelector('.wonder-owner')!.textContent = String(timer.owner);
-      button.title = (timer.owner === self ? this.strings.wonderTimerSelf : this.strings.wonderTimerEnemy)?.replace('%s', names[timer.owner])
-        ?? `${names[timer.owner]} — Wonder: ${years} Years`;
-      button.setAttribute('aria-label', `${names[timer.owner]}: ${wonderTimerText(years, this.strings.wonderTimer)}`);
+      button.title = (timer.owner === self ? this.strings.wonderTimerSelf : this.strings.wonderTimerEnemy)?.replace('%s', seatValue(names, timer.owner))
+        ?? `${seatValue(names, timer.owner)} — Wonder: ${years} Years`;
+      button.setAttribute('aria-label', `${seatValue(names, timer.owner)}: ${wonderTimerText(years, this.strings.wonderTimer)}`);
     }
     for (const [id, button] of this.buttons) if (!shown.some(t => t.entityId === id)) { button.remove(); this.buttons.delete(id); }
     this.root.hidden = shown.length === 0;

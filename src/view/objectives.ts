@@ -1,4 +1,5 @@
-import type { ReadonlyGameState, PlayerId } from '../sim/types';
+import type { ReadonlyGameState, PlayerId, SeatMap } from '../sim/types';
+import { seatValue } from '../sim/army-teams';
 import { WONDER_YEARS } from '../sim/wonder';
 import { displayedWonderCountdowns, wonderTimerText, wonderYearsRemaining } from './wonder';
 import { materialUrl, type UiAssets } from './assets';
@@ -14,7 +15,8 @@ export interface ObjectivesModel {
  * when enabled in the current match.
  */
 export function objectivesModel(state: ReadonlyGameState, player: PlayerId,
-  strings: Record<string, string> = {}, names: Record<PlayerId, string> = { 1: 'Player 1', 2: 'Player 2' }): ObjectivesModel {
+  strings: Record<string, string> = {}, names: SeatMap<string> = { 1: 'Player 1', 2: 'Player 2' }): ObjectivesModel {
+  seatValue(state.players, player);
   const lines = [strings['9823'] ?? 'Conquest: Destroy all enemies.'];
   if (state.wonderVictory) {
     lines.push(`${strings['11436'] ?? 'Build a Wonder'} — ${wonderTimerText(WONDER_YEARS, strings['11301'])}`);
@@ -22,7 +24,7 @@ export function objectivesModel(state: ReadonlyGameState, player: PlayerId,
     // beyond the simulation's public countdown selector (also used by the HUD).
     const timers = displayedWonderCountdowns(state);
     for (const timer of [...timers.filter(t => t.owner === player), ...timers.filter(t => t.owner !== player)]) {
-      lines.push(`${names[timer.owner]} — ${wonderTimerText(wonderYearsRemaining(timer.finishTick, state.tick), strings['11301'])}`);
+      lines.push(`${seatValue(names, timer.owner)} — ${wonderTimerText(wonderYearsRemaining(timer.finishTick, state.tick), strings['11301'])}`);
     }
   }
   return { lines };

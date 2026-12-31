@@ -5,7 +5,8 @@
  * unsubscribe) and typed failure surfacing -- all against a fake OpenCode
  * transport, never a live service.
  */
-import { afterAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeEach, expect, it, vi } from 'vitest';
+import * as relics from '../sim/relic-placement';
 import type { ServerResponse } from 'node:http';
 import { createServer, IncomingMessage, request as httpRequest } from 'node:http';
 import { WebSocket as WireSocket } from 'ws';
@@ -153,6 +154,26 @@ it('refuses foreign hosts, foreign origins and missing or wrong capabilities', a
   expect(wrongCapability.status).toBe(403);
   const stopWithout = await json(`${base}/agents/api/stop`, { method: 'POST', body: '{}' });
   expect(stopWithout.status).toBe(403);
+});
+
+it('keeps the random flag across HTTP and reports failed pins without leaking placement errors', async () => {
+  const { base, backend } = await startBackend(pacedStop);
+  const token = await capability(base);
+  const request = { ...longSpec, seed: 351, map: 'black-forest', maxTimeSeconds: .05 };
+  const place = vi.spyOn(relics, 'placeMapRelics');
+  const fail = () => { throw new Error('private placement details'); };
+  try {
+    place.mockImplementationOnce(fail);
+    const refused = await json(`${base}/agents/api/start`, startRequest(base, token, request));
+    expect(refused.status).toBe(400);
+    expect(refused.body.error.message).toContain('seed 351');
+    expect(refused.body.error.message).not.toContain('private');
+    place.mockImplementationOnce(fail);
+    const accepted = await json(`${base}/agents/api/start`, startRequest(base, token, { ...request, randomSeed: true }));
+    expect(accepted.status).toBe(200);
+    await backend.host.waitForMatch();
+    expect(backend.host.snapshot()?.record?.seed).toBe(352);
+  } finally { place.mockRestore(); }
 });
 
 it('bounds request bodies and rejects unknown routes and methods', async () => {

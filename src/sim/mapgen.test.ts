@@ -344,8 +344,8 @@ describe('black forest', () => {
     return false;
   };
 
-  it('is a wood with two clearings and a road that connects them', () => {
-    const state = createGame(7, FALLBACK_RULES, undefined, 'black-forest');
+  it('v3 is a wood with two clearings and a road that connects them', () => {
+    const state = createGame(7, FALLBACK_RULES, undefined, 'black-forest', undefined, undefined, undefined, 3);
     const trees = state.entities.filter(
       e => e.kind === 'resource' && e.resourceKind === 'wood').length;
     // The source allocates 44% to clearings; cleaning and the road consume
@@ -358,11 +358,11 @@ describe('black forest', () => {
     expect(findPath(grid, home.position, enemy.position)).toBeDefined();
   });
 
-  it('has no route but the road', () => {
+  it('v3 has no route but its historical straight road', () => {
     // Cutting the road's cross-section at the centreline must disconnect the
     // two town centers: if any other way round existed -- a gap in the wood,
     // a walkable rim along the map edge -- the flood fill would find it.
-    const state = createGame(7, FALLBACK_RULES, undefined, 'black-forest');
+    const state = createGame(7, FALLBACK_RULES, undefined, 'black-forest', undefined, undefined, undefined, 3);
     const [home, enemy] = towncenters(state);
     const grid = buildNavGrid(state);
     for (const y of [59, 60, 61]) {

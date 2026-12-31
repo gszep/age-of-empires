@@ -19,6 +19,7 @@ import { seedFrom } from './sim/random';
 import { civilizationRules } from './sim/civilizations';
 import { validPopulationLimit } from './sim/population';
 import { validWonderVictory } from './sim/wonder';
+import { assertSeatInvariant } from './sim/army-teams';
 
 const KEY = 'open-empires-lab:dev-session';
 /**
@@ -66,6 +67,7 @@ export function loadSession(rules: GameRules): GameState | undefined {
     if (!validGameMode(snapshot.state.mode)) return undefined;
     if (!validPopulationLimit(snapshot.state.populationLimit)) return undefined;
     if (!validWonderVictory(snapshot.state.wonderVictory)) return undefined;
+    assertSeatInvariant(snapshot.state, true);
     if (![1, 2].every(player => civilizationRules(rules, snapshot.state.players[player as 1 | 2]?.civilization))) return undefined;
     return { ...snapshot.state, rules };
   } catch {

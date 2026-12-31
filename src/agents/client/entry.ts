@@ -17,7 +17,7 @@ import { AgentsClient, AgentsClientError, type AgentsStartRequest } from './agen
 import { MatchView, type MatchViewSummary } from './match-view';
 import { spectatorStats } from './scoreboard';
 import { drawTacticalBoard } from './tactical-board';
-import { mapChoices, MAX_MAP_SEED } from '../../match-setup';
+import { launchSeed, mapChoices, MAX_MAP_SEED } from '../../match-setup';
 import type { OpenCodeModelSummary } from '../protocol';
 
 const app = document.querySelector('#agents-app') as HTMLElement;
@@ -73,8 +73,7 @@ map.value = 'arabia';
 mapWrap.append(el('span', undefined, 'Next map'), map);
 const seedWrap = el('label', 'agents-field agents-setup');
 const seed = el('input', 'agents-select'); seed.id = 'agents-seed';
-seed.type = 'number'; seed.min = '1'; seed.max = String(MAX_MAP_SEED); seed.required = true;
-seed.value = String(1 + Math.floor(Math.random() * 2 ** 30));
+seed.type = 'number'; seed.min = '1'; seed.max = String(MAX_MAP_SEED); seed.placeholder = 'Random';
 seedWrap.append(el('span', undefined, 'Next seed'), seed);
 const start = el('button', 'agents-button agents-start', 'Start match'); start.id = 'agents-start';
 const stop = el('button', 'agents-button agents-stop', 'Stop match'); stop.id = 'agents-stop';
@@ -312,9 +311,9 @@ start.addEventListener('click', () => {
   };
   const first = provider(model1);
   const second = provider(model2);
-  const seedValue = Number(seed.value);
-  if (!first || !second || !seed.reportValidity() || !Number.isSafeInteger(seedValue)) return;
-  const spec: AgentsStartRequest = { seed: seedValue, map: map.value, models: { 1: first, 2: second } };
+  if (!first || !second || !seed.reportValidity()) return;
+  const choice = launchSeed(seed.value === '' ? undefined : seed.valueAsNumber);
+  const spec: AgentsStartRequest = { ...choice, map: map.value, models: { 1: first, 2: second } };
   void (async () => {
     ui.busy = true;
     ui.requestError = undefined;

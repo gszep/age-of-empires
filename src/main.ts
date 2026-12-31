@@ -3,21 +3,23 @@ import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
-import { TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, civHas, createGame, gameTimeSeconds, isCarcass, isRepairable, placementLegal, planContextCommand, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, civHas, gameTimeSeconds, isCarcass, isRepairable, placementLegal, planContextCommand, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { trySoloLaunch } from './launch-game';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type AttackValue, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { MAPS } from './sim/mapgen';
 import { isTileVisible } from './sim/visibility';
 import { checksumState } from './sim/checksum';
 import { calculateScore } from './sim/score';
-import { createReplayGame } from './sim/replay';
+import { createReplayGame, validRecordedMapgen } from './sim/replay';
 import type { MatchRecord } from './protocol/types';
 import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, UnitKind } from './sim/types';
+import { visibilityFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
 import { contextTargets, pickTarget, sameKindOnScreen } from './view/selection';
 import { clearSession, loadSession, loadSessionSetup, saveSession } from './dev-session';
-import { loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
+import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import { matchOver, TREASON_GOLD } from './sim/regicide';
 import { loadAudioAssets, loadContentAssets, loadUiAssets } from './view/assets';
 import { worldToIso, isoToWorld, snapPlacement, wallLine, TILE_W, TILE_H } from './view/iso';
@@ -28,7 +30,8 @@ import type { DiplomacyModel } from './view/diplomacy';
 import { techTreeModel } from './view/techtree';
 import { objectivesAvailable, objectivesModel } from './view/objectives';
 import { civilizationRules } from './sim/civilizations';
-import { profileArtKey } from './view/sprites';
+import { profileArtKey, renderShotPosition } from './view/sprites';
+import { sharedMotionTime } from './view/unit-motion';
 import { gridKey, placeCommands } from './view/command-grid';
 import type { ConfirmationResult, ProductionItem, ResourceStatus, ScoreRow } from './view/hud';
 import { costLabel, displayName as nameFrom, plainHelp } from './view/names';
@@ -110,12 +113,11 @@ const mapType = mapParam === null ? (mapPreference?.map ?? 'arabia') : Object.ha
 if (mapParam !== null && mapType !== mapParam) {
   console.warn(`[map] unknown map type '${mapParam}', dealing arabia`);
 }
-// And which board of it: ?seed=3 deals that seed, on load and again on New
-// Match, so a board somebody is looking at can be named. Like ?map=, asking
-// for one means a fresh board rather than a resumed session.
+// A URL pin names the board, including on Restart. The last launch seed is
+// useful for reproduction but isn't a pin for a new match.
 const seedParam = Number(pageParams.get('seed'));
 const seedFixed = Number.isInteger(seedParam) && seedParam > 0 && seedParam <= MAX_MAP_SEED ? seedParam : undefined;
-const initialSetup: MatchSetup = { map: mapType, seed: seedFixed ?? (mapParam === null ? mapPreference?.seed : undefined) ?? 42 };
+const initialSetup: MatchSetup = { map: mapType, ...launchSeed(seedFixed) };
 if (mapPreference?.populationLimit !== undefined) initialSetup.populationLimit = mapPreference.populationLimit;
 if (mapPreference?.wonderVictory) initialSetup.wonderVictory = true;
 if (pageParams.get('mode') === 'regicide' || (!pageParams.has('mode') && mapPreference?.mode === 'regicide')) initialSetup.mode = 'regicide';
@@ -125,17 +127,43 @@ if (mapPreference?.civilizations && [1, 2].every(player => civilizationRules(rul
 
 const restored = mapParam === null && seedFixed === undefined && !pageParams.has('mode') ? loadSession(rules) : undefined;
 const savedSetup = loadSessionSetup(rules);
-const hostResume = loadSession(rules);
+let launchFailure: string | undefined;
+function initialState() {
+  if (restored) return restored;
+  const next = trySoloLaunch(initialSetup, rules, message => { launchFailure = message; });
+  // connectSharedMatch serializes this setup alongside the returned state.
+  if (next) initialSetup.seed = next.setup.seed;
+  return next?.state;
+}
 loading.textContent = 'Connecting to shared match…';
 const shared = await connectSharedMatch(
-  () => hostResume ?? createGame(initialSetup.seed, rules, initialSetup.civilizations, initialSetup.map, initialSetup.mode, initialSetup.populationLimit, initialSetup.wonderVictory),
+  initialState,
   notice => { loading.textContent = notice; },
-  hostResume ? savedSetup : initialSetup,
+  restored ? savedSetup : initialSetup,
 );
+async function bootSolo(): Promise<GameState> {
+  for (;;) {
+    const state = initialState();
+    if (state) return state;
+    // No game to return to on a direct link. Don't silently replace a pin.
+    app.append(loading); // keep the retry control above the renderer canvas
+    loading.textContent = `${launchFailure} `;
+    const retry = document.createElement('button');
+    retry.textContent = 'Start with a random seed';
+    retry.style.pointerEvents = 'auto';
+    loading.append(retry);
+    await new Promise<void>(resolve => { retry.onclick = () => resolve(); });
+    Object.assign(initialSetup, launchSeed());
+    const url = new URL(location.href);
+    url.searchParams.delete('seed');
+    history.replaceState(null, '', url);
+  }
+}
+let game = shared?.state ?? await bootSolo();
 loading.remove();
 const localPlayer: PlayerId = shared?.player ?? 1;
 if (shared) rules = shared.state.rules;
-let game = shared?.state ?? restored ?? createGame(initialSetup.seed, rules, initialSetup.civilizations, initialSetup.map, initialSetup.mode, initialSetup.populationLimit, initialSetup.wonderVictory);
+visibilityFor(game, localPlayer);
 const playerRules = (owner: Entity['owner'] = localPlayer): GameRules => rulesForPlayer(game, owner);
 const importedEntity = (key: string, owner: number = localPlayer) => {
   const civ = owner === 1 || owner === 2 ? game.players[owner].civilization : undefined;
@@ -144,7 +172,12 @@ const importedEntity = (key: string, owner: number = localPlayer) => {
 if (assets) assets.civilizationForOwner = owner => owner === 1 || owner === 2 ? game.players[owner].civilization : undefined;
 let activeSetup: MatchSetup = shared?.setup ?? (restored ? savedSetup : undefined) ?? initialSetup;
 let setupKnown = shared ? shared.setup !== undefined : !restored || savedSetup !== undefined;
-const renderPosition = (entity: Entity): Point => shared?.renderPosition(entity) ?? entity.position;
+// Read the last drawn anchor. Picking, rings and HUD must not integrate motion
+// again, or feed a smoothed position back as the next interpolation target.
+const renderPosition = (entity: Entity): Point => {
+  const motion = isUnit(entity.kind) ? views.get(`e${entity.id}`)?.motion : undefined;
+  return motion?.state === game ? motion.position : entity.position;
+};
 const renderEntity = (entity: Entity): Entity => {
   const position = renderPosition(entity);
   return position === entity.position ? entity : { ...entity, position };
@@ -226,7 +259,8 @@ let replay: ReplayState | undefined;
 function startReplay(raw: unknown): boolean {
   if (shared) { hud.showPopup('Open a standalone game to watch a replay'); return false; }
   const record = raw as MatchRecord;
-  if (!record || !validRecordedMode(record.version, record.mode) || !Array.isArray(record.commands) || !Array.isArray(record.checksums)
+  if (!record || !validRecordedMode(record.version, record.mode) || !validRecordedMapgen(record)
+    || !Array.isArray(record.commands) || !Array.isArray(record.checksums)
     || (record.version === 1 && (record.populationLimit !== undefined || record.wonderVictory !== undefined))
     || !validMatchSetup({ map: record.map ?? 'arabia', seed: record.seed, mode: record.mode, populationLimit: record.populationLimit, wonderVictory: record.wonderVictory })) {
     hud.showPopup('Not a valid replay file');
@@ -238,7 +272,9 @@ function startReplay(raw: unknown): boolean {
   }
   // Construct before touching the current match or its snapshot: a rejected
   // replay must leave the setup surface and the resumable match intact.
-  const next = createReplayGame(record, rules);
+  let next: GameState;
+  try { next = createReplayGame(record, rules); }
+  catch { hud.showPopup(`Could not recreate replay seed ${record.seed}.`); return false; }
   const replayChecksums = new Map(record.checksums.map(entry => [entry.tick, entry.hash]));
   // A replay drives its own command stream; snapshotting it would resume a
   // spectated match as if it were played.
@@ -269,9 +305,9 @@ function startReplay(raw: unknown): boolean {
     verified: 0,
     failed: false,
   };
+  matchEngaged = true;
   resetMatchView();
   hud.showMessage(`Replaying seed ${record.seed}`);
-  matchEngaged = true;
   return true;
 }
 
@@ -553,15 +589,13 @@ function createHud(): Hud {
 
 function configureMapMenu(target: Hud): void {
   target.configureMapMenu(mapChoices(messages), { ...activeSetup, mode: game.mode ?? 'random-map',
-    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, !shared || localPlayer === 1, messages, setupKnown);
+    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, !shared || localPlayer === 1, messages, setupKnown && matchEngaged);
   const profiles = [rules, ...Object.values(rules.civilizations ?? {}).filter(profile => profile.civilization.enabled !== false)];
   target.configureCivilizations(profiles.map(profile => ({ id: profile.civilization.key,
     label: profile.civilization.displayName ?? profile.civilization.name })),
     { 1: game.players[1].civilization, 2: game.players[2].civilization }, !shared || localPlayer === 1,
     messages.civilization ?? 'Civilization', playerRules().civilization.internalName, playerRules().civilization.hudStyle);
 }
-
-let hud = createHud();
 
 // #349 stage 2: the start screen — the pre-match destination for start ->
 // Single Player -> match setup -> Start Game, separate from the pause menu.
@@ -575,6 +609,8 @@ let hud = createHud();
 // snapshot must not save the placeholder as if the player had one.
 const startBoot = startScreenBoot(pageParams, restored !== undefined, shared !== undefined);
 let matchEngaged = !startBoot.show || startBoot.liveMatch;
+if (matchEngaged && setupKnown && !shared && !restored) saveMapPreference(activeSetup);
+let hud = createHud();
 const startScreen = new StartScreen(app, uiAssets, {
   onSinglePlayer: () => hud.openLab(),
   onReturnToMatch: () => {
@@ -622,6 +658,7 @@ if (shared) {
   shared.onSettings = settings => { paused = settings.paused; speedIndex = settings.speed; };
   shared.onNotice = notice => hud.showMessage(notice);
   shared.onSnapshot = (state, changedMap) => {
+    visibilityFor(state, localPlayer);
     game = state;
     resetFeedbackEffects(); // Includes same-map recovery/resync.
     rules = state.rules;
@@ -640,6 +677,7 @@ if (shared) {
     // entity ids on the next frame; terrain, HUD, camera and textures survive.
   };
   hud.showMessage(`Shared match — player ${localPlayer}${paused ? ' — paused (F3 to resume)' : ''}`);
+  if (launchFailure) hud.showPopup(launchFailure);
 }
 
 // Text-based debug protocol for the dev server's /__debug endpoint. Loaded
@@ -669,23 +707,24 @@ async function installDevelopmentDebug(): Promise<void> {
   });
 }
 
-function restart(setup: MatchSetup | undefined = setupKnown ? activeSetup : undefined): boolean {
+function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activeSetup) : undefined): boolean {
   if (!validMatchSetup(setup)) return false;
   if (setup.civilizations && ![1, 2].every(player => civilizationRules(rules, setup.civilizations![player as 1 | 2]))) return false;
   if (shared) {
     if (localPlayer !== 1) { hud.showMessage('Ysgramor starts a new match'); return false; }
-    return shared.send({ type: 'restart', seed: setup.seed, map: setup.map, civilizations: setup.civilizations, mode: setup.mode, populationLimit: setup.populationLimit, wonderVictory: setup.wonderVictory });
+    return shared.send({ ...setup, type: 'restart' });
   }
   const sides = setup.civilizations ?? { 1: game.players[1].civilization, 2: game.players[2].civilization };
-  const next = createGame(setup.seed, rules, sides, setup.map, setup.mode, setup.populationLimit, setup.wonderVictory);
+  const next = trySoloLaunch({ ...setup, civilizations: sides }, rules, message => hud.showPopup(message));
+  if (!next) return false;
   replay = undefined;
   clearSession();
-  activeSetup = setup;
+  activeSetup = next.setup;
   setupKnown = true;
   matchEngaged = true;
-  game = next;
-  saveMapPreference(setup);
-  saveSession(game, setup);
+  game = next.state;
+  saveMapPreference(activeSetup);
+  saveSession(game, activeSetup);
   paused = false;
   resetMatchView();
   return true;
@@ -725,10 +764,11 @@ function selectIdleVillager(): void {
   const current = idle.findIndex(e => selectedIds.includes(e.id));
   const next = idle[(current + 1) % idle.length];
   selectedIds = [next.id];
-  cameraCenter = elevatedWorldToIso(game, next.position.x, next.position.y);
+  const position = renderPosition(next);
+  cameraCenter = elevatedWorldToIso(game, position.x, position.y);
   // Spawn idle pointer effect above the villager (if manifest has it)
   if (assets?.particles?.['idlepointer']) {
-    effectPlayer.spawn('idlepointer', next.position, gameTimeSeconds(game), performance.now() / 1000,
+    effectPlayer.spawn('idlepointer', position, gameTimeSeconds(game), performance.now() / 1000,
       { entityId: next.id, once: true, offsetY: 60 });
   }
 }
@@ -1858,6 +1898,9 @@ function entityVisible(entity: Entity): boolean {
   return isTileVisible(game, localPlayer, entity.position.x, entity.position.y);
 }
 
+// Fractional game seconds for presentation only. Authoritative swing and
+// effect clocks remain on `time`; shared interpolation also runs between ticks.
+let motionTime = 0;
 function syncScene(time: number): void {
   musicPlayer.update(preferences.music > 0 && !paused && !matchOver(game) && !document.hidden);
 
@@ -1904,9 +1947,10 @@ function syncScene(time: number): void {
       views.set(key, entityView);
       scene.add(entityView.group);
     }
-    view.updateEntityView(entityView, assets, game, renderEntity(entity), time);
+    const sample = shared?.renderPosition(entity) ?? entity.position;
+    view.updateEntityView(entityView, assets, game, entity, time, undefined, sample, motionTime);
     if (isBuilding(entity.kind)) buildingShadows?.include(entityView);
-    if (entityView.soundPose && isOnScreen(renderPosition(entity))
+    if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
       && isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
       soundPoses.set(entity.id, entityView.soundPose);
     }
@@ -1964,13 +2008,26 @@ function syncScene(time: number): void {
     ) * ELEVATION_PIXELS);
   }
 
-  // Arrows in flight. They are simulation state, so they render from it
-  // directly rather than being faked on the view side.
+  // Keep simulation timing/progress separate from the visual launch anchor.
+  // Shared playback can drain at 2x. Finish the launch within its shortest
+  // tick, before a new contact can be reported. Solo uses the full tick.
+  const launchFraction = shared ? 2 * (motionTime - time + TICK_SECONDS) / TICK_SECONDS
+    : (motionTime - time) / TICK_SECONDS;
   for (const projectile of game.projectiles) {
     if (!revealMap && !isTileVisible(game, localPlayer, projectile.position.x, projectile.position.y)) continue;
     const key = `p${projectile.id}`;
-    const position = shared?.renderProjectile(projectile) ?? projectile.position;
+    const sample = shared?.renderProjectile(projectile) ?? projectile.position;
     wanted.add(key);
+    let entityView = views.get(key);
+    if (!entityView) {
+      entityView = view.createProjectileView();
+      views.set(key, entityView);
+      scene.add(entityView.group);
+    }
+    const shooter = game.entities.find(e => e.id === projectile.shooterId);
+    const position = renderShotPosition(entityView, projectile, sample,
+      shooter && game.attackMotionVersion && entityVisible(shooter) ? renderPosition(shooter) : undefined,
+      launchFraction);
     const target = game.entities.find(e => e.id === projectile.targetId);
     const targetPosition = target ? renderPosition(target) : undefined;
     const heading = targetPosition
@@ -1979,25 +2036,18 @@ function syncScene(time: number): void {
     // Progress along the shot, measured against the launch point so a moving
     // target still gives a sane 0..1 sweep.
     const flown = Math.hypot(
-      position.x - projectile.origin.x,
-      position.y - projectile.origin.y,
+      sample.x - projectile.origin.x,
+      sample.y - projectile.origin.y,
     );
     const left = targetPosition
-      ? Math.hypot(targetPosition.x - position.x, targetPosition.y - position.y)
+      ? Math.hypot(targetPosition.x - sample.x, targetPosition.y - sample.y)
       : 0;
     const span = flown + left;
     const progress = projectile.impact ? 1 - projectile.impact.remainingTicks / projectile.impact.totalTicks
       : span > 1e-6 ? flown / span : 0;
-    let entityView = views.get(key);
-    if (!entityView) {
-      entityView = view.createProjectileView();
-      views.set(key, entityView);
-      scene.add(entityView.group);
-    }
     // The rules name each shooter's shot (the DAT's own projectile unit):
     // the trebuchet throws its rock, the mangonel its stone, everything else
     // an arrow (issue #30 -- the rock's art existed and was never drawn).
-    const shooter = game.entities.find(e => e.id === projectile.shooterId);
     const shooterRules = shooter
       ? (playerRules(shooter.owner).units as Partial<Record<string, UnitRules>>)[shooter.kind]
       : undefined;
@@ -2256,6 +2306,10 @@ renderer.setAnimationLoop(now => {
   // it: the carcass a player clicked stays selected until it is eaten or rots.
   selectedIds = selectedIds.filter(id =>
     game.entities.some(e => e.id === id && (!e.dead || isCarcass(e))));
+  // Solo's accumulator is the fractional tick, including while single-stepping
+  // a paused replay/probe. Shared playback owns its own tick interpolation.
+  if (!shared) motionTime = gameTimeSeconds(game) + accumulator;
+  else motionTime = sharedMotionTime(motionTime, game.tick, paused || matchOver(game) ? 0 : elapsed * gameSpeed());
   syncScene(gameTimeSeconds(game));
   effectPlayer.update(gameTimeSeconds(game), now / 1000, effectSnapshot?.visibleIds,
     point => interpolatedElevationAt(game, point.x, point.y) * ELEVATION_PIXELS);

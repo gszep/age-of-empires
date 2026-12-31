@@ -13,6 +13,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { replayRecord } from './runner';
+import { launchSeed, MAX_MAP_SEED, type MatchSetup } from '../match-setup';
+import { launchGame } from '../launch-game';
 import { FALLBACK_RULES, rulesFromManifest, type GameRules } from '../sim/data';
 import { existsSync } from 'node:fs';
 import type { MatchRecord, MatchResult } from '../protocol/types';
@@ -67,10 +69,25 @@ export function wilson(successes: number, trials: number): [number, number] {
   return [(centre - margin) / denominator, (centre + margin) / denominator];
 }
 
+/** Resolve a random batch before assigning filenames and swapping seats.
+ * Advance from the successful candidate, not the one that failed. */
+export function batchSeeds(count: number, pinned: number | undefined, setup: Omit<MatchSetup, 'seed'>, rules: GameRules) {
+  const seeds: number[] = [];
+  let candidate = launchSeed(pinned).seed;
+  for (let i = 0; i < count; i++) {
+    const seed = pinned === undefined
+      ? launchGame({ ...setup, seed: candidate, randomSeed: true }, rules).setup.seed
+      : pinned + i;
+    seeds.push(seed);
+    candidate = seed === MAX_MAP_SEED ? 1 : seed + 1;
+  }
+  return seeds;
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const matches = Number(args.matches ?? 16);
-  const seedStart = Number(args['seed-start'] ?? 1);
+  const pinned = args['seed-start'] === undefined ? undefined : Number(args['seed-start']);
   const p1 = args.p1 ?? 'builtin';
   const p2 = args.p2 ?? 'builtin';
   const paired = (args.paired ?? 'true') !== 'false';
@@ -80,9 +97,17 @@ async function main(): Promise<void> {
   mkdirSync(outDir, { recursive: true });
 
   const jobs: Job[] = [];
+  const manifestPath = args.data ?? 'public/imported/aoe2/manifest.json';
+  const rules: GameRules = args.data !== 'fallback' && existsSync(manifestPath)
+    ? rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8')))
+    : FALLBACK_RULES;
   const seedCount = paired ? Math.ceil(matches / 2) : matches;
-  for (let i = 0; i < seedCount; i++) {
-    const seed = seedStart + i;
+  const seeds = batchSeeds(seedCount, pinned, {
+    map: args.map ?? 'arabia',
+    populationLimit: args['population-limit'] === undefined ? undefined : Number(args['population-limit']),
+    wonderVictory: args['wonder-victory'] === undefined ? undefined : args['wonder-victory'] === 'true',
+  }, rules);
+  for (const seed of seeds) {
     jobs.push({ id: `${seed}-a`, seed, p1, p2, swapped: false, map: args.map, populationLimit: args['population-limit'], wonderVictory: args['wonder-victory'] });
     if (paired && jobs.length < matches) jobs.push({ id: `${seed}-b`, seed, p1: p2, p2: p1, swapped: true, map: args.map, populationLimit: args['population-limit'], wonderVictory: args['wonder-victory'] });
   }
@@ -100,10 +125,6 @@ async function main(): Promise<void> {
   const wallSeconds = (Date.now() - started) / 1000;
 
   // Verify every record replays to identical checksums.
-  const manifestPath = args.data ?? 'public/imported/aoe2/manifest.json';
-  const rules: GameRules = args.data !== 'fallback' && existsSync(manifestPath)
-    ? rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8')))
-    : FALLBACK_RULES;
   let replayFailures = 0;
   let simulatedSeconds = 0;
   const outcomes: { job: Job; result: MatchResult }[] = [];
@@ -126,6 +147,7 @@ async function main(): Promise<void> {
   const [low, high] = wilson(strategyOneWins, decided.length);
 
   const summary = {
+    seedStart: seeds[0],
     matches: jobs.length,
     concurrency,
     paired,

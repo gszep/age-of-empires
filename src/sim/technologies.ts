@@ -2,6 +2,7 @@ import type { Cost, GameRules, TechRules } from './data';
 import { rulesForPlayer } from './civilizations';
 import { playerAttributeFor } from './rules';
 import type { Entity, GameState, PlayerId } from './types';
+import { seatValue } from './army-teams';
 
 /** Disabled automatic technologies. Legacy imports lost these live relic-count prerequisites. */
 const DISABLED = new Set(['automatic-699', 'automatic-700', 'automatic-701', 'automatic-702']);
@@ -48,7 +49,7 @@ export function technologyFor(rules: GameRules, key: string) {
 export function technologyRequirementsMet(
   state: GameState, owner: PlayerId, tech: Pick<TechRules, 'requires' | 'requiredTechs' | 'requiredTechCount'>,
 ): boolean {
-  const player = state.players[owner];
+  const player = seatValue(state.players, owner);
   if (tech.requiredTechCount === undefined) {
     return (tech.requires ?? []).every(key => player.researched.includes(key));
   }

@@ -1,12 +1,14 @@
 import type { PlayerId, ReadonlyGameState } from '../sim/types';
 import type { PlayerObservation, TerrainRun } from './types';
+import { seatValue } from '../sim/army-teams';
 
 /** Row runs keep large unexplored surveyed maps compact. Unknown terrain and
  * elevation both use -1; no hidden neighbour participates in the encoding.
  */
 export function observedTerrain(state: ReadonlyGameState, player: PlayerId): TerrainRun[][] {
+  seatValue(state.players, player);
   const rows: TerrainRun[][] = [];
-  const explored = state.visibility[player].explored;
+  const explored = seatValue(state.visibility, player).explored;
   for (let y = 0; y < state.height; y++) {
     const row: TerrainRun[] = [];
     for (let x = 0; x < state.width; x++) {

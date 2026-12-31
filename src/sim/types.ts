@@ -1,7 +1,17 @@
 import type { BuildingRules, Cost, GameRules, NodeKind, UnitRules, VillagerGatherTask } from './data';
 import type { PlayerVisibility } from './visibility';
 
-export type PlayerId = 1 | 2;
+/**
+ * A command seat. Legacy two-player games occupy 1 and 2 only; the opt-in
+ * army match (#374) may occupy any seat 1..5. A game's `players` and
+ * `visibility` records carry entries for exactly the seats it occupies,
+ * and `applyCommand` refuses any command naming a seat with no player
+ * record, so the widened union grants nothing a match has not dealt.
+ */
+export const PLAYER_IDS = [1, 2, 3, 4, 5] as const;
+export type PlayerId = typeof PLAYER_IDS[number];
+/** Boundary maps are sparse: a legal id need not participate in this match. */
+export type SeatMap<V> = Partial<Record<PlayerId, V>>;
 export type GameMode = 'random-map' | 'regicide';
 export type ResourceKind = 'food' | 'wood' | 'gold' | 'stone';
 export type NavalUnitKind = 'galley' | 'war-galley' | 'galleon' | 'hulk' | 'war-hulk'
@@ -244,6 +254,12 @@ export interface PlayerState {
   scoreKilledValue?: number;
 }
 
+/** The seats an opt-in army match (#374) occupies, with each seat's team. */
+export interface ArmyMatch {
+  /** Occupied seats in ascending id order; ids are unique. */
+  seats: { id: PlayerId; team: number }[];
+}
+
 /**
  * An arrow in flight. Ranged attackers resolve damage on impact rather than on
  * release, so a shot crosses the gap the way it does in AoE2 and a target that
@@ -259,7 +275,7 @@ export interface Projectile {
   art?: string;
   piercing?: { radius: number; attacks: { class: number; amount: number }[]; hitIds: number[] };
   id: number;
-  owner: PlayerId;
+  owner: Entity['owner'];
   position: Point;
   /** Launch point, so the renderer can tell how far through its flight it is. */
   origin: Point;
@@ -309,9 +325,12 @@ export interface GameState {
   farmMotionVersion?: 1;
   /** Absent in pre-v15 saves/replays: retain moving swings and legacy reload. */
   attackMotionVersion?: 1;
-  /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping.
+  /** Absent through v15: only separate stationary units, without a step limit. */
+  movingSeparationVersion?: 1;
+  /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
+   * 4: detailed Black Forest.
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
-  mapgenVersion?: 1 | 2 | 3;
+  mapgenVersion?: 1 | 2 | 3 | 4;
   /** Opt-in fixed200-year Wonder victory. Absent preserves legacy conquest. */
   wonderVictory?: boolean;
   wonderDraw?: boolean;
@@ -346,6 +365,14 @@ export interface GameState {
   landIds?: number[];
   /** Surveyed height levels on the same grid; generated maps are level zero. */
   elevation: number[];
+  /** Opt-in army match (#374): the command seats this match occupies and
+   * each seat's team, as neutral simulation data. Absent on every legacy
+   * two-player game, so those snapshots and checksums are unchanged.
+   * Allies share vision; team victory and diplomacy are later work. */
+  armies?: ArmyMatch;
+  /** Internally indexed only after checking membership or iterating occupiedSeats.
+   * seatRecords is the sole constructor assertion for these sparse-at-runtime maps.
+   * Public lookups must use hasSeat/seatValue, never assume the union is occupied. */
   players: Record<PlayerId, PlayerState>;
   visibility: Record<PlayerId, PlayerVisibility>;
   winner?: PlayerId;

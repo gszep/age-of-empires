@@ -8,9 +8,64 @@
  * reproduce AoE tile/clearance behavior deterministically, so the smallest
  * grid search is implemented instead (see docs/library-strategy.md).
  */
-import { groundAllows, isBuilding, LAND_RESTRICTION, type GameRules } from './data';
+import { groundAllows, isBuilding, LAND_RESTRICTION, TICK_SECONDS, type GameRules } from './data';
 import { rulesForPlayer } from './civilizations';
+import { unitRulesForEntity } from './rules';
 import type { Entity, GameState, PlayerId, Point } from './types';
+
+/** Diagnostic only: accepted displacement, not a collision candidate. Never retained in state. */
+export interface SeparationDisplacement {
+  entityId: number;
+  from: Readonly<Point>;
+  to: Readonly<Point>;
+}
+export type SeparationObserver = (state: Readonly<GameState>, event: SeparationDisplacement) => void;
+let separationObserver: SeparationObserver | undefined;
+/** Shared diagnostic boundary: never put observer failures in authoritative state. */
+interface ObserverErrors { first?: { error: unknown } }
+let observerErrors: ObserverErrors | undefined;
+export class MotionObserverError extends Error {
+  constructor(cause: unknown) {
+    super('Motion observer failed; the simulation operation has completed (do not retry it)', { cause });
+    this.name = 'MotionObserverError';
+  }
+}
+export const hasSeparationObserver = (): boolean => separationObserver !== undefined;
+export const motionObserverBoundaryActive = (): boolean => observerErrors !== undefined;
+
+/** Nested operations share the first error; only the outer completed operation reports it. */
+export function withMotionObserverErrors<T>(run: () => T): T {
+  if (observerErrors) return run();
+  const errors: ObserverErrors = {};
+  observerErrors = errors;
+  let result: T;
+  try { result = run(); }
+  catch (error) {
+    if (errors.first) throw new AggregateError([error, new MotionObserverError(errors.first.error)],
+      'Simulation and motion observer both failed');
+    throw error;
+  } finally { observerErrors = undefined; }
+  if (errors.first) throw new MotionObserverError(errors.first.error);
+  return result;
+}
+
+/** Call only after the observed change commits. Keep running after any callback exception. */
+export function notifyMotionObserver<Event>(
+  observer: (state: Readonly<GameState>, event: Event) => void,
+  state: Readonly<GameState>, event: Event,
+): void {
+  try { observer(state, event); }
+  catch (error) {
+    if (!observerErrors) throw new MotionObserverError(error);
+    observerErrors.first ??= { error };
+  }
+}
+/** Observers must be passive and synchronous. Returns the previous observer for scoped restoration. */
+export function setSeparationObserver(observer: SeparationObserver | undefined): SeparationObserver | undefined {
+  const previous = separationObserver;
+  separationObserver = observer;
+  return previous;
+}
 
 /** A building's half-extents in tiles: square unless it says otherwise. */
 /** Euclidean distance between two points, in tiles. */
@@ -419,12 +474,92 @@ const isTraveling = (entity: Entity): boolean =>
  */
 const isEngaged = (entity: Entity): boolean => entity.activity === 'attacking';
 
+type UnitGrid = NavGrid | ((entity: Entity) => NavGrid);
+
+/** v16. Resolve from the proposed steps, not from a sequence of already
+ * displaced neighbours. A walker steers rather than taking an extra step;
+ * idle units and gatherers may walk out of a pile after arrival. Strikes
+ * stay anchored. Nothing here changes a path, a task or the RNG. */
+function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: Point[]): void {
+  const walkers = [];
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i], from = starts[i];
+    if (unit.dead || unit.unpacked || unit.packingTicks !== undefined) continue;
+    const settling = (unit.order.kind === 'idle' && unit.activity === 'idle') || unit.activity === 'gathering';
+    if (!settling && !isTraveling(unit)) continue;
+    const dx = unit.position.x - from.x, dy = unit.position.y - from.y;
+    if (!settling && !dx && !dy) continue;
+    if (settling && (dx || dy)) {
+      // A final short step still walks. Boarding is a transfer, not a step.
+      if (!state.entities.includes(unit)) continue;
+      unit.activity = 'moving';
+    }
+    walkers.push({ unit, from, settling, dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0 });
+  }
+  // Sweep the proposed discs; distant pairs don't need a contact test.
+  walkers.sort((a, b) => a.left - b.left || a.unit.id - b.unit.id);
+  for (let i = 0; i < walkers.length; i++) {
+    const a = walkers[i], right = a.unit.position.x + a.unit.radius;
+    for (let j = i + 1; j < walkers.length; j++) {
+      const b = walkers[j];
+      if (b.left >= right) break;
+      // Only steer co-travellers. Crossing traffic and an enemy chasing
+      // a moving target must still be able to close to weapon contact.
+      if (a.settling !== b.settling || (!a.settling
+        && (a.unit.owner !== b.unit.owner || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+      const dx = b.unit.position.x - a.unit.position.x;
+      const dy = b.unit.position.y - a.unit.position.y;
+      const contact = a.unit.radius + b.unit.radius;
+      const squared = dx * dx + dy * dy;
+      if (squared >= contact * contact) continue;
+      const push = (contact - Math.sqrt(squared)) / 2;
+      if (push < 1e-5) continue;
+      // Retain the #83 symmetry breaker, without choosing a fixed axis.
+      const bias = 1e-6;
+      const phaseA = a.unit.id * 2.399963229728653;
+      const phaseB = b.unit.id * 2.399963229728653;
+      const nx = dx + (Math.cos(phaseB) - Math.cos(phaseA)) * bias;
+      const ny = dy + (Math.sin(phaseB) - Math.sin(phaseA)) * bias;
+      const scale = push / (Math.hypot(nx, ny) || 1);
+      a.x -= nx * scale; a.y -= ny * scale;
+      b.x += nx * scale; b.y += ny * scale;
+    }
+  }
+  for (const { unit, from, settling, dx, dy, x, y } of walkers) {
+    if (!x && !y) continue;
+    const step = settling ? unitRulesForEntity(state, unit).speed * TICK_SECONDS : Math.hypot(dx, dy);
+    if (!step) continue;
+    // Turn by at most a quarter-step and lose at most 5% of the stride.
+    const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));
+    const vx = dx + x * weight, vy = dy + y * weight;
+    const length = Math.hypot(vx, vy);
+    const scale = settling ? Math.min(1, step / length) : Math.max(step * .95, Math.min(step, length)) / length;
+    const px = from.x + vx * scale, py = from.y + vy * scale;
+    // A spawn can be outside a footprint yet inside its rasterized tile.
+    // As in moveDirect, allow motion within that tile, not into a new one.
+    const tx = Math.floor(px), ty = Math.floor(py);
+    if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+      && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty)) continue;
+    const proposed = separationObserver ? { ...unit.position } : undefined;
+    unit.position.x = px;
+    unit.position.y = py;
+    if (settling) unit.activity = 'moving';
+    if (proposed) notifyMotionObserver(separationObserver!, state, {
+      entityId: unit.id, from: proposed, to: { x: px, y: py },
+    });
+  }
+}
+
 /**
- * Deterministic pairwise separation so stationary units do not stack.
+ * Legacy deterministic pairwise separation so stationary units do not stack.
  * Traveling units pass through others (AoE2 lets crossing groups overlap in
  * motion); they spread out once they stop.
  */
-export function separateUnits(state: GameState, movable: Entity[], grid: NavGrid | ((entity: Entity) => NavGrid)): void {
+export function separateUnits(state: GameState, movable: Entity[], grid: UnitGrid, starts: Point[]): void {
+  if (separationObserver && !motionObserverBoundaryActive()) {
+    return withMotionObserverErrors(() => separateUnits(state, movable, grid, starts));
+  }
+  if (state.movingSeparationVersion) return steerUnits(state, movable, grid, starts);
   for (let i = 0; i < movable.length; i++) {
     for (let j = i + 1; j < movable.length; j++) {
       const a = movable[i];
@@ -459,7 +594,9 @@ function tryNudge(grid: NavGrid, entity: Entity, dx: number, dy: number, state: 
   const x = Math.min(state.width - 0.2, Math.max(0.2, entity.position.x + dx));
   const y = Math.min(state.height - 0.2, Math.max(0.2, entity.position.y + dy));
   if (!isBlocked(grid, Math.floor(x), Math.floor(y))) {
+    const from = separationObserver ? { ...entity.position } : undefined;
     entity.position.x = x;
     entity.position.y = y;
+    if (from) notifyMotionObserver(separationObserver!, state, { entityId: entity.id, from, to: { x, y } });
   }
 }

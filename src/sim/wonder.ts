@@ -1,4 +1,5 @@
 import { TICKS_PER_SECOND } from './data';
+import { seatValue } from './army-teams';
 import type { Entity, GameState, PlayerId, ReadonlyGameState } from './types';
 
 /** Explicit small-map setting, not an invented automatic map-size table.
@@ -12,6 +13,7 @@ export const validWonderVictory = (value: unknown): value is boolean | undefined
 /** Completion is the trigger: an editor/preplaced standing Wonder is not one. */
 export function completeWonder(state: GameState, entity: Entity): void {
   if (!state.wonderVictory || entity.kind !== 'wonder' || entity.owner === 0 || entity.dead || entity.hp <= 0) return;
+  seatValue(state.players, entity.owner);
   const timers = state.wonderCountdowns ??= [];
   if (!timers.some(timer => timer.entityId === entity.id)) {
     timers.push({ entityId: entity.id, owner: entity.owner, finishTick: state.tick + WONDER_VICTORY_TICKS });

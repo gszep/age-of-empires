@@ -66,7 +66,7 @@ class HttpFailure extends Error {
 
 /** Request keys the start route accepts; everything else is stripped. */
 const START_KEYS = [
-  'seed', 'models', 'civilizations', 'map', 'mode', 'populationLimit',
+  'seed', 'randomSeed', 'models', 'civilizations', 'map', 'mode', 'populationLimit',
   'wonderVictory', 'maxTimeSeconds', 'decideIntervalSeconds', 'timeoutMs', 'maxRequests',
 ] as const;
 

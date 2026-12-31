@@ -1,14 +1,16 @@
 import { applyCommand, createGame, gameTimeSeconds, stepGame } from '../sim/game';
 import { FALLBACK_RULES, TICK_SECONDS, type GameRules } from '../sim/data';
 import { checksumState } from '../sim/checksum';
-import { createReplayGame } from '../sim/replay';
+import { createReplayGame, validRecordedMapgen } from '../sim/replay';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
 import { matchOver } from '../sim/regicide';
 import { validRecordedMode } from '../match-setup';
+import { launchGame } from '../launch-game';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { describeObservation, observe } from '../sim/observe';
-import type { Command, PlayerId } from '../sim/types';
+import type { Command, PlayerId, SeatMap } from '../sim/types';
+import { occupiedSeats, seatRecords, seatValue } from '../sim/army-teams';
 import type { MatchConfig, MatchRecord, MatchResult, RejectedCommand, StrategyInputMessage } from '../protocol/types';
 
 export const CHECKSUM_INTERVAL_TICKS = 100;
@@ -31,6 +33,9 @@ export interface Strategy {
  * state so a viewer can verify its rebuild before applying any command.
  */
 export interface MatchStart {
+  /** Absent in pre-v4 spectator recipes: those launched with generation3,
+   * unlike old MatchRecord formats, which have their own historical dispatch. */
+  mapgenVersion?: 0 | 1 | 2 | 3 | 4;
   seed: number;
   civilizations: { 1: string; 2: string };
   map: string;
@@ -113,21 +118,41 @@ async function decideWithAbort(
 
 export async function runMatch(
   config: MatchConfig,
-  strategies: Record<PlayerId, Strategy>,
+  strategies: SeatMap<Strategy>,
   rules: GameRules = FALLBACK_RULES,
   hooks: MatchHooks = {},
 ): Promise<{ result: MatchResult; record: MatchRecord }> {
+  return prepareMatch(config, rules)(strategies, hooks);
+}
+
+/** Build once, before arming a live agent or spawning a subprocess. The
+ * recording and initial view must both use the seed that actually worked. */
+export function prepareMatch(config: MatchConfig, rules: GameRules, randomSeed?: true) {
   if (!Number.isInteger(config.version) || config.version < 1 || config.version > MATCH_FORMAT_VERSION) throw new Error('unknown match format');
   if (config.version === 1 && config.mode !== undefined) throw new Error('game mode requires match format v2');
   if (config.version === 1 && config.populationLimit !== undefined) throw new Error('population limit requires match format v2');
   if (config.version === 1 && config.wonderVictory !== undefined) throw new Error('Wonder victory requires match format v2');
-  const maxTime = config.maxTimeSeconds ?? 1800;
-  const decideInterval = config.decideIntervalSeconds ?? 0.5;
   // Config versions describe accepted launch input, not historical simulation:
   // new runs always write the current recording version (including its map).
-  const state = createGame(config.seed, rules, config.civilizations, config.map ?? 'arabia', config.mode, config.populationLimit, config.wonderVictory);
+  const { state, setup } = launchGame({ ...config, map: config.map ?? 'arabia', randomSeed }, rules);
+  const resolved = { ...config, seed: setup.seed };
+  let started = false;
+  return (strategies: SeatMap<Strategy>, hooks: MatchHooks = {}) => {
+    if (started) throw new Error('match already started');
+    started = true;
+    return playMatch(resolved, state, strategies, hooks);
+  };
+}
+
+async function playMatch(config: MatchConfig, state: ReturnType<typeof createGame>,
+  strategies: SeatMap<Strategy>, hooks: MatchHooks) {
+  const rules = state.rules;
+  const maxTime = config.maxTimeSeconds ?? 1800;
+  const decideInterval = config.decideIntervalSeconds ?? 0.5;
   const rejectedCommands: RejectedCommand[] = [];
-  const pendingRejections: Record<PlayerId, RejectedCommand[]> = { 1: [], 2: [] };
+  const seats = occupiedSeats(state);
+  for (const player of seats) seatValue(strategies, player);
+  const pendingRejections = seatRecords(seats, (): RejectedCommand[] => []);
   const recordedCommands: MatchRecord['commands'] = [];
   const checksums: MatchRecord['checksums'] = [];
 
@@ -135,6 +160,7 @@ export async function runMatch(
   let aborted = false;
   try {
     hooks.onInit?.({
+      mapgenVersion: state.mapgenVersion ?? 0,
       seed: config.seed,
       civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
       map: config.map ?? 'arabia',
@@ -152,7 +178,7 @@ export async function runMatch(
         break;
       }
       if (state.tick % stepsPerDecision === 0) {
-        for (const player of [1, 2] as PlayerId[]) {
+        for (const player of seats) {
           if (hooks.signal?.aborted) { aborted = true; break; }
           const time = gameTimeSeconds(state);
           const observation = observe(state, player);
@@ -171,7 +197,7 @@ export async function runMatch(
           }
           let commands: Command[] | typeof DECIDE_ABORTED;
           try {
-            commands = await decideWithAbort(strategies[player].decide(input), hooks.signal);
+            commands = await decideWithAbort(seatValue(strategies, player).decide(input), hooks.signal);
           } catch (error) {
             hooks.onDecision?.({ player, phase: 'fail', tick: state.tick, time, error: 'strategy decision failed' });
             throw error;
@@ -209,7 +235,7 @@ export async function runMatch(
       if (state.tick % 2048 === 0) await new Promise(resolve => setImmediate(resolve));
     }
   } finally {
-    await Promise.all([1, 2].map(player => Promise.resolve().then(() => strategies[player as PlayerId].stop?.())));
+    await Promise.all(seats.map(player => Promise.resolve().then(() => seatValue(strategies, player).stop?.())));
   }
 
   const result: MatchResult = {
@@ -226,6 +252,7 @@ export async function runMatch(
   if (state.winner) result.winner = state.winner;
   if (state.draw) result.draw = true;
   const record: MatchRecord = {
+    ...(state.mapgenVersion === 4 ? { mapgenVersion: 4 as const } : {}),
     ...(config.wonderVictory !== undefined ? { wonderVictory: config.wonderVictory } : {}),
     ...(config.populationLimit !== undefined ? { populationLimit: config.populationLimit } : {}),
     version: MATCH_FORMAT_VERSION,
@@ -258,6 +285,7 @@ export function replayRecord(
   onTick?: (state: ReturnType<typeof createGame>) => void,
 ): ReplayOutcome {
   if (!validRecordedMode(record.version, record.mode)) return { ok: false, checked: 0, expected: 'valid record version/mode', actual: `${record.version}/${record.mode}` };
+  if (!validRecordedMapgen(record)) return { ok: false, checked: 0, expected: 'valid map generation', actual: String(record.mapgenVersion) };
   if (!validPopulationLimit(record.populationLimit) || (record.version === 1 && record.populationLimit !== undefined)) {
     return { ok: false, checked: 0, expected: 'valid population limit', actual: String(record.populationLimit) };
   }

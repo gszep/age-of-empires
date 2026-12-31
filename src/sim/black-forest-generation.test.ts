@@ -12,7 +12,7 @@ it('selects source-attributed land parameters before generation and changes the 
   expect(descriptorForMapgen(BLACK_FOREST).land).toEqual(legacy.land);
   expect(descriptorForMapgen(BLACK_FOREST, 3).land).toEqual(current['black-forest'].land);
   const old = createGame(7, undefined, undefined, 'black-forest', undefined, undefined, undefined, 2);
-  const fresh = createGame(7, undefined, undefined, 'black-forest');
+  const fresh = createGame(7, undefined, undefined, 'black-forest', undefined, undefined, undefined, 3);
   expect(old).not.toHaveProperty('mapgenVersion');
   expect(fresh.mapgenVersion).toBe(3);
   expect(fresh.terrain).not.toEqual(old.terrain); // not just a checksum/marker difference
@@ -35,7 +35,7 @@ it('preserves the historical omitted-map-policy/pre-v10-spawn call without coupl
   expect(explicit.terrain).not.toEqual(historical.terrain);
 });
 
-it.each([0, 3] as const)('JSON continuation preserves Black Forest generation%s without adding markers', version => {
+it.each([0, 3, 4] as const)('JSON continuation preserves Black Forest generation%s without adding markers', version => {
   const state = createGame(29, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
   const restored = JSON.parse(JSON.stringify(state));
   expect(restored.mapgenVersion).toBe(version || undefined);

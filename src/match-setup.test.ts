@@ -1,10 +1,26 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadMapPreference, saveMapPreference, validMatchSetup, mapChoices } from './match-setup';
+import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, validMatchSetup, mapChoices } from './match-setup';
 import { MAPS } from './sim/mapgen';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('map setup', () => {
+  it('draws only for unpinned launches/restarts and keeps the actual seed through JSON', () => {
+    const draw = vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValueOnce(1 - Number.EPSILON);
+    try {
+      const setup = { map: 'black-forest', ...launchSeed() };
+      expect(setup).toEqual({ map: 'black-forest', seed: 1, randomSeed: true });
+      const saved = JSON.parse(JSON.stringify(setup));
+      expect(validMatchSetup(saved)).toBe(true);
+      expect(restartSetup(saved)).toEqual({ ...setup, seed: 4294967295 });
+      expect(saved.seed).toBe(1);
+      const pinned = { map: 'black-forest', ...launchSeed(352) };
+      expect(restartSetup(pinned)).toEqual({ map: 'black-forest', seed: 352 });
+      expect(validMatchSetup({ ...pinned, randomSeed: 'false' })).toBe(false);
+      expect(draw).toHaveBeenCalledTimes(2);
+    } finally { draw.mockRestore(); }
+  });
+
   it('offers every registered map, including surveyed boards, and uses imported names', () => {
     const choices = mapChoices({ mapIslands: 'Owned Islands label' });
     expect(choices.map(choice => choice.id)).toEqual(Object.keys(MAPS));

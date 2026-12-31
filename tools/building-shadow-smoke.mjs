@@ -16,7 +16,12 @@ export const shadowFixture = {
         paused = revealMap = true;
         zoom = 1;
         const seed = 379;
-        game = createGame(seed, rules, {1: 'britons', 2: 'teutons'});
+        let failure;
+        const launch = trySoloLaunch({
+          seed, map: 'arabia', civilizations: { 1: 'britons', 2: 'teutons' },
+        }, rules, message => { failure = message; });
+        if (!launch) throw new Error(failure);
+        game = launch.state;
         game.terrain.fill(0);
         game.elevation.fill(0);
         game.players[2].age = 1;

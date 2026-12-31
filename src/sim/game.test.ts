@@ -299,6 +299,7 @@ describe('simulation', () => {
     // strike/pursuit acceptance lives in attack-motion.test.ts; the historical
     // 40-tick hits and single activity flip remain exact for old recordings.
     delete state.attackMotionVersion;
+    delete state.movingSeparationVersion;
     const prey = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const scout = state.entities.find(e => e.owner === 2 && e.kind === 'scout-cavalry')!;
     // Side by side in open ground, with the villager walking steadily away.

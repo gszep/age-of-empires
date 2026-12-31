@@ -3,16 +3,23 @@ import { FALLBACK_RULES, type GameRules } from './data';
 import { useLegacyScore } from './score';
 import { useLegacyPacking } from './packing';
 import { useLegacySiphons } from './fire-charge';
-import type { MatchRecord } from '../protocol/types';
+import { assertSeatInvariant, isOccupied } from './army-teams';
+import { MATCH_FORMAT_VERSION, type MatchRecord } from '../protocol/types';
+
+export function validRecordedMapgen(record: Pick<MatchRecord, 'version' | 'map' | 'mapgenVersion'>): boolean {
+  return record.mapgenVersion === undefined || (record.mapgenVersion === 4 && record.map === 'black-forest'
+    && Number.isInteger(record.version) && record.version >= 15 && record.version <= MATCH_FORMAT_VERSION);
+}
 
 /** Shared browser/headless replay initialization, after boundary validation.
  * Never use this for saved states: their absent markers already select legacy
  * behavior and their embedded rules/timers must not be rewritten. */
 export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 'civilizations'
-  | 'map' | 'mode' | 'populationLimit' | 'wonderVictory'>, rules: GameRules = FALLBACK_RULES) {
+  | 'map' | 'mode' | 'populationLimit' | 'wonderVictory' | 'mapgenVersion'> & Partial<Pick<MatchRecord, 'commands'>>, rules: GameRules = FALLBACK_RULES) {
+  if (!validRecordedMapgen(record)) throw new Error('invalid recorded map generation');
   const state = createGame(record.seed, rules, record.civilizations, record.map ?? 'arabia',
     record.mode, record.populationLimit, record.wonderVictory,
-    record.version >= 12 ? 3 : record.version >= 9 ? 2 : record.version >= 5 ? 1 : 0,
+    record.mapgenVersion ?? (record.version >= 12 ? 3 : record.version >= 9 ? 2 : record.version >= 5 ? 1 : 0),
     record.version >= 10 ? 1 : 0);
   if (record.version < 3) delete state.researchQueueVersion;
   if (record.version < 4) useLegacyScore(state);
@@ -23,5 +30,13 @@ export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 
   if (record.version < 13) delete state.settlementReseedVersion;
   if (record.version < 14) delete state.farmMotionVersion;
   if (record.version < 15) delete state.attackMotionVersion;
+  if (record.version < 16) delete state.movingSeparationVersion;
+  assertSeatInvariant(state, true);
+  for (const entry of record.commands ?? []) {
+    const command = entry?.command;
+    if (!isOccupied(state, command?.player) || ('recipient' in command && !isOccupied(state, command.recipient))) {
+      throw new Error('Invalid seat reference: replay command');
+    }
+  }
   return state;
 }

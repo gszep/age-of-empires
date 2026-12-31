@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { SharedMatch } from './match';
+import { LiveController } from './live-controller';
+import { createArmyGame } from '../sim/army-scenario';
+import { FALLBACK_RULES } from '../sim/data';
+import { launchSeed, restartSetup, type MatchSetup } from '../match-setup';
 import { applyCommand, createGame, stepGame } from '../sim/game';
 import { synchronizationHash } from './checksum';
 import type { GameState } from '../sim/types';
@@ -19,7 +23,49 @@ function follow(host: SharedMatch, ...clients: GameState[]): void {
 }
 
 describe('one household match', () => {
-  it.each([0, 3] as const)('preserves Black Forest generation%s on rejoin and restarts with185872 land', version => {
+  it('does not attach a legacy live P2 controller to a sparse army match', () => {
+    const civ = FALLBACK_RULES.civilization.key;
+    const state = createArmyGame(42, FALLBACK_RULES, [{ id: 1, team: 1, civ }, { id: 3, team: 2, civ }]);
+    const controller = new LiveController({ createStrategy: () => { throw new Error('must not dispatch'); } });
+    try {
+      expect(() => new SharedMatch(state, undefined, controller)).toThrow('Invalid seat reference: armies.seats');
+    } finally { controller.stop(); }
+  });
+
+  it('rejects a matching but absent command seat before enqueue, not during advance', () => {
+    const host = new SharedMatch(createGame(42));
+    host.humanTwo = true;
+    const refused: string[] = [];
+    for (const player of [3, 4, 5] as const) {
+      host.enqueue(player, { kind: 'stop', player, entityIds: [1] }, reason => refused.push(reason));
+      expect(refused).toHaveLength(player - 2);
+    }
+    expect(refused).toEqual(['unknown player', 'unknown player', 'unknown player']);
+    host.enqueue(1, { kind: 'tribute', player: 1, recipient: 3, resource: 'food', amount: 1 }, reason => refused.push(reason));
+    expect(refused).toHaveLength(4);
+    expect(host.advance()).toMatchObject({ type: 'tick', commands: [] });
+    expect(refused).toHaveLength(4);
+    const invalid = JSON.parse(JSON.stringify(host.state));
+    invalid.entities[0].owner = 3;
+    expect(() => new SharedMatch(invalid)).toThrow('Invalid seat reference: entity.owner');
+  });
+
+  it('shares one resolved random launch seed, without rolling again for guests or rejoin', () => {
+    const host = new SharedMatch(createGame(42));
+    const start = (setup: MatchSetup) => {
+      host.restart(setup.seed, setup.map, undefined, undefined, undefined, undefined, setup.randomSeed);
+      const guest = JSON.parse(JSON.stringify(host.snapshot()));
+      expect(guest.setup).toMatchObject(setup);
+      expect(synchronizationHash(guest.state)).toBe(synchronizationHash(createGame(guest.setup.seed)));
+      return guest.setup;
+    };
+    const first = start({ map: 'arabia', ...launchSeed() });
+    expect(first.randomSeed).toBe(true);
+    start(restartSetup(first));
+    expect(start({ map: 'arabia', seed: 13 }).randomSeed).toBeUndefined();
+  });
+
+  it.each([0, 3, 4] as const)('preserves Black Forest generation%s on rejoin and restarts with v4', version => {
     const state = createGame(7, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
     const host = new SharedMatch(JSON.parse(JSON.stringify(state))); host.humanTwo = true;
     const clients: GameState[] = [1, 2].map(() => JSON.parse(JSON.stringify(host.snapshot())).state);
@@ -29,7 +75,7 @@ describe('one household match', () => {
       expect(synchronizationHash(game)).toBe(synchronizationHash(host.state));
     }
     host.restart(7, 'black-forest');
-    expect(host.state.mapgenVersion).toBe(3);
+    expect(host.state.mapgenVersion).toBe(4);
     expect(synchronizationHash(host.state)).toBe(synchronizationHash(createGame(7, undefined, undefined, 'black-forest')));
   });
   it.each([0, 2] as const)('preserves Islands fish generation %s over two-client JSON/rejoin; restart uses current', version => {

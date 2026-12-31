@@ -1,4 +1,5 @@
 import type { ObservedEntity, PlayerObservation } from '../../protocol/types';
+import { seatValue } from '../../sim/army-teams';
 import { OPENING, type Strategy } from './plan';
 import { opposition } from './opposition';
 import { military, idle, type Plan } from './base';
@@ -81,7 +82,7 @@ When only food is short for Imperial, balanced development may send one empty-ha
 In fixed-plan script trials the tested starting order was balanced/focus, 26 worker cap, investSmith=true, scout=ring, wave=6, gatherStone=false, hold before Imperial then push. Adapt to visible danger. Hold allows training and local defense.`;
     let score = '';
     if (o.scores && opponent.score !== undefined) {
-      const points = o.scores[o.player], theirs = opponent.score, lead = points - theirs;
+      const points = seatValue(o.scores, o.player), theirs = opponent.score, lead = points - theirs;
       const change = lastLead === undefined ? 'first reading' : `${lead - lastLead} since prior review`;
       lastLead = lead;
       score = `Lab public scoreboard: you ${points}, opponent ${theirs}, lead ${lead} (${change}). Improve the score lead, but protect your Town Center and seek conquest. A lead is not a victory.\n`;

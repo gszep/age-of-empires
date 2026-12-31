@@ -130,11 +130,20 @@ describe('late textures on frozen fog snapshots (#88)', () => {
  */
 
 describe('cold unit frames (#287)', () => {
-  it('keeps the complete old pose moving until every new page is ready, then swaps geometry and colour together', () => {
+  it.each([false, true])('keeps the complete old traveling pose moving until every new page is ready, then swaps geometry and colour together (legacy=%s)', legacy => {
     const state = createGame(), assets = fakeAssets();
     state.elevation.fill(2); // This test compares flat-projection displacement on a plateau.
     const entity = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
     const art = assets.entities.villager;
+    // Legacy idle -> walk moved the old pose too. Current presentation can
+    // only move retained locomotion, e.g. the laden cart returning empty.
+    if (legacy) delete state.attackMotionVersion;
+    else {
+      entity.activity = 'carrying';
+      art.animations.carry = art.animations.idle;
+      art.atlases.carry = art.atlases.idle;
+      art.atlases['carry-playercolor'] = art.atlases['idle-playercolor'];
+    }
     art.animations.walk = { ...art.animations.idle };
     art.atlases.walk = { image: 'walk', size: [8, 8], framesInFile: 1,
       frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] };
@@ -146,6 +155,7 @@ describe('cold unit frames (#287)', () => {
     for (const [image, texture] of assets.textures) assets.spriteResidency.add(image, texture);
     const view = createEntityView(assets, entity);
     updateEntityView(view, assets, state, entity, 0);
+    expect(view.poseAnimation).toBe(legacy ? 'idle' : 'carry');
     const before = view.body.mesh.position.clone(), order = view.body.mesh.renderOrder;
     const from = worldToIso(entity.position.x, entity.position.y);
     entity.activity = 'moving'; entity.position.x += 1;

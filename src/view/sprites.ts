@@ -4,6 +4,7 @@ import { skinnedKey } from './skins';
 import { atlasPage, spriteTexture, type ContentAssets, type Atlas, type AnimationInfo, type ImportedEntity } from './assets';
 import { isAnimal, isBuilding, isUnit, isFishKind, TICK_SECONDS } from '../sim/data';
 import type { SoundPose } from './world-sounds';
+import { isLocomotion, UnitMotion } from './unit-motion';
 import { isGateKind, isWallKind, isWallLineKind } from '../sim/buildings';
 import { rulesForPlayer } from '../sim/civilizations';
 import { unitRulesForEntity } from '../sim/rules';
@@ -12,7 +13,7 @@ import { corpseAgeSeconds, swingSeconds } from '../sim/game';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
 import { contourLayerOrder, groundLayerOrder, projectileLayerOrder, rallyLayerOrder, spriteLayerOrder } from './render-order';
 import { worldToIso, isoDepth, TILE_H } from './iso';
-import type { Entity, GameState, Point, ReadonlyGameState, DeepReadonly } from '../sim/types';
+import type { Entity, GameState, Point, Projectile, ReadonlyGameState, DeepReadonly } from '../sim/types';
 
 /** Open-content player colours, used until the game palette is imported. */
 export const PLAYER_COLORS: Record<number, number> = { 0: 0xffffff, 1: 0x1a6cff, 2: 0xe02b2b };
@@ -96,10 +97,11 @@ export interface EntityView {
   frameIndex?: number;
   /** Legacy fallback for staged entities without the simulation's corpse clock. */
   diedAt?: number;
-  facing: number; // radians, world space
-  lastPosition?: { x: number; y: number };
-  /** Screen anchor of the retained pose while a new unit frame is loading. */
-  poseAnchor?: Point;
+  /** Instantaneous world heading (radians); motion.displayFacing is the sprite turn. */
+  facing: number;
+  motion?: UnitMotion;
+  /** Fixed launch correction for a shot viewed at release, never a live tether. */
+  launch?: { shot: Projectile; dx: number; dy: number; point: Point };
   /** Last complete pose, distinct from an animation whose pages are pending. */
   poseAnimation?: string;
 }
@@ -444,11 +446,11 @@ function isVariantArt(entity: Entity, animation: AnimationInfo): boolean {
 }
 
 /** Choose the imported sprite source (entity variant) and animation name. */
-export function chooseAnimation(state: ReadonlyGameState, entity: Entity): { key: string; name: string } {
+export function chooseAnimation(state: ReadonlyGameState, entity: Entity, traveling = false): { key: string; name: string } {
   if (entity.dead && entity.deathReplacement) return { key: entity.deathReplacement.art, name: 'death' };
   const kind = entity.kind;
   if (kind === 'monk' && entity.relics?.length && !entity.dead) {
-    return { key: 'monk-relic', name: entity.activity === 'moving' ? 'walk' : 'idle' };
+    return { key: 'monk-relic', name: traveling || entity.activity === 'moving' ? 'walk' : 'idle' };
   }
   if (kind === 'resource') {
     const felled = entity.dead || treeIsFelled(state, entity);
@@ -473,6 +475,7 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity): { key
       return { key, name: 'idle' };
     }
     if (entity.dead) return { key: kind, name: 'death' };
+    if (traveling) return { key: kind, name: entity.carrying && kind === 'trade-cart' ? 'carry' : 'walk' };
     if (entity.activity === 'attacking') return { key: kind, name: entity.attackWeapon === 'alternate' ? 'attack-special'
       : entity.attackAnimation === 1 && unitRulesForEntity(state, entity).secondAttackReleaseSeconds !== undefined ? 'attack-2' : 'attack' };
     // A fishing ship at work casts its net (the gather task's own graphic);
@@ -509,6 +512,12 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity): { key
     }
   }
   if (entity.dead) return { key: variant, name: 'death' };
+  // In-field travel is explicitly 'moving' even with a partial harvest.
+  // Keep a loaded walk consistent on frames between ticks, too.
+  if (traveling || (state.attackMotionVersion && entity.activity === 'moving')) {
+    const laden = entity.carrying && !(variant === 'villager-farmer' && entity.activity === 'moving');
+    return { key: variant, name: laden || entity.activity === 'carrying' ? 'carry' : 'walk' };
+  }
   switch (entity.activity) {
     case 'gathering': return { key: variant, name: 'work' };
     // The build task carries two graphics: `proceeding` is the hammer, and
@@ -861,6 +870,28 @@ export function createProjectileView(): EntityView {
   };
 }
 
+export function renderShotPosition(
+  view: EntityView, shot: Projectile, sample: Point, shooter: Point | undefined, launchFraction: number,
+): Point {
+  // updateProjectiles has already swept the release step. Any later step
+  // can hit unexpectedly, even before aim. Join the authoritative path at
+  // the end of that first clear segment, never by guessing the eventual hit.
+  if (shot.impact || Math.hypot(shot.position.x - shot.origin.x, shot.position.y - shot.origin.y)
+    > shot.speed * TICK_SECONDS + 1e-6) return sample;
+  if (view.launch?.shot !== shot) {
+    const start = shooter ?? shot.origin;
+    view.launch = { shot, dx: start.x - shot.origin.x, dy: start.y - shot.origin.y, point: { x: 0, y: 0 } };
+  }
+  const { dx, dy, point } = view.launch;
+  if ((!dx && !dy) || launchFraction >= 1) return sample;
+  // A new shot has no previous shared sample. Interpolate along the first
+  // segment as the offset decays so it doesn't slide sideways in place.
+  const remaining = 1 - Math.max(0, launchFraction);
+  point.x = sample.x + (shot.origin.x + dx - sample.x) * remaining;
+  point.y = sample.y + (shot.origin.y + dy - sample.y) * remaining;
+  return point;
+}
+
 export function updateProjectileView(
   view: EntityView,
   assets: ContentAssets | undefined,
@@ -990,7 +1021,8 @@ export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyG
     const view = views.get(`e${entity.id}`);
     const mesh = view?.outline.mesh;
     if (!view || !mesh || !view.body.mesh.visible) continue;
-    const depth = isoDepth(entity.position.x, entity.position.y);
+    const at = view.motion?.position ?? entity.position;
+    const depth = isoDepth(at.x, at.y);
     const body = view.body.mesh;
     const area = body.scale.x * body.scale.y;
     // Most of the unit has to be behind the thing, not a sliver of it: a
@@ -1084,13 +1116,14 @@ function updateGarrisonFlags(
     bodies.push(body); colors.push(color);
     view.group.add(body.mesh, color.mesh);
   }
-  const raise = interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
+  const at = view.motion?.position ?? entity.position;
+  const raise = interpolatedElevationAt(state, at.x, at.y) * ELEVATION_PIXELS;
   for (let i = 0; i < count; i++) {
     const body = bodies[i], color = colors[i], flag = flags[i];
-    const depth = isoDepth(entity.position.x, entity.position.y);
+    const depth = isoDepth(at.x, at.y);
     const order = spriteLayerOrder(depth, 2);
     if (!assets || !imported) {
-      const iso = worldToIso(entity.position.x, entity.position.y);
+      const iso = worldToIso(at.x, at.y);
       body.mesh.visible = true;
       body.mesh.scale.set(8, 5, 1);
       body.mesh.position.set(iso.x + 4, iso.y + entity.radius * 32 + raise, 0);
@@ -1102,13 +1135,13 @@ function updateGarrisonFlags(
     const atlas = imported.atlases[flag.animation];
     if (!animation || !atlas) continue;
     const frame = Math.floor(time / (animation.frameSeconds || 0.1)) % Math.max(1, animation.frames);
-    applyFrame(body, assets, atlas, frame, entity.position, 0xffffff);
+    applyFrame(body, assets, atlas, frame, at, 0xffffff);
     body.mesh.position.x += flag.x;
     body.mesh.position.y += raise - flag.y;
     body.mesh.renderOrder = order;
     const mask = imported.atlases[`${flag.animation}-playercolor`];
     if (mask && entity.owner !== 0) {
-      applyFrame(color, assets, mask, frame, entity.position, color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner]);
+      applyFrame(color, assets, mask, frame, at, color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner]);
       color.mesh.position.x += flag.x;
       color.mesh.position.y += raise - flag.y;
       color.mesh.renderOrder = spriteLayerOrder(depth, 2.1);
@@ -1123,9 +1156,15 @@ export function updateEntityView(
   entity: Entity,
   time: number,
   hasGarrison = hasGarrisonFlag(entity),
+  sample = entity.position,
+  motionTime = time,
 ): void {
-  const depth = isoDepth(entity.position.x, entity.position.y);
-  const raise = interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS;
+  const motion = isUnit(entity.kind) ? view.motion ??= new UnitMotion() : undefined;
+  if (motion) view.facing = motion.update(state, entity, sample, motionTime, view.facing);
+  const facing = motion?.displayFacing ?? view.facing;
+  const position = motion?.position ?? sample;
+  let depth = isoDepth(position.x, position.y);
+  let raise = interpolatedElevationAt(state, position.x, position.y) * ELEVATION_PIXELS;
   view.soundPose = undefined;
   // A new animation may have no contour. Do not leave the previous animation
   // eligible for updateOcclusion to revive after its texture expires.
@@ -1160,40 +1199,30 @@ export function updateEntityView(
     return;
   }
   if (view.fallback || !assets) {
-    const iso = elevatedWorldToIso(state, entity.position.x, entity.position.y);
+    const iso = elevatedWorldToIso(state, position.x, position.y);
     view.body.mesh.position.set(iso.x, iso.y + view.body.mesh.scale.y / 2, 0);
     view.body.mesh.renderOrder = spriteLayerOrder(depth);
     (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = entity.dead ? 0.4 : 1;
     return;
   }
 
-  // Interpolated position can finish the last pursuit step on the first
-  // stationary simulation tick. Show locomotion for that displayed movement,
-  // not the new strike pose. Legacy snapshots keep their presentation.
-  const anchor = elevatedWorldToIso(state, entity.position.x, entity.position.y);
-  const translating = (!!view.lastPosition
-    && (entity.position.x !== view.lastPosition.x || entity.position.y !== view.lastPosition.y))
-    || (!!view.poseAnchor && !!view.poseAnimation?.startsWith('attack')
-      && (anchor.x !== view.poseAnchor.x || anchor.y !== view.poseAnchor.y));
-  const presentation = state.attackMotionVersion && translating && entity.activity === 'attacking' && isUnit(entity.kind)
-    ? { ...entity, activity: 'moving' as const } : entity;
-  // Track facing from movement.
-  if (view.lastPosition) {
-    const dx = entity.position.x - view.lastPosition.x;
-    const dy = entity.position.y - view.lastPosition.y;
-    if (Math.abs(dx) + Math.abs(dy) > 1e-4) view.facing = Math.atan2(dy, dx);
-  }
-  view.lastPosition = { x: entity.position.x, y: entity.position.y };
-  if ((presentation.activity === 'attacking' || entity.activity === 'gathering' || entity.activity === 'building') && 'targetId' in entity.order) {
-    const target = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId);
-    if (target) view.facing = Math.atan2(target.position.y - entity.position.y, target.position.x - entity.position.x);
-  }
-
-  const choice = chooseAnimation(state, presentation);
+  const traveling = !!state.attackMotionVersion && !!motion?.translating && !entity.dead;
+  const choice = chooseAnimation(state, entity, traveling);
   // A snapshot from before the seed was kept has none; the roll still holds.
   const salt = state.matchSeed ?? 0;
   choice.key = artKey(assets, entity, choice.key, salt);
-  const imported = assets.entities[choice.key] ?? assets.entities[artKey(assets, entity, entityKey(entity), salt)];
+  if (!assets.entities[choice.key]) choice.key = artKey(assets, entity, entityKey(entity), salt);
+  let imported = assets.entities[choice.key];
+  // A task may have no laden sheet or no walk of its own. Prefer walking
+  // with the same tools, then the unit's own walk, to sliding its idle pose.
+  const locomotion = state.attackMotionVersion && isLocomotion(choice.name);
+  if (locomotion && (!imported?.animations[choice.name] || !imported.atlases[choice.name])) {
+    choice.name = 'walk';
+    if (!imported?.animations.walk || !imported.atlases.walk) {
+      choice.key = artKey(assets, entity, entityKey(entity), salt);
+      imported = assets.entities[choice.key];
+    }
+  }
   // What is left behind is a chain in the DAT: the dying graphic plays once,
   // then the dead unit's own art lies there — a corpse rotting, a felled tree
   // reduced to its stump. Switch when the first has played out.
@@ -1216,7 +1245,7 @@ export function updateEntityView(
     const elapsed = deathElapsed ?? 0;
     const deathAnimation = imported?.animations[choice.name];
     if (deathAnimation) view.soundPose = {
-      key: `${choice.key}/death-effect`, direction: directionIndex(view.facing, deathAnimation.directions),
+      key: `${choice.key}/death-effect`, direction: directionIndex(facing, deathAnimation.directions),
       frame: Math.min(deathAnimation.frames - 1,
         Math.floor(elapsed / (deathAnimation.frameSeconds || 0.1))), animation: deathAnimation,
     };
@@ -1225,7 +1254,7 @@ export function updateEntityView(
       Math.floor(elapsed / duration * deathEffect.atlas.framesInFile));
     view.frameIndex = frame;
     view.animationState = `${choice.key}/death-effect/${imported!.deathEffect}`;
-    applyFrame(view.body, assets, deathEffect.atlas, frame, entity.position, 0xffffff, raise);
+    applyFrame(view.body, assets, deathEffect.atlas, frame, position, 0xffffff, raise);
     view.body.mesh.renderOrder = spriteLayerOrder(depth, 9);
     if (elapsed >= duration) view.body.mesh.visible = false;
     for (const piece of [view.shadow, view.color, view.outline]) piece.mesh.visible = false;
@@ -1278,6 +1307,17 @@ export function updateEntityView(
         ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) piece.mesh.visible = false;
       return;
     }
+    if (locomotion && motion) {
+      // No task or base walk exists. Don't drag an idle frame through the
+      // correction, or hold a clickable unit at a stale anchor indefinitely.
+      choice.name = 'idle';
+      if (motion.translating) {
+        motion.snapTo(entity.position);
+        depth = isoDepth(position.x, position.y);
+        raise = interpolatedElevationAt(state, position.x, position.y) * ELEVATION_PIXELS;
+        updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
+      }
+    }
     animation = imported?.animations['idle'];
     atlas = imported?.atlases['idle'];
   }
@@ -1296,7 +1336,7 @@ export function updateEntityView(
   view.soundPose = {
     key: `${stateKey}/${swing !== undefined ? Math.round((time - swing) / TICK_SECONDS) : view.animationStartedAt}`,
     frame: entity.dead || swing !== undefined ? Math.min(soundFrame, animation.frames - 1) : soundFrame,
-    direction: directionIndex(view.facing, animation.directions), animation,
+    direction: directionIndex(facing, animation.directions), animation,
   };
 
   let frameIndex: number;
@@ -1320,7 +1360,7 @@ export function updateEntityView(
   } else {
     const framesPerDirection = animation.frames;
     const directionsInFile = Math.max(1, Math.floor(atlas.framesInFile / framesPerDirection));
-    const direction = directionIndex(view.facing, animation.directions) % directionsInFile;
+    const direction = directionIndex(facing, animation.directions) % directionsInFile;
     const frameSeconds = animation.frameSeconds > 0 ? animation.frameSeconds : 0.1;
     // Carcass art follows food left, whether gathered or spoiled, so it stays
     // recognisable while it is still worth gathering.
@@ -1344,8 +1384,7 @@ export function updateEntityView(
   // Cold pages used to hide each piece independently: the first idle -> walk
   // transition blinked the body off, and the colour could arrive a frame later.
   // Request every layer of this pose together and keep the previous complete
-  // pose until they all arrive. Continue following movement/elevation while
-  // waiting, and retain its pages in the residency cache (#287).
+  // pose until they all arrive. Only retained locomotion can travel (#381).
   if (coherentUnit) {
     let ready = true;
     const request = (sheet: Atlas | undefined, index: number) => {
@@ -1365,23 +1404,29 @@ export function updateEntityView(
     requestLayers(choice.name, frameIndex);
     for (const layer of imported?.animationLayers?.[choice.name]?.slice(1) ?? []) {
       const anim = imported!.animations[layer.animation], sheet = imported!.atlases[layer.animation];
-      if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, view.facing, elapsed, false));
+      if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, elapsed, false));
     }
     if (!ready) {
       refreshEntityTextures(view, assets);
-      // Keep an unavailable transition atomic in position as well as layers:
-      // carrying a retained attack pose along the pursuit path reintroduces
-      // gliding even though the authoritative tick correctly says "moving".
-      // Other retained poses still follow movement as before (#287).
-      if (state.attackMotionVersion && view.poseAnimation?.startsWith('attack')) {
+      if (state.attackMotionVersion && motion && !motion.snapped && view.poseAnimation
+        && (!isLocomotion(view.poseAnimation) || !motion.canRetainWalk(view.facing))) {
         view.soundPose = undefined;
-        return;
+        if (motion.translating) {
+          view.facing = motion.hold(entity.position);
+          updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
+        }
+        if (!motion.snapped) return;
+        // Re-anchor every retained layer together, including slope and order.
+        depth = isoDepth(position.x, position.y);
       }
-      if (view.poseAnchor) {
+      motion?.commit(false);
+      if (motion && view.poseAnimation) {
+        const before = elevatedWorldToIso(state, motion.previous.x, motion.previous.y);
+        const anchor = elevatedWorldToIso(state, position.x, position.y);
         for (const piece of [view.body, view.color, view.shadow, view.outline,
           ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
-          piece.mesh.position.x += anchor.x - view.poseAnchor.x;
-          piece.mesh.position.y += anchor.y - view.poseAnchor.y;
+          piece.mesh.position.x += anchor.x - before.x;
+          piece.mesh.position.y += anchor.y - before.y;
         }
       }
       view.body.mesh.renderOrder = spriteLayerOrder(depth);
@@ -1392,10 +1437,9 @@ export function updateEntityView(
       for (const [index, piece] of view.annexColors.entries()) piece.mesh.renderOrder = spriteLayerOrder(depth, 3 + index * 2);
       for (const piece of view.layerShadows ?? []) piece.mesh.renderOrder = groundLayerOrder(500, depth);
       for (const piece of view.layerOutlines ?? []) piece.mesh.renderOrder = contourLayerOrder(depth);
-      view.poseAnchor = anchor;
       return;
     }
-    view.poseAnchor = anchor;
+    motion?.commit();
     view.poseAnimation = choice.name;
     clearOutlines();
   }
@@ -1405,21 +1449,21 @@ export function updateEntityView(
   const shadowAtlas = imported?.atlases[`${choice.name}-shadow`];
   if (shadowAtlas && !entity.dead) {
     // Mask sheets are neutral white, so the shadow asks for black here.
-    applyFrame(view.shadow, assets, shadowAtlas, frameIndex, entity.position, 0x000000, raise);
+    applyFrame(view.shadow, assets, shadowAtlas, frameIndex, position, 0x000000, raise);
     view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
     configureShadow(view.shadow, assets);
   } else {
     view.shadow.mesh.visible = false;
   }
 
-  applyFrame(view.body, assets, atlas, frameIndex, entity.position, tint, raise);
+  applyFrame(view.body, assets, atlas, frameIndex, position, tint, raise);
   view.frameIndex = frameIndex;
   view.body.mesh.renderOrder = spriteLayerOrder(depth);
   (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = animation.alpha ?? 1;
   // The leap over the school, on the same clock; its empty frames draw nothing.
   const leapAtlas = imported?.atlases['leap'];
   if (view.leap && leapAtlas && !entity.dead) {
-    applyFrame(view.leap, assets, leapAtlas, frameIndex % leapAtlas.framesInFile, entity.position, tint, raise);
+    applyFrame(view.leap, assets, leapAtlas, frameIndex % leapAtlas.framesInFile, position, tint, raise);
     view.leap.mesh.renderOrder = spriteLayerOrder(depth, 2);
   } else if (view.leap) {
     view.leap.mesh.visible = false;
@@ -1432,7 +1476,7 @@ export function updateEntityView(
     // A ramp piece reads the colour from the palette, so it draws untinted;
     // without imported ramps the sheet is multiplied by the flat player colour.
     const colorTint = view.color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner];
-    applyFrame(view.color, assets, colorAtlas, frameIndex, entity.position, colorTint, raise);
+    applyFrame(view.color, assets, colorAtlas, frameIndex, position, colorTint, raise);
     view.color.mesh.renderOrder = spriteLayerOrder(depth, 1);
     (view.color.mesh.material as THREE.MeshBasicMaterial).opacity =
       (entity.buildProgress !== undefined ? 0.85 : 1) * (animation.alpha ?? 1);
@@ -1449,7 +1493,7 @@ export function updateEntityView(
   // something actually drawing in front of it.
   const outlineAtlas = imported?.atlases[`${choice.name}-outline`];
   if (outlineAtlas && view.outlineColor !== undefined && isUnit(entity.kind) && !entity.dead) {
-    applyFrame(view.outline, assets, outlineAtlas, frameIndex, entity.position, view.outlineColor, raise);
+    applyFrame(view.outline, assets, outlineAtlas, frameIndex, position, view.outlineColor, raise);
     // Above all bodies at every map depth. Visibility admits the whole entity;
     // ground fog remains below sprites and unseen units have no live view.
     view.outline.mesh.renderOrder = contourLayerOrder(depth);
@@ -1496,10 +1540,10 @@ export function updateEntityView(
       const anim = layer && imported.animations[layer.animation];
       const sheet = layer && imported.atlases[layer.animation];
       if (!layer || !anim || !sheet) continue;
-      const frame = layerFrameIndex(anim, sheet, view.facing, elapsed, !!entity.dead);
+      const frame = layerFrameIndex(anim, sheet, facing, elapsed, !!entity.dead);
       const pieceOrder = layer.belowBody ? -2 : 2 + index * 2;
       const order = spriteLayerOrder(depth, pieceOrder);
-      applyFrame(piece, assets, sheet, frame, entity.position, 0xffffff, raise);
+      applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise);
       piece.mesh.position.x += layer.x;
       piece.mesh.position.y -= layer.y;
       piece.mesh.renderOrder = order;
@@ -1511,7 +1555,7 @@ export function updateEntityView(
         const maskSheet = imported.atlases[`${layer.animation}-${suffix}`];
         if (suffix === 'shadow' && layer.shadow === false) continue;
         if (!maskSheet || entity.dead || (suffix === 'outline' && view.outlineColor === undefined)) continue;
-        applyFrame(part, assets, maskSheet, frame, entity.position, tint, raise);
+        applyFrame(part, assets, maskSheet, frame, position, tint, raise);
         part.mesh.position.x += layer.x; part.mesh.position.y -= layer.y;
         if (suffix === 'shadow') {
           part.mesh.renderOrder = groundLayerOrder(500, depth); configureShadow(part, assets);
@@ -1519,7 +1563,7 @@ export function updateEntityView(
       }
       const mask = imported.atlases[`${layer.animation}-playercolor`];
       if (colorPiece && mask && entity.owner !== 0) {
-        applyFrame(colorPiece, assets, mask, frame, entity.position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise);
+        applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise);
         colorPiece.mesh.position.x += layer.x;
         colorPiece.mesh.position.y -= layer.y;
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);

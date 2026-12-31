@@ -183,6 +183,8 @@ describe('LiveController', () => {
     'null', '{}', '[{"kind":"move","player":2}]',
     '[{"kind":"stop","player":2}]',
     '[{"kind":"stop","player":1,"entityIds":[1]}]',
+    '[{"kind":"stop","player":3,"entityIds":[1]}]',
+    '[{"kind":"tribute","player":2,"recipient":3,"resource":"food","amount":1}]',
     JSON.stringify([command, { kind: 'order', player: 2, entityIds: [1], target: { x: 'bad', y: 0 } }]),
     JSON.stringify(Array.from({ length: MAX_LIVE_COMMANDS + 1 }, () => command)),
   ])('rejects the entire malformed/wrong-player/oversized JSON batch: %s', async json => {

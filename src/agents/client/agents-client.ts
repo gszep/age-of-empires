@@ -19,6 +19,7 @@ export const AGENTS_WS_PATH = '/agents/ws';
 /** Start request the page may send; the server whitelists the same keys. */
 export interface AgentsStartRequest {
   seed: number;
+  randomSeed?: true;
   models: { 1: { id: string; providerID: string }; 2: { id: string; providerID: string } };
   civilizations?: { 1: string; 2: string };
   map?: string;

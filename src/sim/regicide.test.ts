@@ -13,9 +13,11 @@ import { validateCommand, validateMatchConfig, validateMatchRecord, validateMatc
 import { runMatch, replayRecord } from '../headless/runner';
 import { SharedMatch } from '../shared/match';
 import { validMatchSetup } from '../match-setup';
+import { buildNavGrid, findPath } from './nav';
 import type { Entity, GameState, PlayerId, UnitKind } from './types';
 
-const game = (map = 'arabia', seed = 130) => createGame(seed, structuredClone(FALLBACK_RULES), undefined, map, 'regicide');
+const game = (map = 'arabia', seed = 130, generation?: 0 | GameState['mapgenVersion']) =>
+  createGame(seed, structuredClone(FALLBACK_RULES), undefined, map, 'regicide', undefined, undefined, generation);
 const king = (s: GameState, p: PlayerId) => s.entities.find(e => e.kind === 'king' && e.owner === p)!;
 const castle = (s: GameState, p: PlayerId) => s.entities.find(e => e.kind === 'castle' && e.owner === p)!;
 function run(s: GameState, ticks: number) { for (let i = 0; i < ticks; i++) stepGame(s); }
@@ -31,9 +33,10 @@ function order(s: GameState, a: Entity, b: Entity) {
 
 describe('Regicide starts and mode isolation', () => {
   for (const map of ['arabia', 'black-forest', 'islands']) for (let first = 1; first <= 50; first += 10) {
-    it(`${map} seeds ${first}–${first + 9}: ten villagers, King, legal separated Castle and source bands`, () => {
+    const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4] : [undefined];
+    it.each(policies)(`${map} seeds ${first}–${first + 9}, generation %s: ten villagers, King, legal separated Castle and source bands`, generation => {
       for (let seed = first; seed < first + 10; seed++) {
-        const s = game(map, seed);
+        const s = game(map, seed, generation);
         for (const owner of [1, 2] as const) {
           const units = s.entities.filter(e => e.owner === owner && (e.kind === 'villager' || e.kind === 'king'));
           expect(units.filter(e => e.kind === 'villager')).toHaveLength(10);
@@ -53,11 +56,37 @@ describe('Regicide starts and mode isolation', () => {
             expect(s.entities.filter(e => e.node === 'tree').every(e => Math.max(Math.abs(e.position.x - c.position.x), Math.abs(e.position.y - c.position.y)) > 3)).toBe(true);
             const i = c.position.y * s.width + c.position.x;
             for (const dx of [-4, 0, 4]) for (const dy of [-4, 0, 4]) expect(s.landIds![i + dy * s.width + dx]).toBe(s.landIds![i]);
-            if (map === 'black-forest') expect((c.position.x - home.position.x) * (owner === 1 ? -1 : 1)).toBeGreaterThan(0);
-            else expect((c.position.x - home.position.x) * (owner === 1 ? 1 : -1)).toBeGreaterThan(0);
+            if (map === 'black-forest' && generation === 4) {
+              // Black_Forest.rms 185872 defines REGICIDE_BACKWARD;
+              // includes/regicide.inc 58–62 says find_closest_to_map_edge,
+              // NOT "west for player 1". Derive outward normals from the TC's
+              // geometry before considering the chosen castle. A lateral or
+              // inward castle must fail, including near the north/south edge.
+              const edges = [
+                { distance: home.position.x, dx: -1, dy: 0 },
+                { distance: s.width - home.position.x, dx: 1, dy: 0 },
+                { distance: home.position.y, dx: 0, dy: -1 },
+                { distance: s.height - home.position.y, dx: 0, dy: 1 },
+              ];
+              const nearest = Math.min(...edges.map(e => e.distance));
+              const outward = edges.filter(e => e.distance === nearest).some(e =>
+                (c.position.x - home.position.x) * e.dx + (c.position.y - home.position.y) * e.dy > 0);
+              expect(outward, `seed${seed} player${owner}: outward from ${JSON.stringify(home.position)}`).toBe(true);
+              const castleEdge = Math.min(c.position.x, s.width - c.position.x, c.position.y, s.height - c.position.y);
+              expect(castleEdge).toBeLessThan(nearest);
+              expect(castleEdge).toBeGreaterThanOrEqual(4);
+            } else if (map === 'black-forest') {
+              // Earlier starts were always west/east.
+              expect((c.position.x - home.position.x) * (owner === 1 ? -1 : 1)).toBeGreaterThan(0);
+            } else expect((c.position.x - home.position.x) * (owner === 1 ? 1 : -1)).toBeGreaterThan(0);
           }
           expect(units.every(e => Math.abs(e.position.x - c.position.x) >= c.radius + e.radius || Math.abs(e.position.y - c.position.y) >= c.radius + e.radius)).toBe(true);
           expect(canGarrison(s, k, c)).toBe(true);
+          const path = findPath(buildNavGrid(s), k.position, c.position);
+          expect(path).toBeDefined();
+          const end = path!.at(-1) ?? k.position;
+          expect(Math.max(Math.abs(end.x - c.position.x), Math.abs(end.y - c.position.y)),
+            `${map} seed${seed} generation${generation} king reaches castle perimeter`).toBeLessThanOrEqual(c.radius + 1);
           expect(trainableUnitsAt(s, owner, 'castle')).not.toContain('king');
           expect(applyCommand(s, { kind: 'train', player: owner, buildingId: c.id, unit: 'king' }).ok).toBe(false);
         }
@@ -184,6 +213,7 @@ describe('King survival and temporary Treason', () => {
     delete legacyState.settlementReseedVersion;
     delete legacyState.farmMotionVersion;
     delete legacyState.attackMotionVersion;
+    delete legacyState.movingSeparationVersion;
     delete legacyState.researchQueueVersion;
     legacy.checksums = record.checksums.map(({ tick }) => {
       while (legacyState.tick < tick) stepGame(legacyState);

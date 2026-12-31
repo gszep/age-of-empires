@@ -1,6 +1,7 @@
 import type { DeepReadonly, Entity, EntityKind, PlayerId, Point, ResourceKind, UnitKind, ReadonlyGameState } from '../sim/types';
 import { isBuilding, isUnit, NODE_OF_RESOURCE, type NodeKind } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
+import { visibilityFor } from '../sim/army-teams';
 import type { ContentAssets, ImportedTerrain } from './assets';
 import { playerColorHex } from './sprites';
 import { treasonMarkers } from '../sim/regicide';
@@ -175,7 +176,7 @@ export class Minimap {
         image: canvas.getContext('2d')!.createImageData(state.width, state.height),
       };
     }
-    const visibility = state.visibility[this.player];
+    const visibility = visibilityFor(state, this.player);
     const palette = this.terrainColors(assets);
     const pixels = this.tiles.image.data;
     for (let index = 0; index < state.width * state.height; index++) {
@@ -234,7 +235,7 @@ export class Minimap {
     const ctx = this.context;
     const ownerColor = (owner: number): string =>
       this.playerColor?.(owner) ?? playerColorHex(assets, owner) ?? '#ffffff';
-    const visibility = state.visibility[this.player];
+    const visibility = visibilityFor(state, this.player);
     const resourceDotSize = minimapResourceDotSize(state.width, state.height);
     const forest = this.terrainColors(assets).get(10); // owned Forest terrain slot
     const woodShade = (x: number, y: number) => forest && reliefColor(state, x, y, forest);

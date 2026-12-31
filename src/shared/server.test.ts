@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as relics from '../sim/relic-placement';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -67,6 +68,29 @@ it('carries Regicide/Treason over the real wire, rejects old clients and bad mod
       expect(paid.state.players[1].gold).toBe(500); expect(paid.state.treasonUntil['1']).toBeGreaterThan(paid.state.tick);
       expect((await request({ type: 'restart', map: 'islands', seed: 131, mode: 'king-hunt' }, 'error')).reason).toContain('Invalid');
       expect((await request({ type: 'restart', map: 'islands', seed: 131, populationLimit: 26 }, 'error')).reason).toContain('Invalid');
+      // A genuine late placement exception must not overwrite the live
+      // board, generation or checkpoint. The same socket can retry.
+      const place = vi.spyOn(relics, 'placeMapRelics');
+      try {
+        const fail = () => { throw new Error('forced relic placement failure'); };
+        const launch = { type: 'restart', map: 'black-forest', seed: 351 };
+        place.mockImplementationOnce(fail);
+        const refused = await request(launch, 'error');
+        expect(refused.reason).toContain('seed 351');
+        expect(place).toHaveBeenCalledTimes(1);
+        const unchanged = await request({ type: 'resync' }, 'snapshot');
+        expect(unchanged.settings).toEqual(paid.settings);
+        expect(unchanged.setup).toEqual(paid.setup);
+        expect(checksumState(unchanged.state)).toBe(checksumState(paid.state));
+        expect(JSON.parse(readFileSync(checkpoint, 'utf8')).setup).toEqual(paid.setup);
+        place.mockImplementationOnce(fail);
+        const retried = await request({ ...launch, randomSeed: true }, 'snapshot');
+        expect(place).toHaveBeenCalledTimes(3);
+        expect(retried.setup).toMatchObject({ seed: 352, randomSeed: true });
+        expect(retried.settings.generation).toBe(paid.settings.generation + 1);
+        expect(JSON.parse(readFileSync(checkpoint, 'utf8')).setup).toEqual(retried.setup);
+        expect(checksumState(retried.state)).toBe(checksumState(createGame(352, FALLBACK_RULES, undefined, 'black-forest')));
+      } finally { place.mockRestore(); }
       const reset = await request({ type: 'restart', map: 'islands', seed: 131, mode: 'regicide', populationLimit: 25, wonderVictory: true }, 'snapshot');
       expect(reset.state.populationLimit).toBe(25); expect(reset.setup.populationLimit).toBe(25);
       expect(reset.state.mode).toBe('regicide'); expect(reset.state.treasonUntil).toBeUndefined();
@@ -251,6 +275,22 @@ function host(checkpoint: string, port = 0) {
 }
 
 describe('shared host startup failure policy', () => {
+  it('preserves an otherwise compatible checkpoint with an unoccupied owner', async () => {
+    // Use an empty fixture root: a local imported manifest would make the
+    // fallback checkpoint fail the rules hash before reaching seat validation.
+    const { directory, checkpoint } = fixture();
+    const { rules, ...state } = createGame(42);
+    state.entities[0].owner = 3;
+    const bytes = JSON.stringify({ version: SHARED_CHECKPOINT_VERSION, state,
+      rulesHash: createHash('sha256').update(JSON.stringify(rules)).digest('hex'),
+      settings: { paused: true, speed: 1, generation: 0 }, humanTwo: true });
+    writeFileSync(checkpoint, bytes);
+    await expect(createServer({ root: directory, configFile: false, logLevel: 'silent',
+      server: { watch: null, hmr: false }, plugins: [sharedMatchPlugin(directory, checkpoint)] }))
+      .rejects.toMatchObject({ exitCode: 78, message: expect.stringContaining('invalid seat reference') });
+    expect(readFileSync(checkpoint, 'utf8')).toBe(bytes);
+  });
+
   it.each([false, true])('refuses a pre-calibration packing hash without rewriting the checkpoint (pre-biomes=%s)', preBiomes => {
     const { checkpoint } = fixture();
     const original = createGame(259);

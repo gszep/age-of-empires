@@ -17,7 +17,8 @@ import { FALLBACK_RULES } from '../sim/data';
 import { validMatchSetup } from '../match-setup';
 import { civilizationRules } from '../sim/civilizations';
 import type { Command, PlayerId } from '../sim/types';
-import { runMatch, type MatchHooks } from '../headless/runner';
+import { prepareMatch, type MatchHooks } from '../headless/runner';
+import { LaunchError } from '../launch-game';
 import { opencodeStrategy } from '../headless/opencode-strategy';
 import { callTransport, discoverOpenCodeClient, OpenCodeClient, OpenCodeError } from '../headless/opencode-client';
 import {
@@ -38,6 +39,7 @@ export const DEFAULT_EVENT_BUFFER = 4_096;
 /** A live match request. `models` entries must come from the sanitized catalogue. */
 export interface AgentMatchSpec {
   seed: number;
+  randomSeed?: true;
   models: { 1: OpenCodeModelRef; 2: OpenCodeModelRef };
   civilizations?: { 1: string; 2: string };
   map?: string;
@@ -81,7 +83,7 @@ function invalidSpec(spec: AgentMatchSpec): string | undefined {
   if (!spec || typeof spec !== 'object') return 'match spec must be an object';
   if (!validMatchSetup({ ...spec, map: spec.map ?? 'arabia' })) return 'invalid match setup';
   if (!Number.isSafeInteger(spec.seed)) return 'seed must be a safe integer';
-  for (const player of [1, 2] as PlayerId[]) {
+  for (const player of [1, 2] as const) {
     const model = spec.models?.[player];
     if (typeof model?.id !== 'string' || !model.id || typeof model?.providerID !== 'string' || !model.providerID) {
       return `player ${player} needs a model with a non-empty id and providerID`;
@@ -106,7 +108,7 @@ function invalidSpec(spec: AgentMatchSpec): string | undefined {
     if (value !== undefined && (typeof value !== 'string' || !value)) return `${field} must be a non-empty string when present`;
   }
   if (spec.civilizations !== undefined) {
-    for (const player of [1, 2] as PlayerId[]) {
+    for (const player of [1, 2] as const) {
       const civilization = spec.civilizations[player];
       if (typeof civilization !== 'string' || !civilization) return `civilizations.${player} must be a non-empty string`;
       if (!civilizationRules(FALLBACK_RULES, civilization)) return `civilizations.${player} is not loaded`;
@@ -207,7 +209,7 @@ export class AgentMatchHost {
     const client = await callTransport(() => this.client(), 10_000, controller.signal);
     const catalogue = await client.listModels({ signal: controller.signal });
     if (controller.signal.aborted) throw new OpenCodeError('aborted', 'start cancelled');
-    for (const player of [1, 2] as PlayerId[]) {
+    for (const player of [1, 2] as const) {
       const model = spec.models[player];
       const entry = catalogue.find(entry => entry.id === model.id && entry.providerID === model.providerID);
       if (!entry) {
@@ -219,6 +221,15 @@ export class AgentMatchHost {
       spec.models[player] = { id: model.id, providerID: model.providerID, ...(model.variant ? { variant: model.variant } : {}) };
     }
 
+    // Reject an unplayable pin without replacing a previous result, arming
+    // a grant or emitting a partial match to spectators.
+    let play: ReturnType<typeof prepareMatch>;
+    try {
+      play = prepareMatch({ ...spec, version: MATCH_FORMAT_VERSION }, FALLBACK_RULES, spec.randomSeed);
+    } catch (error) {
+      if (error instanceof LaunchError) throw new AgentHostError('invalid-spec', error.message);
+      throw error;
+    }
     const matchId = `match-${++this.counter}`;
     const grant = new MatchGrant(matchId, controller.signal);
     const limits = {
@@ -235,18 +246,6 @@ export class AgentMatchHost {
         timeoutMs: limits.timeoutMs, maxRequests: limits.requestsPerPlayer,
       }),
     };
-    const config: MatchConfig = {
-      version: MATCH_FORMAT_VERSION,
-      seed: spec.seed,
-      maxTimeSeconds: spec.maxTimeSeconds,
-      decideIntervalSeconds: spec.decideIntervalSeconds,
-      ...(spec.civilizations ? { civilizations: spec.civilizations } : {}),
-      ...(spec.map ? { map: spec.map } : {}),
-      ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
-      ...(spec.populationLimit !== undefined ? { populationLimit: spec.populationLimit } : {}),
-      ...(spec.wonderVictory !== undefined ? { wonderVictory: spec.wonderVictory } : {}),
-    };
-
     const current: CurrentMatch = {
       matchId,
       status: 'running',
@@ -279,6 +278,7 @@ export class AgentMatchHost {
         this.emit({ type: 'tick', tick: progress.tick, timeSeconds: progress.timeSeconds });
       },
       onDecision: event => {
+        if (event.player !== 1 && event.player !== 2) throw new Error('unknown player');
         if (event.phase === 'begin') current.usage[event.player] += 1;
         this.emit({
           type: 'decision',
@@ -297,7 +297,7 @@ export class AgentMatchHost {
     current.run = (async () => {
       let endStatus: 'finished' | 'aborted' | 'failed' = controller.signal.aborted ? 'aborted' : 'failed';
       try {
-        const outcome = await runMatch(config, strategies, FALLBACK_RULES, hooks);
+        const outcome = await play(strategies, hooks);
         current.result = outcome.result;
         current.record = outcome.record;
         endStatus = controller.signal.aborted ? 'aborted' : 'finished';

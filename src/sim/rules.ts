@@ -8,6 +8,7 @@ import type { BuildingRules, GameRules, ProjectileRules, TechEffect, UnitRules }
 import { isBuilding, isUnit } from './data';
 import { rulesForPlayer } from './civilizations';
 import { technologyFor } from './technologies';
+import { seatValue } from './army-teams';
 import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, UnitKind } from './types';
 
 /** Rules cache state: active only during stepGame execution. Cleared after each step. */
@@ -84,6 +85,7 @@ export function populationLimitFor(state: GameState, owner: PlayerId): number {
 export function unitRulesForEntity(state: GameState, entity: Entity): UnitRules;
 export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<UnitRules>;
 export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<UnitRules> {
+  if (entity.convertedRules && entity.owner !== 0) seatValue(state.players, entity.owner);
   const rules = entity.convertedRules ?? unitRulesFor(state as GameState, entity.owner, entity.kind as UnitKind);
   return entity.unpacked && rules.unpacked ? { ...rules,
     lineOfSight: rules.unpacked.lineOfSight ?? rules.lineOfSight,
@@ -96,6 +98,7 @@ export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonl
  * snapshot. Mobile carriers retain their passengers and their original owners;
  * building cargo still uses the inferred capture policy. See ledger #178. */
 export function inheritConvertedUnit(state: GameState, entity: Entity, owner: PlayerId): void {
+  seatValue(state.players, owner);
   // A King's owned hero-mode immunity survives capture of its carrier too.
   if (isUnit(entity.kind) && unitRulesForEntity(state, entity).conversionImmune) return;
   if (isBuilding(entity.kind)) {
@@ -403,6 +406,7 @@ export function buildingRulesFor(
 export function buildingRulesForEntity(state: GameState, entity: Entity): BuildingRules;
 export function buildingRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<BuildingRules>;
 export function buildingRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<BuildingRules> {
+  if (entity.convertedBuildingRules && entity.owner !== 0) seatValue(state.players, entity.owner);
   return entity.convertedBuildingRules ?? buildingRulesFor(state as GameState, entity.owner, entity.kind as BuildingKind);
 }
 

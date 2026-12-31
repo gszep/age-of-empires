@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Ajv, type ValidateFunction } from 'ajv';
+import { PLAYER_IDS, type Command, type GameState } from '../sim/types';
+import { isOccupied } from '../sim/army-teams';
 
 const schemaDirectory = join(dirname(fileURLToPath(import.meta.url)), '../../schemas');
 
@@ -27,6 +29,23 @@ export function explain(validate: ValidateFunction): string {
 }
 
 export const validateCommand = validator('command');
+// Reuse every command constraint. Only this opt-in, state-aware boundary widens
+// seat ids; the versioned two-player wire/record schemas remain untouched.
+const armyCommandSchema = JSON.parse(readFileSync(join(schemaDirectory, 'command.schema.json'), 'utf8'));
+armyCommandSchema.$id = 'https://open-empires-lab/army-command.schema.json';
+for (const variant of armyCommandSchema.oneOf) {
+  for (const key of ['player', 'recipient']) {
+    if (variant.properties[key]) variant.properties[key] = { enum: [...PLAYER_IDS] };
+  }
+}
+const validateArmyCommand = ajv.compile(armyCommandSchema);
+
+export function validateCommandForState(state: Pick<GameState, 'players' | 'visibility'>, input: unknown): input is Command {
+  if (!validateArmyCommand(input)) return false;
+  if (typeof input !== 'object' || input === null || !('player' in input)
+    || !isOccupied(state, input.player)) return false;
+  return !('recipient' in input) || isOccupied(state, input.recipient);
+}
 export const validateObservation = validator('observation');
 export const validateStrategyMessage = validator('strategy-message');
 export const validateMatchConfig = validator('match-config');

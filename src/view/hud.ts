@@ -10,6 +10,7 @@ import { widgetBox } from './layout';
 import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
 import { SetupScreen } from './setup-screen';
+import { launchSeed } from '../match-setup';
 import { Minimap, type MinimapColorMode, type MinimapFilter } from './minimap';
 import { DiplomacyDialog, type TributeDraft } from './diplomacy';
 import { TechTreeDialog } from './techtree';
@@ -23,6 +24,7 @@ import { WONDER_YEARS } from '../sim/wonder';
 import { AGE_SDF_TREATMENT, COUNTER_SDF_TREATMENT, SDFLabels, type SDFTreatment, type Tint } from './sdf-text';
 import { WonderPanel } from './wonder';
 import type { GameState, PlayerId, Point, ReadonlyGameState } from '../sim/types';
+import { seatValue } from '../sim/army-teams';
 
 /**
  * What the resource panel shows beside the stockpiles: who is gathering what,
@@ -515,7 +517,7 @@ export class Hud {
       event.preventDefault();
       if (mapForm.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled || !mapForm.reportValidity()) return;
       const map = this.root.querySelector<HTMLSelectElement>('#map-choice')!.value;
-      const seed = seedInput.value === '' ? ((Date.now() >>> 0) || 1) : seedInput.valueAsNumber;
+      const choice = launchSeed(seedInput.value === '' ? undefined : seedInput.valueAsNumber);
       this.callbacks.onSound('button_ui');
       const first = this.root.querySelector<HTMLSelectElement>('#civilization-1');
       const second = this.root.querySelector<HTMLSelectElement>('#civilization-2');
@@ -524,7 +526,7 @@ export class Hud {
       const limit = this.root.querySelector<HTMLSelectElement>('#population-limit')!.value;
       const populationLimit = limit === '' ? undefined : Number(limit);
       const wonderVictory = this.root.querySelector<HTMLInputElement>('#wonder-victory')!.checked;
-      if (this.callbacks.onStartMatch({ map, seed, civilizations, mode, populationLimit, wonderVictory })) this.toggleMenu(false);
+      if (this.callbacks.onStartMatch({ map, ...choice, civilizations, mode, populationLimit, wonderVictory })) this.toggleMenu(false);
     });
 
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
@@ -741,7 +743,8 @@ export class Hud {
     this.root.querySelector<HTMLInputElement>('#wonder-victory')!.checked = !!setup.wonderVictory;
     this.root.querySelector('#wonder-victory-label')!.textContent = (strings.wonderTimer ?? 'Wonder: %d Years').replace('%d', String(WONDER_YEARS));
     const seed = this.root.querySelector<HTMLInputElement>('#map-seed')!;
-    seed.value = setupKnown ? String(setup.seed) : '';
+    seed.value = !enabled && setupKnown ? String(setup.seed) : '';
+    this.root.querySelector('#current-map-seed')!.textContent = setupKnown ? `Current seed: ${setup.seed}` : '';
     seed.placeholder = strings.randomSeed ?? 'Random';
     for (const label of this.root.querySelectorAll<HTMLElement>('[data-map-label]')) {
       const text = strings[label.dataset.mapLabel!];
@@ -865,7 +868,7 @@ export class Hud {
     options.textContent = this.strings.options ?? 'Options';
     stack.append(options);
     const restart = entry('restart', 'Restart'); // 9279
-    restart.title = 'Restart the match from the active setup';
+    restart.title = 'Restart with the same settings. Random seeds roll again; chosen seeds repeat.';
     const cancel = entry('cancel', 'Cancel'); // 19240 — the old Resume affordance
     cancel.title = 'Close the menu and resume the match';
     const lab = entry('setup', 'Game Setup (Lab)'); // our labelled entry, not a native slot
@@ -1243,7 +1246,7 @@ export class Hud {
   }
 
   updateResources(state: ReadonlyGameState, player: PlayerId, status?: ResourceStatus): void {
-    const p = state.players[player];
+    const p = seatValue(state.players, player);
     // A DPR change can occur when moving the window between screens, without resize.
     this.sdfLabels.resize(Math.max(0.24, Math.min(innerHeight / 2160, innerWidth / REFERENCE_WIDTH)), devicePixelRatio);
     for (const resource of ['wood', 'food', 'gold', 'stone'] as const) {

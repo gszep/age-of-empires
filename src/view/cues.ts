@@ -11,6 +11,7 @@ import { isBuilding } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
 import type { TechKey } from '../sim/data';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
+import { seatValue } from '../sim/army-teams';
 
 /** Alert names, matching the aliases `sounds.json` gives these events. */
 export type Cue =
@@ -92,6 +93,7 @@ export const createCueWatcher = (): CueWatcher => ({
 export function pollCues(
   watcher: CueWatcher, state: ReadonlyGameState, player: PlayerId, seconds: number,
 ): Cue[] {
+  const self = seatValue(state.players, player);
   const cues: Cue[] = [];
   const hp = new Map<number, number>();
   const farms = new Map<number, { x: number; y: number }>();
@@ -144,7 +146,6 @@ export function pollCues(
   // quiet spell gets its own.
   if (watcher.started && attacked) cues.push(attacked);
 
-  const self = state.players[player];
   if (watcher.started) {
     for (const key of self.researched.slice(watcher.researched)) {
       if (!rulesForPlayer(state, player).technologies[key as TechKey]) continue;
