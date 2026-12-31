@@ -8,7 +8,7 @@ import { assertSeatInvariant } from './army-teams';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES } from './data';
 import { addStartingEntity, applyCommand, planContextCommand, stepGame } from './game';
-import { updateGates } from './gates';
+import { GATE_OPEN_RANGE, updateGates } from './gates';
 import { canConvert } from './monastery';
 import { entityGrid, isBlocked } from './nav';
 import { describeObservation, observe } from './observe';
@@ -133,24 +133,78 @@ it('heals and repairs across seats, converts only enemies, and applies an aura t
   expect(enemy.hp).toBe(5);
 });
 
-it('routes allies through an uncontested gate and gives enemies blocking priority', () => {
-  const s = game();
-  const gate = addStartingEntity(s, 'palisade-gate', 2, { x: 60, y: 60.5 }, s.rules.buildings['palisade-gate']);
-  gate.footprint = { x: 1, y: .5 };
-  const blocked = (p: PlayerId) => isBlocked(entityGrid(s, undefined, p, undefined, true), 60, 60);
-  updateGates(s);
-  expect(gate.gateState).toBe('closed');
-  expect(blocked(1)).toBe(false);
-  expect(blocked(3)).toBe(true);
-  const walker = spawn(s, 1, 'villager', 60.5, 56.5);
-  expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [walker.id], target: { x: 60.5, y: 64.5 } }).ok).toBe(true);
-  advance(s, 100);
-  expect(gate.gateState).toBe('open');
+it('keeps a hostile out of a gate’s doorway while an ally crosses straight through to the far side', () => {
+  // Two independent, identical fixtures: the hostile and the allied marcher
+  // take the same road from the same start to the same far-side destination,
+  // directly through the doorway, so neither perturbs the other's journey
+  // and the gate is the only difference between their roads.
+  const fixture = () => {
+    const s = game();
+    const gate = addStartingEntity(s, 'palisade-gate', 2, { x: 60, y: 60.5 }, s.rules.buildings['palisade-gate']);
+    gate.footprint = { x: 1, y: .5 };
+    const blocked = (p: PlayerId, planGateApproach = false) =>
+      isBlocked(entityGrid(s, undefined, p, undefined, planGateApproach), 60, 60);
+    // The gate's own tiles (footprint half-extents 1 x .5 around (60, 60.5)),
+    // shrunk by a hand's width: a unit inside this box is standing in the
+    // doorway itself, not merely nearby.
+    const doorway = (e: Entity) => e.position.x > 58.9 && e.position.x < 61.1
+      && e.position.y > 59.9 && e.position.y < 61.1;
+    const start = { x: 60.5, y: 56.5 }, farSide = { x: 60.5, y: 64.5 };
+    const march = (unit: Entity): Command => ({ kind: 'order', player: unit.owner as PlayerId, entityIds: [unit.id], target: farSide });
+    updateGates(s);
+    expect(gate.gateState).toBe('closed');
+    expect(blocked(1)).toBe(true); // physically closed, but allies can plan through it
+    expect(blocked(1, true)).toBe(false);
+    expect(blocked(3, true)).toBe(true);
+    return { s, gate, blocked, doorway, start, march };
+  };
+  // The hostile must make real progress — it still reaches the far side by
+  // detouring around the gate — yet the gate never once opens for it and it
+  // never sets foot in the doorway.
+  const hostile = fixture();
+  const raider = spawn(hostile.s, 3, 'villager', hostile.start.x, hostile.start.y);
+  expect(applyCommand(hostile.s, hostile.march(raider)).ok).toBe(true);
+  for (let i = 0; i < 400; i++) {
+    stepGame(hostile.s);
+    expect(hostile.doorway(raider)).toBe(false);
+    expect(hostile.gate.gateState).not.toBe('open');
+  }
+  expect(raider.position.y).toBeGreaterThan(61.2); // past the gate's far edge by detour
+  // The ally takes the identical road and goes straight through the open
+  // doorway, out the far side; the gate shuts again behind it.
+  const allied = fixture();
+  const walker = spawn(allied.s, 1, 'villager', allied.start.x, allied.start.y);
+  expect(applyCommand(allied.s, allied.march(walker)).ok).toBe(true);
+  let throughDoor = false, opened = false;
+  for (let i = 0; i < 300; i++) {
+    stepGame(allied.s);
+    if (allied.doorway(walker)) throughDoor = true;
+    if (allied.gate.gateState === 'open') opened = true;
+  }
+  expect(opened).toBe(true);
+  expect(throughDoor).toBe(true);
   expect(walker.position.x).toBeCloseTo(60.5);
-  spawn(s, 4, 'villager', 59.5, 60.5);
-  updateGates(s);
-  expect(gate.gateState).toBe('blocked');
-  expect(blocked(1)).toBe(true);
+  expect(walker.position.y).toBeGreaterThan(63); // arrived at the ordered far side
+  expect(allied.gate.gateState).toBe('closed'); // nobody left within approach range
+
+  // Contest a fresh approach before the ally crosses. Resolve contact without
+  // another movement tick so both the friendly and hostile conditions hold.
+  const contested = fixture();
+  const ally = spawn(contested.s, 1, 'villager', contested.start.x, contested.start.y);
+  expect(applyCommand(contested.s, contested.march(ally)).ok).toBe(true);
+  for (let i = 0; i < 100 && ally.position.y < 58.5; i++) stepGame(contested.s);
+  expect(ally.position.x).toBeCloseTo(60.5);
+  expect(ally.position.y).toBeGreaterThanOrEqual(contested.gate.position.y - GATE_OPEN_RANGE);
+  expect(ally.position.y).toBeLessThan(60);
+  expect(contested.gate.gateState).toBe('open');
+  expect(contested.blocked(1)).toBe(false);
+  expect(contested.blocked(1, true)).toBe(false);
+  const intruder = spawn(contested.s, 4, 'villager', 59.5, 60.5);
+  expect(contested.doorway(intruder)).toBe(true);
+  updateGates(contested.s);
+  expect(contested.gate.gateState).toBe('blocked');
+  expect(contested.blocked(1)).toBe(true);
+  expect(contested.blocked(1, true)).toBe(true);
 });
 
 it('does not steal friendly herds or abandoned farms; trade still needs a different owner', () => {
@@ -264,37 +318,79 @@ it('finishes a public five-army battle by razing the remaining opponent’s TC a
   expect(s.teamVictory).toEqual({ team: 2, seats: [3, 4, 5] });
 });
 
-it('plays a five-army conquest using only public commands; replay and JSON resume agree at every tick', () => {
+it('plays a five-army conquest using only public commands; replay and JSON resumes agree at every tick through team victory', () => {
   const live = game(), replay = game();
-  let resumed: GameState | undefined;
+  const resumed: GameState[] = [];
   const own = (player: PlayerId, kind: Entity['kind']) =>
     observe(live, player).entities.find(e => e.owner === player && e.kind === kind)!.id;
+  const town = (player: PlayerId) =>
+    observe(live, player).entities.find(e => e.owner === player && e.kind === 'town-center')!;
+  // Every seat's walkers, excluding the one worker whose ordered stroll is
+  // asserted at the end, and every seat's scout when it is to move alone.
+  const mobile = (player: PlayerId) => observe(live, player).entities
+    .filter(e => e.owner === player && e.kind !== 'town-center' && e.id !== worker).map(e => e.id);
+  const scouts = (player: PlayerId) => observe(live, player).entities
+    .filter(e => e.owner === player && e.kind !== 'town-center' && e.kind !== 'villager').map(e => e.id);
   // A TC deletion is a public concession under Lab conquest, not a test
   // shortcut mutating HP, owners, rules or victory flags.
   const concede = (player: PlayerId): Command => ({ kind: 'delete', player, entityIds: [own(player, 'town-center')] });
   const worker = own(2, 'villager');
   const start = observe(live, 2).entities.find(e => e.id === worker)!;
   const log: { tick: number; command: Command }[] = [];
-  for (let tick = 0; tick < 32; tick++) {
-    if (tick === 0) log.push({ tick, command: concede(1) });
+  const say = (tick: number, command: Command) => log.push({ tick, command });
+  const LENGTH = 400; // twenty seconds of battle: marches, a queued villager per seat, concessions, victory
+  const CHECKPOINTS = [100, 240, 360]; // JSON resume points: early, middle, late
+  for (let tick = 0; tick < LENGTH; tick++) {
+    if (tick === 0) {
+      for (const player of [1, 2, 3, 4, 5] as const) {
+        const at = town(player);
+        say(tick, { kind: 'order', player, entityIds: mobile(player), target: { x: at.x + 5, y: at.y + 3 } });
+      }
+    }
     if (tick === 1) {
+      for (const player of [1, 2, 3, 4, 5] as const) {
+        say(tick, { kind: 'train', player, buildingId: own(player, 'town-center'), unit: 'villager' });
+      }
+      say(tick, { kind: 'order', player: 2, entityIds: [worker], target: { x: start.x + 5, y: start.y } });
+    }
+    if (tick === 120) {
+      // Scouts of all five seats sweep toward the middle and spot each other.
+      for (const player of [1, 2, 3, 4, 5] as const) {
+        say(tick, { kind: 'order', player, entityIds: scouts(player), target: { x: 60 + (player - 3) * 2.5, y: 58 } });
+      }
+    }
+    if (tick === 161) {
       expect(matchOver(live)).toBe(false);
       expect(observe(live, 1).defeated).toEqual([1]);
       expect(exampleAiCommands(observe(live, 1))).toEqual([]);
       expect(applyCommand(live, { kind: 'stop', player: 1, entityIds: [own(1, 'villager')] }))
         .toEqual({ ok: false, reason: 'player is defeated' });
-      log.push({ tick, command: { kind: 'order', player: 2, entityIds: [worker], target: { x: start.x + 5, y: start.y } } });
     }
-    if (tick === 8) {
-      resumed = JSON.parse(JSON.stringify(live));
-      assertSeatInvariant(resumed!);
+    if (tick === 200) {
+      for (const player of [2, 3, 4, 5] as const) {
+        const at = town(player);
+        say(tick, { kind: 'order', player, entityIds: mobile(player), target: { x: at.x - 4, y: at.y - 3 } });
+      }
     }
-    if (tick === 10) log.push({ tick, command: concede(3) });
-    if (tick === 20) log.push({ tick, command: concede(4) });
-    if (tick === 31) log.push({ tick, command: concede(5) });
+    if (tick === 300) {
+      for (const player of [2, 4, 5] as const) {
+        const at = town(player);
+        say(tick, { kind: 'order', player, entityIds: mobile(player), target: { x: at.x + 8, y: at.y - 2 } });
+      }
+    }
+    // Concede 1 first, then team 2 seat by seat; the last falls on the final
+    // tick so the battle runs to exactly LENGTH before team victory.
+    if (tick === 160) say(tick, concede(1));
+    if (tick === 260) say(tick, concede(3));
+    if (tick === 360) say(tick, concede(4));
+    if (tick === LENGTH - 1) say(tick, concede(5));
+    if (CHECKPOINTS.includes(tick)) {
+      const snapshot: GameState = JSON.parse(JSON.stringify(live));
+      assertSeatInvariant(snapshot);
+      resumed.push(snapshot);
+    }
     expect(matchOver(live)).toBe(false);
-    for (const state of [live, replay, resumed]) {
-      if (!state) continue;
+    for (const state of [live, replay, ...resumed]) {
       for (const entry of log) if (entry.tick === tick) {
         const command = JSON.parse(JSON.stringify(entry.command));
         expect(validateCommandForState(state, command)).toBe(true);
@@ -304,7 +400,11 @@ it('plays a five-army conquest using only public commands; replay and JSON resum
       assertSeatInvariant(state);
       if (state !== live) {
         expect(synchronizationHash(state)).toBe(synchronizationHash(live));
-        expect(checksumState(state)).toBe(checksumState(live));
+        // The canonical checksum is the in-memory replay contract. JSON
+        // transport drops undefined properties and their later insertion
+        // order is not game state (checksum.ts), so a JSON-resumed copy
+        // guarantees the sorted synchronization hash alone.
+        if (state === replay) expect(checksumState(state)).toBe(checksumState(live));
       }
     }
   }
@@ -312,6 +412,12 @@ it('plays a five-army conquest using only public commands; replay and JSON resum
   expect(live.teamVictory).toEqual({ team: 1, seats: [1, 2] });
   expect(live.winner).toBeUndefined();
   expect(matchOver(live)).toBe(true);
+  // Every checkpoint's resumed copy reached the same end of the same battle.
+  for (const state of resumed) {
+    expect(state.tick).toBe(live.tick);
+    expect(state.teamVictory).toEqual(live.teamVictory);
+    expect(synchronizationHash(state)).toBe(synchronizationHash(live));
+  }
   expect(describeObservation(observe(live, 1))).toContain('result: victory');
   expect(describeObservation(observe(live, 3))).toContain('result: defeat');
   expect(teamScores(live)[1]).toBe(calculateScore(live, 1).total + calculateScore(live, 2).total);
@@ -319,7 +425,7 @@ it('plays a five-army conquest using only public commands; replay and JSON resum
   final.teamVictory!.seats.pop();
   expect(live.teamVictory!.seats).toEqual([1, 2]);
   stepGame(live);
-  expect(live.tick).toBe(32);
+  expect(live.tick).toBe(LENGTH);
   const corrupt = structuredClone(live);
   corrupt.teamVictory!.seats.push(5);
   expect(() => assertSeatInvariant(corrupt)).toThrow('teamVictory');

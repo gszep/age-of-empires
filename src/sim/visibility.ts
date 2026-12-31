@@ -91,6 +91,9 @@ export function updateVisibility(state: GameState): void {
   const players = occupiedSeats(state);
   // Share the sight granted by Spies too, not the research journal. Team
   // numbers are bounded 1..5, so no per-player sets or nested research scans.
+  // Every sameSide/armySeat answer below is the cached roster index of
+  // army-teams.ts (#374 review): O(1) per seat and entity, built once per
+  // roster object, never re-allocated per tick and never serialized.
   let spyingTeams = 0;
   if (state.mode !== 'regicide') for (const player of players) {
     if ((playerAttributeFor(state, player, 'spies') ?? 0) > 0) {

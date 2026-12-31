@@ -2,12 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   asymmetryScore, metricAsymmetry, playerMetricPaths, summarize, worstSeeds,
   measureRoute, layoutSnapshot, variation, metricVariation, closestLayouts,
+  armyBoardQuality, type ArmyBoardQuality,
   type KindQuality, type PlayerQuality, type QualityKind, type SeedQuality,
 } from './map-quality';
-import { createGame } from './game';
-import { FALLBACK_RULES } from './data';
+import { addNode, createGame, placementLegal } from './game';
+import { createArmyGame } from './army-scenario';
+import { checksumState } from './checksum';
+import { FALLBACK_RULES, groundAllows, restrictionOf } from './data';
+import { selectArabiaBiome, TERRAIN_WATER } from './mapgen';
+import { seedFrom } from './random';
+import { biomeOf } from '../view/scatter';
 import { buildNavGrid } from './nav';
-import type { GameState } from './types';
+import type { GameState, PlayerId } from './types';
 
 const kind = (within12: number, nearest: number | null): KindQuality =>
   ({ within12, within20: within12, within30: within12, nearest });
@@ -109,6 +115,138 @@ describe('measurement derivations', () => {
     expect(asymmetryScore(record(1, 0, 2, 10))).toBeNull();
     expect(asymmetryScore({ ...record(1, 2, 2, 10), error: 'failed' })).toBeNull();
   });
+});
+
+describe('five-seat army map quality across seeds (#374/#366)', () => {
+  /** The canonical 2v3: seats 1-2 allied against seats 3-5. */
+  const fiveSeats = () => [1, 2, 3, 4, 5].map(id => ({
+    id: id as PlayerId, team: id <= 2 ? 1 : 2, civ: FALLBACK_RULES.civilization.key,
+  }));
+
+  /** The task's own gates, per seed: fair clearance between Town Centers,
+   * walkable routes to every seat, and the named starting resources present
+   * for every seat on the generated board. */
+  const gates = (quality: ArmyBoardQuality, label: string): void => {
+    expect(quality.error, label).toBeNull();
+    expect(quality.minSeparation, label).toBeGreaterThanOrEqual(45);
+    expect(quality.routes.every(route => route.exists && (route.steps ?? 0) > 0), label).toBe(true);
+    expect(quality.routes, label).toHaveLength(4);
+    expect(quality.seats.map(s => s.seat), label).toEqual([1, 2, 3, 4, 5]);
+    for (const seat of quality.seats) {
+      const where = `${label} seat ${seat.seat}`;
+      expect(seat.kinds.berries.within20, `${where} forage`).toBe(6);
+      expect(seat.kinds.gold.within30, `${where} gold`).toBeGreaterThanOrEqual(7);
+      expect(seat.kinds.stone.within30, `${where} stone`).toBeGreaterThanOrEqual(5);
+      expect(seat.kinds.sheep.within20, `${where} sheep`).toBeGreaterThanOrEqual(4);
+      expect(seat.kinds.boar.within30, `${where} boar`).toBe(2);
+      expect(seat.kinds.deer.within30, `${where} deer`).toBe(4);
+      expect(seat.forestEdge ?? Infinity, `${where} wood`).toBeLessThanOrEqual(34);
+      // Secondary groups may be farther out, but not lost or shared.
+      expect(seat.kinds, where).toMatchObject({
+        gold: { reachable: 15 }, stone: { reachable: 9 }, sheep: { reachable: 8 },
+      });
+    }
+  };
+
+  it('credits only the closer seat, rejects sealed work faces and does not count a long detour as nearby', () => {
+    const state = createArmyGame(1, FALLBACK_RULES, fiveSeats().slice(1, 3));
+    state.entities = state.entities.filter(e => e.owner !== 0);
+    // The two east-side villager spawns are now 52 tiles apart.
+    for (const e of state.entities) if (e.owner === 3) e.position.y -= 32;
+    addNode(state, 'gold', { x: 60.5, y: 45.5 }); // within 30 of both, nearer seat 3
+    addNode(state, 'berries', { x: 70.5, y: 18.5 });
+    const open = armyBoardQuality(state);
+    expect(open.seats.map(s => s.kinds.gold.within30)).toEqual([0, 1]);
+    expect(open.seats[0].kinds.berries.within20).toBe(1);
+    expect(open.routes[0].exists).toBe(true);
+    // Replace the cached terrain array. Walking around the water still
+    // reaches the berries, but they no longer qualify as opening food.
+    state.terrain = state.terrain.map((id, i) =>
+      i % state.width === 65 && Math.floor(i / state.width) < 41 ? TERRAIN_WATER : id);
+    expect(armyBoardQuality(state).seats[0].kinds.berries).toMatchObject({ reachable: 1, within20: 0 });
+    state.terrain = state.terrain.map((_, i) => Math.floor(i / state.width) === 54 ? TERRAIN_WATER : 0);
+    for (const [dx, dy] of [[1, 0], [0, -1], [-1, 0], [0, 1]]) {
+      addNode(state, 'tree', { x: 70.5 + dx, y: 18.5 + dy });
+    }
+    const sealed = armyBoardQuality(state);
+    expect(sealed.routes[0].exists).toBe(false);
+    expect(sealed.seats[0].kinds.berries).toMatchObject({ nearest: null, reachable: 0, within20: 0 });
+    // The nearer seat cannot reach the gold; do not reassign it to seat 2.
+    expect(sealed.seats.map(s => s.kinds.gold.within30)).toEqual([0, 0]);
+  });
+
+  const checkArabia = (state: GameState) => {
+    expect(state.mapgenVersion).toBe(1);
+    const b = selectArabiaBiome({ seed: seedFrom(state.matchSeed ^ 0x5ee_d1) });
+    expect(biomeOf(state)).toEqual(b);
+    const allowed = new Set([1, 2, b.base, b.blendA, b.blendB, b.blendC, b.blendD,
+      b.forest, b.forestVariationA, b.forestVariationB, b.forestBlend, b.stragglerForest, b.stragglerForestVariation]);
+    expect([...new Set(state.terrain)].filter(id => !allowed.has(id)), b.name).toEqual([]);
+    expect(state.terrain).toContain(b.base);
+  };
+
+  it('keeps the rolled quicksand biome without putting a TC or deer on forbidden terrain', () => {
+    for (const seed of [23, 30]) {
+      const state = createArmyGame(seed, FALLBACK_RULES, fiveSeats(), { map: 'arabia' });
+      checkArabia(state);
+      expect(state.terrain).toContain(46);
+      const empty = { ...state, entities: state.entities.filter(e => e.kind !== 'town-center') };
+      for (const e of state.entities) {
+        if (e.kind === 'town-center') expect(placementLegal(empty, e.kind, e.position, 'x', e.owner).ok).toBe(true);
+        if (e.kind === 'deer') {
+          const tile = Math.floor(e.position.y) * state.width + Math.floor(e.position.x);
+          expect(groundAllows(state.rules, restrictionOf(state.rules, e), state.terrain[tile])).toBe(true);
+        }
+      }
+    }
+  });
+
+  const seedsOneToTwenty = (map: 'arabia' | 'black-forest'): void => {
+    const layouts = new Set<string>();
+    const separations: number[] = [];
+    for (let seed = 1; seed <= 20; seed++) {
+      const state = createArmyGame(seed, FALLBACK_RULES, fiveSeats(), { map });
+      const quality = armyBoardQuality(state);
+      const label = `${map} seed ${seed}`;
+      gates(quality, label);
+      const trees = state.entities.filter(e => e.node === 'tree');
+      // Final counts include cleanup and stragglers, less ponds/roads.
+      // On Black Forest exclude the background wall outside player lands.
+      if (map === 'arabia') {
+        checkArabia(state);
+        expect(trees.length, label).toBeGreaterThanOrEqual(5 * 460);
+      } else {
+        expect(state.mapgenVersion).toBe(4);
+        const inClearing = trees.filter(e =>
+          state.landIds![Math.floor(e.position.y) * state.width + Math.floor(e.position.x)] > 0);
+        expect(inClearing.length, label).toBeGreaterThanOrEqual(5 * 128);
+        expect(trees.length, label).toBeGreaterThan(state.terrain.length / 2);
+        for (const seat of quality.seats) expect(seat.kinds.straggler.within12, label).toBeGreaterThanOrEqual(5);
+      }
+      separations.push(quality.minSeparation);
+      layouts.add(layoutSnapshot(state).starts);
+    }
+    // Start variety: different seeds rotate the arcs, so no single fixed
+    // layout repeats across the batch.
+    expect(layouts.size).toBeGreaterThanOrEqual(12);
+    expect(Math.min(...separations)).toBeGreaterThanOrEqual(45);
+    expect(Math.max(...separations)).toBeGreaterThan(Math.min(...separations));
+  };
+
+  it('keeps Arabia five-seat starts separated, resourced, connected and varied across seeds 1-20',
+    () => seedsOneToTwenty('arabia'), 300_000);
+
+  it('keeps Black Forest v4 five-seat starts separated, resourced, connected and varied across seeds 1-20',
+    () => seedsOneToTwenty('black-forest'), 300_000);
+
+  it('deals deterministic five-seat boards per seed on both army maps', () => {
+    for (const map of ['arabia', 'black-forest'] as const) {
+      expect(checksumState(createArmyGame(5, FALLBACK_RULES, fiveSeats(), { map })))
+        .toBe(checksumState(createArmyGame(5, FALLBACK_RULES, fiveSeats(), { map })));
+      expect(checksumState(createArmyGame(6, FALLBACK_RULES, fiveSeats(), { map })))
+        .not.toBe(checksumState(createArmyGame(5, FALLBACK_RULES, fiveSeats(), { map })));
+    }
+  }, 120_000);
 });
 
 const player = (gold: number, forestEdge: number): PlayerQuality =>

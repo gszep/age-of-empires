@@ -1,6 +1,6 @@
 /**
  * Opt-in army match creator (#374, first vertical slice): deals one command
- * seat per roster army onto a flat-land board and then hands the state to
+ * seat per roster army onto a flat or generated board and hands the state to
  * the one authoritative engine. This module only deals the opening — the
  * same `GameState` shape, the same rules tables, the same placement
  * legality, one fog per seat, and the real `stepGame`/`applyCommand`.
@@ -10,22 +10,25 @@
  * simulation data (id, team, civilisation). Roster controllers — including
  * live-model references — are server/GUI data and never enter `src/sim`.
  *
- * First-slice bounds, deliberately: a fixed flat board with one legal
- * start per seat (not generalized mapgen), no lobby, no record schema, no
+ * The fixed flat board remains the default. No lobby, record schema,
  * controllers or diplomacy changes. Teams are fixed at launch. Legacy `createGame`
  * matches never see any of this: their state and checksums are unchanged.
  */
-import { FALLBACK_RULES, NODE_OF_RESOURCE, isUnit } from './data';
+import { FALLBACK_RULES, NODE_OF_RESOURCE, groundAllows, isUnit, isBuilding, restrictionOf } from './data';
 import type { GameRules, NodeKind } from './data';
 import { civilizationRules, rulesForPlayer } from './civilizations';
 import { validPopulationLimit } from './population';
 import { seedFrom } from './random';
 import {
-  MAP_TILES, activateAutomaticTechnologies, addStartingEntity, addNode, placementLegal, recalculatePopulation,
+  MAP_TILES, activateAutomaticTechnologies, addStartingEntity, addNode, buildingFootprint,
+  placementLegal, recalculatePopulation,
 } from './game';
+import { levelStartingFootprint } from './elevation';
+import { buildNavGrid, distance, halfExtent } from './nav';
+import { ARMY_MAP_TILES, armyStarts, generateArmyMap, MAPS } from './mapgen';
 import { createVisibility, updateVisibility } from './visibility';
 import { ARMY_TEAM_MAX, assertSeatInvariant, isSeat, SEAT_MAX, seatRecords } from './army-teams';
-import type { GameMode, GameState, PlayerId, Point, ResourceKind } from './types';
+import type { AnimalKind, GameMode, GameState, PlayerId, Point, ResourceKind } from './types';
 
 /**
  * Neutral per-seat launch data: which seat, which team, which civilisation.
@@ -45,6 +48,13 @@ export interface ArmyScenarioOptions {
   populationLimit?: number;
   mode?: GameMode;
   wonderVictory?: boolean;
+  /**
+   * Opt-in real board (#374/#366): `'arabia'` or `'black-forest'` (dealt as
+   * v4) generates the match on a real generated map, one start per seat on
+   * team arcs, instead of the default fixed flat-land prototype board.
+   * Unsupported map names are refused fail-closed before any state exists.
+   */
+  map?: string;
 }
 
 /** Reasons shared with the lobby; never silently downgrade a requested mode. */
@@ -139,7 +149,12 @@ export function createArmyGame(
     if (!rules.nodes[node]) throw new Error(`rules carry no ${node} node for the army scenario`);
   }
 
-  const size = MAP_TILES * MAP_TILES;
+  const mapName = options.map;
+  if (mapName !== undefined && mapName !== 'arabia' && mapName !== 'black-forest') {
+    throw new Error(`army matches are not dealt on ${mapName} boards yet`);
+  }
+  const board = mapName ? ARMY_MAP_TILES : MAP_TILES;
+  const size = board * board;
   const state: GameState = {
     scoreVersion: 1,
     researchQueueVersion: 1,
@@ -150,7 +165,8 @@ export function createArmyGame(
     settlementReseedVersion: 1,
     farmMotionVersion: 1,
     attackMotionVersion: 1,
-    movingSeparationVersion: 1,
+    // New generated matches use v17 settling. Keep the flat control reproducible.
+    movingSeparationVersion: mapName ? 2 : 1,
     gridSpawnVersion: 1,
     ...(populationLimit !== undefined ? { populationLimit } : {}),
     // The validated roster's seat and team split, as neutral data.
@@ -158,10 +174,12 @@ export function createArmyGame(
     rules,
     seed: seedFrom(seed || 1),
     matchSeed: seedFrom(seed || 1),
-    tick: 0, nextId: 1, width: MAP_TILES, height: MAP_TILES,
+    tick: 0, nextId: 1, width: board, height: board,
     entities: [], projectiles: [],
-    terrain: new Array(size).fill(LAND_TERRAIN),
-    elevation: new Array(size).fill(0),
+    // A generated board is dealt below, after the seats' own openings exist;
+    // createGame generates the same way, from the same empty arrays.
+    terrain: mapName ? [] : new Array(size).fill(LAND_TERRAIN),
+    elevation: mapName ? [] : new Array(size).fill(0),
     players: seatRecords(ordered.map(seat => seat.id), seat => {
       const setup = ordered.find(candidate => candidate.id === seat)!;
       return {
@@ -175,7 +193,13 @@ export function createArmyGame(
   };
   state.visibility = createVisibility(state);
 
-  const starts = startsFor(ordered.length);
+  // The real board's starts (#374): allies share one arc of the ring, the
+  // opposing team the arc opposite, rotated per seed. The flat prototype
+  // board keeps its fixed ring. The start stream is derived from the match
+  // seed, so the board's own draws never depend on how many starts cost.
+  const starts = mapName
+    ? armyStarts({ seed: seedFrom((seed || 1) ^ 0x5eed5) }, board, board, ordered.map(seat => seat.team))
+    : startsFor(ordered.length);
   ordered.forEach((seat, index) => {
     const start = starts[index];
     const seatRules = rulesForPlayer(state, seat.id);
@@ -194,9 +218,51 @@ export function createArmyGame(
       ? requestedScout : 'scout-cavalry';
     addStartingEntity(state, scoutKind, seat.id, tileCentre(start.x + 8, start.y), seatRules.units[scoutKind]);
   });
-  for (const start of starts) {
-    for (const slot of START_NODES) {
-      addNode(state, NODE_OF_RESOURCE[slot.resource], tileCentre(start.x + slot.dx, start.y + slot.dy));
+  if (mapName) {
+    // Keep the marker the view needs to reconstruct the dressing stream.
+    state.mapgenVersion = mapName === 'arabia' ? 1 : 4;
+    const dealt = generateArmyMap({
+      rng: state, width: state.width, height: state.height,
+      mapgenVersion: state.mapgenVersion,
+      openingGrid: terrain => buildNavGrid({ ...state, terrain }),
+      nodes: rules.nodes,
+      free: at => armyFreeSpot(state, at),
+      place: (kind, at) => {
+        if (kind === 'sheep' || kind === 'deer' || kind === 'boar') addGaiaAnimal(state, kind, at);
+        else addNode(state, kind as NodeKind, at);
+      },
+    }, MAPS[mapName], starts);
+    // Nav caches terrain by array identity. Keep the grid used for opening
+    // placement separate from the final, footprint-corrected dressing.
+    state.terrain = dealt.biome ? dealt.terrain.slice() : dealt.terrain;
+    state.elevation = dealt.elevation;
+    state.landIds = dealt.landIds;
+    for (const home of state.entities) {
+      if (home.kind === 'resource') continue;
+      // Quicksand admits villagers but not TCs or deer. Restore the biome's
+      // base only where a blend would invalidate a spawn, without re-rolling
+      // the biome or moving any objects.
+      if (dealt.biome) {
+        const profile = rulesForPlayer(state, home.owner);
+        const row = restrictionOf(profile, home);
+        const half = isBuilding(home.kind) ? halfExtent(home) : { x: 0.5, y: 0.5 };
+        const at = home.position;
+        for (let y = Math.floor(at.y - half.y); y < at.y + half.y; y++) {
+          for (let x = Math.floor(at.x - half.x); x < at.x + half.x; x++) {
+            const tile = y * board + x;
+            if (state.terrain[tile] === 46 && !groundAllows(profile, row, 46)) state.terrain[tile] = dealt.biome.base;
+          }
+        }
+      }
+      if (home.kind === 'town-center' && home.owner !== 0) {
+        levelStartingFootprint(state, home.position, buildingFootprint(state, home.kind, 'x', home.owner));
+      }
+    }
+  } else {
+    for (const start of starts) {
+      for (const slot of START_NODES) {
+        addNode(state, NODE_OF_RESOURCE[slot.resource], tileCentre(start.x + slot.dx, start.y + slot.dy));
+      }
     }
   }
 
@@ -205,4 +271,40 @@ export function createArmyGame(
   updateVisibility(state);
   assertSeatInvariant(state);
   return state;
+}
+
+/** The generator's `free` probe on a dealt army board (#374): the same edge,
+ * footprint and unit-distance policy as game.ts's private `freeSpot`, which
+ * is not exported. The board is still being dealt here, so like createGame
+ * the generator runs before any terrain exists and the ground itself is not
+ * consulted. */
+function armyFreeSpot(state: GameState, at: Point): boolean {
+  if (at.x - 0.5 < 0 || at.x + 0.5 > state.width || at.y - 0.5 < 0 || at.y + 0.5 > state.height) {
+    return false;
+  }
+  for (const entity of state.entities) {
+    if (entity.dead) continue;
+    if (isUnit(entity.kind)) {
+      if (distance(at, entity.position) < 0.5 + entity.radius) return false;
+    } else if (isBuilding(entity.kind) || entity.kind === 'resource') {
+      if (Math.abs(at.x - entity.position.x) < 0.5 + halfExtent(entity).x
+        && Math.abs(at.y - entity.position.y) < 0.5 + halfExtent(entity).y) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Gaia's opening animals. game.ts's private `addAnimal` is not exported, and
+ * the occupied-seat constructor refuses owner 0 — so the record it deals is
+ * built here directly: animals stay gaia, huntable and food-carrying, the
+ * same shape the two-player board's own generator places.
+ */
+function addGaiaAnimal(state: GameState, kind: AnimalKind, at: Point): void {
+  const rules = state.rules.units[kind];
+  state.entities.push({
+    id: state.nextId++, kind, owner: 0, position: { ...at }, hp: rules.hp, maxHp: rules.hp,
+    radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
+    resourceKind: 'food', amount: rules.foodAmount ?? 0,
+  });
 }

@@ -8,8 +8,10 @@
  * summarises what the generator dealt (#366 is measurement, not policy).
  */
 
-import { distance, findPath, type NavGrid } from './nav';
-import type { GameState, Point } from './types';
+import { rulesForPlayer } from './civilizations';
+import { armyWalkSteps } from './mapgen';
+import { buildNavGrid, distance, findPath, isBlocked, type NavGrid } from './nav';
+import type { GameState, PlayerId, Point } from './types';
 
 /** Distance bands, in tiles, measured from the Town Center (task #366). */
 export const QUALITY_RADII = [12, 20, 30] as const;
@@ -296,4 +298,123 @@ export function worstSeeds(
       value: by === 'asymmetry' ? asymmetryScore(record) : record.path.steps,
       error: record.error,
     }));
+}
+
+// ---------------------------------------------------------------------------
+// Five-seat army boards (#374/#366)
+
+/** Exclusive opening, measured by the larger of TC distance and walking
+ * steps (including the work face). A nearby object behind a long detour
+ * is not an opening resource. */
+export interface ArmySeatQuality extends PlayerQuality {
+  seat: PlayerId;
+  /** Include secondary groups outside the three opening bands. */
+  kinds: Record<QualityKind, KindQuality & { reachable: number }>;
+}
+
+/** Everything measured for one generated army board. */
+export interface ArmyBoardQuality {
+  seats: ArmySeatQuality[];
+  /** The smallest straight-line Town Center separation on the board, in tiles. */
+  minSeparation: number;
+  /** One walking route per further seat from the first seat's Town Center:
+   * a connected match, not sealed pens. `steps` is the found path's length;
+   * `exists` is false when no route or no path confirms the flood fill. */
+  routes: { seat: PlayerId; exists: boolean; steps: number | null }[];
+  /** Generation failure message, or null when the board was dealt. */
+  error: string | null;
+}
+
+/**
+ * Measure the dealt board, not the generator's group records. Attribute
+ * each live resource to its unique nearest Town Center, then test access
+ * on the final villager grid. Ties and unreachable objects credit nobody.
+ */
+export function armyBoardQuality(state: GameState): ArmyBoardQuality {
+  const { width } = state;
+  const centers = state.entities
+    .filter(e => e.kind === 'town-center' && e.owner !== 0 && !e.dead)
+    .sort((a, b) => a.owner - b.owner)
+    .map(e => ({ seat: e.owner as PlayerId, at: e.position }));
+  const inBoard = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < state.width && y < state.height;
+  // The straggler isolation proxy and forest-edge definition, as in
+  // tools/map_quality.mts: a lone tree keeps the +/-2 box clear of other
+  // trees, and a forest-edge tile has a 4-neighbour outside the wood.
+  const treeAt = new Set<number>();
+  for (const entity of state.entities) {
+    if (entity.kind !== 'resource' || entity.node !== 'tree' || entity.dead) continue;
+    treeAt.add(Math.floor(entity.position.y) * width + Math.floor(entity.position.x));
+  }
+  const isStragglerTile = (x: number, y: number): boolean => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if (!dx && !dy) continue;
+        if (inBoard(x + dx, y + dy) && treeAt.has((y + dy) * width + x + dx)) return false;
+      }
+    }
+    return true;
+  };
+  const seats: ArmySeatQuality[] = centers.map(({ seat }) => {
+    const kinds = {} as ArmySeatQuality['kinds'];
+    for (const kind of QUALITY_KINDS) {
+      kinds[kind] = { within12: 0, within20: 0, within30: 0, nearest: null, reachable: 0 };
+    }
+    return { seat, kinds, forestEdge: null };
+  });
+  const walks = centers.map(({ seat, at }) => {
+    const grid = buildNavGrid(state, undefined, seat, rulesForPlayer(state, seat).units.villager.terrainRestriction);
+    return { grid, steps: armyWalkSteps(grid, at) };
+  });
+  for (const entity of state.entities) {
+    if (entity.dead || entity.owner !== 0 || (entity.amount ?? 0) <= 0) continue;
+    const kind = entity.kind === 'resource' ? entity.node : entity.kind;
+    if (kind !== 'tree' && kind !== 'berries' && kind !== 'gold' && kind !== 'stone'
+      && kind !== 'sheep' && kind !== 'deer' && kind !== 'boar') continue;
+    const x = Math.floor(entity.position.x), y = Math.floor(entity.position.y);
+    if (!inBoard(x, y)) continue;
+    const tile = y * width + x;
+    let owner = -1, best = Infinity;
+    for (const [i, { at }] of centers.entries()) {
+      const d = (at.x - entity.position.x) ** 2 + (at.y - entity.position.y) ** 2;
+      if (d < best) { owner = i; best = d; }
+      else if (d === best) owner = -1;
+    }
+    if (owner === -1) continue;
+    const { grid, steps } = walks[owner];
+    if (steps[tile] < 0 || (entity.kind !== 'resource' && grid.blocked[tile])) continue;
+    const d = Math.max(Math.sqrt(best), steps[tile]);
+    const seat = seats[owner];
+    if (kind === 'tree' && !isStragglerTile(x, y)) {
+      // Only a reachable cardinal work face can have a step count.
+      seat.forestEdge = Math.min(seat.forestEdge ?? Infinity, d);
+      continue;
+    }
+    const quality = seat.kinds[kind === 'tree' ? 'straggler' : kind];
+    quality.reachable++;
+    if (d <= QUALITY_RADII[0]) quality.within12++;
+    if (d <= QUALITY_RADII[1]) quality.within20++;
+    if (d <= QUALITY_RADII[2]) quality.within30++;
+    quality.nearest = Math.min(quality.nearest ?? Infinity, d);
+  }
+  let minSeparation = Infinity;
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = i + 1; j < centers.length; j++) {
+      minSeparation = Math.min(minSeparation, distance(centers[i].at, centers[j].at));
+    }
+  }
+  // Confirm actual routes between the same free east-side spawn tiles.
+  // A partial findPath ending short of a sealed goal is not a connection.
+  const east = (p: Point) => ({ x: Math.floor(p.x) + 2.5, y: Math.floor(p.y) + 0.5 });
+  const routes: ArmyBoardQuality['routes'] = [];
+  for (const { seat, at } of centers.slice(1)) {
+    const { grid, steps } = walks[0];
+    const goal = east(at), gx = Math.floor(goal.x), gy = Math.floor(goal.y);
+    const reached = !isBlocked(grid, gx, gy) && steps[gy * width + gx] >= 0;
+    const path = reached ? findPath(grid, east(centers[0].at), goal) : undefined;
+    const last = path?.at(-1);
+    const exists = last?.x === goal.x && last.y === goal.y;
+    routes.push({ seat, exists, steps: exists ? path!.length : null });
+  }
+  return { seats, minSeparation, routes, error: null };
 }

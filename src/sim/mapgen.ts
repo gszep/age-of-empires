@@ -27,6 +27,7 @@ import relicReference from './refdata/relic-placement.json';
 import legacyBlackForestReference from './refdata/black-forest-48987.json';
 import fishReference from './refdata/islands-fish.json';
 import { FALLBACK_RULES, OPEN_WATER_TERRAINS } from './data';
+import type { NavGrid } from './nav';
 import { random01, seedFrom } from './random';
 import type { AnimalKind, BuildingKind, Point, UnitKind } from './types';
 
@@ -784,6 +785,25 @@ function excludeAround(
   for (let row = top; row < bottom; row++) excluded.fill(1, row * width + left, row * width + right);
 }
 
+/** Pop seed tiles from a candidate order, keeping them `separation` apart. */
+function pickSeedTiles(
+  ctx: MapgenContext, order: number[], count: number, separation: number,
+  ok: (x: number, y: number) => boolean,
+): { x: number; y: number }[] {
+  const seeds: { x: number; y: number }[] = [];
+  const excluded = new Uint8Array(ctx.width * ctx.height);
+  for (const tile of order) {
+    if (seeds.length >= count) break;
+    if (excluded[tile]) continue;
+    const x = tile % ctx.width;
+    const y = Math.floor(tile / ctx.width);
+    if (!ok(x, y)) continue;
+    seeds.push({ x, y });
+    excludeAround(excluded, ctx.width, x, y, separation);
+  }
+  return seeds;
+}
+
 /**
  * Generate the board: the players' woods first (terrain runs before objects
  * in the original's phase order), then the opening objects. `starts[0]` is
@@ -896,20 +916,7 @@ export function generateMap(
   const pickSeeds = (
     order: number[], count: number, separation: number,
     ok: (x: number, y: number) => boolean,
-  ): { x: number; y: number }[] => {
-    const seeds: { x: number; y: number }[] = [];
-    const excluded = new Uint8Array(ctx.width * ctx.height);
-    for (const tile of order) {
-      if (seeds.length >= count) break;
-      if (excluded[tile]) continue;
-      const x = tile % ctx.width;
-      const y = Math.floor(tile / ctx.width);
-      if (!ok(x, y)) continue;
-      seeds.push({ x, y });
-      excludeAround(excluded, ctx.width, x, y, separation);
-    }
-    return seeds;
-  };
+  ): { x: number; y: number }[] => pickSeedTiles(ctx, order, count, separation, ok);
 
   // A baked terrain layer is the geography, laid down whole and unmirrored,
   // exactly as DE's own Real World maps fix the ground and randomise only the
@@ -1458,6 +1465,54 @@ export function generateMap(
   return { terrain, elevation, landIds };
 }
 
+/**
+ * The cheapest forest route between two start tiles, cleared three wide so
+ * no Town Center sits trapped behind the wood. Source connection costs: base
+ * forest 6, variant A 8, variant B 6, spawn 1. The two-player board passes
+ * its `reflect` so both equal-cost halves are reserved when tie-breaking
+ * picks an asymmetric one; an army board (#374) passes none and keeps the
+ * route alone. No RNG is consumed: the carve is a pure function of the
+ * terrain it is handed.
+ */
+function carveForestRoute(
+  ctx: MapgenContext, terrain: number[], forest: Uint8Array, reserved: Uint8Array,
+  from: number, to: number, reflect?: (tile: number) => number,
+): void {
+  const area = terrain.length;
+  const distance = new Float64Array(area).fill(Infinity);
+  const parent = new Int32Array(area).fill(-1);
+  const queue = new Frontier();
+  distance[from] = 0;
+  queue.push(from % ctx.width, Math.floor(from / ctx.width), 0);
+  // Both bounded starts are inside this connected rectangle. Every interior
+  // tile has finite cost (including forest), so the goal is always reached.
+  while (queue.size) {
+    const p = queue.pop()!, tile = p.y * ctx.width + p.x;
+    if (p.cost !== distance[tile]) continue;
+    if (tile === to) break;
+    for (const [dx, dy] of STEPS) {
+      const x = p.x + dx, y = p.y + dy;
+      if (x < 1 || x >= ctx.width - 1 || y < 2 || y >= ctx.height - 2) continue;
+      const next = y * ctx.width + x;
+      const cost = p.cost + ([10, 19, 89].includes(terrain[next]) ? terrain[next] === 19 ? 8 : 6 : 1);
+      if (cost >= distance[next]) continue;
+      distance[next] = cost; parent[next] = tile; queue.push(x, y, cost);
+    }
+  }
+  for (let tile = to; tile !== -1; tile = parent[tile]) {
+    const x = tile % ctx.width, y = Math.floor(tile / ctx.width);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx >= ctx.width || ny < 0 || ny >= ctx.height) continue;
+      const at = ny * ctx.width + nx;
+      for (const i of reflect ? [at, reflect(at)] : [at]) {
+        if (forest[i] || [10, 19, 89].includes(terrain[i])) terrain[i] = 5;
+        forest[i] = 0; reserved[i] = 1;
+      }
+    }
+  }
+}
+
 /** v4's supported Black Forest passes. Work on the scanning half and reflect
  * every change. Native RMS has independent lands; exact mirroring and the
  * four-neighbour shortest-path rasterizer are our existing fairness adapter,
@@ -1500,38 +1555,7 @@ function detailBlackForest(
   // equal-cost paths if tie-breaking chooses an asymmetric one.
   const from = Math.floor(starts[0].y) * ctx.width + Math.floor(starts[0].x);
   const to = Math.floor(starts[1].y) * ctx.width + Math.floor(starts[1].x);
-  const distance = new Float64Array(area).fill(Infinity);
-  const parent = new Int32Array(area).fill(-1);
-  const queue = new Frontier();
-  distance[from] = 0;
-  queue.push(from % ctx.width, Math.floor(from / ctx.width), 0);
-  // Both bounded starts are inside this connected rectangle. Every interior
-  // tile has finite cost (including forest), so the goal is always reached.
-  while (queue.size) {
-    const p = queue.pop()!, tile = p.y * ctx.width + p.x;
-    if (p.cost !== distance[tile]) continue;
-    if (tile === to) break;
-    for (const [dx, dy] of STEPS) {
-      const x = p.x + dx, y = p.y + dy;
-      if (x < 1 || x >= ctx.width - 1 || y < 2 || y >= ctx.height - 2) continue;
-      const next = y * ctx.width + x;
-      const cost = p.cost + ([10, 19, 89].includes(terrain[next]) ? terrain[next] === 19 ? 8 : 6 : 1);
-      if (cost >= distance[next]) continue;
-      distance[next] = cost; parent[next] = tile; queue.push(x, y, cost);
-    }
-  }
-  for (let tile = to; tile !== -1; tile = parent[tile]) {
-    const x = tile % ctx.width, y = Math.floor(tile / ctx.width);
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx, ny = y + dy;
-      if (nx < 0 || nx >= ctx.width || ny < 0 || ny >= ctx.height) continue;
-      const at = ny * ctx.width + nx;
-      for (const i of [at, reflect(at)]) {
-        if (forest[i] || [10, 19, 89].includes(terrain[i])) terrain[i] = 5;
-        forest[i] = 0; reserved[i] = 1;
-      }
-    }
-  }
+  carveForestRoute(ctx, terrain, forest, reserved, from, to, reflect);
 
   // RMS50% POND_GENERATION, one48-tile clump per player, avoidance14,
   // inner distance26 and spacing1. Its placeholder/avoidance painting is
@@ -1596,16 +1620,17 @@ function detailBlackForest(
 function generateHills(
   ctx: MapgenContext, passes: NonNullable<MapDescriptor['hills']>, elevation: number[],
   terrain: number[], forest: Uint8Array, starts: Point[], mirror: (p: Point) => Point,
+  wholeBoard = false,
 ): void {
-  const half = Math.floor(ctx.width / 2);
+  const half = wholeBoard ? ctx.width : Math.floor(ctx.width / 2);
   const scale = ctx.width * ctx.height / 10_000;
   for (const pass of passes) {
     const roll = randInt(ctx.rng, 100);
     let sum = 0;
     const level = pass.levels.find(entry => (sum += entry.chance) > roll) ?? pass.levels[0];
-    const tiles = Math.round(level.tiles * scale / 2);
+    const tiles = Math.round(level.tiles * scale / (wholeBoard ? 1 : 2));
     if (!tiles) continue;
-    const count = Math.max(1, Math.round(level.clumps * scale / 2));
+    const count = Math.max(1, Math.round(level.clumps * scale / (wholeBoard ? 1 : 2)));
     const ok = (x: number, y: number): boolean => {
       if (x < 0 || y < 0 || x >= half || y >= ctx.height) return false;
       const tile = y * ctx.width + x;
@@ -1713,10 +1738,11 @@ function nearNonWater(terrain: number[], width: number, height: number, reach: n
 }
 
 /** `set_tight_grouping`: flood outward on purely random costs -- a contiguous
- * lump you can put one mining camp against. */
+ * lump you can put one mining camp against. `mirror` is undefined on an army
+ * board (#374), where every seat's group is dealt once around its own start. */
 function placeTight(
   ctx: MapgenContext, spec: ObjectGroupSpec, x: number, y: number,
-  freeBoth: (x: number, y: number) => boolean, mirror: (p: Point) => Point,
+  freeBoth: (x: number, y: number) => boolean, mirror: ((p: Point) => Point) | undefined,
 ): number {
   const frontier = new Frontier();
   frontier.push(x, y, 0);
@@ -1730,9 +1756,9 @@ function placeTight(
     if (freeBoth(next.x, next.y)) {
       const here = tileCentre(next.x, next.y);
       ctx.place(spec.kind, here);
-      ctx.place(spec.kind, mirror(here));
+      if (mirror) ctx.place(spec.kind, mirror(here));
       placed++;
-    }
+    } else if (!mirror) continue; // Keep a staged army lump contiguous; never cross a wall.
     for (const [dx, dy] of STEPS) {
       const nx = next.x + dx;
       const ny = next.y + dy;
@@ -1746,7 +1772,7 @@ function placeTight(
 /** `set_loose_grouping`: a second candidate scan inside the group's radius. */
 function placeLoose(
   ctx: MapgenContext, spec: ObjectGroupSpec, x: number, y: number,
-  freeBoth: (x: number, y: number) => boolean, mirror: (p: Point) => Point,
+  freeBoth: (x: number, y: number) => boolean, mirror: ((p: Point) => Point) | undefined,
 ): number {
   const order = candidateOrder(ctx, tileCentre(x, y), spec.spread ?? 1);
   let placed = 0;
@@ -1757,8 +1783,451 @@ function placeLoose(
     if (!freeBoth(tx, ty)) continue;
     const here = tileCentre(tx, ty);
     ctx.place(spec.kind, here);
-    ctx.place(spec.kind, mirror(here));
+    if (mirror) ctx.place(spec.kind, mirror(here));
     placed++;
   }
   return placed;
+}
+
+// ---------------------------------------------------------------------------
+// Five-seat army boards (#374/#366)
+
+/** Lab choice for 2v3: use the 200-tile normal dimension (game.ts), not a
+ * claim about which map size or seating policy a native five-seat game uses. */
+export const ARMY_MAP_TILES = 200;
+
+/** Lab chord before snapping, not a minimum: flooring the anchors gives
+ * separations down to 51 tiles in the 2v3 seed sweep. Outer bands overlap. */
+const ARMY_START_CHORD = 52;
+
+/**
+ * One start per seat, on team arcs (#374): allies share an arc of the ring
+ * and the opposing team holds the arc opposite, so a 2v3 is two fronts, not
+ * five scattered corners. The whole arrangement is rotated by the match's
+ * own draw, so different seeds deal genuinely different boards instead of
+ * one fixed layout; within a team the seats are `step` apart, which is what
+ * holds the minimum separation on the ring. Pure: the same stream deals the
+ * same starts, and the caller owns the stream.
+ */
+export function armyStarts(
+  rng: { seed: number }, width: number, height: number, teams: number[],
+): Point[] {
+  if (teams.length < 2) throw new Error('army starts need at least two seats');
+  const teamIds = [...new Set(teams)].sort((a, b) => a - b);
+  if (teamIds.length < 2) throw new Error('army starts need at least two teams');
+  const cx = width / 2, cy = height / 2;
+  const radius = Math.min(width, height) / 2 - 20;
+  const step = 2 * Math.asin(Math.min(1, ARMY_START_CHORD / (2 * radius)));
+  const rotation = random01(rng) * 2 * Math.PI;
+  const starts: Point[] = new Array(teams.length);
+  for (const [index, team] of teamIds.entries()) {
+    const members = teams.map((t, seat) => [t, seat] as const).filter(([t]) => t === team);
+    const anchor = rotation + (index * 2 * Math.PI) / teamIds.length;
+    for (const [at, [, seat]] of members.entries()) {
+      const angle = anchor + (at - (members.length - 1) / 2) * step;
+      // Tile-corner anchors, like the two-player start: the Town Center's
+      // footprint stays a whole rectangle of tiles.
+      starts[seat] = {
+        x: Math.floor(cx + radius * Math.cos(angle)),
+        y: Math.floor(cy + radius * Math.sin(angle)),
+      };
+    }
+  }
+  return starts;
+}
+
+/** The cheapest tree of routes joining every start: carving more of the wood
+ * than a spanning tree needs would turn Black Forest into a meadow. */
+function armyRouteTree(starts: Point[]): [number, number][] {
+  const joined = [0];
+  const edges: [number, number][] = [];
+  const remaining = starts.map((_, seat) => seat).slice(1);
+  while (remaining.length) {
+    let best: { a: number; b: number; d: number } | undefined;
+    for (const a of joined) for (const b of remaining) {
+      const d = Math.hypot(starts[a].x - starts[b].x, starts[a].y - starts[b].y);
+      if (!best || d < best.d) best = { a, b, d };
+    }
+    edges.push([best!.a, best!.b]);
+    joined.push(best!.b);
+    remaining.splice(remaining.indexOf(best!.b), 1);
+  }
+  return edges;
+}
+
+/**
+ * Deal a real generated board for an army roster (#374/#366): the same
+ * descriptors, passes and primitives as the two-player generator above, but
+ * over every seat at once instead of one scanning half and its mirror. Each
+ * seat gets its own clearing (Black Forest), spawn wood (Arabia), opening
+ * resources and scout room around its start; the forest wall between seats
+ * is cut by the cheapest routes joining every start, so no Town Center is
+ * trapped; one biome is rolled per match exactly as the two-player board
+ * rolls it. Supported bases are grass (Arabia) and forest (Black Forest
+ * v4); baked and water boards are refused fail-closed. The v4 clearing ponds
+ * and their shore fish stay two-player-only here: they are dealt around one
+ * scanning start, and this slice does not reinvent them per seat.
+ *
+ * The two-player generator is untouched: this path only runs for opt-in army
+ * maps, and every derived stream keeps the two-player constants, so the two
+ * modes never share a draw.
+ */
+export function generateArmyMap(
+  ctx: MapgenContext & { openingGrid(terrain: number[]): NavGrid }, descriptor: MapDescriptor, starts: Point[],
+): { terrain: number[]; elevation: number[]; landIds: number[]; biome?: BiomeSpec } {
+  descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
+  if (descriptor.baked || descriptor.base === 'water') {
+    throw new Error('army matches are dealt on grown grass and forest boards only');
+  }
+  if (starts.length < 2) throw new Error('an army board needs at least two starts');
+  const forestV4 = descriptor === BLACK_FOREST_V4;
+  const area = ctx.width * ctx.height;
+  const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };
+  const relief = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xe1e_4) } };
+  const biome = descriptor === ARABIA && ctx.mapgenVersion === 1
+    ? selectArabiaBiome(dressing)
+    : descriptor.biomes?.length ? descriptor.biomes[randInt(dressing, descriptor.biomes.length)] : undefined;
+  const terrain = new Array<number>(area).fill(biome?.base ?? TERRAIN_GRASS);
+  const elevation = new Array<number>(area).fill(0);
+  const landIds = new Array<number>(area).fill(0);
+  const mask = new Uint8Array(area);
+  const reserved = new Uint8Array(area);
+  const free = (x: number, y: number): boolean =>
+    !reserved[y * ctx.width + x] && ctx.free(tileCentre(x, y));
+
+  // The avoid-start-areas field over every seat's start: the two-player
+  // rule unchanged, `(radius - distance) * fade` per start, capped at 101.
+  const avoid = descriptor.neutral?.avoid;
+  const startField = new Uint8Array(area);
+  if (avoid) {
+    for (let y = 0; y < ctx.height; y++) {
+      for (let x = 0; x < ctx.width; x++) {
+        let modifier = 0;
+        for (const s of starts) {
+          const reach = Math.floor(avoid.radius - Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y));
+          if (reach > 0) modifier += reach * avoid.fade;
+        }
+        startField[y * ctx.width + x] = Math.min(101, modifier);
+      }
+    }
+  }
+  const fadedFromStarts = (x: number, y: number): boolean =>
+    startField[y * ctx.width + x] <= randInt(ctx.rng, 100);
+
+  // Black Forest: one clearing per seat, grown from its own start and kept
+  // `clearance` from every land already grown (the script's
+  // `other_zone_avoidance_distance`), so the wood still separates seats.
+  if (descriptor.base === 'forest' && descriptor.land) {
+    const clearance = descriptor.land.clearance;
+    const avoided = new Uint8Array(area);
+    const halo = (x: number, y: number): void => {
+      for (let dy = -clearance; dy <= clearance; dy++) {
+        for (let dx = -clearance; dx <= clearance; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx >= 0 && ny >= 0 && nx < ctx.width && ny < ctx.height) avoided[ny * ctx.width + nx] = 1;
+        }
+      }
+    };
+    for (const [seat, start] of starts.entries()) {
+      const cx = Math.floor(start.x), cy = Math.floor(start.y);
+      const base = descriptor.land.baseSize;
+      // A seat's growth -- and its zone halo -- keeps every OTHER start's
+      // base stamp clear: the script's `base_size` disc is each player's
+      // guaranteed open start, and a neighbour's tendril must not swallow
+      // it and seal that Town Center into the wood.
+      const others = starts.filter((_, i) => i !== seat);
+      const room = (x: number, y: number): boolean =>
+        !avoided[y * ctx.width + x] && !tooClose(others, x, y, base + 2);
+      const land = new Uint8Array(area);
+      let stamped = 0;
+      const ring: { x: number; y: number }[] = [];
+      for (let y = Math.max(0, cy - base - 1); y <= Math.min(ctx.height - 1, cy + base + 1); y++) {
+        for (let x = Math.max(0, cx - base - 1); x <= Math.min(ctx.width - 1, cx + base + 1); x++) {
+          const d = Math.hypot(x - cx, y - cy);
+          // Unconditional, unlike the grown fringe: the stamp is the start
+          // itself, not a zone other lands may crowd out.
+          if (d <= base) {
+            land[y * ctx.width + x] = 1;
+            stamped++;
+          } else if (d <= base + 1.5) ring.push({ x, y });
+        }
+      }
+      growClumps(ctx, land, ring,
+        Math.max(0, Math.round(area * descriptor.land.percent / 100 / starts.length) - stamped),
+        room, descriptor.land.clumping ?? LAND_CLUMPING);
+      cleanMask(land, ctx.width, ctx.height, room);
+      // A lone tile of clearing out in the wood is not a clearing.
+      for (let y = 0; y < ctx.height; y++) {
+        for (let x = 0; x < ctx.width; x++) {
+          const tile = y * ctx.width + x;
+          if (!land[tile]) continue;
+          const beside = (x > 0 && land[tile - 1]) || (x < ctx.width - 1 && land[tile + 1])
+            || (y > 0 && land[tile - ctx.width]) || (y < ctx.height - 1 && land[tile + ctx.width]);
+          if (!beside) land[tile] = 0;
+        }
+      }
+      for (let tile = 0; tile < area; tile++) if (land[tile]) {
+        landIds[tile] = seat + 1;
+        terrain[tile] = biome?.base ?? TERRAIN_GRASS;
+        halo(tile % ctx.width, Math.floor(tile / ctx.width));
+      }
+    }
+    for (let tile = 0; tile < area; tile++) if (!landIds[tile]) mask[tile] = 1;
+  }
+
+  // Arabia's spawn woods: the two clumps per player, dealt per seat.
+  const forest = descriptor.playerForest;
+  if (forest) {
+    for (const start of starts) {
+      const playerSeeds = pickSeedTiles(ctx,
+        candidateOrder(ctx, start, forest.far), forest.groups, forest.groupSpacing,
+        (x, y) => !tooClose(starts, x, y, forest.near) && free(x, y));
+      growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
+        (x, y) => free(x, y) && !tooClose(starts, x, y, forest.near));
+    }
+  }
+
+  // NeutralSpec quotes ONE scanning half, i.e. one seat before reflection.
+  // No mirror here: budget five shares for five seats (Arabia 2300 tiles,
+  // Black Forest 640; 30 seeds either way), before cleanup, ponds and roads.
+  const neutral = descriptor.neutral;
+  if (neutral) {
+    const tiles = neutral.forest.tiles * starts.length;
+    const clumps = neutral.forest.clumps * starts.length;
+    const seeds = pickSeedTiles(ctx,
+      candidateOrderBox(ctx, 0, 0, ctx.width - 1, ctx.height - 1), clumps,
+      Math.floor(2 * Math.sqrt(tiles / clumps)),
+      (x, y) => !mask[y * ctx.width + x] && free(x, y) && fadedFromStarts(x, y));
+    growClumps(ctx, mask, seeds, tiles, (x, y) => free(x, y) && fadedFromStarts(x, y));
+  }
+
+  cleanMask(mask, ctx.width, ctx.height, (x, y) => free(x, y));
+
+  if (forestV4) {
+    // v4's own terrain passes over the whole board instead of the half: the
+    // same paints, percentages and local stream, reflected nowhere.
+    const local: MapgenContext = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xbf004) } };
+    for (let tile = 0; tile < area; tile++) terrain[tile] = mask[tile] ? 10 : 0;
+    const scale = area / 10_000;
+    for (const [paint, over, percent, clumps, clumping] of [
+      [19, 10, 10, 48, 20], [89, 10, 4, 64, 20], [19, 10, 2, 256, 20],
+      [5, 0, 8, 32, -10], [100, 0, 4, 24, 20], [3, 0, 4, 24, 20],
+    ]) {
+      const order = candidateOrderBox(local, 0, 0, ctx.width - 1, ctx.height - 1)
+        .filter(tile => terrain[tile] === over);
+      const seeds = order.slice(0, Math.max(1, Math.round(clumps * scale)))
+        .map(tile => ({ x: tile % ctx.width, y: Math.floor(tile / ctx.width) }));
+      const paintMask = new Uint8Array(area);
+      growClumps(local, paintMask, seeds, Math.round(order.length * percent / 100),
+        (x, y) => terrain[y * ctx.width + x] === over, clumping);
+      for (let tile = 0; tile < area; tile++) if (paintMask[tile]) terrain[tile] = paint;
+    }
+    // The wood between seats is cut by the cheapest routes joining every
+    // start, so no Town Center is trapped behind the forest wall.
+    for (const [a, b] of armyRouteTree(starts)) {
+      carveForestRoute(ctx, terrain, mask, reserved,
+        Math.floor(starts[a].y) * ctx.width + Math.floor(starts[a].x),
+        Math.floor(starts[b].y) * ctx.width + Math.floor(starts[b].x));
+    }
+  }
+
+  // Arabia's ponds: the same roll and levels, dealt whole-board from their
+  // own stream so a pond never moves a sheep.
+  if (descriptor.ponds) {
+    const pondStream = { seed: seedFrom(ctx.rng.seed ^ 0x90_4d) };
+    const roll = randInt(pondStream, 100);
+    let level = descriptor.ponds.levels[0];
+    for (let at = 0, sum = 0; at < descriptor.ponds.levels.length; at++) {
+      sum += descriptor.ponds.levels[at].chance;
+      if (roll < sum) { level = descriptor.ponds.levels[at]; break; }
+    }
+    const scale = area / 10_000;
+    const tiles = Math.round(level.tiles * scale);
+    const clumps = Math.max(tiles > 0 ? 1 : 0, Math.round(level.clumps * scale));
+    const deepInWood = (x: number, y: number): boolean => {
+      if (!mask[y * ctx.width + x]) return false;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) return false;
+          if (!mask[ny * ctx.width + nx]) return false;
+        }
+      }
+      return true;
+    };
+    const pondCtx: MapgenContext = { ...ctx, rng: pondStream };
+    const water = new Uint8Array(area);
+    if (tiles > 0) {
+      const seeds = pickSeedTiles(pondCtx,
+        candidateOrderBox(pondCtx, 0, 0, ctx.width - 1, ctx.height - 1), clumps,
+        Math.floor(2 * Math.sqrt(tiles / clumps)), deepInWood);
+      growClumps(pondCtx, water, seeds, tiles, deepInWood);
+    }
+    for (let tile = 0; tile < area; tile++) if (water[tile]) {
+      mask[tile] = 0;
+      reserved[tile] = 1;
+      terrain[tile] = TERRAIN_WATER;
+    }
+  }
+
+  if (descriptor.hills) {
+    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, p => p, true);
+  }
+
+  beachify(terrain, ctx.width, ctx.height);
+  for (let tile = 0; tile < area; tile++) if (terrain[tile] === TERRAIN_BEACH) {
+    mask[tile] = 0;
+    reserved[tile] = 1;
+  }
+  // Removing trees for a pond's beach can open a diagonal squeeze; close its
+  // dry corner, never plant on the beach itself.
+  for (let y = 0; y < ctx.height - 1; y++) for (let x = 0; x < ctx.width - 1; x++) {
+    const a = y * ctx.width + x, b = a + 1, c = a + ctx.width, d = c + 1;
+    const open = mask[a] && mask[d] && !mask[b] && !mask[c] ? [b, c]
+      : mask[b] && mask[c] && !mask[a] && !mask[d] ? [a, d] : [];
+    for (const tile of open) {
+      if (!free(tile % ctx.width, Math.floor(tile / ctx.width))) continue;
+      mask[tile] = 1;
+      break;
+    }
+  }
+
+  for (let tile = 0; tile < area; tile++) if (mask[tile]) {
+    ctx.place('tree', tileCentre(tile % ctx.width, Math.floor(tile / ctx.width)));
+    const forestTerrain = forestV4 && [10, 19, 89].includes(terrain[tile])
+      ? terrain[tile] : biome?.forest ?? TERRAIN_FOREST;
+    terrain[tile] = forestTerrain;
+  }
+
+  if (biome) paintBiome(ctx, terrain, biome, dressing);
+
+  // Lone trees: v4's five per player around each start, or one unmirrored
+  // NeutralSpec share per seat on Arabia.
+  const nearTree = (x: number, y: number): boolean => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) continue;
+        if (mask[ny * ctx.width + nx]) return true;
+      }
+    }
+    return false;
+  };
+  if (forestV4) {
+    for (const start of starts) {
+      const order = candidateOrder(ctx, start, 12).sort((a, b) =>
+        Math.hypot(a % ctx.width + 0.5 - start.x, Math.floor(a / ctx.width) + 0.5 - start.y)
+        - Math.hypot(b % ctx.width + 0.5 - start.x, Math.floor(b / ctx.width) + 0.5 - start.y));
+      const chosen: Point[] = [];
+      for (const tile of order) {
+        if (chosen.length === 5) break;
+        const x = tile % ctx.width, y = Math.floor(tile / ctx.width), here = tileCentre(x, y);
+        if (tooClose(starts, x, y, 5) || nearTree(x, y) || !free(x, y)
+          || chosen.some(p => Math.hypot(p.x - here.x, p.y - here.y) < 4)) continue;
+        chosen.push(here);
+        mask[tile] = 1;
+        ctx.place('tree', here);
+      }
+      // Exhaustion on a crowded board leaves fewer stragglers; spacing and
+      // board validity are never relaxed to make the count.
+    }
+  } else if (neutral) {
+    let stragglers = 0;
+    for (const tile of candidateOrderBox(ctx, 0, 0, ctx.width - 1, ctx.height - 1)) {
+      if (stragglers >= neutral.stragglers * starts.length) break;
+      const x = tile % ctx.width;
+      const y = Math.floor(tile / ctx.width);
+      if (mask[tile] || nearTree(x, y) || !free(x, y) || !fadedFromStarts(x, y)) continue;
+      mask[tile] = 1; // so the next straggler keeps its distance too
+      ctx.place('tree', tileCentre(x, y));
+      stragglers++;
+    }
+  }
+
+  ctx.beforeObjects?.({ terrain, elevation, landIds });
+  const grid = ctx.openingGrid(terrain);
+  for (const start of starts) {
+    // A later seat's mine must not take an earlier seat's only approach.
+    // Deal inside the seat's own nearest-TC region, including the walk to
+    // each group. Exact ties are left neutral.
+    const blocked = grid.blocked.slice();
+    for (let tile = 0; tile < area; tile++) {
+      const x = tile % ctx.width + 0.5, y = Math.floor(tile / ctx.width) + 0.5;
+      const d = (start.x - x) ** 2 + (start.y - y) ** 2;
+      if (starts.some(p => p !== start && (p.x - x) ** 2 + (p.y - y) ** 2 <= d)) blocked[tile] = 1;
+    }
+    const localGrid = { ...grid, blocked };
+    let steps = armyWalkSteps(localGrid, start);
+    const deposits: { tile: number; limit: number }[] = [];
+    for (const spec of descriptor.opening) {
+      // Lab fairness constraint on top of the include's seed boxes: keep
+      // the whole first flock and forage within 20; main mines and hunts
+      // within 30. Secondary sheep and mines retain their farther bands.
+      const limit = spec.far <= 12 ? 20 : spec.far <= 22 || spec.kind === 'deer' ? 30 : Infinity;
+      const eligible = (x: number, y: number) => {
+        const tile = y * ctx.width + x;
+        return !blocked[tile] && steps[tile] >= 0 && steps[tile] <= limit
+          && Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) <= limit && free(x, y);
+      };
+      const order = candidateOrder(ctx, start, spec.far);
+      const excluded = new Uint8Array(area);
+      let groupsLeft = spec.groups ?? 1;
+      for (const tile of order) {
+        if (groupsLeft <= 0) break;
+        if (excluded[tile]) continue;
+        const x = tile % ctx.width;
+        const y = Math.floor(tile / ctx.width);
+        if (tooClose(starts, x, y, spec.near) || !eligible(x, y)) continue;
+        // Stage the group: a partial loose flock or a deposit sealing a
+        // work face must not consume the line or leave orphan objects.
+        const group: Point[] = [];
+        const stage = { ...ctx, place: (_: NodeKind | AnimalKind, p: Point) => group.push(p) };
+        const tight = spec.grouping === 'tight';
+        const place = tight ? placeTight : placeLoose;
+        if (place(stage, spec, x, y, eligible, undefined) !== spec.count) continue;
+        if (tight) {
+          const tiles = group.map(p => Math.floor(p.y) * ctx.width + Math.floor(p.x));
+          for (const i of tiles) blocked[i] = 1;
+          const after = armyWalkSteps(localGrid, start);
+          if (tiles.some(i => after[i] < 0 || after[i] > limit)
+            || deposits.some(p => after[p.tile] < 0 || after[p.tile] > p.limit)) {
+            for (const i of tiles) blocked[i] = 0;
+            continue;
+          }
+          steps = after;
+          for (const i of tiles) deposits.push({ tile: i, limit });
+        }
+        for (const p of group) ctx.place(spec.kind, p);
+        groupsLeft--;
+        excludeAround(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+      }
+    }
+  }
+
+  return { terrain, elevation, landIds, biome };
+}
+
+/** Minimum tile steps from the middle starting villager (east TC face).
+ * Walk only free tiles, with nav's no-corner-cutting rule. A blocked node
+ * can be worked from a cardinal neighbour: charge that final step but never
+ * enqueue it. -1 means no approach, including an obstructed starting tile. */
+export function armyWalkSteps(grid: NavGrid, home: Point): Int32Array {
+  const { width, height, blocked } = grid;
+  const steps = new Int32Array(width * height).fill(-1);
+  const sx = Math.floor(home.x) + 2, sy = Math.floor(home.y);
+  const seed = sy * width + sx;
+  if (sx < 0 || sx >= width || sy < 0 || sy >= height || blocked[seed]) return steps;
+  const queue = [seed];
+  steps[seed] = 0;
+  for (let q = 0; q < queue.length; q++) {
+    const tile = queue[q], x = tile % width, y = Math.floor(tile / width);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy, next = ny * width + nx;
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height || steps[next] !== -1) continue;
+      if (dx && dy && (blocked[next] || blocked[tile + dx] || blocked[tile + dy * width])) continue;
+      steps[next] = steps[tile] + 1;
+      if (!blocked[next]) queue.push(next);
+    }
+  }
+  return steps;
 }

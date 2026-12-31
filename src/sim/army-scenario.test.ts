@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { addStartingEntity, applyCommand, buildingFootprint, createGame, stepGame } from './game';
 import { observe, describeObservation } from './observe';
 import { isEntityVisible, isTileExplored, isTileVisible, updateVisibility } from './visibility';
-import { canonicalSnapshot, checksumState } from './checksum';
+import { canonicalSnapshot, checksumState, checksumText } from './checksum';
 import { FALLBACK_RULES, TICKS_PER_SECOND } from './data';
 import { civilizationRules, rulesForPlayer } from './civilizations';
 import { parseArmyRoster, type RosterRules } from '../shared/army-roster';
 import { ARMY_SCENARIO_SEATS_MAX, createArmyGame, type ArmySeatSetup } from './army-scenario';
+import { armyBoardQuality, layoutSnapshot } from './map-quality';
+import { distance } from './nav';
 import { assertSeatInvariant, hasSeat, isSeat, occupiedSeats, seatRecords, seatValue, visibilityFor } from './army-teams';
 import { inheritConvertedUnit, unitRulesForEntity, buildingRulesForEntity } from './rules';
 import { releaseFireCharge } from './fire-charge';
@@ -21,7 +23,7 @@ import { technologyRequirementsMet } from './technologies';
 import { maximumTribute, applyMarketCommand } from './market';
 import { applyTreason } from './regicide';
 import { contextTargets } from '../view/selection';
-import type { GameState, PlayerId } from './types';
+import type { GameState, PlayerId, Point } from './types';
 
 const rosterRules = (): RosterRules => ({
   availableCivs: [FALLBACK_RULES.civilization.key],
@@ -411,5 +413,121 @@ describe('army match scenario (#374 first slice)', () => {
     for (const player of [0, 6, -1, '1', null]) {
       expect(validateCommandForState(state, { kind: 'stop', player, entityIds: [villager.id] })).toBe(false);
     }
+  });
+});
+
+describe('five-seat army boards on generated maps (#374 real boards)', () => {
+  const maps = ['arabia', 'black-forest'] as const;
+  const townCenters = (state: GameState) =>
+    state.entities.filter(e => e.kind === 'town-center' && e.owner !== 0)
+      .sort((a, b) => a.owner - b.owner);
+
+  it('deals a 2v3 on Arabia and Black Forest v4 with opposing team arcs, resources and routes', () => {
+    for (const map of maps) {
+      const state = createArmyGame(42, FALLBACK_RULES, armySeats(), { map });
+      assertSeatInvariant(state);
+      expect(state.movingSeparationVersion).toBe(2);
+      expect(state.width).toBe(200);
+      expect(state.height).toBe(200);
+      expect(state.terrain).toHaveLength(200 * 200);
+      const centers = townCenters(state);
+      expect(centers).toHaveLength(5);
+      expect(new Set(centers.map(tc => `${tc.position.x},${tc.position.y}`)).size).toBe(5);
+      for (const player of [1, 2, 3, 4, 5] as PlayerId[]) {
+        expect(villagersOf(state, player)).toHaveLength(3);
+      }
+      // Team arcs: each team's starts lie on its own side of the axis that
+      // joins the two team centroids -- allies together, enemies opposite.
+      const positions = (owners: number[]) => owners
+        .map(owner => centers.find(c => c.owner === owner)!.position);
+      const centroid = (points: Point[]): Point => ({
+        x: points.reduce((sum, p) => sum + p.x, 0) / points.length,
+        y: points.reduce((sum, p) => sum + p.y, 0) / points.length,
+      });
+      const teamOne = centroid(positions([1, 2]));
+      const teamTwo = centroid(positions([3, 4, 5]));
+      const axis = { x: teamOne.x - teamTwo.x, y: teamOne.y - teamTwo.y };
+      // Each team holds its own half-plane along the axis joining the team
+      // centroids: for a two-seat team the centroid is the chord midpoint,
+      // so the test measures from the map centre, not from the centroid.
+      const middle = { x: state.width / 2, y: state.height / 2 };
+      for (const p of positions([1, 2])) {
+        expect((p.x - middle.x) * axis.x + (p.y - middle.y) * axis.y).toBeGreaterThan(0);
+      }
+      for (const p of positions([3, 4, 5])) {
+        expect((p.x - middle.x) * axis.x + (p.y - middle.y) * axis.y).toBeLessThan(0);
+      }
+      // Every seat's measured opening: fair clearance, walkable routes, and
+      // the starting resources the task names, present on the generated map.
+      const quality = armyBoardQuality(state);
+      expect(quality.error).toBeNull();
+      expect(quality.minSeparation).toBeGreaterThanOrEqual(45);
+      expect(quality.routes.every(route => route.exists && (route.steps ?? 0) > 0)).toBe(true);
+      for (const seat of quality.seats) {
+        expect(seat.kinds.berries.within20).toBeGreaterThanOrEqual(6);
+        expect(seat.kinds.gold.within30).toBeGreaterThanOrEqual(7);
+        expect(seat.kinds.stone.within30).toBeGreaterThanOrEqual(5);
+        expect(seat.kinds.sheep.within20).toBeGreaterThanOrEqual(4);
+        expect(seat.kinds.boar.within30).toBe(2);
+        expect(seat.kinds.deer.within30).toBe(4);
+        expect(seat.forestEdge ?? Infinity).toBeLessThanOrEqual(34);
+      }
+      // Resource fairness: every seat holds the same guaranteed opening the
+      // script deals -- the first berries lump is one per seat
+      // inside 20 tiles, so a seat whose counts differ has lost its share.
+      expect(new Set(quality.seats.map(seat => seat.kinds.berries.within20))).toEqual(new Set([6]));
+
+      // Exercise all five seats through the command and movement boundaries.
+      const berries = state.entities.filter(e => e.node === 'berries');
+      const workers = occupiedSeats(state).map(player => {
+        const worker = villagersOf(state, player)[0];
+        const start = { ...worker.position };
+        const target = berries.reduce((a, b) => distance(start, a.position) < distance(start, b.position) ? a : b);
+        expect(applyCommand(state, { kind: 'order', player, entityIds: [worker.id],
+          target: target.position, targetId: target.id }).ok).toBe(true);
+        return { worker, start, target };
+      });
+      for (let tick = 0; tick < TICKS_PER_SECOND; tick++) stepGame(state);
+      for (const { worker, start, target } of workers) {
+        expect(worker.order.kind).toBe('gather');
+        expect(distance(worker.position, target.position)).toBeLessThan(distance(start, target.position));
+      }
+    }
+  }, 120_000);
+
+  it('is deterministic per seed and varies across seeds', () => {
+    for (const map of maps) {
+      const seats = armySeats();
+      const first = createArmyGame(9, FALLBACK_RULES, seats, { map });
+      expect(checksumState(createArmyGame(9, FALLBACK_RULES, seats, { map }))).toBe(checksumState(first));
+      // The roster is sorted by seat id, so entry order cannot move a tree.
+      expect(checksumState(createArmyGame(9, FALLBACK_RULES, [...seats].reverse(), { map })))
+        .toBe(checksumState(first));
+      expect(checksumState(createArmyGame(10, FALLBACK_RULES, seats, { map })))
+        .not.toBe(checksumState(first));
+    }
+  }, 180_000);
+
+  it('refuses unsupported army maps fail-closed and keeps the flat default and two-player boards unchanged', () => {
+    for (const map of ['islands', 'senlac', 'made-up']) {
+      expect(() => createArmyGame(42, FALLBACK_RULES, armySeats(), { map })).toThrow(/not dealt on/);
+    }
+    // The default army board stays the flat prototype, byte for byte.
+    const flat = createArmyGame(42, FALLBACK_RULES, armySeats());
+    expect(flat).not.toHaveProperty('mapgenVersion');
+    expect(flat.width).toBe(120);
+    expect(new Set(flat.terrain)).toEqual(new Set([0]));
+    expect(checksumState(createArmyGame(42, FALLBACK_RULES, armySeats()))).toBe(checksumState(flat));
+    // Two-player generation is untouched: the same seed deals the same
+    // board twice, on both the grass and the forest map.
+    const arabia = createGame(42);
+    const forest = createGame(42, FALLBACK_RULES, undefined, 'black-forest');
+    expect(checksumState(arabia)).toBe(checksumState(createGame(42)));
+    expect(checksumState(forest))
+      .toBe(checksumState(createGame(42, FALLBACK_RULES, undefined, 'black-forest')));
+    // Freeze the pre-fix terrain, elevation and object placements, independent
+    // of unrelated changes to simulation version markers.
+    expect([flat, arabia, forest].map(s => checksumText(JSON.stringify(layoutSnapshot(s).cells))))
+      .toEqual(['473a5620', '35bfad37', '6ec866b6']);
   });
 });

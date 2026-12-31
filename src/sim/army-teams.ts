@@ -4,7 +4,7 @@
  * the state carries. Neutral simulation data only — launch metadata such
  * as the validated roster's controllers never enters `src/sim`.
  */
-import { PLAYER_IDS, type GameState, type PlayerId, type ReadonlyGameState, type SeatMap } from './types';
+import { PLAYER_IDS, type ArmyMatch, type GameState, type PlayerId, type ReadonlyGameState, type SeatMap } from './types';
 
 /** Seat range of the widened `PlayerId` union; 0 is gaia, never a seat. */
 export const SEAT_MIN = PLAYER_IDS[0];
@@ -126,12 +126,41 @@ export function assertSeatInvariant(state: Omit<GameState, 'rules'>, legacyOnly 
 }
 
 type Teams = Pick<ReadonlyGameState, 'armies'>;
+type ArmySeatRecord = ArmyMatch['seats'][number];
+
+/**
+ * Cached seat→roster-entry index behind `armySeat`/`sameSide` (#374 team
+ * review): visibility asks the side relation once per seat per entity, and a
+ * linear roster scan per answer made that O(seats² × entities). The index is
+ * keyed by the roster array itself and built once per roster object, so a
+ * steady-state tick allocates nothing and `GameState` gains no serialized
+ * field — legacy two-player games carry no army marker at all, so their
+ * snapshots, checkpoints and recordings stay byte-identical. Teams are fixed
+ * for the whole match and a defeated flag never changes an entry's id, so a
+ * cached entry cannot go stale; clones and JSON snapshots bring their own
+ * roster array and build their own index. First roster match wins, exactly
+ * as the linear scan answered.
+ */
+const seatIndexByRoster = new WeakMap<readonly ArmySeatRecord[], readonly (ArmySeatRecord | undefined)[]>();
+
+/** Build or fetch the roster's seat→entry index, first match winning. */
+function seatIndex(state: Teams): readonly (ArmySeatRecord | undefined)[] | undefined {
+  const seats = state.armies?.seats;
+  if (!Array.isArray(seats)) return undefined;
+  let index = seatIndexByRoster.get(seats);
+  if (!index) {
+    const built: (ArmySeatRecord | undefined)[] = [];
+    for (const seat of seats) if (seat && built[seat.id] === undefined) built[seat.id] = seat;
+    index = built;
+    seatIndexByRoster.set(seats, built);
+  }
+  return index;
+}
 
 /** Internal lookup on the validated, sorted roster. No closures, sets or
  * transient arrays in target, projectile or movement loops. */
 export function armySeat(state: Teams, id: PlayerId) {
-  const seats = state.armies?.seats;
-  if (seats) for (let i = 0; i < seats.length; i++) if (seats[i].id === id) return seats[i];
+  return seatIndex(state)?.[id];
 }
 
 /** Combat/assistance, NOT command authority. Gaia equals only itself; callers
@@ -139,8 +168,10 @@ export function armySeat(state: Teams, id: PlayerId) {
 export function sameSide(state: Teams, a: PlayerId | 0, b: PlayerId | 0): boolean {
   if (a === b) return true;
   if (!state.armies || !a || !b) return false;
-  const team = armySeat(state, a)?.team;
-  return team !== undefined && team === armySeat(state, b)?.team;
+  const index = seatIndex(state);
+  if (!index) return false;
+  const team = index[a]?.team;
+  return team !== undefined && team === index[b]?.team;
 }
 
 export function hostileTarget(state: Teams, actor: PlayerId | 0, target: PlayerId | 0): boolean {
