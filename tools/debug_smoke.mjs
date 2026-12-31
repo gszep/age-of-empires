@@ -17,21 +17,14 @@
  */
 
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import puppeteer from 'puppeteer';
+import { root as ROOT, startServer, launchBrowser } from './smoke-harness.mjs';
+import { captureShadows, shadowFixture } from './building-shadow-smoke.mjs';
 import { startupDiagnostics } from './browser-startup-diagnostics.mjs';
 
-const ROOT = join(import.meta.dirname, '..');
 const PORT = Number(process.env.SMOKE_PORT ?? 5199);
-
-// Minimal systems (e.g. fresh WSL2) lack Chrome's NSS libraries and there may
-// be no sudo; `apt-get download libnspr4 libnss3` + `dpkg-deb -x` into this
-// directory makes Chrome runnable without root.
-const extraLibs = join(homedir(), '.cache/puppeteer/extra-libs/usr/lib/x86_64-linux-gnu');
-const launchEnv = existsSync(extraLibs)
-  ? { ...process.env, LD_LIBRARY_PATH: [extraLibs, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
-  : process.env;
+const publicDir = process.env.OWNED_PUBLIC ?? join(ROOT, 'public');
+const owned = existsSync(join(publicDir, 'imported/aoe2/manifest.json'));
 
 const failures = [];
 function check(name, condition, detail) {
@@ -41,24 +34,12 @@ function check(name, condition, detail) {
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const { createServer } = await import('vite');
-const server = await createServer({
-  root: ROOT, configFile: join(ROOT, 'vite.config.ts'),
-  server: { host: '127.0.0.1', port: PORT, strictPort: false },
-  logLevel: 'silent',
-});
-await server.listen();
-const BASE = `http://127.0.0.1:${server.config.server.port}`;
+const server = await startServer({ port: PORT, strictPort: false, publicDir, plugins: [shadowFixture] });
+const BASE = `http://127.0.0.1:${server.httpServer.address().port}`;
 console.log(`private dev server at ${BASE}`);
-const browser = await puppeteer.launch({
-  headless: true,
-  env: launchEnv,
-  // WSL2/CI have no GPU. SwiftShader's WebGPU device dies spontaneously
-  // (~2s in) under this app, so WebGPU is disabled and three's WebGL2
-  // fallback renders via SwiftShader instead — a supported first-class path.
-  args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-features=WebGPU'],
-});
+let browser;
 try {
+  browser = await launchBrowser();
   const page = await browser.newPage();
   await page.setViewport({ width: 1280, height: 800 });
   const pageErrors = [];
@@ -93,7 +74,7 @@ try {
 
   // --- the protocol itself -------------------------------------------------
   const sim = await query({ type: 'sim' });
-  if (existsSync(join(ROOT, 'public/imported/aoe2/manifest.json'))) {
+  if (owned) {
     const origin = await page.evaluate(async () => (await window.__empiresDebug({ type: 'snapshot' })).rules.origin);
     check('owned rules loaded in the browser', origin === 'imported', `rules origin=${origin}`);
   }
@@ -196,10 +177,13 @@ try {
       ordered ? `order=${ordered.order}, activity=${ordered.activity}` : `entity ${villager.id} left the map (garrisoned?)`);
   }
 
+  if (owned) await captureShadows(page, publicDir);
+  else if (process.env.OPEN_FALLBACK !== '1' || process.env.OWNED_PUBLIC || process.env.OPEN_CONTENT_ONLY === '0') {
+    throw new Error(`Missing owned shadow fixture: ${publicDir}/imported/aoe2/manifest.json`);
+  } else console.log('Open fallback — no owned building shadow check');
   check('no page errors', pageErrors.length === 0, pageErrors.join(' | '));
 } finally {
-  await browser.close();
-  await server.close();
+  try { await browser?.close(); } finally { await server.close(); }
 }
 
 if (failures.length) {

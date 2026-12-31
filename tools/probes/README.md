@@ -10,6 +10,15 @@ Run them from the repo root: `npx tsx tools/probes/snapshot.ts`.
 
 ## Maintained issue-acceptance checks
 
+- **`npm run debug:smoke`** — #379 adds a final private, paused seed 379
+  flat-grass fixture. It checks both Dark Age Briton TC shelters and two
+  Feudal Teuton towers against same-pixel ground, including suppressed and
+  displaced controls. See `docs/shadow-overlap-calibration.md`. `OWNED_PUBLIC`
+  may select an absolute read-only publication. `SHADOW_LAYERS=1` also
+  captures each TC mask separately. Private crops and metrics go under
+  `.local/379/smoke/`. With no manifest, use `OPEN_FALLBACK=1` explicitly
+  for the input/protocol checks alone, not for owned acceptance.
+
 - **`tools/group_slope_smoke.mts`** — #350, private port 5500. Three separated
   villagers climb a synthetic rise, change direction while walking and stop on
   command. Checks each walk clock through the actual turn, rendered height and

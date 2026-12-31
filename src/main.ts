@@ -36,6 +36,7 @@ import { contextCursor, cursorCss } from './view/cursors';
 import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, type EntityView } from './view/sprites';
 import { createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS } from './view/world';
 import { createScatter, fillScatter } from './view/scatter';
+import { buildingShadowPass } from './view/building-shadows';
 import { createCueWatcher, pollCues } from './view/cues';
 import { ConstructionCues } from './view/construction-cues';
 import { AudioPlayer } from './view/audio';
@@ -295,6 +296,9 @@ let cameraCenter = homeCamera(game);
 let zoom = 0.8;
 
 let ground = view.createGround(game, assets);
+const buildingShadows = assets?.shadows?.profile === 'Default' && assets.shadows.strength === 1
+  && assets.shadows.color.every(c => c === 0) ? buildingShadowPass(scene, camera) : undefined;
+buildingShadows?.setGround(ground);
 scene.add(ground);
 // The aesthetic scatter: picture only, placed by the view from the board.
 let scatter = createScatter(game, assets);
@@ -1901,6 +1905,7 @@ function syncScene(time: number): void {
       scene.add(entityView.group);
     }
     view.updateEntityView(entityView, assets, game, renderEntity(entity), time);
+    if (isBuilding(entity.kind)) buildingShadows?.include(entityView);
     if (entityView.soundPose && isOnScreen(renderPosition(entity))
       && isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
       soundPoses.set(entity.id, entityView.soundPose);
@@ -1934,6 +1939,7 @@ function syncScene(time: number): void {
       };
       entityView = view.createEntityView(assets, fake);
       view.updateEntityView(entityView, assets, game, fake, 0, !!remembered.hasGarrison);
+      if (isBuilding(fake.kind)) buildingShadows?.include(entityView);
       view.dimFogSnapshot(entityView);
       views.set(key, entityView);
       scene.add(entityView.group);
@@ -2342,6 +2348,7 @@ function rebuildPresentation(): void {
   scene.remove(ground);
   disposeObject(ground);
   ground = view.createGround(game, assets);
+  buildingShadows?.setGround(ground);
   scene.add(ground);
   scene.remove(scatter);
   disposeObject(scatter);
