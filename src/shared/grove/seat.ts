@@ -3,7 +3,7 @@ import { MAX_OPENCODE_PROMPT_BYTES } from '../../headless/opencode-strategy';
 import type { Strategy } from '../../headless/runner';
 import type { PlayerObservation, StrategyInputMessage } from '../../protocol/types';
 import { TICKS_PER_SECOND } from '../../sim/data';
-import { MAX_LIVE_COMMANDS, type LiveControllerOptions } from '../live-controller';
+import { MAX_LIVE_COMMANDS, type LiveControllerOptions, type ReviewResult } from '../live-controller';
 import { prepareOpenCodeLive, type OpenCodeLiveOptions } from '../opencode-live';
 import { createPolicy } from './executor';
 import { opposition } from './opposition';
@@ -22,7 +22,15 @@ function raidWarning(o: PlayerObservation) {
         w.hp > 0 && Math.hypot(e.x - w.x, e.y - w.y) <= 4))));
 }
 
-function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, reviewFailed?: (timedOut: boolean) => void) {
+// All eight fields are scalars. Never pick a candidate from multiple objects,
+// unwrap an array or nested envelope, or repair anything inside the order.
+function liveOrder(text: string) {
+  const match = /^[^{}[\]]*(\{[^{}[\]]*\})[^{}[\]]*$/.exec(text);
+  if (!match) throw new Error('Expected one flat order');
+  return parseStrategy(JSON.parse(match[1]));
+}
+
+function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, onReview?: (result: ReviewResult) => void) {
   const execute = createPolicy(), promptFor = createPrompt(frozen);
   const refusals = new Map<string, number>();
   let previous = -1, previousHP = 0, threat = false, highWaterWorkers = 0;
@@ -67,7 +75,9 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, reviewFail
     // Both clocks start at the observation submitted, not at network receipt.
     const elapsed = o.time - lastReview;
     const interrupt = lastLoss > lastReview && elapsed >= 30;
-    if (review || (elapsed < 120 && !interrupt)) return;
+    // A spent cap stops reviews, not the current local order. A new seat
+    // still requires a fresh grant with budget; frozen runs remain strict.
+    if (review || (!frozen && !grant.remaining) || (elapsed < 120 && !interrupt)) return;
     const event = reason ?? (interrupt ? 'Recent losses or threat' : 'Scheduled review');
     const prompt = promptFor(o, plan) +
       `\n${event}. Town Center HP ${hp}. Own rejections since review: ${JSON.stringify(Object.fromEntries(refusals))}. ` +
@@ -85,14 +95,19 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, reviewFail
       onTransportStart(settlement) { transport = settlement; },
     }).then(text => {
       if (token !== epoch) return;
-      try { ready = parseStrategy(JSON.parse(text)); }
+      try { ready = frozen ? parseStrategy(JSON.parse(text)) : liveOrder(text); }
       catch { throw new OpenCodeError('malformed-reply', 'Invalid Grove strategic order'); }
+      onReview?.('accepted');
     }).catch(error => {
       if (token !== epoch) return;
+      if (!frozen && error instanceof OpenCodeError && error.code === 'malformed-reply') {
+        onReview?.('rejected');
+        return;
+      }
       epoch++;
       failure = error instanceof OpenCodeError ? error : new OpenCodeError('unknown', 'Grove review failed');
       grant.end();
-      reviewFailed?.(failure.code === 'timeout');
+      onReview?.(failure);
     }).finally(() => { review = undefined; });
     return review;
   }
@@ -104,7 +119,7 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, reviewFail
 
   async function drain() {
     // Abort/timeout can settle generateText before the raw wire. On success
-    // generateText already implies wire settlement; failures are terminal.
+    // or a malformed reply the wire has already settled.
     await Promise.all([review, transport]);
   }
   function stop() {
@@ -122,8 +137,8 @@ export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<Li
   const open = await prepareOpenCodeLive(options);
   return {
     timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
-    createStrategy(reviewFailed) {
-      const seat = createSeat(open(), timeoutMs, false, reviewFailed);
+    createStrategy(onReview) {
+      const seat = createSeat(open(), timeoutMs, false, onReview);
       return {
         backgroundReviews: true,
         decide(input) {

@@ -59,8 +59,9 @@ async function fixture(cap = 4) {
   Object.assign(ref, { id: 'wrong', providerID: 'changed', variant: 'mutated' });
   const { createStrategy, ...timing } = await options;
   const seats: LiveStrategy[] = [];
+  const onStatus = vi.fn();
   const controller = new LiveController({
-    ...timing, createStrategy(failed) {
+    ...timing, onStatus, createStrategy(failed) {
       const seat = createStrategy(failed);
       seats.push(seat);
       return seat;
@@ -80,7 +81,7 @@ async function fixture(cap = 4) {
     if (tick.type !== 'tick') throw new Error('Expected tick');
     return tick.commands;
   };
-  return { calls, listModels, seats, controller, match, request, advance };
+  return { calls, listModels, seats, controller, match, request, advance, onStatus };
 }
 
 // A moving militia at home receives Stop under hold, but an idle one
@@ -163,10 +164,10 @@ describe('Grove on a shared live seat', () => {
       match.restart(374, 'arabia');
     } else if (action === 'timeout') {
       await vi.advanceTimersByTimeAsync(5000);
-      expect(controller.failureReason).toBe('Strategy timed out');
+      expect(controller.failureReason).toBe('timeout');
       controller.setActive(false);
       controller.setActive(true);
-      expect(controller.failureReason).toBe('Strategy timed out');
+      expect(controller.failureReason).toBe('timeout');
       match.restart(374, 'arabia');
     } else controller.stop();
     expect(calls[0].signal.aborted).toBe(true);
@@ -194,7 +195,7 @@ describe('Grove on a shared live seat', () => {
     await seats[1].drain!();
     match.restart(375, 'arabia');
     await request();
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     expect(calls).toHaveLength(2);
     expect(advance()).toEqual([]);
   });
@@ -226,8 +227,14 @@ describe('Grove on a shared live seat', () => {
     await at(280);
     expect(controller.failureReason).toBeUndefined();
     await at(283);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBeUndefined();
     expect(calls).toHaveLength(3);
+    const actor = militia(match);
+    match.state.tick = 403 * 20;
+    await request();
+    expect(advance()).toContainEqual({ kind: 'stop', player: 2, entityIds: [actor.id] });
+    expect(calls).toHaveLength(3);
+    expect(controller.reviewStatus).toEqual({ reviewsAccepted: 3, reviewsRejected: 0, reason: null });
   });
 
   it('caps an actual oversized army batch before controller validation', async () => {
@@ -238,17 +245,86 @@ describe('Grove on a shared live seat', () => {
     expect(advance()).toHaveLength(MAX_LIVE_COMMANDS);
   });
 
-  it.each(['malformed', 'provider'])('fails closed on %s without retries or built-in orders', async mode => {
+  it.each([
+    [new Error('private provider details'), 'request-failed'],
+    [{ _tag: 'ProviderRequestError', reason: 'rate_limit' }, 'provider-rate-limit'],
+    [{ _tag: 'ProviderRequestError', reason: 'other' }, 'provider-error'],
+    [{ _tag: 'ModelNotFoundError' }, 'model-not-found'],
+  ] as const)('fails closed on generation failure without retries or built-in orders (%#)', async (error, code) => {
     const { calls, controller, request, advance, match } = await fixture();
     await request();
-    if (mode === 'provider') calls[0].reject(new Error('private provider details'));
-    else calls[0].resolve(wire({ ...push, extra: true }));
+    calls[0].reject(error);
     await vi.advanceTimersByTimeAsync(0);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe(code);
+    expect(controller.reviewStatus).toEqual({ reviewsAccepted: 0, reviewsRejected: 0, reason: code });
     match.state.tick = 3000;
     await request();
     expect(calls).toHaveLength(1);
     expect(advance()).toEqual([]);
+  });
+
+  // All five measured Astra replies were bare. Exercise their exact payload
+  // with synthetic formatting wrappers, not a weakened version of the schema.
+  const bare = '{"workerCap":26,"stance":"hold","investSmith":true,"gatherStone":false,"scout":"ring","wave":6,"development":"balanced","formation":"focus"}';
+  it.each([bare, `\`\`\`json\n${bare}\n\`\`\``, `My order:\n${bare}\nHold for now.`])(
+    'accepts exactly one order in a response (%#)', async text => {
+      const { calls, controller, request, advance, match } = await fixture();
+      await request();
+      calls[0].resolve({ data: { text } });
+      advance();
+      match.state.tick = 2400;
+      await request();
+      expect(controller.reviewStatus).toEqual({ reviewsAccepted: 1, reviewsRejected: 0, reason: null });
+      expect(calls[1].prompt).toContain('Previous order: {"workerCap":26,"stance":"hold"');
+    });
+
+  it.each([`${bare}\n${bare}`, `[${bare}]`, `{"order":${bare}}`, '{bad}', 'not json',
+    JSON.stringify({ ...push, extra: true }), JSON.stringify({ ...push, workerCap: 41 }),
+    JSON.stringify({ ...push, formation: undefined }), JSON.stringify({ ...push, investSmith: 1 })])(
+    'spends the invalid review, retains the opening and waits for normal cadence (%#)', async text => {
+      const { calls, controller, request, advance, match, onStatus } = await fixture(2);
+      await request();
+      calls[0].resolve({ data: { text } });
+      advance();
+      const actor = militia(match);
+      match.state.tick = 117 * 20;
+      await request();
+      expect(advance()).toContainEqual({ kind: 'stop', player: 2, entityIds: [actor.id] });
+      expect(controller.reviewStatus).toEqual({ reviewsAccepted: 0, reviewsRejected: 1, reason: 'reply-invalid' });
+      expect(onStatus).toHaveBeenCalledWith({ phase: 'discarded', reason: 'reply-invalid' });
+      expect(calls).toHaveLength(1);
+      match.state.tick = 120 * 20;
+      await request();
+      expect(calls[1].prompt).toContain('Previous order: null');
+      calls[1].resolve(wire(push));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.reviewStatus).toEqual({ reviewsAccepted: 1, reviewsRejected: 1, reason: null });
+      match.restart(375, 'arabia');
+      await request();
+      expect(controller.failureReason).toBe('request-cap');
+      expect(calls).toHaveLength(2);
+      expect(advance()).toEqual([]);
+    });
+
+  it('keeps the accepted order until three consecutive invalid replies, then stops the seat', async () => {
+    const { calls, controller, request, advance, match } = await fixture(7);
+    for (const [i, response] of [null, null, push, null, null, null].entries()) {
+      match.state.tick = i * 120 * 20;
+      await request();
+      expect(calls).toHaveLength(i + 1);
+      if (i > 2) expect(calls[i].prompt).toContain('"stance":"push"');
+      calls[i].resolve(wire(response));
+      await vi.advanceTimersByTimeAsync(0);
+      if (i < 5) expect(controller.failureReason).toBeUndefined();
+      else expect(controller.failureReason).toBe('replies-invalid');
+      const commands = advance();
+      if (i === 5) expect(commands).toEqual([]);
+    }
+    expect(controller.reviewStatus).toEqual({ reviewsAccepted: 1, reviewsRejected: 5, reason: 'replies-invalid' });
+    match.state.tick += 2400;
+    await request();
+    expect(advance()).toEqual([]);
+    expect(calls).toHaveLength(6);
   });
 
   it('matches the frozen lock-step command trace, including a change of plan', async () => {

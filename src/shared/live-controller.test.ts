@@ -99,11 +99,11 @@ describe('LiveController', () => {
     const controller = new LiveController({ createStrategy: factory });
     await controller.requestDecision(input, 0, 0);
     await vi.advanceTimersByTimeAsync(0);
-    expect(controller.failureReason).toBe('Strategy drain failed');
+    expect(controller.failureReason).toBe('drain-failed');
     controller.setActive(false); controller.setActive(true);
-    expect(controller.failureReason).toBe('Strategy drain failed');
+    expect(controller.failureReason).toBe('drain-failed');
     controller.reset(1);
-    expect(controller.failureReason).toBe('Strategy drain failed');
+    expect(controller.failureReason).toBe('drain-failed');
     await vi.advanceTimersByTimeAsync(1000);
     await controller.requestDecision(input, 0, 1);
     expect(factory).toHaveBeenCalledTimes(1); // failed drain never releases ownership
@@ -195,7 +195,7 @@ describe('LiveController', () => {
     });
     await controller.requestDecision(input, 0, 0);
     expect(controller.dequeueCommands(1, 0)).toEqual([]);
-    expect(statuses).toContainEqual({ phase: 'failed', reason: 'Invalid P2 command batch' });
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
     expect(controller.canRequest()).toBe(false);
     controller.stop();
   });
@@ -210,7 +210,7 @@ describe('LiveController', () => {
     await vi.advanceTimersByTimeAsync(20);
     await pending;
     expect(stop).toHaveBeenCalledTimes(1);
-    expect(statuses).toContainEqual({ phase: 'failed', reason: 'Strategy timed out' });
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'timeout' });
     expect(vi.getTimerCount()).toBe(0);
     controller.reset(1);
     await vi.advanceTimersByTimeAsync(1000);

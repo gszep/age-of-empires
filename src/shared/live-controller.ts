@@ -1,10 +1,39 @@
 import type { Command } from '../sim/types';
 import type { RejectedCommand, StrategyInputMessage } from '../protocol/types';
 import type { Strategy } from '../headless/runner';
+import { OpenCodeError } from '../headless/opencode-client';
 import { validateCommand } from '../protocol/validate';
 import { TICK_SECONDS } from '../sim/data';
 
 export const MAX_LIVE_COMMANDS = 64;
+const INVALID_REVIEW_LIMIT = 3;
+type VerificationFailure = 'verification-unavailable' | 'route-refused';
+export class VerificationError extends Error {
+  constructor(message: string, readonly code: VerificationFailure) { super(message); }
+}
+
+// Never copy an exception message, model text, or an unchecked error code to the wire.
+function failureCode(error: unknown) {
+  if (error instanceof VerificationError) {
+    return error.code === 'verification-unavailable' ? error.code : 'route-refused';
+  }
+  if (error instanceof OpenCodeError) {
+    switch (error.code) {
+      case 'route-refused': case 'verification-unavailable': case 'cleanup-failed':
+      case 'request-cap': case 'timeout': case 'provider-rate-limit':
+      case 'provider-authentication': case 'provider-error': case 'unauthorized':
+      case 'network': case 'service-unavailable': case 'malformed-reply':
+      // The service can reject generation even after a successful catalogue
+      // check. Distinguish this from a refusal before the request was sent.
+      case 'model-not-found': case 'provider-not-found': case 'unsupported-model':
+      case 'wrong-player': case 'stale-reply': return error.code;
+      default: return 'request-failed';
+    }
+  }
+  return 'decision-failed';
+}
+
+export type ReviewResult = 'accepted' | 'rejected' | OpenCodeError;
 export type LiveControllerStatus =
   | { phase: 'requesting'; tick: number }
   | { phase: 'received'; tick: number; commands: number }
@@ -24,7 +53,7 @@ export type LiveStrategy = (Strategy & { backgroundReviews?: false }) | {
 
 export interface LiveControllerOptions {
   /** A fresh Strategy per lifecycle. stop() is terminal, not a reusable abort API. */
-  createStrategy: (reviewFailed?: (timedOut: boolean) => void) => LiveStrategy;
+  createStrategy: (onReview?: (result: ReviewResult) => void) => LiveStrategy;
   timeoutMs?: number;
   /** Wall-clock minimum between request starts, independent of simulation speed. */
   decisionIntervalMs?: number;
@@ -51,6 +80,9 @@ export class LiveController {
   private failed = false;
   private drainFailed = false;
   private lastFailureReason?: string;
+  private accepted = 0;
+  private invalid = 0;
+  private consecutiveInvalid = 0;
   private nextRequestAt = -Infinity;
   private nextDecisionTick = 0;
   private readonly timeoutMs: number;
@@ -75,6 +107,12 @@ export class LiveController {
 
   /** Terminal failure survives pause/reconnect; only explicit restart clears it. */
   get failureReason(): string | undefined { return this.lastFailureReason; }
+  get reviewStatus() {
+    return {
+      reviewsAccepted: this.accepted, reviewsRejected: this.invalid,
+      reason: this.failureReason ?? (this.consecutiveInvalid ? 'reply-invalid' : null),
+    };
+  }
 
   canRequest(tick?: number): boolean {
     return this.active && !this.stopped && !this.failed && !this.inFlight
@@ -92,7 +130,7 @@ export class LiveController {
       const stopping = Promise.resolve(cleanup).then(() => {}, () => {
         if (strategy.backgroundReviews) this.drainFailed = true;
         this.failed = true;
-        this.report({ phase: 'failed', reason: 'Strategy cleanup failed' });
+        this.report({ phase: 'failed', reason: 'cleanup-failed' });
       }).finally(() => {
         if (this.stopping === stopping) this.stopping = undefined;
       });
@@ -100,7 +138,7 @@ export class LiveController {
     } catch {
       if (strategy.backgroundReviews) this.drainFailed = true;
       this.failed = true;
-      this.report({ phase: 'failed', reason: 'Strategy cleanup failed' });
+      this.report({ phase: 'failed', reason: 'cleanup-failed' });
     }
   }
 
@@ -115,6 +153,7 @@ export class LiveController {
   }
 
   reset(generation: number): void {
+    this.consecutiveInvalid = 0;
     if (!this.drainFailed) {
       this.failed = false;
       this.lastFailureReason = undefined;
@@ -167,10 +206,16 @@ export class LiveController {
       // Clone before crossing the Strategy boundary, including nested memory.
       const snapshot = structuredClone({ ...input, rejected: [...input.rejected, ...this.rejected] });
       this.rejected = [];
-      this.strategy ??= this.options.createStrategy(timedOut => {
-        if (this.epoch === epoch && !this.stopped && !this.failed) {
-          fail(timedOut ? 'Strategy timed out' : 'Strategy decision failed');
-        }
+      this.strategy ??= this.options.createStrategy(result => {
+        if (this.epoch !== epoch || this.stopped || this.failed) return;
+        if (result === 'accepted') {
+          this.accepted++;
+          this.consecutiveInvalid = 0;
+        } else if (result === 'rejected') {
+          this.invalid++;
+          if (++this.consecutiveInvalid >= INVALID_REVIEW_LIMIT) fail('replies-invalid');
+          else this.report({ phase: 'discarded', reason: 'reply-invalid' });
+        } else fail(failureCode(result));
       });
       const strategy = this.strategy;
       this.report({ phase: 'requesting', tick });
@@ -187,7 +232,7 @@ export class LiveController {
           // Failed drainage cannot establish that physical work ended. Keep
           // the lock even across reset, rather than risk overlapping requests.
           this.drainFailed = true;
-          fail('Strategy drain failed');
+          fail('drain-failed');
         }
       };
       void decision.then(releaseAfterDrain, releaseAfterDrain);
@@ -197,15 +242,15 @@ export class LiveController {
         new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), this.timeoutMs); }),
       ]);
       if (epoch !== this.epoch || this.stopped || !this.active || this.failed) return;
-      if (result === timeout) { fail('Strategy timed out'); return; }
+      if (result === timeout) { fail('timeout'); return; }
       if (!Array.isArray(result) || result.length > MAX_LIVE_COMMANDS
         || result.some(command => !validateCommand(command) || command.player !== 2)) {
-        fail('Invalid P2 command batch'); return;
+        fail('invalid-command-batch'); return;
       }
       this.buffered = { generation, commands: structuredClone(result) };
       this.report({ phase: 'received', tick, commands: result.length });
-    } catch {
-      if (epoch === this.epoch && !this.stopped) fail('Strategy decision failed');
+    } catch (error) {
+      if (epoch === this.epoch && !this.stopped && !this.failed) fail(failureCode(error));
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       // A constructor/clone failure never dispatched a physical request.

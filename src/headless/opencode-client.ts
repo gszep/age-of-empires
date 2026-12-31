@@ -1,12 +1,11 @@
 /**
  * OpenCode V2 client boundary for live agent matches (#352).
  *
- * Match clients use only two stateless V2 endpoints, per the
+ * Ordinary headless clients use only two stateless V2 endpoints, per the
  * verified V2 contract: GET /api/model replies `{location, data: Model.Info[]}`
  * and POST /api/experimental/generate/text takes `{prompt, model: Model.Ref}`
- * and replies `{data: {text}}`. Session, shell, file, credential and PTY
- * routes are deliberately not reachable through this module. Household admission
- * additionally reads provider routing and connection methods (not values).
+ * and replies `{data: {text}}`. Household live play instead uses isolated,
+ * deny-all sessions and verifies routing and connection methods (not values).
  *
  * Everything that leaves this module is sanitized: model summaries copy only
  * allowlisted fields, and every failure is a typed `OpenCodeError` whose
@@ -17,9 +16,11 @@
  */
 import { OpenCode } from '@opencode/client';
 import { Service } from '@opencode/client/service';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /** Catalogue of typed, sanitized failures the backend can surface. */
 export type OpenCodeErrorCode =
+  | 'route-refused' | 'verification-unavailable' | 'cleanup-failed'
   /** No healthy registered OpenCode service was found (discovery never starts one). */
   | 'unavailable'
   /** The OpenCode service rejected our authentication. */
@@ -247,6 +248,26 @@ export class OpenCodeClient {
     return new OpenCodeClient(transport, defaults);
   }
 
+  /** One logical deadline and physical drain cover both attempts. A missing
+   * model after verification can mean a cold service. Never retry any other
+   * failure, or retry without another verification and paid grant claim. */
+  withColdRetry(recheckAndClaim: (signal: AbortSignal) => Promise<void>) {
+    return new OpenCodeClient({
+      listModels: signal => this.transport.listModels(signal),
+      generateText: async (request, signal) => {
+        try { return await this.transport.generateText(request, signal); }
+        catch (error) {
+          const { code } = toOpenCodeError(error);
+          if (code !== 'model-not-found' && code !== 'provider-not-found') throw error;
+          await delay(800, undefined, { signal });
+          await recheckAndClaim(signal);
+          signal.throwIfAborted();
+          return this.transport.generateText(request, signal);
+        }
+      },
+    }, this.defaults);
+  }
+
   async listModels(options: OpenCodeCallOptions = {}): Promise<OpenCodeModelSummary[]> {
     const timeoutMs = options.timeoutMs ?? this.defaults.listTimeoutMs ?? 10_000;
     const raw = await callTransport(signal => this.transport.listModels(signal), timeoutMs, options.signal);
@@ -315,13 +336,36 @@ export async function discoverOpenCodeClient(): Promise<OpenCodeClient> {
 /** Keep routing checks and generation on the same service. Never consult
  * editable account labels or the credential API. Return only route IDs and
  * connection methods/status, never provider settings, headers or values. */
-export async function discoverHouseholdClient() {
-  const service = await discoverService();
-  return {
-    client: new OpenCodeClient(officialClientTransport(service)),
+export interface HouseholdService {
+  client: OpenCodeClient;
+  route(providerID: string, signal: AbortSignal): Promise<{
+    providerID: string; integrationID?: string; disabled: boolean; integrations: unknown;
+  }>;
+}
+export type VerifyLocation = (scope: HouseholdService, signal: AbortSignal) => Promise<void>;
+
+export async function discoverHouseholdClient(verify: VerifyLocation): Promise<HouseholdService> {
+  return householdService(await discoverService(), verify);
+}
+
+export async function householdService(service: ReturnType<typeof OpenCode.make>, verify: VerifyLocation): Promise<HouseholdService> {
+  const { sessionGeneration } = await import('./opencode-session');
+  const generateText = sessionGeneration(service, (directory, signal) => verify(scope({ directory }), signal));
+  const scope = (location?: { directory: string }): HouseholdService => ({
+    client: new OpenCodeClient({
+      async listModels(signal) {
+        const result = await service.model.list(location ? { location } : undefined, { signal });
+        if (location && result.location.directory !== location.directory) throw new OpenCodeError('route-refused', 'Wrong catalogue location');
+        return result;
+      },
+      generateText,
+    }),
     route: (providerID: string, signal: AbortSignal) => callTransport(async bounded => {
-      const { data: provider } = await service.provider.get({ providerID }, { signal: bounded });
-      const { data } = await service.integration.list(undefined, { signal: bounded });
+      const { data: provider, location: routed } = await service.provider.get({ providerID, location }, { signal: bounded });
+      const { data, location: connected } = await service.integration.list(location ? { location } : undefined, { signal: bounded });
+      if (location && (routed.directory !== location.directory || connected.directory !== location.directory)) {
+        throw new OpenCodeError('route-refused', 'Wrong provider location');
+      }
       return {
         providerID: provider.id, integrationID: provider.integrationID, disabled: provider.activation === 'disabled',
         integrations: data.map(({ id, connections }) => ({
@@ -331,5 +375,6 @@ export async function discoverHouseholdClient() {
         })),
       };
     }, 10_000, signal),
-  };
+  });
+  return scope();
 }

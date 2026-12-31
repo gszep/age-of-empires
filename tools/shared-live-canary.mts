@@ -224,7 +224,7 @@ try {
   failureHost = await startLiveCanaryHost(failureOptions, { paused: false });
   const owner = await connectLiveCanaryPeer(failureHost, 1);
   const failure = await owner.wait('error');
-  assert.equal(failure.reason, 'Live player 2: Strategy decision failed');
+  assert.equal(failure.reason, 'Live player 2: provider-authentication');
   const ticks = owner.history.filter(packet => packet.type === 'tick').length;
   await intervals(450);
   assert.equal(failing.calls.length, 1, 'no additional raw starts across several eligible intervals');

@@ -172,7 +172,8 @@ describe('live canary owner gate', () => {
     const options = await liveCanaryOptions({ client: wire.client, model, grant: true, lifetimeRequestCap: 1,
       decisionIntervalMs: 100 });
     const host = await canaryHost(options, { paused: false });
-    expect(host.server.httpServer?.address()).toMatchObject({ address: '127.0.0.1' });
+    expect(host.server.httpServer?.address()).toMatchObject({ address: '127.0.0.1', port: host.port });
+    expect(host.port).toBeGreaterThan(0);
     expect(host.port < 5000 || host.port > 5999).toBe(true);
     // Loopback alone does not authenticate: every denial is a real probe.
     expect(await probeDeniedUpgrade(host, 1)).toBe(403);
@@ -202,6 +203,7 @@ describe('live canary owner gate', () => {
     expect(one.socket.url.includes(host.capability)).toBe(false);
     const otherOptions = await liveCanaryOptions({ client: wire.client, model, grant: true, lifetimeRequestCap: 1 });
     const other = await canaryHost(otherOptions);
+    expect(other.port).not.toBe(host.port);
     expect(other.capability === host.capability).toBe(false);
     expect(await probeDeniedUpgrade(other, 1, { capability: host.capability })).toBe(403);
   });
@@ -297,7 +299,7 @@ describe('private live canary match', () => {
     const host = await canaryHost(options);
     const one = await connect(host, 1);
     await one.request({ type: 'settings', paused: false }, 'settings');
-    expect((await one.wait('error')).reason).toBe('Live player 2: Strategy decision failed');
+    expect((await one.wait('error')).reason).toBe('Live player 2: provider-authentication');
     // Several eligible wall-clock cadence intervals pass with an unpaused,
     // owner-joined match, yet the terminal failure triggers no further raw starts.
     const ticks = one.history.filter(packet => packet.type === 'tick').length;

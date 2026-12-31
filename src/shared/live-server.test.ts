@@ -145,8 +145,7 @@ describe('private shared host with live P2', () => {
       await one.request({ type: 'settings', paused: false }, 'settings');
       await started.promise;
       if (action === 'timeout-restart' || action === 'adapter-timeout-restart') {
-        expect((await one.wait('error')).reason).toBe(action === 'timeout-restart'
-          ? 'Live player 2: Strategy timed out' : 'Live player 2: Strategy decision failed');
+        expect((await one.wait('error')).reason).toBe('Live player 2: timeout');
       }
       for (let cycle = 0; cycle < 3; cycle++) {
         if (action === 'pause-resume') {
@@ -191,7 +190,7 @@ describe('private shared host with live P2', () => {
     const f = await fixture({ createStrategy: () => ({ decide }), decisionIntervalMs: 100 });
     let one = await f.connect(1);
     await one.request({ type: 'settings', paused: false }, 'settings');
-    const failure = { type: 'error', reason: 'Live player 2: Strategy decision failed' };
+    const failure = { type: 'error', reason: 'Live player 2: decision-failed' };
     expect(await one.wait('error')).toEqual(failure);
     const closed = once(one.socket, 'close'); one.socket.close(); await closed;
     one = await f.connect(1);
@@ -337,7 +336,7 @@ describe('private shared host with live P2', () => {
     const one = await f.connect(1);
     await one.request({ type: 'settings', paused: false }, 'settings');
     await failed.promise;
-    expect((await one.wait('error')).reason).toBe('Live player 2: Strategy decision failed');
+    expect((await one.wait('error')).reason).toBe('Live player 2: decision-failed');
     const tick = await one.wait('tick', p => p.tick >= 20);
     expect(tick.commands).toEqual([]);
     expect(one.history.filter(p => p.type === 'tick').every(p => p.commands.length === 0)).toBe(true);

@@ -35,7 +35,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { once } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
@@ -134,26 +134,6 @@ export interface LiveCanaryHost {
   close(): Promise<void>;
 }
 
-/** Reserve a strict private port on IPv4 loopback by asking the OS for an
- * ephemeral one and releasing it immediately before Vite binds it. The port
- * comes from the OS ephemeral range, never the household development range. */
-function reserveLoopbackPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createNetServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address() as AddressInfo;
-      probe.close(() => {
-        if (port >= HOUSEHOLD_PORT_RANGE[0] && port <= HOUSEHOLD_PORT_RANGE[1]) {
-          reject(new Error('Live canary host must use a private port outside the household development range'));
-          return;
-        }
-        resolve(port);
-      });
-    });
-  });
-}
-
 type UpgradeHandler = (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
 
 /** Loopback Host header, mirroring the agents backend's local-request rule. */
@@ -231,13 +211,12 @@ export async function startLiveCanaryHost(options: LiveControllerOptions, setup:
       humanTwo: true,
       setup: { map: 'arabia', seed },
     }));
-    const port = await reserveLoopbackPort();
     const capability = randomBytes(32).toString('hex');
     const server = await createServer({
       root,
       configFile: false,
       logLevel: 'silent',
-      server: { host: '127.0.0.1', port, strictPort: true },
+      server: { host: '127.0.0.1', port: 0, strictPort: true },
       plugins: [ownerGatePlugin(capability), sharedMatchPlugin(root, checkpoint, options)],
     });
     let closed = false;
@@ -247,9 +226,15 @@ export async function startLiveCanaryHost(options: LiveControllerOptions, setup:
       try { await server.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     };
     try {
-      await server.listen();
-      const address = server.httpServer!.address();
-      if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.port !== port) {
+      // Vite's listen(0) substitutes its default port. Bind the gated HTTP
+      // server itself so another worker cannot take a probed-and-released port.
+      const http = server.httpServer!;
+      const listening = once(http, 'listening');
+      http.listen(0, '127.0.0.1');
+      await listening;
+      const address = http.address();
+      if (!address || typeof address === 'string' || address.address !== '127.0.0.1'
+        || (address.port >= HOUSEHOLD_PORT_RANGE[0] && address.port <= HOUSEHOLD_PORT_RANGE[1])) {
         throw new Error('Live canary host must stay bound to the reserved IPv4 loopback port');
       }
       return { server, port: address.port, root, checkpoint, capability, close };

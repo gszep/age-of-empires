@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OpenCodeClient } from '../headless/opencode-client';
+import { OpenCodeClient, OpenCodeError, type OpenCodeTransport } from '../headless/opencode-client';
+import { createGame } from '../sim/game';
+import { observe } from '../sim/observe';
+import { LiveController } from './live-controller';
+import { OPENING } from './grove/plan';
 import type { StrategyInputMessage } from '../protocol/types';
 import { LiveHostError, liveHostOptions, parseLiveHost } from './live-host';
 
@@ -20,7 +24,7 @@ const rows = [openai, anthropic, google, gemini];
 const model = { id: 'test-1.0', providerID: 'openai', enabled: true, type: 'chat', name: secret };
 
 function fixture(integrations: unknown = rows, catalogue: unknown = { data: [model] }) {
-  const generateText = vi.fn(async () => { throw Error(secret); });
+  const generateText = vi.fn<OpenCodeTransport['generateText']>(async () => { throw Error(secret); });
   const listModels = vi.fn(async () => catalogue);
   const client = OpenCodeClient.withTransport({ listModels, generateText });
   const route = vi.fn(async (providerID: string) => ({ providerID, integrationID: providerID, disabled: false, integrations }));
@@ -64,7 +68,7 @@ describe('household live opt-in', () => {
     ...['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY',
       'GOOGLE_AI_PLAN_API_KEY', 'GOOGLE_GENAI_API_KEY', 'EXPERIMENT_OPENAI_BACKUP_KEY_7',
       'Anthropic_Auth_Token', ' gEmInI-future-apiKey-prod ', 'API_KEY_FOR_GOOGLE_AI',
-      'ClaudeTeamSecret', 'custom_open_ai_key'].map(key => ({ ...env, [key]: secret })),
+      'ClaudeTeamSecret', 'custom_open_ai_key', 'GOOGLE_CLIENT_SECRET_JSON_FILE'].map(key => ({ ...env, [key]: secret })),
     { ...env, OPENAI_API_KEY: '' },
   ])('refuses incomplete, malformed or unsafe configuration before discovery (%#)', async bad => {
     const { discover } = fixture();
@@ -200,4 +204,103 @@ describe('subscription metadata admission', () => {
     expect(f.generateText).not.toHaveBeenCalled();
     expect(live.seat?.requestsUsed()).toBe(0);
   });
+});
+
+describe('bounded read-only verification', () => {
+  const input: StrategyInputMessage = { type: 'observation', text: '', rejected: [],
+    observation: { ...observe(createGame(374), 2), civilization: 'britons' } };
+
+  it('retries a startup route outage without requesting a review', async () => {
+    const f = fixture();
+    f.route.mockRejectedValueOnce(new OpenCodeError('network', secret));
+    const live = await liveHostOptions(env, f.discover);
+    expect(f.route).toHaveBeenCalledTimes(2);
+    expect(live?.seat?.requestsUsed()).toBe(0);
+    expect(f.generateText).not.toHaveBeenCalled();
+  });
+
+  it('waits for a cold provider and catalogue during admission, without claiming budget', async () => {
+    const f = fixture();
+    f.route.mockRejectedValueOnce({ _tag: 'ProviderNotFoundError' });
+    f.listModels.mockResolvedValueOnce({ data: [] });
+    const live = await liveHostOptions(env, f.discover);
+    expect(f.route).toHaveBeenCalledTimes(2);
+    expect(f.listModels).toHaveBeenCalledTimes(2);
+    expect(live?.seat?.requestsUsed()).toBe(0);
+    expect(f.generateText).not.toHaveBeenCalled();
+  });
+
+  it.each(['recovered', 'still cold', 'revoked', 'cap', 'provider refused'] as const)(
+    'cold retry is bounded, reverified and charged: %s', async mode => {
+      const f = fixture();
+      const live = (await liveHostOptions({ ...env, MATCH_LIVE_LIMIT: mode === 'cap' ? '1' : '3' }, f.discover))!;
+      f.generateText.mockImplementationOnce(async () => {
+        if (mode === 'revoked') f.route.mockResolvedValueOnce({
+          providerID: 'openai', integrationID: 'other', disabled: false, integrations: rows,
+        });
+        if (mode === 'provider refused') throw { _tag: 'ProviderRequestError', reason: 'rate_limit' };
+        throw { _tag: 'ModelNotFoundError' };
+      });
+      if (mode === 'still cold') f.generateText.mockRejectedValue({ _tag: 'ProviderNotFoundError' });
+      else f.generateText.mockResolvedValue({ data: { text: JSON.stringify(OPENING) } });
+      const controller = new LiveController(live);
+      await controller.requestDecision(input, 0, 0);
+      const expected = { recovered: undefined, 'still cold': 'provider-not-found', revoked: 'route-refused',
+        cap: 'request-cap', 'provider refused': 'provider-rate-limit' }[mode];
+      await vi.waitFor(() => {
+        expect(controller.failureReason).toBe(expected);
+        expect(controller.reviewStatus.reviewsAccepted).toBe(mode === 'recovered' ? 1 : 0);
+      }, { timeout: 3000 });
+      const sends = mode === 'recovered' || mode === 'still cold' ? 2 : 1;
+      expect(live.seat?.requestsUsed()).toBe(sends);
+      expect(f.generateText).toHaveBeenCalledTimes(sends);
+      const checks = mode === 'revoked' || sends === 2 ? 3 : 2;
+      expect(f.route).toHaveBeenCalledTimes(checks);
+      expect(f.listModels).toHaveBeenCalledTimes(checks);
+      if (sends === 2) {
+        expect(f.generateText.mock.calls[1][0]).toEqual(f.generateText.mock.calls[0][0]);
+        expect(f.route.mock.invocationCallOrder[2]).toBeGreaterThan(f.generateText.mock.invocationCallOrder[0]);
+        expect(f.generateText.mock.invocationCallOrder[1]).toBeGreaterThan(f.route.mock.invocationCallOrder[2]);
+      }
+      controller.stop();
+    });
+
+  it('rechecks the whole route before spending once after an outage', async () => {
+    const f = fixture();
+    const live = (await liveHostOptions(env, f.discover))!;
+    f.route.mockRejectedValueOnce(new OpenCodeError('service-unavailable', secret));
+    f.generateText.mockResolvedValueOnce({ data: { text: JSON.stringify(OPENING) } });
+    const controller = new LiveController(live);
+    await controller.requestDecision(input, 0, 0);
+    expect(f.route).toHaveBeenCalledTimes(3);
+    expect(f.listModels).toHaveBeenCalledTimes(3);
+    expect(f.generateText.mock.invocationCallOrder[0]).toBeGreaterThan(f.route.mock.invocationCallOrder[2]);
+    expect(live.seat?.requestsUsed()).toBe(1);
+    expect(f.generateText).toHaveBeenCalledOnce();
+    expect(controller.failureReason).toBeUndefined();
+    controller.stop();
+  });
+
+  it.each(['key', 'disabled', 'missing', 'unauthorized', 'timeout', 'unreachable'] as const)(
+    'distinguishes refusal from loss of verification (%s) without sending', async mode => {
+      const f = fixture();
+      const live = (await liveHostOptions(env, f.discover))!;
+      const controller = new LiveController(live);
+      const allowed = { providerID: 'openai', integrationID: 'openai', disabled: false, integrations: rows };
+      const unavailable = mode === 'timeout' || mode === 'unreachable';
+      if (mode === 'key') f.route.mockResolvedValueOnce({ ...allowed,
+        integrations: [{ ...openai, connections: [{ type: 'credential', method: 'key' }] }] });
+      if (mode === 'disabled') f.route.mockResolvedValueOnce({ ...allowed, disabled: true });
+      if (mode === 'missing') f.listModels.mockResolvedValueOnce({ data: [] });
+      if (mode === 'unauthorized') f.route.mockRejectedValueOnce(new OpenCodeError('unauthorized', secret));
+      if (mode === 'unreachable') f.route.mockRejectedValue(Error(secret));
+      if (mode === 'timeout') f.route.mockImplementation(() => new Promise(() => {}));
+      await controller.requestDecision(input, 0, 0);
+      expect(controller.failureReason).toBe(unavailable ? 'verification-unavailable' : 'route-refused');
+      expect(f.route).toHaveBeenCalledTimes(mode === 'missing' ? 1 : unavailable ? 4 : 2);
+      expect(f.listModels).toHaveBeenCalledTimes(unavailable ? 4 : 2);
+      expect(live.seat?.requestsUsed()).toBe(0);
+      expect(f.generateText).not.toHaveBeenCalled();
+      controller.stop();
+    });
 });

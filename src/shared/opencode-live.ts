@@ -27,6 +27,10 @@ import type { LiveControllerOptions } from './live-controller';
 export interface OpenCodeLiveOptions {
   /** Pre-validated OpenCode client. Caller must ensure it's approved for subscription use. */
   client: OpenCodeClient;
+  /** Host admission deadline; never shared with subsequent generations. */
+  admissionSignal?: AbortSignal;
+  /** Only the household host can authorize one fresh, billed cold retry. */
+  reverify?: (signal: AbortSignal) => Promise<void>;
   /** Exact model to use for P2 agent. Must exist and be enabled chat. */
   model: OpenCodeModelRef;
   /** Per-call timeout in ms. Defaults to strategy default (30s). */
@@ -94,8 +98,7 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
   });
 
   // Validate model once at factory time using snapshot
-  const controller = new AbortController();
-  await validateModel(client, snapshotModel, controller.signal);
+  await validateModel(client, snapshotModel, options.admissionSignal ?? new AbortController().signal);
 
   // Single global budget, never reset across pause/restart
   let requestsUsed = 0;
@@ -110,14 +113,22 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
     const matchController = new AbortController();
     const match = new MatchGrant(`live-match-${Date.now()}-${Math.random()}`, matchController.signal);
     match.arm();
+    function claimRequest() {
+      if (!match.live || match.signal.aborted) throw new OpenCodeError('aborted', 'Strategy stopped');
+      checkBudget();
+      requestsUsed++;
+      options.onRequest?.(requestsUsed);
+    }
+    const { reverify } = options;
     return {
-      client, model: snapshotModel, match, remaining: lifetimeRequestCap - requestsUsed,
-      claimRequest() {
-        if (!match.live || match.signal.aborted) throw new OpenCodeError('aborted', 'Strategy stopped');
+      client: reverify ? client.withColdRetry(async signal => {
         checkBudget();
-        requestsUsed++;
-        options.onRequest?.(requestsUsed);
-      },
+        await reverify(signal);
+        signal.throwIfAborted();
+        claimRequest();
+      }) : client,
+      model: snapshotModel, match, claimRequest,
+      get remaining() { return lifetimeRequestCap - requestsUsed; },
       end() {
         match.end();
         matchController.abort();

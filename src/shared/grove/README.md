@@ -37,8 +37,11 @@ hashes of the port.
   until a review is ready. Only a later call adopts the parsed order. Schedule
   from review **start** (+120 seconds, or +30 after a threat/loss), retaining
   new signals and refusals while busy. Keep the first 64 commands in order.
-  The client bounds the review (default 24 seconds). A failed, timed-out or
-  malformed review is terminal. Invalidation clears staged plans, aborts and
+  The client bounds the review (default 24 seconds). Live intake accepts one
+  flat order with optional formatting, without changing the frozen parser.
+  Invalid orders leave the current plan in force; the controller stops after
+  three consecutive rejections. Exhaustion stops reviews, not the current
+  routine. Generation errors and timeouts are terminal. Invalidation clears staged plans, aborts and
   awaits the raw wire. The explicit synchronous background-review contract
   defers the controller's drain to retirement; normal strategies still drain
   after each decision. The controller never awaits either path in a tick.

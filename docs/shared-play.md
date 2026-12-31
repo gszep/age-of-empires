@@ -244,7 +244,7 @@ use the authorized budget. The Artemis gateway still selects player 2,
 which is now reserved.
 
 Run in a Bash terminal on Ysgramor. This example authorizes up to **10**
-strategic reviews. It uses the installed release and a separate, new save directory,
+request attempts. It uses the installed release and a separate, new save directory,
 not the service's household checkpoint. Do not put these options in the
 unit: an automatic process restart would give the model a fresh budget.
 
@@ -259,19 +259,24 @@ unit: an automatic process restart would give the model a fresh budget.
   echo "Live save: $save/match.json"
   systemctl --user stop "$unit"
   MATCH_CHECKPOINT="$save/match.json" MATCH_PORT=5173 \
-    MATCH_LIVE_MODEL='openai/gpt-6-astra#high' MATCH_LIVE_AUTHORIZE=1 \
+    MATCH_LIVE_MODEL='openai/gpt-6.3-astra' MATCH_LIVE_AUTHORIZE=1 \
     MATCH_LIVE_LIMIT=10 MATCH_LIVE_INTERVAL_MS=5000 MATCH_LIVE_TIMEOUT_MS=30000 \
-    node node_modules/tsx/dist/cli.mjs tools/shared-host.mts
+    env -u GOOGLE_CLIENT_SECRET_JSON_FILE node node_modules/tsx/dist/cli.mjs tools/shared-host.mts
 )
 ```
 
 Wait for **live player 2 reserved**. In a fresh browser session open
 **http://localhost:5173/** on Ysgramor (no `?solo=1`). Joining an unpaused
-match starts decisions. `GET /__match/config` now includes `liveSeat` with
-`providerID`, `modelID`, `phase`, `requestsUsed` and `requestLimit`. Check it
+match starts decisions. `GET /__match/config` includes `liveSeat` with
+`providerID`, `modelID`, `phase`, `reason`, `requestsUsed`, `requestLimit`,
+`reviewsAccepted` and `reviewsRejected`. Check it
 from another terminal with `curl -fsS http://127.0.0.1:5173/__match/config`.
-An error or exhausted budget leaves player 2 idle, never replaced by the
-built-in AI. Pause, reconnect and in-game restart do not refill the budget.
+`received` means a decision batch arrived, not necessarily a model reply.
+The review counters count valid and invalid Grove replies, not routine
+executions, cancelled requests, transport errors or direct commands. They
+and the request count span the host process. Pause, reconnect and in-game
+restart never refund a request. Player 2 stays reserved even after terminal
+failure; the host never substitutes the built-in AI.
 
 **Return to normal:** close the live tab, press Ctrl+C in the foreground
 terminal, then run the following (also after a refused start). Reload the
@@ -298,7 +303,7 @@ spend the cap (normally every 120 game seconds, sooner under threat).
 Its default minimum wall interval is 100 ms and timeout is 24000 ms.
 To ask the model for individual commands instead, add
 `MATCH_LIVE_STRATEGY=direct` to the same environment assignments above
-the `node` command. Direct mode spends one request per decision and defaults
+the `node` command. Direct mode normally spends one request per decision and defaults
 to 1000 ms interval and 30000 ms timeout. Neither switches strategies on error.
 
 The host discovers, never starts, the local OpenCode service. It requires
@@ -310,19 +315,70 @@ methods on that integration disqualify it. Google's separate `google`
 (Gemini API key) route is refused even if it reports OAuth. Display names
 and editable account labels play no part in admission.
 
-The host checks the same service that will generate the reply at startup,
-before creating each strategy (including on restart), and before every
-subsequent decision. A failed check prevents that request, reports a terminal
-player-2 error and leaves the seat reserved. It cannot recall a request
-already sent. Do not change account or provider settings during a match:
+The host checks the same service at startup and before **every** decision,
+including the first after a restart. It checks again in each new session
+location. Discovery and in-game checks get three 1-second attempts, 100 ms
+apart, for temporary outages. Startup route and catalogue checks and new
+location checks allow for cold providers: three 800 ms attempts, 400 ms
+apart, including not-found responses. No approval is cached. While a decision
+check is pending, the simulation continues existing commands but the routine
+issues no new ones. Do not change account or provider settings during play:
 checking and sending are separate operations.
+
+**All live providers use the same OpenCode session API**, not the headless
+text endpoint. Each attempt gets a fresh temporary directory and text-only
+agent. The host waits for that agent (initial read, then 600 and 1000 ms
+delays), checks deny-all permissions and empty MCP and skill lists, and
+submits no attachments. The model cannot run shell commands, read files,
+use tools, MCP or skills, or search the web. The owner's installed service
+plugins still run, including sign-in handling, but the model cannot call them.
+Repository instructions are outside the temporary location. The owner's
+global instructions, date and environment context may still reach the model.
+This is not a sandbox for an untrusted service or plugin.
+
+The host enforces a single reply by inspecting the stored messages rather
+than setting a step limit, which can add an unsupported assistant prefill.
+It requires exactly the submitted user message, one normally completed
+assistant message with no tool calls, then successful idle. It checks the
+agent, provider, model and any requested variant and uses only the reply
+text, not reasoning. Unexpected transcripts trigger interruption and refusal.
+The host removes each session and temporary directory; cancellation interrupts
+generation and holds the transport until cleanup settles. This does not erase
+service or provider logs.
+
+`requestsUsed` counts attempts claimed, even if setup fails. A model or
+provider not found after verification permits **one** retry after 800 ms,
+with a new check and another claim within the original timeout and cap.
+No other generation error triggers a retry or model change. Admission is
+not proof that a provider will answer.
+
+The player sees `Live player 2: <code>`. `reason` is normally `null`.
+
+| Code or condition | Outcome |
+| --- | --- |
+| `route-refused` | Disallowed route, unhealthy sign-in, unverified session or model mismatch: stop without further requests. |
+| `verification-unavailable` | Verification still unavailable after the bound: stop without sending. At startup, either failure prevents listening. |
+| `reply-invalid` | Grove rejected a reply. Keep the last order (or opening) and review at normal cadence. The request stays spent. The warning clears on acceptance or restart. |
+| `replies-invalid` | Three consecutive invalid Grove replies stop the seat. A valid reply resets the streak. |
+| `timeout`, `model-not-found`, `provider-not-found`, `provider-rate-limit`, `provider-authentication`, `provider-error` or another request failure | Stop after any applicable cold retry. Direct mode also stops on invalid commands. |
+| `cleanup-failed` | Cannot confirm session retirement. Stop; do not reuse the affected transport. |
+| Budget spent | The current Grove routine continues locally without more reviews. A fresh strategy (including after pause or restart) or the next direct request fails with `request-cap`. |
+
+Grove accepts one flat JSON order, optionally fenced or surrounded by prose.
+All eight fields must pass the same strict validation. Terminal failures set
+`phase: "failed"` and persist across reconnect and resume. Only an explicit
+restart can start a new strategy with any remaining budget.
 
 The credentials that matter belong to **the OpenCode service**. The host
 does not read credential files or know the service's full environment.
 As a secondary precaution it rejects key-, token- or secret-like variable
 names for OpenAI, Anthropic/Claude and Google/Gemini in the launcher
 environment (even empty) and in environment connections reported by the
-service. These checks cannot see account-side overage settings, prove a
+service. The name check also catches `GOOGLE_CLIENT_SECRET_JSON_FILE` even
+when it only points to a Workspace sign-in file. The example uses `env -u`
+to omit that name **only for the host process**, not the terminal or the
+running service. Do not print variable values or bypass a refused route.
+These checks cannot see account-side overage settings, prove a
 plan tier, or guarantee how a request will be billed.
 
 ### Private cross-machine acceptance

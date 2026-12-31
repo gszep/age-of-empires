@@ -46,8 +46,12 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       const liveController = liveControllerOptions ? new LiveController({
         ...liveControllerOptions,
         onStatus(status) {
-          phase = status.phase === 'discarded' ? 'idle' : status.phase;
-          if (status.phase === 'failed') broadcast({ type: 'error', reason: `Live player 2: ${status.reason}` });
+          // A discarded review warns the player, but the routine stays active.
+          const warning = status.phase === 'discarded' && status.reason === 'reply-invalid';
+          if (!warning) phase = status.phase === 'discarded' ? 'idle' : status.phase;
+          if (status.phase === 'failed' || warning) {
+            broadcast({ type: 'error', reason: `Live player 2: ${status.reason}` });
+          }
           liveControllerOptions.onStatus?.(status);
         },
       }) : undefined;
@@ -132,6 +136,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         const liveSeat = seat && {
           providerID: seat.providerID, modelID: seat.modelID,
           phase: liveController?.failureReason ? 'failed' : phase,
+          ...liveController?.reviewStatus,
           requestsUsed: seat.requestsUsed(), requestLimit: seat.requestLimit,
         };
         res.end(JSON.stringify({ enabled: true, player: 1, version: SHARED_VERSION, liveSeat }));

@@ -1,11 +1,13 @@
-import { discoverHouseholdClient, type OpenCodeClient } from '../headless/opencode-client';
-import type { LiveStrategy } from './live-controller';
+import { setTimeout as delay } from 'node:timers/promises';
+import { callTransport, discoverHouseholdClient, OpenCodeError, type HouseholdService, type VerifyLocation } from '../headless/opencode-client';
+import { VerificationError, type LiveStrategy } from './live-controller';
 import { opencodeLiveFactory, validateModel } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
 import type { SharedLiveOptions } from './server';
 
-export class LiveHostError extends Error {
+export class LiveHostError extends VerificationError {
   readonly exitCode = 78;
+  constructor(message: string, code: VerificationError['code'] = 'route-refused') { super(message, code); }
 }
 
 const options = ['MATCH_LIVE_MODEL', 'MATCH_LIVE_AUTHORIZE', 'MATCH_LIVE_LIMIT',
@@ -46,13 +48,27 @@ function apiKey(key: string) {
 }
 const removeKeys = 'Remove OpenAI, Anthropic, Google and Gemini API key environment variables before live play';
 
-interface HouseholdService {
-  client: OpenCodeClient;
-  route(providerID: string, signal: AbortSignal): Promise<{
-    providerID: string; integrationID?: string; disabled: boolean; integrations: unknown;
-  }>;
+type Discover = (verify: VerifyLocation) => Promise<HouseholdService>;
+
+// Only retry read-only metadata. Never include grant creation or generation
+// in this loop. A negative answer is conclusive, not an outage.
+const attempts = 3, readMs = 1000, retryMs = 100;
+async function verify<T>(read: (signal: AbortSignal) => Promise<T>, message: string, signal?: AbortSignal, cold = false) {
+  for (let i = 1; ; i++) {
+    try { return await callTransport(read, cold ? 800 : readMs, signal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof OpenCodeError) {
+        const missing = error.code === 'model-not-found' || error.code === 'provider-not-found';
+        if ((missing && (!cold || i === attempts)) || [
+          'route-refused', 'unsupported-model', 'unauthorized', 'provider-authentication',
+        ].includes(error.code)) throw new LiveHostError(message);
+      }
+      if (i === attempts) throw new LiveHostError(message, 'verification-unavailable');
+      await delay(cold ? 400 : retryMs, undefined, { signal });
+    }
+  }
 }
-type Discover = () => Promise<HouseholdService>;
 
 /** Accept the connection list only if *every* possible account on the chosen
  * route qualifies. Do not guess which one will be active during the match. */
@@ -83,32 +99,43 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
   const { providerID, id } = config.model;
   if (!providers.has(providerID)) throw new LiveHostError('Live provider must be openai, anthropic or google-ai-plan');
   if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
-  const service = await discover().catch(() => {
-    throw new LiveHostError('Cannot reach the running OpenCode service or list its connections');
-  });
-  const { client } = service;
-  const checkRoute = async (signal: AbortSignal) => {
-    const route = await service.route(providerID, signal).catch(() => {
-      throw new LiveHostError('Cannot verify OpenCode provider routing and connections');
-    });
+  const checkRoute = async (scope: HouseholdService, signal?: AbortSignal, cold = false) => {
+    const route = await verify(async bounded => {
+      // Startup validates the catalogue in the factory below. During play,
+      // repeat both reads on every attempt, not just the one that failed.
+      if (signal) await validateModel(scope.client, config.model, bounded);
+      return scope.route(providerID, bounded);
+    }, 'Cannot verify OpenCode routing and model on the approved provider', signal, cold);
     if (route.providerID !== providerID || route.integrationID !== providerID || route.disabled !== false) {
       throw new LiveHostError('OpenCode provider does not resolve to the selected integration');
     }
     if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
     checkConnections(providerID, route.integrations);
   };
-  await checkRoute(new AbortController().signal);
+  const reverify = async (scope: HouseholdService, signal: AbortSignal, cold = false) => {
+    try { await checkRoute(scope, signal, cold); }
+    catch (error) {
+      signal.throwIfAborted();
+      throw new OpenCodeError(error instanceof LiveHostError ? error.code : 'route-refused', 'Live authorization failed');
+    }
+  };
+  const service = await verify(() => discover((scope, signal) => reverify(scope, signal, true)),
+    'Cannot reach the running OpenCode service or list its connections');
+  const { client } = service;
+  await checkRoute(service, undefined, true);
   const grove = config.strategy === 'grove';
   const createLiveSeat = grove ? groveLiveFactory : opencodeLiveFactory;
   let requestsUsed = 0;
-  const controller = await createLiveSeat({ ...config, client, authorize: true,
+  const controller = await verify(admissionSignal => createLiveSeat({ ...config, client, authorize: true, admissionSignal,
+    reverify: signal => reverify(service, signal),
     onRequest(used) { requestsUsed = used; },
-  }).catch(() => {
-    throw new LiveHostError('Cannot verify one enabled chat model in the OpenCode catalogue; check service and MATCH_LIVE_MODEL');
-  });
+  }), 'Cannot verify one enabled chat model in the OpenCode catalogue; check service and MATCH_LIVE_MODEL', undefined, true);
   return {
     ...controller,
-    createStrategy(reviewFailed) {
+    // The adapter still enforces the configured generation timeout. Give
+    // metadata its own bounded window even for very short model deadlines.
+    timeoutMs: Math.min(300_000, (controller.timeoutMs ?? 30_000) + attempts * readMs + (attempts - 1) * retryMs),
+    createStrategy(onReview) {
       // The controller's factory is synchronous. Defer creation of the real
       // strategy (and its armed grant) until the first fresh check succeeds.
       // No cached approval: repeat before every decision, including restarts.
@@ -117,12 +144,9 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
       let strategy: LiveStrategy | undefined;
       return {
         async decide(input) {
-          await validateModel(client, config.model, signal).catch(() => {
-            throw new LiveHostError('Live model no longer available on the approved provider');
-          });
-          await checkRoute(signal);
+          await checkRoute(service, signal);
           signal.throwIfAborted();
-          strategy ??= controller.createStrategy(reviewFailed);
+          strategy ??= controller.createStrategy(onReview);
           return strategy.decide(input);
         },
         async stop() {

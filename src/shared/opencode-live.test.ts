@@ -212,7 +212,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
         expect(match.settings.generation).toBe(1);
       } else {
         await vi.advanceTimersByTimeAsync(500);
-        expect(controller.failureReason).toBe('Strategy timed out');
+        expect(controller.failureReason).toBe('timeout');
       }
       await pending; // Logical cancellation/timeout finishes before raw settlement.
       await vi.advanceTimersByTimeAsync(100);
@@ -232,7 +232,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
       advance(match, []); // Late fulfilled commands and errors never enter the match.
       if (transition === 'timeout') {
         controller.setActive(false); controller.setActive(true);
-        expect(controller.failureReason).toBe('Strategy timed out');
+        expect(controller.failureReason).toBe('timeout');
         expect(controller.canRequest()).toBe(false);
         await noRawRequest(controller, match, wire);
         counts(wire, 5, 5); // Terminal failure does not auto-retry after drainage/resume.
@@ -245,14 +245,14 @@ describe('factory through one real controller and abort-ignoring raw transport',
     counts(wire, 6, 6);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire); // Seventh decision must not reach raw transport.
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     counts(wire, 6, 6);
     controller.setActive(false); controller.setActive(true);
     await noRawRequest(controller, match, wire);
     controller.reset(++match.settings.generation);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     counts(wire, 6, 6); // Neither resume nor generation reset replenishes the cap.
     advance(match, []);
     controller.stop();
@@ -267,7 +267,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     for (let i = 0; i < 3; i++) await fresh(controller, match, wire);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     counts(wire, 3, 3);
     advance(match, []);
   });
@@ -294,7 +294,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     wire.calls[index].raw.reject({ _tag: 'ProviderRequestError', reason: 'authentication' });
     await pending;
     await vi.advanceTimersByTimeAsync(1000);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('provider-authentication');
     controller.setActive(false); controller.setActive(true);
     await noRawRequest(controller, match, wire);
     counts(wire, 1, 1);
@@ -304,7 +304,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     controller.reset(++match.settings.generation);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     counts(wire, 2, 2);
   });
 
@@ -313,7 +313,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     const { pending, index } = await start(controller, match, wire);
     await vi.advanceTimersByTimeAsync(500);
     await pending;
-    expect(controller.failureReason).toBe('Strategy timed out');
+    expect(controller.failureReason).toBe('timeout');
     controller.reset(++match.settings.generation);
     expect(controller.failureReason).toBeUndefined();
     await vi.advanceTimersByTimeAsync(100);
@@ -328,7 +328,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     await fresh(controller, match, wire);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
-    expect(controller.failureReason).toBe('Strategy decision failed');
+    expect(controller.failureReason).toBe('request-cap');
     counts(wire, 2, 2);
   });
 });
