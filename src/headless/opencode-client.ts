@@ -190,6 +190,15 @@ export interface OpenCodeCallOptions {
   signal?: AbortSignal;
 }
 
+export interface OpenCodeGenerationOptions extends OpenCodeCallOptions {
+  model: OpenCodeModelRef;
+  /** Ownership notification for the raw transport's lifetime, NOT the
+   * abort/timeout-bounded caller promise. Resolves only when that transport
+   * fulfills or rejects; carries neither its payload nor its error.
+   */
+  onTransportStart?: (settlement: Promise<void>) => void;
+}
+
 export async function callTransport<T>(
   run: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
@@ -246,11 +255,17 @@ export class OpenCodeClient {
 
   async generateText(
     prompt: string,
-    options: { model: OpenCodeModelRef } & OpenCodeCallOptions,
+    options: OpenCodeGenerationOptions,
   ): Promise<string> {
     const timeoutMs = options.timeoutMs ?? this.defaults.timeoutMs ?? 30_000;
     const raw = await callTransport(
-      signal => this.transport.generateText({ prompt, model: options.model }, signal),
+      signal => {
+        const pending = this.transport.generateText({ prompt, model: options.model }, signal);
+        options.onTransportStart?.(pending.then(() => {}, () => {}));
+        // The original promise still supplies the result/error to callTransport.
+        // Abort can end that caller's wait, never this ownership notification.
+        return pending;
+      },
       timeoutMs,
       options.signal,
     );

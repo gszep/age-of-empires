@@ -5,15 +5,17 @@ import { synchronizationHash } from './checksum';
 import type { Command, GameMode, GameState, PlayerId } from '../sim/types';
 import { DEFAULT_GAME_SPEED, type HostMessage, type MatchSettings } from './protocol';
 import type { MatchSetup } from '../match-setup';
+import type { LiveController } from './live-controller';
 
 /** One trusted household match. Only this instance orders commands and ticks. */
 export class SharedMatch {
   settings: MatchSettings = { paused: false, speed: DEFAULT_GAME_SPEED, generation: 0 };
   humanTwo = false;
   private pending: { player: PlayerId; command: Command; reject: (reason: string) => void }[] = [];
-  constructor(public state: GameState, public setup?: MatchSetup) {}
+  constructor(public state: GameState, public setup?: MatchSetup, readonly liveController?: LiveController) {}
 
   enqueue(player: PlayerId, command: Command, reject: (reason: string) => void): void {
+    if (player === 2 && this.liveController) { reject('Player 2 is controlled by a live agent'); return; }
     if (command.player !== player) { reject('This order belongs to the other player'); return; }
     this.pending.push({ player, command, reject });
   }
@@ -29,7 +31,14 @@ export class SharedMatch {
       if (result.ok) commands.push(entry.command);
       else entry.reject(result.reason ?? 'Order refused');
     }
-    if (!this.humanTwo && this.state.tick % 10 === 0) {
+    if (this.liveController) {
+      // Configuration owns P2 even when the controller is failed or stopped.
+      for (const command of this.liveController.dequeueCommands(this.state.tick, this.settings.generation)) {
+        const result = applyCommand(this.state, command);
+        if (result.ok) commands.push(command);
+        else this.liveController.recordRejection(this.state.tick, command, result.reason ?? 'Order refused');
+      }
+    } else if (!this.humanTwo && this.state.tick % 10 === 0) {
       for (const command of exampleAiCommands(observe(this.state, 2))) {
         if (applyCommand(this.state, command).ok) commands.push(command);
       }
@@ -44,6 +53,8 @@ export class SharedMatch {
   restart(seed: number, map: string, civilizations = { 1: this.state.players[1].civilization, 2: this.state.players[2].civilization },
     mode: GameMode = this.state.mode ?? 'random-map', populationLimit = this.state.populationLimit,
     wonderVictory = this.state.wonderVictory): void {
+    // On restart, clear any buffered live agent commands and cancel in-flight requests
+    this.liveController?.reset(this.settings.generation + 1);
     this.state = createGame(seed, this.state.rules, civilizations, map, mode, populationLimit, wonderVictory);
     this.setup = { map, seed, civilizations, ...(mode === 'regicide' ? { mode } : {}),
       ...(populationLimit !== undefined ? { populationLimit } : {}), ...(wonderVictory ? { wonderVictory: true } : {}) };

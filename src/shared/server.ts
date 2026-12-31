@@ -10,11 +10,13 @@ import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
 import { validateCommand } from '../protocol/validate';
+import { observe, describeObservation } from '../sim/observe';
 import type { PlayerId } from '../sim/types';
 import { SharedMatch } from './match';
 import { SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage } from './protocol';
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
+import { LiveController, type LiveControllerOptions } from './live-controller';
 
 /** EX_CONFIG: retrying cannot repair a saved match; leave it for its owner. */
 export class SharedCheckpointError extends Error {
@@ -25,7 +27,7 @@ export class SharedCheckpointError extends Error {
   }
 }
 
-export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '.local/shared-match.json')): Plugin {
+export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '.local/shared-match.json'), liveControllerOptions?: LiveControllerOptions): Plugin {
   let cleanup: (() => void) | undefined;
   return {
     name: 'household-match',
@@ -35,7 +37,14 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       const rules = existsSync(manifest) ? rulesFromManifest(JSON.parse(readFileSync(manifest, 'utf8'))) : FALLBACK_RULES;
       const rulesHash = createHash('sha256').update(JSON.stringify(rules)).digest('hex');
       const checkpoint = checkpointPath;
-      const match = new SharedMatch(createGame(42, rules), { map: 'arabia', seed: 42 });
+      const liveController = liveControllerOptions ? new LiveController({
+        ...liveControllerOptions,
+        onStatus(status) {
+          if (status.phase === 'failed') broadcast({ type: 'error', reason: `Live player 2: ${status.reason}` });
+          liveControllerOptions.onStatus?.(status);
+        },
+      }) : undefined;
+      const match = new SharedMatch(createGame(42, rules), { map: 'arabia', seed: 42 }, liveController);
       let pristine = !existsSync(checkpoint);
       if (existsSync(checkpoint)) {
         let saved;
@@ -51,7 +60,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         }
         match.state = { ...saved.state, rules };
         match.settings = saved.settings;
-        match.humanTwo = saved.humanTwo;
+        match.humanTwo = liveController ? false : saved.humanTwo;
         match.setup = validMatchSetup(saved.setup) ? saved.setup : undefined;
         if (match.setup && ((match.setup.mode ?? 'random-map') !== (match.state.mode ?? 'random-map')
           || match.setup.populationLimit !== match.state.populationLimit || !!match.setup.wonderVictory !== !!match.state.wonderVictory)) {
@@ -61,6 +70,8 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024,
         perMessageDeflate: SNAPSHOT_COMPRESSION });
       const players = new Map<WebSocket, PlayerId>();
+      const updateLiveActivity = () => liveController?.setActive(players.size > 0 && !match.settings.paused && !matchOver(match.state));
+      updateLiveActivity();
       const snapshotBytes = new Map<WebSocket, number>();
       const send = (socket: WebSocket, message: HostMessage) => {
         if (socket.readyState !== WebSocket.OPEN) return;
@@ -81,6 +92,10 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
           if (socket.bufferedAmount > (snapshotBytes.get(socket) ?? 0) + 1024 * 1024) socket.terminate();
           else if (socket.readyState === WebSocket.OPEN) socket.send(data, { compress: false });
         }
+      };
+      const sendLiveFailure = (socket: WebSocket) => {
+        const reason = liveController?.failureReason;
+        if (reason) send(socket, { type: 'error', reason: `Live player 2: ${reason}` });
       };
       const save = () => {
         // Merely starting the service must not prevent the first host browser
@@ -105,6 +120,9 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
             const error = (reason: string) => send(ws, { type: 'error', reason });
             try {
               const message = JSON.parse(bytes.toString());
+              if (player === 2 && liveController && (message.type === 'join' || message.type === 'command')) {
+                error('Player 2 is controlled by a live agent'); return;
+              }
               if (message.type === 'join' && !players.has(ws)) {
                 if (message.version !== SHARED_VERSION) { error('Match protocol version mismatch'); ws.close(); return; }
                 const resume = message.resume;
@@ -123,23 +141,28 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 pristine = false;
                 players.set(ws, player);
                 if (player === 2) match.humanTwo = true;
+                updateLiveActivity();
                 send(ws, match.snapshot());
+                sendLiveFailure(ws);
                 save();
                 return;
               }
               if (!players.has(ws)) return;
               if (message.type === 'ready') { snapshotBytes.delete(ws); return; }
-              if (message.type === 'resync') { send(ws, match.snapshot()); return; }
+              if (message.type === 'resync') { send(ws, match.snapshot()); sendLiveFailure(ws); return; }
               if (message.type === 'command') {
                 if (!validateCommand(message.command)) { error('Invalid command'); return; }
                 match.enqueue(player, message.command, error);
               } else if (message.type === 'settings') {
                 if (typeof message.paused === 'boolean') match.settings.paused = message.paused;
                 if (Number.isInteger(message.speed) && message.speed >= 0 && message.speed < SHARED_SPEEDS.length) match.settings.speed = message.speed;
+                updateLiveActivity();
                 broadcast({ type: 'settings', settings: match.settings });
+                if (message.paused === false) sendLiveFailure(ws);
               } else if (message.type === 'restart' && player === 1) {
                 if (!validMatchSetup(message)) { error('Invalid map or seed'); return; }
                 match.restart(message.seed, message.map, message.civilizations, message.mode ?? 'random-map', message.populationLimit, message.wonderVictory);
+                updateLiveActivity();
                 broadcast(match.snapshot());
                 save();
               }
@@ -151,6 +174,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
             snapshotBytes.delete(ws);
             if (![...players.values()].includes(player)) {
               match.settings.paused = true;
+              updateLiveActivity();
               broadcast({ type: 'settings', settings: match.settings });
               save();
             }
@@ -165,19 +189,30 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         const now = performance.now();
         const elapsed = Math.min(0.25, (now - previous) / 1000);
         previous = now;
+        updateLiveActivity();
         if (!players.size || match.settings.paused || matchOver(match.state)) { accumulator = 0; return; }
+        // Gate before observing/cloning. Model latency never blocks this timer.
+        if (liveController?.canRequest()) {
+          const observation = observe(match.state, 2);
+          void liveController.requestDecision({
+            type: 'observation', observation, text: describeObservation(observation), rejected: [],
+          }, match.state.tick, match.settings.generation);
+        }
         accumulator += elapsed * SHARED_SPEEDS[match.settings.speed];
         while (accumulator >= TICK_SECONDS && !matchOver(match.state)) {
           broadcast(match.advance());
           accumulator -= TICK_SECONDS;
         }
+        updateLiveActivity();
       }, 16);
       const saver = setInterval(save, 5000);
       cleanup = () => {
-        clearInterval(timer); clearInterval(saver);
+        clearInterval(timer);
+        clearInterval(saver);
+        if (liveController) liveController.stop();
         match.settings.paused = true;
         save();
-        for (const socket of players.keys()) socket.terminate();
+        for (const socket of sockets.clients) socket.terminate();
         players.clear();
         snapshotBytes.clear();
         sockets.close();

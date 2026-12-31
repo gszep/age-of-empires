@@ -17,6 +17,12 @@ export interface Strategy {
   /** Receive one observation message; return commands to apply now. */
   decide(input: StrategyInputMessage): Promise<Command[]> | Command[];
   stop?(): void | Promise<void>;
+  /** Physical work started by prior decisions has settled. Required when
+   * decide/stop can finish before underlying work (e.g. an abort race).
+   * Without this hook, decide settlement must mean that work is settled.
+   * This is not cancellation: call stop first when retiring a strategy.
+   */
+  drain?(): Promise<void>;
 }
 
 /**

@@ -1,0 +1,305 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LiveController, MAX_LIVE_COMMANDS, type LiveControllerStatus } from './live-controller';
+import type { Strategy } from '../headless/runner';
+import type { StrategyInputMessage } from '../protocol/types';
+import type { Command } from '../sim/types';
+import { createGame } from '../sim/game';
+import { observe } from '../sim/observe';
+import { MatchGrant } from '../agents/protocol';
+import { opencodeStrategy } from '../headless/opencode-strategy';
+import { OpenCodeClient } from '../headless/opencode-client';
+import { fakeOpenCodeTransport, hangingUntilAbort, textWire } from '../headless/opencode-fake';
+
+const input: StrategyInputMessage = {
+  type: 'observation', observation: observe(createGame(374), 2), text: 'P2', rejected: [],
+};
+const command: Command = { kind: 'stop', player: 2, entityIds: [12] };
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] }));
+afterEach(() => vi.useRealTimers());
+
+describe('LiveController', () => {
+  it.each([false, true])('tracks real raw rejection without swallowing the caller error (aborted=%s)', async aborted => {
+    const raw = deferred<unknown>();
+    const abort = new AbortController();
+    let physicallySettled = false;
+    const tracked: Promise<void>[] = [];
+    const client = OpenCodeClient.withTransport({
+      listModels: async () => ({ data: [] }),
+      generateText: () => raw.promise,
+    });
+    const result = client.generateText('fixture', {
+      model: { id: 'fake-model', providerID: 'fake-provider' }, signal: abort.signal,
+      onTransportStart(settlement) {
+        tracked.push(settlement);
+        void settlement.then(() => { physicallySettled = true; });
+      },
+    });
+    expect(tracked).toHaveLength(1);
+    const checkFailure = expect(result).rejects.toMatchObject({
+      code: aborted ? 'aborted' : 'provider-authentication',
+    });
+    if (aborted) { abort.abort(); await checkFailure; }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(physicallySettled).toBe(false);
+    raw.reject({ _tag: 'ProviderRequestError', reason: 'authentication', message: 'private credential' });
+    await checkFailure;
+    await tracked[0];
+    expect(physicallySettled).toBe(true);
+    await result.catch(error => expect(String(error)).not.toContain('private credential'));
+    const observer = vi.fn();
+    abort.abort();
+    await expect(client.generateText('fixture', {
+      model: { id: 'fake-model', providerID: 'fake-provider' }, signal: abort.signal,
+      onTransportStart: observer,
+    })).rejects.toMatchObject({ code: 'aborted' });
+    expect(observer).not.toHaveBeenCalled(); // no dispatched work to drain
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('drains only its own raw requests when two real OpenCode strategies share a client', async () => {
+    const raw = [deferred<unknown>(), deferred<unknown>()];
+    let calls = 0;
+    const client = OpenCodeClient.withTransport({
+      listModels: async () => ({ data: [] }),
+      generateText: () => raw[calls++].promise,
+    });
+    const grant = new MatchGrant('per-strategy-drain', new AbortController().signal);
+    grant.arm();
+    const strategies = [0, 1].map(() => opencodeStrategy({
+      player: 2, match: grant, model: { id: 'fake', providerID: 'fake' }, client,
+    }));
+    const requests = strategies.map(strategy => Promise.resolve(strategy.decide(input)));
+    const rejected = requests.map(request => expect(request).rejects.toMatchObject({ code: 'aborted' }));
+    strategies.forEach(strategy => strategy.stop?.());
+    await Promise.all(rejected);
+    const drained = [false, false];
+    const drains = strategies.map((strategy, i) => strategy.drain!().then(() => { drained[i] = true; }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drained).toEqual([false, false]);
+    raw[1].reject(new Error('late raw rejection'));
+    await drains[1];
+    expect(drained).toEqual([false, true]);
+    raw[0].resolve({ data: { text: 'late raw fulfillment' } });
+    await drains[0];
+    expect(drained).toEqual([true, true]);
+    grant.end();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('fails closed on an unprovable physical drain and retains sanitized failure through activity changes', async () => {
+    const factory = vi.fn((): Strategy => ({
+      decide: () => [], drain: async () => { throw new Error('private raw failure'); },
+    }));
+    const controller = new LiveController({ createStrategy: factory });
+    await controller.requestDecision(input, 0, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.failureReason).toBe('Strategy drain failed');
+    controller.setActive(false); controller.setActive(true);
+    expect(controller.failureReason).toBe('Strategy drain failed');
+    controller.reset(1);
+    expect(controller.failureReason).toBe('Strategy drain failed');
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 0, 1);
+    expect(factory).toHaveBeenCalledTimes(1); // failed drain never releases ownership
+    controller.stop();
+  });
+
+  it('uses the existing Strategy stop contract to abort a fake OpenCode transport and recreates the terminal strategy on restart', async () => {
+    const grant = new MatchGrant('shared-controller-test', new AbortController().signal);
+    grant.arm();
+    let calls = 0;
+    const transport = fakeOpenCodeTransport({ generate: call => {
+      if (++calls === 1) return hangingUntilAbort(call.signal);
+      return textWire(JSON.stringify({ type: 'commands', time: call.time, commands: [] }));
+    } });
+    const client = new OpenCodeClient(transport);
+    const createStrategy = vi.fn(() => opencodeStrategy({
+      player: 2, match: grant, model: { id: 'fake-model', providerID: 'fake-provider' }, client,
+    }));
+    const controller = new LiveController({ createStrategy });
+    try {
+      const pending = controller.requestDecision(input, 0, 0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.calls).toHaveLength(1);
+      expect(transport.calls[0].signal.aborted).toBe(false);
+      controller.reset(1); await pending;
+      expect(transport.calls[0].signal.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      await controller.requestDecision(input, 0, 1);
+      expect(createStrategy).toHaveBeenCalledTimes(2);
+      expect(transport.calls).toHaveLength(2);
+      expect(controller.dequeueCommands(1, 1)).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { controller.stop(); grant.end(); }
+  });
+  it('clones input and output, accepts late replies once, and never overwrites an undrained batch', async () => {
+    const reply = deferred<Command[]>();
+    const decide = vi.fn<Strategy['decide']>(snapshot => {
+      snapshot.observation.researched.push('not-authoritative');
+      return reply.promise;
+    });
+    const controller = new LiveController({ createStrategy: () => ({ decide }) });
+    const pending = controller.requestDecision(input, 10, 1);
+    await Promise.resolve();
+    expect(input.observation.researched).not.toContain('not-authoritative');
+    expect(controller.dequeueCommands(11, 1)).toEqual([]);
+    await controller.requestDecision(input, 11, 1);
+    expect(decide).toHaveBeenCalledTimes(1);
+    const commands = [structuredClone(command)];
+    reply.resolve(commands); await pending;
+    commands[0].player = 1;
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 30, 1);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(controller.dequeueCommands(30, 1)).toEqual([command]);
+    expect(controller.dequeueCommands(31, 1)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    controller.stop();
+  });
+
+  it('bounds fast empty replies to the wall-clock cadence, not requester frequency', async () => {
+    const decide = vi.fn<Strategy['decide']>(() => []);
+    const controller = new LiveController({ createStrategy: () => ({ decide }) });
+    await controller.requestDecision(input, 0, 0);
+    controller.dequeueCommands(0, 0);
+    for (let i = 1; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await controller.requestDecision(input, i, 0);
+    }
+    expect(decide).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(50);
+    await controller.requestDecision(input, 20, 0);
+    expect(decide).toHaveBeenCalledTimes(2);
+    controller.stop();
+  });
+
+  it.each([
+    'null', '{}', '[{"kind":"move","player":2}]',
+    '[{"kind":"stop","player":2}]',
+    '[{"kind":"stop","player":1,"entityIds":[1]}]',
+    JSON.stringify([command, { kind: 'order', player: 2, entityIds: [1], target: { x: 'bad', y: 0 } }]),
+    JSON.stringify(Array.from({ length: MAX_LIVE_COMMANDS + 1 }, () => command)),
+  ])('rejects the entire malformed/wrong-player/oversized JSON batch: %s', async json => {
+    const statuses: LiveControllerStatus[] = [];
+    // Deliberately exercise the runtime JSON boundary, not a fake Command cast.
+    const controller = new LiveController({
+      createStrategy: () => ({ decide: () => JSON.parse(json) }), onStatus: s => statuses.push(s),
+    });
+    await controller.requestDecision(input, 0, 0);
+    expect(controller.dequeueCommands(1, 0)).toEqual([]);
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'Invalid P2 command batch' });
+    expect(controller.canRequest()).toBe(false);
+    controller.stop();
+  });
+
+  it('times out promptly, calls real stop, and retains the lock for noncooperative decide across restart', async () => {
+    const old = deferred<Command[]>(), stopping = deferred<void>();
+    const stop = vi.fn(() => stopping.promise);
+    const factory = vi.fn((): Strategy => ({ decide: () => old.promise, stop }));
+    const statuses: LiveControllerStatus[] = [];
+    const controller = new LiveController({ createStrategy: factory, timeoutMs: 20, onStatus: s => statuses.push(s) });
+    const pending = controller.requestDecision(input, 0, 0);
+    await vi.advanceTimersByTimeAsync(20);
+    await pending;
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(statuses).toContainEqual({ phase: 'failed', reason: 'Strategy timed out' });
+    expect(vi.getTimerCount()).toBe(0);
+    controller.reset(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 0, 1);
+    expect(factory).toHaveBeenCalledTimes(1);
+    old.resolve([command]); await vi.advanceTimersByTimeAsync(0);
+    expect(controller.canRequest()).toBe(false); // stop is still outstanding
+    stopping.resolve(); await vi.advanceTimersByTimeAsync(0);
+    expect(controller.dequeueCommands(1, 1)).toEqual([]);
+    expect(controller.canRequest()).toBe(true);
+    controller.stop();
+  });
+
+  it.each(['restart', 'pause', 'stop'] as const)('discards in-flight results on %s, without a phantom overlapping request', async action => {
+    const old = deferred<Command[]>();
+    const stop = vi.fn();
+    const factory = vi.fn((): Strategy => ({ decide: () => old.promise, stop }));
+    const controller = new LiveController({ createStrategy: factory });
+    const pending = controller.requestDecision(input, 0, 0);
+    await Promise.resolve();
+    if (action === 'restart') controller.reset(1);
+    else if (action === 'pause') controller.setActive(false);
+    else controller.stop();
+    await pending;
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    controller.setActive(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 0, action === 'restart' ? 1 : 0);
+    expect(factory).toHaveBeenCalledTimes(1);
+    old.resolve([command]); await vi.advanceTimersByTimeAsync(0);
+    expect(controller.dequeueCommands(1, action === 'restart' ? 1 : 0)).toEqual([]);
+    if (action !== 'stop') {
+      await controller.requestDecision(input, 0, action === 'restart' ? 1 : 0);
+      expect(factory).toHaveBeenCalledTimes(2);
+    } else {
+      await controller.requestDecision(input, 0, 1);
+      expect(factory).toHaveBeenCalledTimes(1);
+    }
+    controller.stop();
+  });
+
+  it('drops an already buffered batch on pause and generation mismatch', async () => {
+    const controller = new LiveController({ createStrategy: () => ({ decide: () => [command] }) });
+    await controller.requestDecision(input, 0, 0);
+    expect(controller.dequeueCommands(1, 1)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 1, 0);
+    controller.setActive(false); controller.setActive(true);
+    expect(controller.dequeueCommands(2, 0)).toEqual([]);
+    controller.stop();
+  });
+
+  it.each(['factory', 'sync', 'async', 'cleanup-sync', 'cleanup-async'] as const)('sanitizes %s failures and handles rejection without a retry loop', async mode => {
+    const statuses: LiveControllerStatus[] = [];
+    const secret = 'private provider diagnostic';
+    const createStrategy = vi.fn((): Strategy => {
+      if (mode === 'factory') throw new Error(secret);
+      return {
+        decide: () => {
+          if (mode === 'sync') throw new Error(secret);
+          return Promise.reject(new Error(secret));
+        },
+        stop: () => {
+          if (mode === 'cleanup-sync') throw new Error(secret);
+          if (mode === 'cleanup-async') return Promise.reject(new Error(secret));
+        },
+      };
+    });
+    const controller = new LiveController({ createStrategy, onStatus: s => statuses.push(s) });
+    await controller.requestDecision(input, 0, 0);
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 1, 0);
+    expect(createStrategy).toHaveBeenCalledTimes(1);
+    expect(statuses.some(s => s.phase === 'failed')).toBe(true);
+    expect(JSON.stringify(statuses)).not.toContain(secret);
+    expect(vi.getTimerCount()).toBe(0);
+    controller.stop();
+  });
+
+  it('isolates a throwing status observer and rejects unbounded timing configuration', async () => {
+    const createStrategy = (): Strategy => ({ decide: () => [command] });
+    const controller = new LiveController({ createStrategy, onStatus: () => { throw new Error('observer'); } });
+    await controller.requestDecision(input, 0, 0);
+    expect(controller.dequeueCommands(1, 0)).toEqual([command]);
+    controller.stop();
+    for (const decisionIntervalMs of [0, -1, NaN, Infinity, 60_001]) {
+      expect(() => new LiveController({ createStrategy, decisionIntervalMs })).toThrow('cadence');
+    }
+    for (const timeoutMs of [0, -1, NaN, Infinity, 300_001]) {
+      expect(() => new LiveController({ createStrategy, timeoutMs })).toThrow('timeout');
+    }
+  });
+});

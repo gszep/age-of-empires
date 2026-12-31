@@ -53,6 +53,7 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
   let requests = 0;
   let stopped = false;
   const inFlight = new Set<AbortController>();
+  const transportSettlements = new Set<Promise<void>>();
 
   return {
     async decide(input: StrategyInputMessage): Promise<Command[]> {
@@ -71,7 +72,13 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
       const onMatchAbort = () => call.abort();
       match.signal.addEventListener('abort', onMatchAbort, { once: true });
       try {
-        const text = await client.generateText(prompt, { model, timeoutMs, signal: call.signal });
+        const text = await client.generateText(prompt, {
+          model, timeoutMs, signal: call.signal,
+          onTransportStart(settlement) {
+            transportSettlements.add(settlement);
+            void settlement.then(() => { transportSettlements.delete(settlement); });
+          },
+        });
         return validateReply(text, input, player);
       } finally {
         match.signal.removeEventListener('abort', onMatchAbort);
@@ -83,6 +90,10 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
       stopped = true;
       for (const call of inFlight) call.abort();
       inFlight.clear();
+    },
+
+    async drain() {
+      await Promise.all([...transportSettlements]);
     },
   };
 }
