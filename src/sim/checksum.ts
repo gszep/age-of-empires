@@ -56,18 +56,31 @@ function hashString(hash: number, text: string): number {
   return h;
 }
 
-function hashBytes(hash: number, bytes: Uint8Array): number {
+function hashU32Loop(hash: number, u32: Uint32Array): number {
   let h = hash | 0;
-  for (let i = 0, len = bytes.length; i < len; i++) {
+  for (let i = 0, len = u32.length; i < len; i++) {
+    const w = u32[i];
+    h = Math.imul(h ^ (w & 0xff), FNV_PRIME);
+    h = Math.imul(h ^ ((w >>> 8) & 0xff), FNV_PRIME);
+    h = Math.imul(h ^ ((w >>> 16) & 0xff), FNV_PRIME);
+    h = Math.imul(h ^ (w >>> 24), FNV_PRIME);
+  }
+  return h;
+}
+
+function hashBytesU32(hash: number, bytes: Uint8Array, u32: Uint32Array): number {
+  let h = hashU32Loop(hash, u32);
+  for (let i = u32.length << 2, len = bytes.length; i < len; i++) {
     h = Math.imul(h ^ bytes[i], FNV_PRIME);
   }
   return h;
 }
 
-function hashByteSlice(hash: number, bytes: Uint8Array, start: number, end: number): number {
+function hashByteSlice(hash: number, slice: ByteSlice): number {
   let h = hash | 0;
-  for (let i = start; i < end; i++) {
-    h = Math.imul(h ^ bytes[i], FNV_PRIME);
+  const buf = slice.buf;
+  for (let i = slice.start, end = slice.end; i < end; i++) {
+    h = Math.imul(h ^ buf[i], FNV_PRIME);
   }
   return h;
 }
@@ -133,6 +146,18 @@ function sortedObjectKeys(obj: Record<string, unknown>): string[] {
       keys[0] = a; keys[1] = b; keys[2] = c;
       return keys;
     }
+    if (len <= 32) {
+      for (let i = 1; i < len; i++) {
+        const k = keys[i];
+        let j = i - 1;
+        while (j >= 0 && keys[j] > k) {
+          keys[j + 1] = keys[j];
+          j--;
+        }
+        keys[j + 1] = k;
+      }
+      return keys;
+    }
     return keys.sort();
   }
   // Mixed: split at the first non-index key (indices are already sorted).
@@ -144,23 +169,23 @@ function sortedObjectKeys(obj: Record<string, unknown>): string[] {
   return out;
 }
 
+/** Single-pass streaming JSON string FNV-1a; falls back cleanly on escape/non-ASCII. */
 function hashJsonString(hash: number, text: string): number {
-  let h = hash | 0;
-  if (isSimpleAscii(text)) {
-    h = Math.imul(h ^ 34, FNV_PRIME);
-    for (let i = 0, len = text.length; i < len; i++) {
-      h = Math.imul(h ^ text.charCodeAt(i), FNV_PRIME);
+  let h = Math.imul(hash ^ 34, FNV_PRIME);
+  for (let i = 0, len = text.length; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 32 || c >= 128 || c === 34 || c === 92) {
+      return hashString(hash, JSON.stringify(text));
     }
-    return Math.imul(h ^ 34, FNV_PRIME);
+    h = Math.imul(h ^ c, FNV_PRIME);
   }
-  return hashString(h, JSON.stringify(text));
+  return Math.imul(h ^ 34, FNV_PRIME);
 }
 
 function hashJsonNumber(hash: number, value: number): number {
   let h = hash | 0;
-  if (!Number.isFinite(value)) return hashString(h, 'null');
   if (value === 0) return Math.imul(h ^ 48, FNV_PRIME);
-  if ((value | 0) === value && value > 0 && value < 1_000_000) {
+  if ((value | 0) === value && value > 0) {
     let n = value;
     let len = 0;
     while (n > 0) {
@@ -173,7 +198,48 @@ function hashJsonNumber(hash: number, value: number): number {
     }
     return h;
   }
+  // Exact half-integers (e.g. tile-center path waypoints `123.5`): `value * 2` is exact in IEEE-754.
+  if (value > 0 && value < 1_000_000) {
+    const doubled = value * 2;
+    if ((doubled | 0) === doubled) {
+      let n = doubled >>> 1;
+      if (n === 0) {
+        h = Math.imul(h ^ 48, FNV_PRIME);
+      } else {
+        let len = 0;
+        while (n > 0) {
+          const q = (n / 10) | 0;
+          numScratch[len++] = 48 + (n - q * 10);
+          n = q;
+        }
+        for (let i = len - 1; i >= 0; i--) {
+          h = Math.imul(h ^ numScratch[i], FNV_PRIME);
+        }
+      }
+      h = Math.imul(h ^ 46, FNV_PRIME); // '.'
+      return Math.imul(h ^ 53, FNV_PRIME); // '5'
+    }
+  }
+  if (!Number.isFinite(value)) return hashString(h, 'null');
   return hashString(h, String(value));
+}
+
+function hashPointFast(hash: number, x: number, y: number): number {
+  // '{"x":'
+  let h = Math.imul(hash ^ 123, FNV_PRIME);
+  h = Math.imul(h ^ 34, FNV_PRIME);
+  h = Math.imul(h ^ 120, FNV_PRIME);
+  h = Math.imul(h ^ 34, FNV_PRIME);
+  h = Math.imul(h ^ 58, FNV_PRIME);
+  h = hashJsonNumber(h, x);
+  // ',"y":'
+  h = Math.imul(h ^ 44, FNV_PRIME);
+  h = Math.imul(h ^ 34, FNV_PRIME);
+  h = Math.imul(h ^ 121, FNV_PRIME);
+  h = Math.imul(h ^ 34, FNV_PRIME);
+  h = Math.imul(h ^ 58, FNV_PRIME);
+  h = hashJsonNumber(h, y);
+  return Math.imul(h ^ 125, FNV_PRIME);
 }
 
 /** Direct streaming JSON FNV-1a hasher: zero `orderedSnapshotValue` cloning and zero string allocations. */
@@ -184,40 +250,54 @@ function hashJsonValue(hash: number, value: unknown, sortedKeys: boolean): numbe
   if (t === 'string') return hashJsonString(hash, value as string);
   if (t === 'boolean') return hashString(hash, value ? 'true' : 'false');
   if (t !== 'object') return hashString(hash, 'null');
-  if (isPlainArray(value)) {
-    let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
-    for (let i = 0, len = value.length; i < len; i++) {
-      if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
-      const item = value[i];
-      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-        h = hashString(h, 'null');
-      } else {
-        h = hashJsonValue(h, item, sortedKeys);
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) === Array.prototype
+      && typeof (value as unknown as { toJSON?: unknown }).toJSON !== 'function') {
+      let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
+      for (let i = 0, len = value.length; i < len; i++) {
+        if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
+        const item = value[i];
+        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+          h = hashString(h, 'null');
+        } else {
+          h = hashJsonValue(h, item, sortedKeys);
+        }
       }
+      return Math.imul(h ^ 93, FNV_PRIME); // ']'
     }
-    return Math.imul(h ^ 93, FNV_PRIME); // ']'
+    const s = JSON.stringify(sortedKeys ? orderedSnapshotValue(value) : value) ?? 'null';
+    return hashString(hash, s);
   }
-  if (isPlainObject(value)) {
-    // Fast path for `{ x, y }` Point objects (thousands of path waypoints / positions / targets).
-    if (sortedKeys) {
-      const px = value.x;
-      if (typeof px === 'number') {
-        const py = value.y;
-        if (typeof py === 'number' && Object.keys(value).length === 2) {
-          let h = hashString(hash, '{"x":');
-          h = hashJsonNumber(h, px);
-          h = hashString(h, ',"y":');
-          h = hashJsonNumber(h, py);
-          return Math.imul(h ^ 125, FNV_PRIME);
+  const obj = value as Record<string, unknown>;
+  if (Object.getPrototypeOf(obj) === Object.prototype && typeof obj.toJSON !== 'function') {
+    // Zero-alloc fast path for `{ x, y }` Point objects (thousands of path waypoints / positions / targets).
+    const px = obj.x;
+    if (typeof px === 'number') {
+      const py = obj.y;
+      if (typeof py === 'number') {
+        if (sortedKeys) {
+          let c = 0;
+          for (const _ in obj) { if (++c > 2) break; }
+          if (c === 2) return hashPointFast(hash, px, py);
+        } else {
+          let c = 0;
+          let exact = true;
+          for (const k in obj) {
+            if (c === 0) { if (k !== 'x') { exact = false; break; } }
+            else if (c === 1) { if (k !== 'y') { exact = false; break; } }
+            else { exact = false; break; }
+            c++;
+          }
+          if (exact && c === 2) return hashPointFast(hash, px, py);
         }
       }
     }
     let h = Math.imul(hash ^ 123, FNV_PRIME); // '{'
-    const keys = sortedKeys ? sortedObjectKeys(value) : Object.keys(value);
+    const keys = sortedKeys ? sortedObjectKeys(obj) : Object.keys(obj);
     let first = true;
     for (let i = 0, len = keys.length; i < len; i++) {
       const k = keys[i];
-      const v = value[k];
+      const v = obj[k];
       if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
       if (!first) h = Math.imul(h ^ 44, FNV_PRIME);
       first = false;
@@ -245,9 +325,14 @@ interface ByteSlice {
   readonly end: number;
 }
 
-function allocSlice(arena: ByteArena, len: number): ByteSlice {
+function createArena(): ByteArena {
+  return { buf: new Uint8Array(ARENA_CHUNK_SIZE), offset: 0 };
+}
+
+function allocSliceFromScratch(arena: ByteArena, len: number): ByteSlice {
   if (len > ARENA_CHUNK_SIZE) {
     const buf = new Uint8Array(len);
+    buf.set(scratchBytes.subarray(0, len), 0);
     return { buf, start: 0, end: len };
   }
   if (arena.offset + len > arena.buf.length) {
@@ -256,6 +341,7 @@ function allocSlice(arena: ByteArena, len: number): ByteSlice {
   }
   const start = arena.offset;
   arena.offset = start + len;
+  arena.buf.set(scratchBytes.subarray(0, len), start);
   return { buf: arena.buf, start, end: start + len };
 }
 
@@ -268,7 +354,7 @@ function writeAscii(dst: Uint8Array, pos: number, text: string): number {
 
 function writeNumberAscii(dst: Uint8Array, pos: number, value: number): number {
   if (value === 0) { dst[pos++] = 48; return pos; }
-  if ((value | 0) === value && value > 0 && value < 1_000_000) {
+  if ((value | 0) === value && value > 0) {
     let n = value;
     let digits = 0;
     while (n > 0) {
@@ -297,6 +383,7 @@ interface GridCacheEntry {
   readonly s7: unknown;
   readonly s8: unknown;
   readonly bytes: Uint8Array;
+  readonly u32: Uint32Array;
   prefixInHash: number;
   prefixOutHash: number;
   hasPrefix: boolean;
@@ -366,7 +453,7 @@ function hashGridArray(hash: number, arr: unknown[], sortedKeys: boolean): numbe
     && cached.s3 === arr[i3] && cached.s4 === arr[i4] && cached.s5 === arr[i5]
     && cached.s6 === arr[i6] && cached.s7 === arr[i7] && cached.s8 === arr[i8]) {
     if (cached.hasPrefix && cached.prefixInHash === hash) return cached.prefixOutHash;
-    const out = hashBytes(hash, cached.bytes);
+    const out = hashBytesU32(hash, cached.bytes, cached.u32);
     cached.prefixInHash = hash;
     cached.prefixOutHash = out;
     cached.hasPrefix = true;
@@ -374,13 +461,15 @@ function hashGridArray(hash: number, arr: unknown[], sortedKeys: boolean): numbe
   }
   const encoded = encodeSimpleIntGrid(arr);
   if (encoded === undefined) return hashIntArraySlow(hash, arr, sortedKeys);
-  const out = hashBytes(hash, encoded);
+  const u32 = new Uint32Array(encoded.buffer, encoded.byteOffset, encoded.byteLength >>> 2);
+  const out = hashBytesU32(hash, encoded, u32);
   gridCache.set(arr, {
     length: len,
     s0: arr[0], s1: arr[1], s2: arr[2],
     s3: arr[i3], s4: arr[i4], s5: arr[i5],
     s6: arr[i6], s7: arr[i7], s8: arr[i8],
     bytes: encoded,
+    u32,
     prefixInHash: hash,
     prefixOutHash: out,
     hasPrefix: true,
@@ -389,27 +478,34 @@ function hashGridArray(hash: number, arr: unknown[], sortedKeys: boolean): numbe
 }
 
 // ---------------------------------------------------------------------------
-// Monomorphic zero-call 0/1 bit-array FNV-1a hasher (visibility.explored / visible)
+// Monomorphic zero-deopt 4x-unrolled 0/1 bit-array FNV-1a hasher
+// (Single loop with zero post-loop ops -> zero V8 OSR exit deopts!)
 // ---------------------------------------------------------------------------
 let bitFailIndex = -1;
 let bitFailHash = 0;
 
-function hashBitArrayFast(hash: number, arr: readonly number[]): number {
-  const len = arr.length;
-  let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
-  if (len > 0) {
-    let v = arr[0];
-    if (v !== 0 && v !== 1) { bitFailIndex = 0; bitFailHash = h; return 0; }
-    h = Math.imul(h ^ (48 + v), FNV_PRIME);
-    for (let i = 1; i < len; i++) {
-      v = arr[i];
-      if (v !== 0 && v !== 1) { bitFailIndex = i; bitFailHash = h; return 0; }
-      h = Math.imul(h ^ 44, FNV_PRIME); // ','
-      h = Math.imul(h ^ (48 + v), FNV_PRIME);
+function hashBitArrayChunk4(hash: number, arr: readonly number[], end4: number): number {
+  let h = hash | 0;
+  for (let i = 1; i < end4; i += 4) {
+    const b0 = arr[i];
+    const b1 = arr[i + 1];
+    const b2 = arr[i + 2];
+    const b3 = arr[i + 3];
+    if ((b0 !== 0 && b0 !== 1) || (b1 !== 0 && b1 !== 1) || (b2 !== 0 && b2 !== 1) || (b3 !== 0 && b3 !== 1)) {
+      bitFailIndex = i;
+      bitFailHash = h;
+      return 0;
     }
+    h = Math.imul(h ^ 44, FNV_PRIME);
+    h = Math.imul(h ^ (48 + b0), FNV_PRIME);
+    h = Math.imul(h ^ 44, FNV_PRIME);
+    h = Math.imul(h ^ (48 + b1), FNV_PRIME);
+    h = Math.imul(h ^ 44, FNV_PRIME);
+    h = Math.imul(h ^ (48 + b2), FNV_PRIME);
+    h = Math.imul(h ^ 44, FNV_PRIME);
+    h = Math.imul(h ^ (48 + b3), FNV_PRIME);
   }
-  bitFailIndex = -1;
-  return Math.imul(h ^ 93, FNV_PRIME); // ']'
+  return h;
 }
 
 function hashBitArraySlowFrom(hash: number, arr: readonly unknown[], startIndex: number, sortedKeys: boolean): number {
@@ -429,11 +525,31 @@ function hashBitArraySlowFrom(hash: number, arr: readonly unknown[], startIndex:
 }
 
 function hashBitArray(hash: number, arr: readonly unknown[], sortedKeys: boolean): number {
-  const h = hashBitArrayFast(hash, arr as readonly number[]);
-  if (bitFailIndex === -1) return h;
-  const idx = bitFailIndex;
-  bitFailIndex = -1;
-  return hashBitArraySlowFrom(bitFailHash, arr, idx, sortedKeys);
+  let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
+  const len = arr.length;
+  if (len === 0) return Math.imul(h ^ 93, FNV_PRIME);
+  const v0 = arr[0];
+  if (v0 !== 0 && v0 !== 1) return hashBitArraySlowFrom(h, arr, 0, sortedKeys);
+  h = Math.imul(h ^ (48 + v0), FNV_PRIME);
+  if (len > 1) {
+    const end4 = 1 + ((len - 1) & ~3);
+    if (end4 > 1) {
+      bitFailIndex = -1;
+      h = hashBitArrayChunk4(h, arr as readonly number[], end4);
+      if (bitFailIndex !== -1) {
+        const idx = bitFailIndex;
+        bitFailIndex = -1;
+        return hashBitArraySlowFrom(bitFailHash, arr, idx, sortedKeys);
+      }
+    }
+    for (let i = end4; i < len; i++) {
+      const v = arr[i];
+      if (v !== 0 && v !== 1) return hashBitArraySlowFrom(h, arr, i, sortedKeys);
+      h = Math.imul(h ^ 44, FNV_PRIME);
+      h = Math.imul(h ^ (48 + v), FNV_PRIME);
+    }
+  }
+  return Math.imul(h ^ 93, FNV_PRIME); // ']'
 }
 
 // ---------------------------------------------------------------------------
@@ -568,9 +684,7 @@ function encodeNodeSorted(arena: ByteArena, slot: NodeSlot): ByteSlice {
   p = writeAscii(d, p, ',"resourceKind":"');
   p = writeAscii(d, p, slot.resourceKind);
   p = writeAscii(d, p, '"}');
-  const slice = allocSlice(arena, p);
-  slice.buf.set(d.subarray(0, p), slice.start);
-  return slice;
+  return allocSliceFromScratch(arena, p);
 }
 
 function encodeNodeRaw(arena: ByteArena, slot: NodeSlot): ByteSlice {
@@ -595,9 +709,7 @@ function encodeNodeRaw(arena: ByteArena, slot: NodeSlot): ByteSlice {
   p = writeAscii(d, p, ',"node":"');
   p = writeAscii(d, p, slot.node);
   p = writeAscii(d, p, '"}');
-  const slice = allocSlice(arena, p);
-  slice.buf.set(d.subarray(0, p), slice.start);
-  return slice;
+  return allocSliceFromScratch(arena, p);
 }
 
 function buildNodeSlot(e: Entity, arena: ByteArena, sortedKeys: boolean): NodeSlot | undefined {
@@ -643,7 +755,7 @@ function buildNodeSlot(e: Entity, arena: ByteArena, sortedKeys: boolean): NodeSl
 }
 
 // ---------------------------------------------------------------------------
-// Remembered fog-memory cache (zero Set.has / JSON.stringify; key baked in)
+// Remembered fog-memory cache (split around `lastSeenAt` so live ticks hit 100%!)
 // ---------------------------------------------------------------------------
 const MEM_BIT_AMOUNT = 1 << 0;
 const MEM_BIT_BUILD_PROGRESS = 1 << 1;
@@ -658,6 +770,11 @@ const MEM_BIT_OWNER = 1 << 9;
 const MEM_BIT_RESOURCE = 1 << 10;
 const MEM_BIT_X = 1 << 11;
 const MEM_BIT_Y = 1 << 12;
+
+/** Standard Gaia resource fog-memory mask (95%+ of remembered entries). */
+const MEM_MASK_GAIA_RES = MEM_BIT_AMOUNT | MEM_BIT_HP | MEM_BIT_ID | MEM_BIT_KIND
+  | MEM_BIT_LAST_SEEN_AT | MEM_BIT_MAX_HP | MEM_BIT_NODE | MEM_BIT_OWNER
+  | MEM_BIT_RESOURCE | MEM_BIT_X | MEM_BIT_Y;
 
 function rememberedKeyBit(k: string): number {
   switch (k) {
@@ -679,8 +796,8 @@ function rememberedKeyBit(k: string): number {
 }
 
 interface RememberedSlot {
+  readonly item: object;
   readonly id: unknown;
-  readonly lastSeenAt: unknown;
   readonly amount: unknown;
   readonly hp: unknown;
   readonly maxHp: unknown;
@@ -694,16 +811,22 @@ interface RememberedSlot {
   readonly hasGarrison: unknown;
   readonly mask: number;
   readonly keyCount: number;
-  readonly keyStr: string; // e.g. "1234" when baked into sortedWithKey / rawWithKey
-  readonly rawKeyOrder: string;
-  sortedWithKey?: ByteSlice;
-  rawWithKey?: ByteSlice;
+  readonly hasLastSeenAt: boolean;
+  readonly keyStr: string;
+  rawKeyOrder?: string;
+  sortedPre?: ByteSlice;
+  sortedPost?: ByteSlice;
+  rawPre?: ByteSlice;
+  rawPost?: ByteSlice;
 }
 
 const rememberedSlotCache = new WeakMap<object, RememberedSlot>();
-const sharedMemoryArena: ByteArena = { buf: new Uint8Array(ARENA_CHUNK_SIZE), offset: 0 };
+const memorySlotTables = new WeakMap<object, (RememberedSlot | undefined)[]>();
+const sharedMemoryArena = createArena();
 
-function encodeRememberedSortedWithKey(keyStr: string, item: Record<string, unknown>, mask: number): ByteSlice | undefined {
+function encodeRememberedSortedSplit(
+  keyStr: string, item: Record<string, unknown>, mask: number,
+): { pre: ByteSlice; post?: ByteSlice } | undefined {
   let p = 0;
   const d = scratchBytes;
   d[p++] = 34; // '"'
@@ -750,12 +873,17 @@ function encodeRememberedSortedWithKey(keyStr: string, item: Record<string, unkn
     if (!first) d[p++] = 44; first = false;
     p = writeAscii(d, p, '"kind":"'); p = writeAscii(d, p, val); d[p++] = 34;
   }
+
+  let pre: ByteSlice | undefined;
   if (mask & MEM_BIT_LAST_SEEN_AT) {
     val = item.lastSeenAt;
     if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
     if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"lastSeenAt":'); p = writeNumberAscii(d, p, val);
+    p = writeAscii(d, p, '"lastSeenAt":');
+    pre = allocSliceFromScratch(sharedMemoryArena, p);
+    p = 0;
   }
+
   if (mask & MEM_BIT_MAX_HP) {
     val = item.maxHp;
     if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
@@ -794,12 +922,15 @@ function encodeRememberedSortedWithKey(keyStr: string, item: Record<string, unkn
   }
 
   d[p++] = 125; // '}'
-  const slice = allocSlice(sharedMemoryArena, p);
-  slice.buf.set(d.subarray(0, p), slice.start);
-  return slice;
+  if (pre !== undefined) {
+    return { pre, post: allocSliceFromScratch(sharedMemoryArena, p) };
+  }
+  return { pre: allocSliceFromScratch(sharedMemoryArena, p) };
 }
 
-function encodeRememberedRawWithKey(keyStr: string, item: Record<string, unknown>): ByteSlice | undefined {
+function encodeRememberedRawSplit(
+  keyStr: string, item: Record<string, unknown>,
+): { pre: ByteSlice; post?: ByteSlice } | undefined {
   let p = 0;
   const d = scratchBytes;
   d[p++] = 34; // '"'
@@ -808,15 +939,23 @@ function encodeRememberedRawWithKey(keyStr: string, item: Record<string, unknown
   d[p++] = 58; // ':'
   d[p++] = 123; // '{'
   let first = true;
+  let pre: ByteSlice | undefined;
+
   for (const k in item) {
     const val = item[k];
-    if (val === undefined) return undefined; // only cache strictly defined own keys
+    if (val === undefined) return undefined;
     if (!first) d[p++] = 44;
     first = false;
     d[p++] = 34;
     p = writeAscii(d, p, k);
     d[p++] = 34;
     d[p++] = 58;
+    if (k === 'lastSeenAt') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+      pre = allocSliceFromScratch(sharedMemoryArena, p);
+      p = 0;
+      continue;
+    }
     const t = typeof val;
     if (t === 'number') {
       if (!Number.isFinite(val)) return undefined;
@@ -834,47 +973,118 @@ function encodeRememberedRawWithKey(keyStr: string, item: Record<string, unknown
     if (p > SCRATCH_SIZE - 512) return undefined;
   }
   d[p++] = 125; // '}'
-  const slice = allocSlice(sharedMemoryArena, p);
-  slice.buf.set(d.subarray(0, p), slice.start);
-  return slice;
+  if (pre !== undefined) {
+    return { pre, post: allocSliceFromScratch(sharedMemoryArena, p) };
+  }
+  return { pre: allocSliceFromScratch(sharedMemoryArena, p) };
 }
 
-function hashRememberedEntry(hash: number, mk: string, item: unknown, sortedKeys: boolean): number {
+function rememberedStaticFieldsMatch(cached: RememberedSlot, item: Record<string, unknown>): boolean {
+  const mask = cached.mask;
+  if (mask === MEM_MASK_GAIA_RES) {
+    return cached.amount === item.amount
+      && cached.hp === item.hp
+      && cached.id === item.id
+      && cached.kind === item.kind
+      && cached.maxHp === item.maxHp
+      && cached.node === item.node
+      && cached.owner === item.owner
+      && cached.resource === item.resource
+      && cached.x === item.x
+      && cached.y === item.y;
+  }
+  if ((mask & MEM_BIT_AMOUNT) && cached.amount !== item.amount) return false;
+  if ((mask & MEM_BIT_BUILD_PROGRESS) && cached.buildProgress !== item.buildProgress) return false;
+  if ((mask & MEM_BIT_HAS_GARRISON) && cached.hasGarrison !== item.hasGarrison) return false;
+  if ((mask & MEM_BIT_HP) && cached.hp !== item.hp) return false;
+  if ((mask & MEM_BIT_ID) && cached.id !== item.id) return false;
+  if ((mask & MEM_BIT_KIND) && cached.kind !== item.kind) return false;
+  if ((mask & MEM_BIT_MAX_HP) && cached.maxHp !== item.maxHp) return false;
+  if ((mask & MEM_BIT_NODE) && cached.node !== item.node) return false;
+  if ((mask & MEM_BIT_OWNER) && cached.owner !== item.owner) return false;
+  if ((mask & MEM_BIT_RESOURCE) && cached.resource !== item.resource) return false;
+  if ((mask & MEM_BIT_X) && cached.x !== item.x) return false;
+  if ((mask & MEM_BIT_Y) && cached.y !== item.y) return false;
+  return true;
+}
+
+function hashRememberedSlotSplit(
+  hash: number, pre: ByteSlice, post: ByteSlice | undefined, lsa: number,
+): number {
+  let h = hashByteSlice(hash, pre);
+  if (post !== undefined) {
+    h = hashJsonNumber(h, lsa);
+    h = hashByteSlice(h, post);
+  }
+  return h;
+}
+
+function hashRememberedEntry(
+  hash: number,
+  mk: string,
+  item: unknown,
+  memSlots: (RememberedSlot | undefined)[],
+  sortedKeys: boolean,
+): number {
   if (!isPlainObject(item)) {
     let h = hashJsonString(hash, mk);
     h = Math.imul(h ^ 58, FNV_PRIME);
     return hashJsonValue(h, item, sortedKeys);
   }
 
-  const cached = rememberedSlotCache.get(item);
-  if (cached !== undefined && cached.keyStr === mk
-    && cached.id === item.id
-    && cached.lastSeenAt === item.lastSeenAt && cached.amount === item.amount
-    && cached.hp === item.hp && cached.maxHp === item.maxHp
-    && cached.x === item.x && cached.y === item.y
-    && cached.owner === item.owner && cached.kind === item.kind
-    && cached.resource === item.resource && cached.node === item.node
-    && cached.buildProgress === item.buildProgress && cached.hasGarrison === item.hasGarrison) {
-    let c = 0;
-    for (const _ in item) c++;
-    if (c === cached.keyCount) {
-      if (sortedKeys) {
-        let slice = cached.sortedWithKey;
-        if (slice === undefined) {
-          slice = encodeRememberedSortedWithKey(mk, item, cached.mask);
-          if (slice === undefined) {
-            let h = hashJsonString(hash, mk);
-            h = Math.imul(h ^ 58, FNV_PRIME);
-            return hashJsonValue(h, item, true);
+  const rawId = item.id;
+  const denseId = typeof rawId === 'number' && (rawId | 0) === rawId && rawId >= 0 && rawId < MAX_SLOT_ID
+    ? rawId : -1;
+  let cached = denseId >= 0 ? memSlots[denseId] : undefined;
+  if (cached === undefined || cached.item !== item) {
+    cached = rememberedSlotCache.get(item);
+    if (cached !== undefined && denseId >= 0) memSlots[denseId] = cached;
+  }
+
+  if (cached !== undefined && cached.keyStr === mk && rememberedStaticFieldsMatch(cached, item)) {
+    let lsa = 0;
+    let lsaValid = true;
+    if (cached.hasLastSeenAt) {
+      const v = item.lastSeenAt;
+      if (typeof v === 'number' && Number.isFinite(v)) lsa = v;
+      else lsaValid = false;
+    }
+    if (lsaValid) {
+      // Pigeonhole: all `cached.keyCount` distinct known own properties are verified non-undefined above.
+      let c = 0;
+      for (const _ in item) c++;
+      if (c === cached.keyCount) {
+        if (sortedKeys) {
+          let pre = cached.sortedPre;
+          let post = cached.sortedPost;
+          if (pre === undefined) {
+            const enc = encodeRememberedSortedSplit(mk, item, cached.mask);
+            if (enc === undefined) {
+              let h = hashJsonString(hash, mk);
+              h = Math.imul(h ^ 58, FNV_PRIME);
+              return hashJsonValue(h, item, true);
+            }
+            pre = enc.pre;
+            post = enc.post;
+            cached.sortedPre = pre;
+            cached.sortedPost = post;
           }
-          cached.sortedWithKey = slice;
+          return hashRememberedSlotSplit(hash, pre, post, lsa);
         }
-        return hashByteSlice(hash, slice.buf, slice.start, slice.end);
-      }
-      let order = '';
-      for (const k in item) order += k + ',';
-      if (cached.rawWithKey !== undefined && cached.rawKeyOrder === order) {
-        return hashByteSlice(hash, cached.rawWithKey.buf, cached.rawWithKey.start, cached.rawWithKey.end);
+        let order = '';
+        for (const k in item) order += k + ',';
+        if (cached.rawPre !== undefined && cached.rawKeyOrder === order) {
+          return hashRememberedSlotSplit(hash, cached.rawPre, cached.rawPost, lsa);
+        }
+        if (cached.rawPre === undefined) {
+          const enc = encodeRememberedRawSplit(mk, item);
+          if (enc !== undefined) {
+            cached.rawKeyOrder = order;
+            cached.rawPre = enc.pre;
+            cached.rawPost = enc.post;
+            return hashRememberedSlotSplit(hash, enc.pre, enc.post, lsa);
+          }
+        }
       }
     }
   }
@@ -901,47 +1111,170 @@ function hashRememberedEntry(hash: number, mk: string, item: unknown, sortedKeys
     return hashJsonValue(h, item, sortedKeys);
   }
 
-  const slice = sortedKeys ? encodeRememberedSortedWithKey(mk, item, mask) : encodeRememberedRawWithKey(mk, item);
-  if (slice === undefined) {
+  const enc = sortedKeys ? encodeRememberedSortedSplit(mk, item, mask) : encodeRememberedRawSplit(mk, item);
+  if (enc === undefined) {
     let h = hashJsonString(hash, mk);
     h = Math.imul(h ^ 58, FNV_PRIME);
     return hashJsonValue(h, item, sortedKeys);
   }
 
-  let rawKeyOrder = '';
+  let rawKeyOrder: string | undefined;
   if (!sortedKeys) {
+    rawKeyOrder = '';
     for (const k in item) rawKeyOrder += k + ',';
   }
+  const hasLastSeenAt = (mask & MEM_BIT_LAST_SEEN_AT) !== 0;
+  const lsa = hasLastSeenAt ? (item.lastSeenAt as number) : 0;
   const slot: RememberedSlot = {
-    id: item.id,
-    lastSeenAt: item.lastSeenAt,
-    amount: item.amount,
-    hp: item.hp,
-    maxHp: item.maxHp,
-    x: item.x,
-    y: item.y,
-    owner: item.owner,
-    kind: item.kind,
-    resource: item.resource,
-    node: item.node,
-    buildProgress: item.buildProgress,
-    hasGarrison: item.hasGarrison,
+    item,
+    id: (mask & MEM_BIT_ID) ? item.id : undefined,
+    amount: (mask & MEM_BIT_AMOUNT) ? item.amount : undefined,
+    hp: (mask & MEM_BIT_HP) ? item.hp : undefined,
+    maxHp: (mask & MEM_BIT_MAX_HP) ? item.maxHp : undefined,
+    x: (mask & MEM_BIT_X) ? item.x : undefined,
+    y: (mask & MEM_BIT_Y) ? item.y : undefined,
+    owner: (mask & MEM_BIT_OWNER) ? item.owner : undefined,
+    kind: (mask & MEM_BIT_KIND) ? item.kind : undefined,
+    resource: (mask & MEM_BIT_RESOURCE) ? item.resource : undefined,
+    node: (mask & MEM_BIT_NODE) ? item.node : undefined,
+    buildProgress: (mask & MEM_BIT_BUILD_PROGRESS) ? item.buildProgress : undefined,
+    hasGarrison: (mask & MEM_BIT_HAS_GARRISON) ? item.hasGarrison : undefined,
     mask,
     keyCount,
+    hasLastSeenAt,
     keyStr: mk,
     rawKeyOrder,
-    ...(sortedKeys ? { sortedWithKey: slice } : { rawWithKey: slice }),
+    ...(sortedKeys
+      ? { sortedPre: enc.pre, sortedPost: enc.post }
+      : { rawPre: enc.pre, rawPost: enc.post }),
   };
   rememberedSlotCache.set(item, slot);
-  return hashByteSlice(hash, slice.buf, slice.start, slice.end);
+  if (denseId >= 0) memSlots[denseId] = slot;
+  return hashRememberedSlotSplit(hash, enc.pre, enc.post, lsa);
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated section hashers (separate small functions -> zero V8 OSR bailouts)
+// ---------------------------------------------------------------------------
+function hashEntitiesArray(
+  hash: number,
+  val: readonly unknown[],
+  slots: (NodeSlot | undefined)[],
+  arena: ByteArena,
+  sortedKeys: boolean,
+): number {
+  let h = hashString(hash, '"entities":[');
+  for (let i = 0, n = val.length; i < n; i++) {
+    if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
+    const item = val[i];
+    let slice: ByteSlice | undefined;
+    if (item !== null && typeof item === 'object') {
+      const entity = item as Entity;
+      const id = entity.id;
+      if (typeof id === 'number' && (id | 0) === id && id >= 0 && id < MAX_SLOT_ID) {
+        const existing = slots[id];
+        if (existing !== undefined && entity === existing.entity && validNodeSlot(existing.entity, existing, sortedKeys)) {
+          if (sortedKeys) {
+            slice = existing.sorted ?? (existing.sorted = encodeNodeSorted(arena, existing));
+          } else if (existing.canonicalRawOrder) {
+            slice = existing.raw ?? (existing.raw = encodeNodeRaw(arena, existing));
+          }
+        } else {
+          const built = buildNodeSlot(entity, arena, sortedKeys);
+          if (built !== undefined) {
+            slots[id] = built;
+            slice = sortedKeys ? built.sorted : built.raw;
+          }
+        }
+      }
+    }
+    if (slice !== undefined) {
+      h = hashByteSlice(h, slice);
+    } else if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+      h = hashString(h, 'null');
+    } else {
+      h = hashJsonValue(h, item, sortedKeys);
+    }
+  }
+  return Math.imul(h ^ 93, FNV_PRIME); // ']'
+}
+
+function hashMemoryObject(hash: number, pval: Record<string, unknown>, sortedKeys: boolean): number {
+  let h = hashString(hash, '"memory":{');
+  let memSlots = memorySlotTables.get(pval);
+  if (memSlots === undefined) {
+    memSlots = [];
+    memorySlotTables.set(pval, memSlots);
+  }
+  const memKeys = sortedKeys ? sortedObjectKeys(pval) : Object.keys(pval);
+  let firstMem = true;
+  for (let mi = 0, mlen = memKeys.length; mi < mlen; mi++) {
+    const mk = memKeys[mi];
+    const mval = pval[mk];
+    if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
+    if (!firstMem) h = Math.imul(h ^ 44, FNV_PRIME);
+    firstMem = false;
+    h = hashRememberedEntry(h, mk, mval, memSlots, sortedKeys);
+  }
+  return Math.imul(h ^ 125, FNV_PRIME); // '}'
+}
+
+function hashVisibilityObject(hash: number, val: Record<string, unknown>, sortedKeys: boolean): number {
+  let h = hashString(hash, '"visibility":{');
+  const seatKeys = sortedKeys ? sortedObjectKeys(val) : Object.keys(val);
+  let firstSeat = true;
+  for (let si = 0; si < seatKeys.length; si++) {
+    const sk = seatKeys[si];
+    const pv = val[sk];
+    if (pv === undefined || typeof pv === 'function' || typeof pv === 'symbol') continue;
+    if (!isPlainObject(pv)) {
+      if (!firstSeat) h = Math.imul(h ^ 44, FNV_PRIME);
+      firstSeat = false;
+      h = hashJsonString(h, sk);
+      h = Math.imul(h ^ 58, FNV_PRIME);
+      h = hashJsonValue(h, pv, sortedKeys);
+      continue;
+    }
+    if (!firstSeat) h = Math.imul(h ^ 44, FNV_PRIME);
+    firstSeat = false;
+    h = hashJsonString(h, sk);
+    h = Math.imul(h ^ 58, FNV_PRIME); // ':'
+    h = Math.imul(h ^ 123, FNV_PRIME); // '{'
+    const pvKeys = sortedKeys ? sortedObjectKeys(pv) : Object.keys(pv);
+    let firstPv = true;
+    for (let pi = 0; pi < pvKeys.length; pi++) {
+      const pk = pvKeys[pi];
+      const pval = pv[pk];
+      if (pval === undefined || typeof pval === 'function' || typeof pval === 'symbol') continue;
+      if ((pk === 'explored' || pk === 'visible') && isPlainArray(pval)) {
+        if (!firstPv) h = Math.imul(h ^ 44, FNV_PRIME);
+        firstPv = false;
+        h = hashString(h, pk === 'explored' ? '"explored":' : '"visible":');
+        h = hashBitArray(h, pval, sortedKeys);
+      } else if (pk === 'memory' && isPlainObject(pval)) {
+        if (!firstPv) h = Math.imul(h ^ 44, FNV_PRIME);
+        firstPv = false;
+        h = hashMemoryObject(h, pval, sortedKeys);
+      } else {
+        if (!firstPv) h = Math.imul(h ^ 44, FNV_PRIME);
+        firstPv = false;
+        h = hashJsonString(h, pk);
+        h = Math.imul(h ^ 58, FNV_PRIME);
+        h = hashJsonValue(h, pval, sortedKeys);
+      }
+    }
+    h = Math.imul(h ^ 125, FNV_PRIME); // '}'
+  }
+  return Math.imul(h ^ 125, FNV_PRIME); // '}'
 }
 
 /**
  * Streaming FNV-1a over the canonical JSON snapshot (#386, #443).
  * Avoids allocating multi-megabyte snapshot strings, caches immutable grid
- * encodings and prefix hashes, uses a contiguous arena for static Gaia
- * resource nodes and fog memory, and streams dynamic objects directly into
- * FNV-1a while guaranteeing 100% bit-identical hashes to `checksumText(JSON.stringify(...))`.
+ * encodings and prefix hashes, uses a 4-byte-aligned contiguous arena for static
+ * Gaia resource nodes and split fog memory (`lastSeenAt`-invariant), and streams
+ * dynamic objects directly into FNV-1a while guaranteeing 100% bit-identical
+ * hashes to `checksumText(JSON.stringify(...))`.
  */
 export function hashCanonicalState(state: GameState, sortedKeys: boolean): string {
   const { rules, ...dynamicState } = state;
@@ -950,7 +1283,7 @@ export function hashCanonicalState(state: GameState, sortedKeys: boolean): strin
 
   let cache = stateCaches.get(state);
   if (!cache) {
-    cache = { slots: [], arena: { buf: new Uint8Array(ARENA_CHUNK_SIZE), offset: 0 } };
+    cache = { slots: [], arena: createArena() };
     stateCaches.set(state, cache);
   }
   const { slots, arena } = cache;
@@ -974,103 +1307,14 @@ export function hashCanonicalState(state: GameState, sortedKeys: boolean): strin
     if (key === 'entities' && isPlainArray(val)) {
       if (!firstTop) hash = Math.imul(hash ^ 44, FNV_PRIME);
       firstTop = false;
-      hash = hashString(hash, '"entities":[');
-      for (let i = 0, n = val.length; i < n; i++) {
-        if (i > 0) hash = Math.imul(hash ^ 44, FNV_PRIME);
-        const item = val[i];
-        let slice: ByteSlice | undefined;
-        if (item !== null && typeof item === 'object') {
-          const entity = item as Entity;
-          const id = entity.id;
-          if (typeof id === 'number' && (id | 0) === id && id >= 0 && id < MAX_SLOT_ID) {
-            const existing = slots[id];
-            if (existing !== undefined && entity === existing.entity && validNodeSlot(existing.entity, existing, sortedKeys)) {
-              if (sortedKeys) {
-                slice = existing.sorted ?? (existing.sorted = encodeNodeSorted(arena, existing));
-              } else if (existing.canonicalRawOrder) {
-                slice = existing.raw ?? (existing.raw = encodeNodeRaw(arena, existing));
-              }
-            } else {
-              const built = buildNodeSlot(entity, arena, sortedKeys);
-              if (built !== undefined) {
-                slots[id] = built;
-                slice = sortedKeys ? built.sorted : built.raw;
-              }
-            }
-          }
-        }
-        if (slice !== undefined) {
-          hash = hashByteSlice(hash, slice.buf, slice.start, slice.end);
-        } else if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-          hash = hashString(hash, 'null');
-        } else {
-          hash = hashJsonValue(hash, item, sortedKeys);
-        }
-      }
-      hash = Math.imul(hash ^ 93, FNV_PRIME); // ']'
+      hash = hashEntitiesArray(hash, val, slots, arena, sortedKeys);
       continue;
     }
 
     if (key === 'visibility' && isPlainObject(val)) {
       if (!firstTop) hash = Math.imul(hash ^ 44, FNV_PRIME);
       firstTop = false;
-      hash = hashString(hash, '"visibility":{');
-      const seatKeys = sortedKeys ? sortedObjectKeys(val) : Object.keys(val);
-      let firstSeat = true;
-      for (let si = 0; si < seatKeys.length; si++) {
-        const sk = seatKeys[si];
-        const pv = val[sk];
-        if (pv === undefined || typeof pv === 'function' || typeof pv === 'symbol') continue;
-        if (!isPlainObject(pv)) {
-          if (!firstSeat) hash = Math.imul(hash ^ 44, FNV_PRIME);
-          firstSeat = false;
-          hash = hashJsonString(hash, sk);
-          hash = Math.imul(hash ^ 58, FNV_PRIME);
-          hash = hashJsonValue(hash, pv, sortedKeys);
-          continue;
-        }
-        if (!firstSeat) hash = Math.imul(hash ^ 44, FNV_PRIME);
-        firstSeat = false;
-        hash = hashJsonString(hash, sk);
-        hash = Math.imul(hash ^ 58, FNV_PRIME); // ':'
-        hash = Math.imul(hash ^ 123, FNV_PRIME); // '{'
-        const pvKeys = sortedKeys ? sortedObjectKeys(pv) : Object.keys(pv);
-        let firstPv = true;
-        for (let pi = 0; pi < pvKeys.length; pi++) {
-          const pk = pvKeys[pi];
-          const pval = pv[pk];
-          if (pval === undefined || typeof pval === 'function' || typeof pval === 'symbol') continue;
-          if ((pk === 'explored' || pk === 'visible') && isPlainArray(pval)) {
-            if (!firstPv) hash = Math.imul(hash ^ 44, FNV_PRIME);
-            firstPv = false;
-            hash = hashString(hash, pk === 'explored' ? '"explored":' : '"visible":');
-            hash = hashBitArray(hash, pval, sortedKeys);
-          } else if (pk === 'memory' && isPlainObject(pval)) {
-            if (!firstPv) hash = Math.imul(hash ^ 44, FNV_PRIME);
-            firstPv = false;
-            hash = hashString(hash, '"memory":{');
-            const memKeys = sortedKeys ? sortedObjectKeys(pval) : Object.keys(pval);
-            let firstMem = true;
-            for (let mi = 0, mlen = memKeys.length; mi < mlen; mi++) {
-              const mk = memKeys[mi];
-              const mval = pval[mk];
-              if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
-              if (!firstMem) hash = Math.imul(hash ^ 44, FNV_PRIME);
-              firstMem = false;
-              hash = hashRememberedEntry(hash, mk, mval, sortedKeys);
-            }
-            hash = Math.imul(hash ^ 125, FNV_PRIME); // '}'
-          } else {
-            if (!firstPv) hash = Math.imul(hash ^ 44, FNV_PRIME);
-            firstPv = false;
-            hash = hashJsonString(hash, pk);
-            hash = Math.imul(hash ^ 58, FNV_PRIME);
-            hash = hashJsonValue(hash, pval, sortedKeys);
-          }
-        }
-        hash = Math.imul(hash ^ 125, FNV_PRIME); // '}'
-      }
-      hash = Math.imul(hash ^ 125, FNV_PRIME); // '}'
+      hash = hashVisibilityObject(hash, val, sortedKeys);
       continue;
     }
 

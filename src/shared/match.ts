@@ -154,24 +154,25 @@ export class SharedMatch {
         }
       }
     }
-    if (this.state.tick % 10 === 0) {
-      const seats = occupiedSeats(this.state);
-      if (seats.length > 2 || this.state.armies) {
-        // Multi-seat shared team/co-op match (e.g. 2v1, 2v2, 2v3, 3v2):
-        // Seat 1 is host human, Seat 2 is guest human once joined, and seats 3..5
-        // run coordinated co-op AI roles in authoritative lockstep.
+    const seats = occupiedSeats(this.state);
+    if (seats.length > 2 || this.state.armies) {
+      // Multi-seat shared team/co-op match (e.g. 2v1, 2v2, 2v3, 3v2):
+      // Seat 1 is host human, Seat 2 is guest human once joined, and seats 3..5
+      // run coordinated co-op AI roles in authoritative lockstep. Stagger each
+      // AI seat across distinct modulo-10 ticks so at most one AI seat runs on
+      // any single tick (and none collide with the tick % 100 === 0 hash tick).
+      for (const seat of seats) {
+        if (seat === 1) continue;
+        if (seat === 2 && (this.humanTwo || this.liveControllers[2])) continue;
+        if ((this.state.tick + seat * 3) % 10 !== 0) continue;
         if (this.aiRoles.size === 0) this.refreshRoles();
-        for (const seat of seats) {
-          if (seat === 1) continue;
-          if (seat === 2 && (this.humanTwo || this.liveControllers[2])) continue;
-          for (const command of coopAiCommands(observe(this.state, seat), { role: this.aiRoles.get(seat) })) {
-            if (applyCommand(this.state, command).ok) commands.push(command);
-          }
-        }
-      } else if (controlled.length === 0 && !this.humanTwo) {
-        for (const command of exampleAiCommands(observe(this.state, 2))) {
+        for (const command of coopAiCommands(observe(this.state, seat), { role: this.aiRoles.get(seat) })) {
           if (applyCommand(this.state, command).ok) commands.push(command);
         }
+      }
+    } else if (this.state.tick % 10 === 0 && controlled.length === 0 && !this.humanTwo) {
+      for (const command of exampleAiCommands(observe(this.state, 2))) {
+        if (applyCommand(this.state, command).ok) commands.push(command);
       }
     }
     stepGame(this.state);

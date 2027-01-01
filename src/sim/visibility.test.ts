@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createGame } from './game';
-import { createVisibility, updateVisibility } from './visibility';
+import { createVisibility, getSpatialEntities, updateVisibility } from './visibility';
 import { observe } from './observe';
 import type { Entity } from './types';
 import { visibilityFor } from './army-teams';
@@ -230,5 +230,65 @@ describe('incremental refcount visibility edge cases (#438)', () => {
     };
     updateVisibility(state);
     expect(vis.memory[ghostId]).toBeUndefined();
+  });
+
+  it('reuses spatial index on steady ticks (>512 resources) while catching non-resource spawns, replacements, and tick-0 resource moves (#438)', () => {
+    const state = createGame(440);
+    // Ensure > 512 Gaia resources so the sentinel steady-tick fast path is exercised.
+    expect(state.entities.filter(e => e.owner === 0 && e.kind === 'resource').length).toBeGreaterThan(512);
+    updateVisibility(state);
+
+    // 1. Opening-tick resource move (tick <= 1 inside withRulesCache) forces rebuild.
+    const firstTree = state.entities.find(e => e.owner === 0 && e.kind === 'resource')!;
+    const idx0 = getSpatialEntities(state);
+    firstTree.position.x = Math.min(state.width - 2, firstTree.position.x + 2.5);
+    state.tick = 1;
+    updateVisibility(state);
+    const idx1 = getSpatialEntities(state);
+    expect(idx1).not.toBe(idx0);
+
+    // 2. Steady ticks (tick >= 2, +1 per tick) reuse the exact same SpatialEntityIndex object!
+    state.tick = 2;
+    updateVisibility(state);
+    const idx2 = getSpatialEntities(state);
+    expect(idx2).toBe(idx1);
+    expect(getSpatialEntities(state)).toBe(idx2); // view-side read outside withRulesCache
+
+    // 3. Appending a non-resource unit updates nonResRefs incrementally without rebuilding the resource grid.
+    const unit: Entity = {
+      id: state.nextId++, kind: 'militia', owner: 1,
+      position: { x: 15.5, y: 15.5 }, hp: 40, maxHp: 40, radius: 0.3,
+      activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities.push(unit);
+    state.tick = 3;
+    updateVisibility(state);
+    const idx3 = getSpatialEntities(state);
+    expect(idx3).toBe(idx2);
+    expect(idx3.nonResRefs).toContain(unit);
+
+    // 4. In-place non-resource replacement invalidates and rebuilds immediately.
+    const unitPos = state.entities.indexOf(unit);
+    const replacement: Entity = { ...unit, id: state.nextId++ };
+    state.entities[unitPos] = replacement;
+    state.tick = 4;
+    updateVisibility(state);
+    const idx4 = getSpatialEntities(state);
+    expect(idx4).not.toBe(idx3);
+    expect(idx4.nonResRefs).toContain(replacement);
+    expect(idx4.nonResRefs).not.toContain(unit);
+
+    // 5. Appending a Gaia resource invalidates and rebuilds the tile buckets immediately.
+    const extraGold: Entity = {
+      id: state.nextId++, kind: 'resource', owner: 0,
+      position: { x: 16.5, y: 16.5 }, hp: 1, maxHp: 1, radius: 0.5,
+      activity: 'idle', order: { kind: 'idle' }, resourceKind: 'gold', amount: 800, node: 'gold',
+    };
+    state.entities.push(extraGold);
+    state.tick = 5;
+    updateVisibility(state);
+    const idx5 = getSpatialEntities(state);
+    expect(idx5).not.toBe(idx4);
+    expect(idx5.resCount).toBe(idx4.resCount + 1);
   });
 });

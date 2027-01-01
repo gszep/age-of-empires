@@ -1,9 +1,11 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checksumState } from './checksum';
-import { FALLBACK_RULES } from './data';
-import { addStartingEntity, stepGame } from './game';
+import { FALLBACK_RULES, isUnit, rulesFromManifest, type GameRules } from './data';
+import { addStartingEntity, civHas, rulesForPlayer, stepGame } from './game';
 import { playerFor } from './army-teams';
 import {
+  applyScenarioDifficulty,
   createHistoricalScenarioGame,
   difficultyModifierFor,
   evaluateScenarioObjectives,
@@ -11,6 +13,8 @@ import {
   listHistoricalScenarios,
   scenarioSeatsFor,
 } from './historical-scenarios';
+import { BLACK_FOREST_COOP_2V3_ACCOUNT, compileBattleAccountToGame } from './battle-account';
+import type { PlayerId } from './types';
 
 describe('historical co-op campaign catalog', () => {
   it('defines Senlac Hill (1066) and Windsor (1216) with structured metadata and objectives', () => {
@@ -97,5 +101,85 @@ describe('historical co-op campaign catalog', () => {
     const ended = evaluateScenarioObjectives(state, 'windsor-1216');
     expect(ended.primaryComplete).toBe(true);
     expect(ended.objectives.find(o => o.id === 'allied-bastions')?.status).toBe('failed');
+  });
+
+  it('spawns civ-legal Barracks guards for Inca enemy seats on Moderate/Hard instead of illegal militia (#433)', () => {
+    const base = structuredClone(FALLBACK_RULES);
+    base.units.militia.datId = 74;
+    const champi = {
+      ...structuredClone(base.units.militia),
+      datId: 2550,
+      treeUnitId: 2550,
+      trainedAt: 'barracks' as const,
+      trainButton: 1,
+      age: 0,
+    };
+    const incaRules: GameRules = structuredClone(base);
+    incaRules.civilization = {
+      ...incaRules.civilization,
+      key: 'incas',
+      name: 'Incas',
+      startingScout: 'dat-unit-2550',
+      unavailable: {
+        ...incaRules.civilization.unavailable,
+        units: [...incaRules.civilization.unavailable.units, 74],
+      },
+    };
+    incaRules.units['dat-unit-2550'] = champi;
+    const rules: GameRules = {
+      ...base,
+      units: { ...base.units, 'dat-unit-2550': champi },
+      civilizations: {
+        [base.civilization.key]: base,
+        incas: incaRules,
+      },
+    };
+
+    const moderate = createHistoricalScenarioGame('senlac-1066', {
+      map: 'arabia', seed: 433, layout: '2v1', difficulty: 'moderate',
+      rules, alliedCiv: base.civilization.key, enemyCiv: 'incas',
+    });
+    const hard = createHistoricalScenarioGame('senlac-1066', {
+      map: 'arabia', seed: 433, layout: '2v1', difficulty: 'hard',
+      rules, alliedCiv: base.civilization.key, enemyCiv: 'incas',
+    });
+
+    // Enemy Inca seat 3 gets zero militia; gets starting scout (1) + 2/4 Champi Scout guards!
+    expect(moderate.state.entities.filter(e => e.owner === 3 && e.kind === 'militia')).toHaveLength(0);
+    expect(hard.state.entities.filter(e => e.owner === 3 && e.kind === 'militia')).toHaveLength(0);
+    expect(moderate.state.entities.filter(e => e.owner === 3 && e.kind === 'dat-unit-2550' && !e.dead)).toHaveLength(3);
+    expect(hard.state.entities.filter(e => e.owner === 3 && e.kind === 'dat-unit-2550' && !e.dead)).toHaveLength(5);
+
+    for (const s of [moderate.state, hard.state]) {
+      for (const e of s.entities) {
+        if (e.owner === 0 || !isUnit(e.kind)) continue;
+        const spec = rulesForPlayer(s, e.owner as PlayerId).units[e.kind];
+        expect(civHas(s, e.owner as PlayerId, 'units', spec.treeUnitId ?? spec.datId)).toBe(true);
+      }
+    }
+
+    // Also verify against real owned manifest when present (BF 2v3 has Inca enemy seat 4!).
+    const manifestPath = 'public/imported/aoe2/manifest.json';
+    if (existsSync(manifestPath)) {
+      const ownedRules = rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8')));
+      const compiled = compileBattleAccountToGame(BLACK_FOREST_COOP_2V3_ACCOUNT, {
+        seed: 523, rules: ownedRules, fallbackCiv: true,
+      });
+      applyScenarioDifficulty(compiled.state, 'hard', 1);
+      // Seat 4 is Inca enemy: 0 militia, 1 starting scout + 4 Champi Scout guards = 5!
+      expect(compiled.state.entities.filter(e => e.owner === 4 && e.kind === 'militia')).toHaveLength(0);
+      expect(compiled.state.entities.filter(e => e.owner === 4 && e.kind === 'dat-unit-2550' && !e.dead)).toHaveLength(5);
+      // Seats 3 & 5 are Britons enemies: receive 4 militia guards each as before.
+      expect(compiled.state.entities.filter(e => e.owner === 3 && e.kind === 'militia' && !e.dead)).toHaveLength(4);
+      expect(compiled.state.entities.filter(e => e.owner === 5 && e.kind === 'militia' && !e.dead)).toHaveLength(4);
+      for (const e of compiled.state.entities) {
+        if (e.owner === 0 || !isUnit(e.kind)) continue;
+        const spec = rulesForPlayer(compiled.state, e.owner as PlayerId).units[e.kind];
+        expect(
+          civHas(compiled.state, e.owner as PlayerId, 'units', spec.treeUnitId ?? spec.datId),
+          `seat ${e.owner} unit ${e.kind}`,
+        ).toBe(true);
+      }
+    }
   });
 });
