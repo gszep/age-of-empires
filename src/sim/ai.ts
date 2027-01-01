@@ -1,10 +1,275 @@
-import type { BuildingKind, Command, EntityKind, PlayerId, ResourceKind, UnitKind } from './types';
-import { isBuilding, isFishKind } from './data';
+import type { BuildingKind, Command, EntityKind, PlayerId, Point, ResourceKind, UnitKind } from './types';
+import { BUILDING_RESTRICTION, FALLBACK_RULES, isBuilding, isFishKind, terrainAllows } from './data';
 import { distance } from './nav';
 import type { SimulationObservation } from './observe';
 import { DOCK_WOOD, FISHING_SHIP_WOOD, fishingWater, fishingDockSite, fishingOrders, fishingProducer, plannedWood } from './ai-fishing';
 import { CASTLE_STONE, RAM_GOLD, RAM_WOOD, SIEGE_WORKSHOP_WOOD, TREBUCHET_BUDGET, enemyWonderDeadline, observedEnemy, siegePlan } from './ai-siege';
-import { observedBuildingSites } from './ai-placement';
+
+const OBSERVATION_ROUNDING_MARGIN = 0.005 + 1e-6;
+const OBS_CELL_SHIFT = 2; // 4x4 tile spatial buckets
+const FALLBACK_BUILDING_HX: Record<string, number> = {};
+const FALLBACK_BUILDING_HY: Record<string, number> = {};
+const FALLBACK_NODE_R: Record<string, number> = {};
+let MAX_FALLBACK_OBS_HX = 0.5 + OBSERVATION_ROUNDING_MARGIN;
+let MAX_FALLBACK_OBS_HY = 0.5 + OBSERVATION_ROUNDING_MARGIN;
+for (const [kind, b] of Object.entries(FALLBACK_RULES.buildings)) {
+  const hx = b.footprint ? b.footprint.x : b.radius;
+  const hy = b.footprint ? b.footprint.y : b.radius;
+  FALLBACK_BUILDING_HX[kind] = hx;
+  FALLBACK_BUILDING_HY[kind] = hy;
+  if (hx + OBSERVATION_ROUNDING_MARGIN > MAX_FALLBACK_OBS_HX) MAX_FALLBACK_OBS_HX = hx + OBSERVATION_ROUNDING_MARGIN;
+  if (hy + OBSERVATION_ROUNDING_MARGIN > MAX_FALLBACK_OBS_HY) MAX_FALLBACK_OBS_HY = hy + OBSERVATION_ROUNDING_MARGIN;
+}
+for (const [node, n] of Object.entries(FALLBACK_RULES.nodes)) {
+  FALLBACK_NODE_R[node] = n.radius;
+  if (n.radius + OBSERVATION_ROUNDING_MARGIN > MAX_FALLBACK_OBS_HX) MAX_FALLBACK_OBS_HX = n.radius + OBSERVATION_ROUNDING_MARGIN;
+  if (n.radius + OBSERVATION_ROUNDING_MARGIN > MAX_FALLBACK_OBS_HY) MAX_FALLBACK_OBS_HY = n.radius + OBSERVATION_ROUNDING_MARGIN;
+}
+
+let siteObsX = new Float64Array(2048);
+let siteObsY = new Float64Array(2048);
+let siteObsHX = new Float64Array(2048);
+let siteObsHY = new Float64Array(2048);
+let siteObsNext = new Int32Array(2048);
+let siteCellHead = new Int32Array(16384).fill(-1);
+let siteTouchedCells = new Int32Array(4096);
+let siteTouchedCount = 0;
+
+/** Observation-only zero-allocation RLE terrain + lazy flat spatial-grid
+ * placement screen matching `observedBuildingSites(observation)` bit-for-bit:
+ * small spot lists (<= 12 terrain-passing checks, e.g. FARM_SPOTS/HOUSE_SPOTS)
+ * scan entities directly with a 2-branch bounding reject; larger searches
+ * (camp fans / fallbackSite) promote lazily to a reusable 4x4 Int32Array grid (#438). */
+function fastObservedBuildingSites(observation: SimulationObservation) {
+  const { mapWidth: width, mapHeight: height, terrain } = observation;
+  if (!terrain || !Number.isInteger(width) || !Number.isInteger(height)
+    || width <= 0 || height <= 0 || terrain.length !== height) {
+    return () => false;
+  }
+  const validatedRows = new Uint8Array(height); // 0 = unchecked, 1 = valid, 2 = invalid
+  const validateRow = (y: number): boolean => {
+    const st = validatedRows[y];
+    if (st === 1) return true;
+    if (st === 2) return false;
+    const rowRuns = terrain[y];
+    let x = 0;
+    for (let i = 0, rLen = rowRuns.length; i < rLen; i++) {
+      const [length, tile, level] = rowRuns[i];
+      if (!Number.isInteger(length) || length < 1 || x + length > width
+        || !Number.isInteger(tile) || tile < -1 || !Number.isFinite(level)) {
+        validatedRows[y] = 2;
+        return false;
+      }
+      x += length;
+    }
+    if (x !== width) { validatedRows[y] = 2; return false; }
+    validatedRows[y] = 1;
+    return true;
+  };
+
+  const obsEntities = observation.entities;
+  const obsMemory = observation.memory;
+  const fallbackBuildings = FALLBACK_RULES.buildings;
+  let gridBuilt = false;
+  let gridCols = 0;
+  let gridRows = 0;
+  let maxObsHX = 0;
+  let maxObsHY = 0;
+  let obstacleCheckCalls = 0;
+
+  const ensureSpatialGrid = () => {
+    if (gridBuilt) return;
+    gridBuilt = true;
+    const maxObs = obsEntities.length + obsMemory.length;
+    if (siteObsX.length < maxObs) {
+      let cap = siteObsX.length * 2;
+      while (cap < maxObs) cap *= 2;
+      siteObsX = new Float64Array(cap);
+      siteObsY = new Float64Array(cap);
+      siteObsHX = new Float64Array(cap);
+      siteObsHY = new Float64Array(cap);
+      siteObsNext = new Int32Array(cap);
+    }
+    gridCols = (width >> OBS_CELL_SHIFT) + 2;
+    gridRows = (height >> OBS_CELL_SHIFT) + 2;
+    const gridCells = gridCols * gridRows;
+    if (siteCellHead.length < gridCells) {
+      siteCellHead = new Int32Array(gridCells).fill(-1);
+      siteTouchedCount = 0;
+    } else if (siteTouchedCount > 0) {
+      for (let i = 0; i < siteTouchedCount; i++) siteCellHead[siteTouchedCells[i]] = -1;
+      siteTouchedCount = 0;
+    }
+    const obsX = siteObsX, obsY = siteObsY, obsHX = siteObsHX, obsHY = siteObsHY, obsNext = siteObsNext;
+    const cellHead = siteCellHead;
+    let obsCount = 0;
+    const sources: readonly (readonly {
+      kind: SimulationObservation['entities'][number]['kind'];
+      x: number;
+      y: number;
+      node?: SimulationObservation['entities'][number]['node'];
+    }[])[] = [obsEntities, obsMemory];
+    for (let s = 0; s < 2; s++) {
+      const list = sources[s];
+      for (let i = 0, len = list.length; i < len; i++) {
+        const e = list[i];
+        const ex = e.x, ey = e.y;
+        let hx: number;
+        let hy: number;
+        if (e.kind === 'resource') {
+          const r = (e.node ? FALLBACK_NODE_R[e.node] : undefined) ?? 0.5;
+          const x2 = ex * 2, y2 = ey * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          hx = r + margin;
+          hy = r + margin;
+        } else {
+          const bhx = FALLBACK_BUILDING_HX[e.kind];
+          if (bhx === undefined) continue;
+          const x2 = ex * 2, y2 = ey * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          hx = bhx + margin;
+          hy = FALLBACK_BUILDING_HY[e.kind] + margin;
+        }
+        const idx = obsCount++;
+        obsX[idx] = ex;
+        obsY[idx] = ey;
+        obsHX[idx] = hx;
+        obsHY[idx] = hy;
+        if (hx > maxObsHX) maxObsHX = hx;
+        if (hy > maxObsHY) maxObsHY = hy;
+        const cx = Math.max(0, Math.min(gridCols - 1, Math.floor(ex) >> OBS_CELL_SHIFT));
+        const cy = Math.max(0, Math.min(gridRows - 1, Math.floor(ey) >> OBS_CELL_SHIFT));
+        const cell = cy * gridCols + cx;
+        const prev = cellHead[cell];
+        if (prev === -1) {
+          if (siteTouchedCount === siteTouchedCells.length) {
+            const grown = new Int32Array(siteTouchedCells.length * 2);
+            grown.set(siteTouchedCells);
+            siteTouchedCells = grown;
+          }
+          siteTouchedCells[siteTouchedCount++] = cell;
+        }
+        obsNext[idx] = prev;
+        cellHead[cell] = idx;
+      }
+    }
+  };
+
+  const dispose = () => {
+    if (gridBuilt && siteTouchedCount > 0) {
+      const cellHead = siteCellHead;
+      for (let i = 0; i < siteTouchedCount; i++) cellHead[siteTouchedCells[i]] = -1;
+      siteTouchedCount = 0;
+    }
+  };
+
+  const check = (kind: BuildingKind, at: Point): boolean => {
+    const rule = fallbackBuildings[kind];
+    const fp = rule.footprint;
+    const hx = fp ? fp.x : rule.radius;
+    const hy = fp ? fp.y : rule.radius;
+    const ax = at.x, ay = at.y;
+    if (ax - hx < 0 || ay - hy < 0 || ax + hx > width || ay + hy > height) return false;
+    const minX = Math.floor(ax - hx + 1e-6), maxX = Math.ceil(ax + hx - 1e-6) - 1;
+    const minY = Math.floor(ay - hy + 1e-6), maxY = Math.ceil(ay + hy - 1e-6) - 1;
+    const restriction = rule.terrainRestriction ?? BUILDING_RESTRICTION;
+    const hillMode = rule.hillMode ?? 0;
+    const allowance = hillMode === 3 ? 1 : 0;
+    let low = Infinity, high = -Infinity;
+    for (let y = minY; y <= maxY; y++) {
+      if (!validateRow(y)) return false;
+      const rowRuns = terrain[y];
+      let runStart = 0;
+      for (let i = 0, rLen = rowRuns.length; i < rLen; i++) {
+        const [length, tile, level] = rowRuns[i];
+        const runEnd = runStart + length - 1;
+        if (runEnd >= minX) {
+          if (runStart > maxX) break;
+          if (tile < 0 || !terrainAllows(FALLBACK_RULES, restriction, tile)) return false;
+          if (hillMode !== 0) {
+            const sample = level !== -1 ? level : -1;
+            const lv = Number.isFinite(sample) ? sample : 0;
+            if (lv < low) low = lv;
+            if (lv > high) high = lv;
+            if (high - low > allowance) return false;
+          }
+        }
+        runStart = runEnd + 1;
+      }
+    }
+    if (!gridBuilt && obstacleCheckCalls < 12) {
+      obstacleCheckCalls++;
+      const maxSpanX = hx + MAX_FALLBACK_OBS_HX;
+      const maxSpanY = hy + MAX_FALLBACK_OBS_HY;
+      for (let i = 0, len = obsEntities.length; i < len; i++) {
+        const e = obsEntities[i];
+        const dx = ax - e.x;
+        if (dx >= maxSpanX || dx <= -maxSpanX) continue;
+        const dy = ay - e.y;
+        if (dy >= maxSpanY || dy <= -maxSpanY) continue;
+        if (e.kind === 'resource') {
+          const r = (e.node ? FALLBACK_NODE_R[e.node] : undefined) ?? 0.5;
+          const x2 = e.x * 2, y2 = e.y * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          const span = r + margin;
+          if ((dx < 0 ? -dx : dx) < hx + span && (dy < 0 ? -dy : dy) < hy + span) return false;
+        } else {
+          const bhx = FALLBACK_BUILDING_HX[e.kind];
+          if (bhx === undefined) continue;
+          const x2 = e.x * 2, y2 = e.y * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          if ((dx < 0 ? -dx : dx) < hx + bhx + margin && (dy < 0 ? -dy : dy) < hy + FALLBACK_BUILDING_HY[e.kind] + margin) {
+            return false;
+          }
+        }
+      }
+      for (let i = 0, len = obsMemory.length; i < len; i++) {
+        const e = obsMemory[i];
+        const dx = ax - e.x;
+        if (dx >= maxSpanX || dx <= -maxSpanX) continue;
+        const dy = ay - e.y;
+        if (dy >= maxSpanY || dy <= -maxSpanY) continue;
+        if (e.kind === 'resource') {
+          const r = (e.node ? FALLBACK_NODE_R[e.node] : undefined) ?? 0.5;
+          const x2 = e.x * 2, y2 = e.y * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          const span = r + margin;
+          if ((dx < 0 ? -dx : dx) < hx + span && (dy < 0 ? -dy : dy) < hy + span) return false;
+        } else {
+          const bhx = FALLBACK_BUILDING_HX[e.kind];
+          if (bhx === undefined) continue;
+          const x2 = e.x * 2, y2 = e.y * 2;
+          const margin = ((x2 | 0) === x2 && (y2 | 0) === y2) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+          if ((dx < 0 ? -dx : dx) < hx + bhx + margin && (dy < 0 ? -dy : dy) < hy + FALLBACK_BUILDING_HY[e.kind] + margin) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    ensureSpatialGrid();
+    const obsX = siteObsX, obsY = siteObsY, obsHX = siteObsHX, obsHY = siteObsHY, obsNext = siteObsNext;
+    const cellHead = siteCellHead;
+    const spanX = hx + maxObsHX;
+    const spanY = hy + maxObsHY;
+    const c0 = Math.max(0, Math.floor(ax - spanX) >> OBS_CELL_SHIFT);
+    const c1 = Math.min(gridCols - 1, Math.floor(ax + spanX) >> OBS_CELL_SHIFT);
+    const r0 = Math.max(0, Math.floor(ay - spanY) >> OBS_CELL_SHIFT);
+    const r1 = Math.min(gridRows - 1, Math.floor(ay + spanY) >> OBS_CELL_SHIFT);
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * gridCols;
+      for (let c = c0; c <= c1; c++) {
+        for (let i = cellHead[rowBase + c]; i !== -1; i = obsNext[i]) {
+          if (Math.abs(ax - obsX[i]) < hx + obsHX[i] && Math.abs(ay - obsY[i]) < hy + obsHY[i]) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  return Object.assign(check, { dispose });
+}
 
 interface Spotted {
   id: number; kind: string; owner: PlayerId | 0; x: number; y: number; hp: number;
@@ -301,42 +566,65 @@ export function exampleAiCommands(
   const commands: Command[] = [];
   const obsEntities = observation.entities;
   const obsMemory = observation.memory;
-  const totalKnown = obsEntities.length + obsMemory.length;
   // Visible entities plus fogged memory: everything legitimately known.
   type OwnEntity = SimulationObservation['entities'][number];
-  const known = new Array<Spotted>(totalKnown);
   const mine: OwnEntity[] = [];
   const villagers: OwnEntity[] = [];
   const resourceNodesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
   const nonFishResourcesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
+  const visibleResourceById = new Map<number, Spotted>();
+  const dinnerAnimals: Spotted[] = [];
+  const dinnerAnimalIds = new Set<number>();
+  const enemyBuildings: Spotted[] = [];
   let enemySoldiersCount = 0;
   let enemyTcVisible: Spotted | undefined;
 
-  let kIdx = 0;
   for (let i = 0, len = obsEntities.length; i < len; i++) {
     const e = obsEntities[i];
-    known[kIdx++] = e;
+    const kind = e.kind;
+    if (kind === 'resource') {
+      const res = e.resource;
+      if (res && (e.amount ?? 1) > 0) {
+        resourceNodesByKind[res].push(e);
+        visibleResourceById.set(e.id, e);
+        if (res !== 'food' || !isFishKind(e.node)) nonFishResourcesByKind[res].push(e);
+      }
+      continue;
+    }
     if (e.owner === player) {
       mine.push(e);
-      if (e.kind === 'villager') villagers.push(e);
+      if (kind === 'villager') villagers.push(e);
     } else if (observedEnemy(observation, e.owner)) {
-      if (e.kind === 'town-center' && !enemyTcVisible) enemyTcVisible = e;
-      if (e.hp > 0 && e.kind !== 'villager' && !isBuilding(e.kind as EntityKind)) enemySoldiersCount++;
+      if (isBuilding(kind as EntityKind)) {
+        enemyBuildings.push(e);
+        if (kind === 'town-center' && !enemyTcVisible) enemyTcVisible = e;
+      } else if (e.hp > 0 && kind !== 'villager') {
+        enemySoldiersCount++;
+      }
     }
-    if (e.kind === 'resource' && e.resource && (e.amount ?? 1) > 0) {
-      resourceNodesByKind[e.resource].push(e);
-      if (!isFishKind(e.node)) nonFishResourcesByKind[e.resource].push(e);
+    if (e.livestock === true || kind === 'sheep' || kind === 'deer') {
+      dinnerAnimals.push(e);
+      dinnerAnimalIds.add(e.id);
     }
   }
   for (let i = 0, len = obsMemory.length; i < len; i++) {
     const m = obsMemory[i];
-    known[kIdx++] = m;
-    if (!enemyTcVisible && m.kind === 'town-center' && observedEnemy(observation, m.owner)) {
-      enemyTcVisible = m;
-    }
-    if (m.kind === 'resource' && m.resource && (m.amount ?? 1) > 0) {
-      resourceNodesByKind[m.resource].push(m);
-      if (!isFishKind(m.node)) nonFishResourcesByKind[m.resource].push(m);
+    const kind = m.kind;
+    if (kind === 'resource') {
+      const res = m.resource;
+      if (res && (m.amount ?? 1) > 0) {
+        resourceNodesByKind[res].push(m);
+        if (res !== 'food' || !isFishKind(m.node)) nonFishResourcesByKind[res].push(m);
+      }
+    } else {
+      if (observedEnemy(observation, m.owner) && isBuilding(kind as EntityKind)) {
+        enemyBuildings.push(m);
+        if (!enemyTcVisible && kind === 'town-center') enemyTcVisible = m;
+      }
+      if (m.livestock === true || kind === 'sheep' || kind === 'deer') {
+        dinnerAnimals.push(m);
+        dinnerAnimalIds.add(m.id);
+      }
     }
   }
   let visibleIds: Set<number> | undefined;
@@ -349,6 +637,8 @@ export function exampleAiCommands(
   };
 
   const inca = observation.civilization === 'incas';
+  const foodCamp = inca ? 'settlement' : 'mill';
+  const woodCampKind = inca ? 'settlement' : 'lumber-camp';
   // Keep one Champi on the opening scout duty, including after its upgrade.
   // Later recruits join the army; a lone Kamayuk or Slinger is never a scout.
   // Bounded strategy approximation: lowest observed owned Champi id wins.
@@ -363,24 +653,86 @@ export function exampleAiCommands(
       }
     }
   }
-  // Everything that fights. The army is not militia any more once the Feudal
-  // Age opens the archery range, and the attack, the endgame raze and the
-  // decision to keep saving all count soldiers rather than militia.
-  const army = mine.filter(
-    e => ARMY_UNIT_KINDS.has(e.kind)
-      || (inca && CHAMPI.includes(e.kind as UnitKind) && e.id !== champiScout?.id));
+  // Single pass over `mine` to classify army, buildings, scouts, and farms
+  // instead of ~15 separate `.filter()`/`.find()`/`.some()` scans (#438).
+  const army: OwnEntity[] = [];
+  let tc: OwnEntity | undefined;
+  let herdHome: OwnEntity | undefined;
+  let dock: OwnEntity | undefined;
+  let barracks: OwnEntity | undefined;
+  let range: OwnEntity | undefined;
+  let smith: OwnEntity | undefined;
+  let housesUnderway = 0;
+  let woodCampComplete = false;
+  let farmsCount = 0;
+  let farmsUnderway = false;
+  let farmVenue: OwnEntity | undefined;
+  let venueUnderway = false;
+  let reseedVenue: OwnEntity | undefined;
+  const foodCamps: OwnEntity[] = [];
+  const unfinishedPriority: OwnEntity[] = [];
+  const idleScouts: OwnEntity[] = [];
+  const ownLivestock: OwnEntity[] = [];
+  for (let i = 0, len = mine.length; i < len; i++) {
+    const e = mine[i];
+    const k = e.kind;
+    if (ARMY_UNIT_KINDS.has(k) || (inca && CHAMPI.includes(k as UnitKind) && e.id !== champiScout?.id)) {
+      army.push(e);
+    }
+    if (k === 'town-center') {
+      if (!tc) tc = e;
+      if (!herdHome && options.herding !== false && e.buildProgress === undefined) herdHome = e;
+    } else if (k === 'dock') {
+      if (!dock) dock = e;
+      if (e.buildProgress !== undefined) unfinishedPriority.push(e);
+    } else if (k === 'barracks') {
+      if (!barracks) barracks = e;
+    } else if (k === 'archery-range') {
+      if (!range) range = e;
+    } else if (k === 'blacksmith') {
+      if (!smith) smith = e;
+    } else if (k === 'house') {
+      if (e.buildProgress !== undefined) {
+        housesUnderway++;
+        unfinishedPriority.push(e);
+      }
+    } else if (k === 'castle' || k === 'siege-workshop') {
+      if (e.buildProgress !== undefined) unfinishedPriority.push(e);
+    } else if (k === 'farm') {
+      farmsCount++;
+      if ((e.buildProgress ?? 1) < 1) farmsUnderway = true;
+    }
+    if (k === woodCampKind && e.buildProgress === undefined) woodCampComplete = true;
+    if (k === foodCamp) {
+      foodCamps.push(e);
+      if (e.buildProgress === undefined) { if (!farmVenue) farmVenue = e; }
+      else venueUnderway = true;
+      if (!reseedVenue && (e.buildProgress ?? 1) >= 1) reseedVenue = e;
+    }
+    if (e.order === 'idle' && (inca ? e.id === champiScout?.id : k === 'scout-cavalry')) {
+      idleScouts.push(e);
+    }
+    if ((e.livestock === true || k === 'sheep') && e.hp > 0) {
+      ownLivestock.push(e);
+    }
+  }
   const siege = options.siege === false ? undefined
     : siegePlan(observation, army.length, options.finishing !== false);
-  const stoneWorkers = new Set(villagers.map((_, index) => index)
-    .filter(index => ASSIGNMENT[index % ASSIGNMENT.length] !== 'food').slice(-2));
-  const wantedResource = (index: number): ResourceKind => siege?.gatherStone && stoneWorkers.has(index)
-    ? 'stone' : ASSIGNMENT[index % ASSIGNMENT.length];
+  let stoneWorker1 = -1, stoneWorker2 = -1;
+  if (siege?.gatherStone) {
+    for (let index = 0, len = villagers.length; index < len; index++) {
+      if (ASSIGNMENT[index % ASSIGNMENT.length] !== 'food') {
+        stoneWorker1 = stoneWorker2;
+        stoneWorker2 = index;
+      }
+    }
+  }
+  const wantedResource = (index: number): ResourceKind =>
+    siege?.gatherStone && (index === stoneWorker1 || index === stoneWorker2)
+      ? 'stone' : ASSIGNMENT[index % ASSIGNMENT.length];
   const militia = army;
   const deadline = enemyWonderDeadline(observation);
-  const tc = mine.find(e => e.kind === 'town-center');
   const water = options.fishing === false ? undefined : fishingWater(observation);
-  const dock = mine.find(e => e.kind === 'dock');
-  const barracks = mine.find(e => e.kind === 'barracks');
   const direction = tc && tc.x < observation.mapWidth / 2 ? 1 : -1;
   const place = (offset: { x: number; y: number }) =>
     tc ? { x: tc.x + direction * offset.x, y: tc.y + offset.y } : offset;
@@ -391,14 +743,34 @@ export function exampleAiCommands(
   // Presence of buildProgress means unfinished, even if its rounded public
   // value has reached 1 (#146).
   const constructionWorkers = new Set<number>();
-  const staffed = new Set(villagers.filter(e => e.order === 'build').map(e => e.buildTargetId));
-  for (const house of mine.filter(e => (e.kind === 'house' || e.kind === 'dock' || e.kind === 'castle'
-    || e.kind === 'siege-workshop') && e.buildProgress !== undefined)
-    .sort((a, b) => a.id - b.id)) {
+  const staffed = new Set<number | undefined>();
+  const foodTargets = new Set<number | undefined>();
+  const reservedFarms = new Set<number | undefined>();
+  for (let i = 0, len = villagers.length; i < len; i++) {
+    const v = villagers[i];
+    if (v.order === 'build') staffed.add(v.buildTargetId);
+    foodTargets.add(v.gatherTargetId);
+    if (v.order === 'gather') reservedFarms.add(v.gatherTargetId);
+  }
+  if (unfinishedPriority.length > 1) unfinishedPriority.sort((a, b) => a.id - b.id);
+  for (let ui = 0; ui < unfinishedPriority.length; ui++) {
+    const house = unfinishedPriority[ui];
     if (staffed.has(house.id)) continue;
-    const worker = villagers.filter(e => !constructionWorkers.has(e.id) && (e.order === 'idle' || e.order === 'gather'))
-      .sort((a, b) => Number(a.order !== 'idle') - Number(b.order !== 'idle')
-        || distance(a, house) - distance(b, house) || a.id - b.id)[0];
+    let worker: OwnEntity | undefined;
+    let bestNotIdle = 2;
+    let bestDist = Infinity;
+    for (let vi = 0, len = villagers.length; vi < len; vi++) {
+      const e = villagers[vi];
+      if (constructionWorkers.has(e.id) || (e.order !== 'idle' && e.order !== 'gather')) continue;
+      const ni = e.order !== 'idle' ? 1 : 0;
+      if (ni > bestNotIdle) continue;
+      const d = distance(e, house);
+      if (ni < bestNotIdle || d < bestDist || (d === bestDist && (!worker || e.id < worker.id))) {
+        worker = e;
+        bestNotIdle = ni;
+        bestDist = d;
+      }
+    }
     if (!worker) break;
     constructionWorkers.add(worker.id);
     commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: house.x, y: house.y }, targetId: house.id });
@@ -408,31 +780,34 @@ export function exampleAiCommands(
   // carcass visible in the observation and keep an already assigned animal
   // stable while workers walk or bank food. Promisory/gatherers.per likewise
   // tracks current-livestock by id instead of inferring work from proximity.
-  const foodTargets = new Set(villagers.map(v => v.gatherTargetId));
-  // A farmer reserves its plot while walking and banking, not only while
-  // gathering. Own public gatherTargetId covers all those phases. Reserve
-  // this decision's assignments too, before the commands reach the sim.
-  const reservedFarms = new Set(villagers.filter(v => v.order === 'gather').map(v => v.gatherTargetId));
-  const herdHome = options.herding === false ? undefined
-    : mine.find(e => e.kind === 'town-center' && e.buildProgress === undefined);
-  const incoming = new Set(mine.filter(e => livestock(e) && e.hp > 0 && herdHome
-    && distance(e, herdHome) > HERD_HOME_RADIUS).map(e => e.id));
-  if (herdHome) for (const sheep of mine.filter(e => incoming.has(e.id) && e.order === 'idle')) {
-    commands.push({ kind: 'order', player, entityIds: [sheep.id], target: { x: herdHome.x, y: herdHome.y } });
+  const incoming = new Set<number>();
+  if (herdHome && ownLivestock.length) {
+    for (let i = 0, len = ownLivestock.length; i < len; i++) {
+      const sheep = ownLivestock[i];
+      if (distance(sheep, herdHome) > HERD_HOME_RADIUS) {
+        incoming.add(sheep.id);
+        if (sheep.order === 'idle') {
+          commands.push({ kind: 'order', player, entityIds: [sheep.id], target: { x: herdHome.x, y: herdHome.y } });
+        }
+      }
+    }
   }
   // A resumed older strategy may already be chasing an incoming animal.
   // Release those gather orders before they kill dinner on the road home.
   const returningShepherds = new Set<number>();
-  if (herdHome) for (const worker of villagers) {
-    if (constructionWorkers.has(worker.id) || worker.order !== 'gather' || !incoming.has(worker.gatherTargetId!)) continue;
-    returningShepherds.add(worker.id);
-    commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: herdHome.x, y: herdHome.y } });
+  if (herdHome && incoming.size) {
+    for (let i = 0, len = villagers.length; i < len; i++) {
+      const worker = villagers[i];
+      if (constructionWorkers.has(worker.id) || worker.order !== 'gather' || !incoming.has(worker.gatherTargetId!)) continue;
+      returningShepherds.add(worker.id);
+      commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: herdHome.x, y: herdHome.y } });
+    }
   }
-  const dinner = known.filter(e => dinnerAnimal(e) && (e.amount ?? 0) > 0
+  const dinner = dinnerAnimals.length ? dinnerAnimals.filter(e => (e.amount ?? 0) > 0
     && (e.hp <= 0 || e.owner === player) && !incoming.has(e.id))
     .sort((a, b) => Number(a.hp > 0) - Number(b.hp > 0)
       || Number(!foodTargets.has(a.id)) - Number(!foodTargets.has(b.id))
-      || (tc ? distance(a, tc) - distance(b, tc) : 0) || a.id - b.id)[0];
+      || (tc ? distance(a, tc) - distance(b, tc) : 0) || a.id - b.id)[0] : undefined;
   let dinnerAssigned = !!dinner && foodTargets.has(dinner.id);
   for (const [index, villager] of villagers.entries()) {
     if (villager.order !== 'idle' || constructionWorkers.has(villager.id)) continue;
@@ -452,26 +827,37 @@ export function exampleAiCommands(
     }
     if (bestNotDinner > 0) {
       const resCandidates = nonFishResourcesByKind[wanted];
+      const vx = villager.x, vy = villager.y;
+      const dinnerId = dinner?.id;
+      let bestLimitSq = Infinity;
       for (let i = 0, len = resCandidates.length; i < len; i++) {
         const e = resCandidates[i];
-        const nd = e.id !== dinner?.id ? 1 : 0;
-        const d = distance(villager, e);
+        const nd = e.id !== dinnerId ? 1 : 0;
+        const dx = e.x - vx, dy = e.y - vy;
+        if (nd >= bestNotDinner && dx * dx + dy * dy > bestLimitSq) continue;
+        const d = Math.hypot(dx, dy);
         if (nd < bestNotDinner || (nd === bestNotDinner && (d < bestDist || (d === bestDist && (!node || e.id < node.id))))) {
           node = e;
           bestNotDinner = nd;
           bestDist = d;
+          const lim = d + 1e-6;
+          bestLimitSq = lim * lim;
         }
       }
-      if (wanted === 'food') {
+      if (wanted === 'food' && bestNotDinner > 0) {
         for (let i = 0, len = mine.length; i < len; i++) {
           const e = mine[i];
           if (e.kind !== 'farm' || e.resource !== 'food' || (e.amount ?? 1) <= 0
             || e.buildProgress !== undefined || reservedFarms.has(e.id)) continue;
-          const d = distance(villager, e);
+          const dx = e.x - vx, dy = e.y - vy;
+          if (1 >= bestNotDinner && dx * dx + dy * dy > bestLimitSq) continue;
+          const d = Math.hypot(dx, dy);
           if (1 < bestNotDinner || (1 === bestNotDinner && (d < bestDist || (d === bestDist && (!node || e.id < node.id))))) {
             node = e;
             bestNotDinner = 1;
             bestDist = d;
+            const lim = d + 1e-6;
+            bestLimitSq = lim * lim;
           }
         }
       }
@@ -503,15 +889,31 @@ export function exampleAiCommands(
     if (villager.carrying?.kind === wanted) continue;
     const nodes = resourceNodesByKind[wanted];
     if (!nodes.length) continue;
+    const vx = villager.x, vy = villager.y;
+    // O(1) fast path: a villager already gathering a visible `wanted` node within 3 tiles
+    // needs no full scan over 1,000+ trees.
+    if (villager.gatherTargetId !== undefined) {
+      const targetNode = visibleResourceById.get(villager.gatherTargetId);
+      if (targetNode && targetNode.resource === wanted) {
+        const tdx = targetNode.x - vx, tdy = targetNode.y - vy;
+        if (tdx * tdx + tdy * tdy < 9.0001 && Math.hypot(tdx, tdy) < 3) continue;
+      }
+    }
     let nearAny = false;
     let nearest: Spotted | undefined;
     let bestDist = Infinity;
+    let bestLimitSq = Infinity;
     for (let i = 0, len = nodes.length; i < len; i++) {
       const n = nodes[i];
-      const d = distance(villager, n);
-      if (d < 3) { nearAny = true; break; }
+      const dx = n.x - vx, dy = n.y - vy;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < 9.0001 && Math.hypot(dx, dy) < 3) { nearAny = true; break; }
+      if (dSq > bestLimitSq) continue;
+      const d = Math.hypot(dx, dy);
       if (d < bestDist || (d === bestDist && (!nearest || n.id < nearest.id))) {
         bestDist = d;
+        const lim = d + 1e-6;
+        bestLimitSq = lim * lim;
         nearest = n;
       }
     }
@@ -529,15 +931,8 @@ export function exampleAiCommands(
     for (const [index, worker] of villagers.entries()) {
       if (constructionWorkers.has(worker.id) || returningShepherds.has(worker.id) || ASSIGNMENT[index % ASSIGNMENT.length] !== 'food'
         || worker.order !== 'gather' || worker.gatherTargetId === dinner.id) continue;
-      // Active gather targets are nearby visible entities 99% of the time; scan known directly without Map allocation:
-      let current: Spotted | undefined;
       const gId = worker.gatherTargetId;
-      if (gId !== undefined) {
-        for (let k = 0; k < totalKnown; k++) {
-          if (known[k].id === gId) { current = known[k]; break; }
-        }
-      }
-      if (dinnerAssigned && !dinnerAnimal(current)) continue;
+      if (dinnerAssigned && (gId === undefined || !dinnerAnimalIds.has(gId))) continue;
       commands.push({
         kind: 'order', player, entityIds: [worker.id],
         target: { x: dinner.x, y: dinner.y }, targetId: dinner.id,
@@ -551,8 +946,8 @@ export function exampleAiCommands(
   // out there is nothing known to gather. It walks a widening ring around the
   // base, taking its next heading from the clock so no state has to be kept
   // between decisions and two runs of the same match scout identically.
-  for (const scout of mine.filter(e => e.order === 'idle'
-    && (inca ? e.id === champiScout?.id : e.kind === 'scout-cavalry'))) {
+  for (let si = 0; si < idleScouts.length; si++) {
+    const scout = idleScouts[si];
     const leg = Math.floor(observation.time / 12);
     // A turn of about 137 degrees a leg never repeats a heading soon, and the
     // radius steps out and starts again, so the ring is covered rather than
@@ -582,13 +977,13 @@ export function exampleAiCommands(
    */
   let builderTasked = constructionWorkers.size > 0;
   // Decode once, lazily, only when this decision actually considers a site.
-  let siteAllowed: ReturnType<typeof observedBuildingSites> | undefined;
+  let siteAllowed: (((kind: BuildingKind, at: Point) => boolean) & { dispose?: () => void }) | undefined;
   const legalSite = (kind: BuildingKind, at: { x: number; y: number }) =>
-    (siteAllowed ??= observedBuildingSites(observation))(kind, at);
-  const build = (building: BuildingKind, target: { x: number; y: number }, builder = idleBuilder) => {
+    (siteAllowed ??= fastObservedBuildingSites(observation))(kind, at);
+  const build = (building: BuildingKind, target: { x: number; y: number }, builder = idleBuilder, alreadyLegal = false) => {
     if (builderTasked || !builder) return false;
     // Dock candidates already have their own observation-only shore screen.
-    if (building !== 'dock' && !legalSite(building, target)) return false;
+    if (!alreadyLegal && building !== 'dock' && !legalSite(building, target)) return false;
     builderTasked = true;
     constructionWorkers.add(builder.id);
     commands.push({ kind: 'build', player, builderIds: [builder.id], building, target });
@@ -671,28 +1066,46 @@ export function exampleAiCommands(
 
   /** Known supply in home-distance order. A served or unsuitable nearest node
    * must not hide another patch that actually needs a camp (#147). */
-  const supply = function* (resource: ResourceKind, unservedOnly = false) {
+  const getSortedSupply = (resource: ResourceKind): Spotted[] => {
     let nodes = sortedSupplyCache[resource];
     if (!nodes) {
-      nodes = nonFishResourcesByKind[resource]
-        .filter(e => (e.amount ?? 0) > 0)
-        .sort((a, b) => distance(tc ?? a, a) - distance(tc ?? b, b) || a.id - b.id);
+      const raw = nonFishResourcesByKind[resource];
+      const keyed: { node: Spotted; d: number }[] = [];
+      for (let i = 0, len = raw.length; i < len; i++) {
+        const e = raw[i];
+        if ((e.amount ?? 0) <= 0) continue;
+        keyed.push({ node: e, d: tc ? distance(tc, e) : 0 });
+      }
+      keyed.sort((a, b) => a.d - b.d || a.node.id - b.node.id);
+      nodes = new Array<Spotted>(keyed.length);
+      for (let i = 0; i < keyed.length; i++) nodes[i] = keyed[i].node;
       sortedSupplyCache[resource] = nodes;
     }
-    const sites = mine.filter(e => (BANKS[e.kind] ?? []).includes(resource) && e.buildProgress === undefined);
-    // A lumber camp goes by a *wood*. The map scatters lone trees, and a camp
-    // anchored on the nearest one -- a hundred wood, then nothing -- starved
-    // the whole military opening: measured, no barracks in thirty minutes.
-    // A real wood is a tree with company.
-    for (const node of nodes) {
+    return nodes;
+  };
+  const forEachSupply = (
+    resource: ResourceKind, unservedOnly: boolean,
+    visit: (node: Spotted, walk: number) => boolean,
+  ): void => {
+    const nodes = getSortedSupply(resource);
+    if (!nodes.length) return;
+    const sites: OwnEntity[] = [];
+    for (let i = 0, len = mine.length; i < len; i++) {
+      const e = mine[i];
+      if (e.buildProgress === undefined && (BANKS[e.kind] ?? []).includes(resource)) sites.push(e);
+    }
+    const sLen = sites.length;
+    const isWood = resource === 'wood';
+    for (let i = 0, nLen = nodes.length; i < nLen; i++) {
+      const node = nodes[i];
       let walk = Infinity;
-      for (let s = 0; s < sites.length; s++) {
+      for (let s = 0; s < sLen; s++) {
         const d = distance(sites[s], node);
         if (d < walk) walk = d;
       }
       if (unservedOnly && walk <= CAMP_RANGE) continue;
-      if (resource === 'wood' && !hasWoodCompany(node, nodes)) continue;
-      yield { node, walk };
+      if (isWood && !hasWoodCompany(node, nodes)) continue;
+      if (visit(node, walk)) return;
     }
   };
 
@@ -709,15 +1122,14 @@ export function exampleAiCommands(
   // buys the barracks. Two of them at once once the cap is actually reached.
   const houseHeadroom = 3;
   const housesAtOnce = headroom <= 0 ? 2 : 1;
-  const building = mine.filter(e => e.kind === 'house' && e.buildProgress !== undefined).length;
-  if (idleBuilder && observation.populationCap < (observation.populationLimit ?? Infinity)
-      && headroom <= houseHeadroom && building < housesAtOnce
+  if (!builderTasked && idleBuilder && observation.populationCap < (observation.populationLimit ?? Infinity)
+      && headroom <= houseHeadroom && housesUnderway < housesAtOnce
       && observation.wood >= 25 + (headroom > 0 ? siege?.reserve ?? 0 : 0)) {
     // Cycle deterministically through candidate spots so a blocked placement
     // is retried elsewhere on the next decision.
     const spot = clearSpot(HOUSE_SPOTS, 'house') ?? clearSpot(RANGE_SPOTS, 'house')
       ?? clearSpot(BARRACKS_SPOTS, 'house');
-    if (spot) build('house', spot);
+    if (spot) build('house', spot, idleBuilder, true);
   }
   // Either the trees are near a drop site already, or a camp has been built
   // to make them so. Everything downstream prices in wood, so this is also
@@ -725,10 +1137,13 @@ export function exampleAiCommands(
   // mining camp first, in the minutes before the scout has even found the
   // trees, left 15 wood, an income of ten a minute, and a lumber camp that
   // arrived at minute eleven -- measured, on the real distance bands.
-  const woodIsHandy = mine.some(e => e.kind === (inca ? 'settlement' : 'lumber-camp') && e.buildProgress === undefined)
-    || (supply('wood').next().value?.walk ?? Infinity) <= CAMP_RANGE;
-  const range = mine.find(e => e.kind === 'archery-range');
-  const smith = mine.find(e => e.kind === 'blacksmith');
+  let woodIsHandy = woodCampComplete;
+  if (!woodIsHandy) {
+    forEachSupply('wood', false, (_node, walk) => {
+      woodIsHandy = walk <= CAMP_RANGE;
+      return true;
+    });
+  }
   // Repeated 60-wood farms and extra 100-wood camps can spend every deposit
   // before a newly unlocked military building becomes affordable (#86).
   // Keep housing, first drop sites and the first farm available, but reserve
@@ -740,9 +1155,7 @@ export function exampleAiCommands(
   // A worked forage cluster needs a bank, not another march across the map.
   // Use the existing camp distances/fan, duplicate limits and public legality;
   // reserve only when a known legal site and an observed forager exist.
-  const foodCamp = inca ? 'settlement' : 'mill';
   const foodCampCost = inca ? 125 : CAMP_COST_WOOD;
-  const foodCamps = mine.filter(e => e.kind === foodCamp);
   const step = Math.floor(observation.time / 3);
   const campTarget = (kind: BuildingKind, built: Spotted[], node: Spotted, sample: number) => {
     if (!tc) return;
@@ -757,31 +1170,33 @@ export function exampleAiCommands(
   let foragePlan: { target: { x: number; y: number }; builder: typeof idleBuilder } | undefined;
   if (woodIsHandy && foodCamps.length < CAMPS_PER_RESOURCE
     && (barracks || !foodCamps.length) && !foodCamps.some(e => e.buildProgress !== undefined)) {
-    for (const { node } of supply('food', true)) {
+    forEachSupply('food', true, node => {
       const foragers = villagers.filter(v => v.order === 'gather' && v.gatherTargetId === node.id
         && !constructionWorkers.has(v.id));
-      if (!foragers.length) continue;
+      if (!foragers.length) return false;
       for (let i = 0; i < CAMP_RADII.length * CAMP_FAN.length; i++) {
         const target = campTarget(foodCamp, foodCamps, node, step + i);
         if (!target) continue;
         const builder = foragers.sort((a, b) => distance(a, target) - distance(b, target) || a.id - b.id)[0];
-        foragePlan = { target, builder }; break;
+        foragePlan = { target, builder };
+        return true;
       }
-      if (foragePlan) break;
-    }
+      return false;
+    });
   }
   const forageReserve = foragePlan ? foodCampCost : 0;
   const forageIssued = !!foragePlan && observation.wood >= foodCampCost
-    && build(foodCamp, foragePlan.target, foragePlan.builder);
+    && build(foodCamp, foragePlan.target, foragePlan.builder, true);
   // The open Settlement is an inert placeholder; retain the already-known
   // Inca125 price rather than letting its zero fallback cost erase the reserve.
   const unreservedWood = () => observation.wood - (forageIssued
     ? Math.max(forageReserve, plannedWood(commands)) : forageReserve + plannedWood(commands));
   const camps = siege?.gatherStone ? [...CAMPS, { resource: 'stone' as const, building: 'mining-camp' as const }] : CAMPS;
   for (const camp of camps) {
+    if (builderTasked || !idleBuilder || !tc) break;
     const buildingToUse = inca ? 'settlement' : camp.building;
     const campCost = inca ? 125 : CAMP_COST_WOOD;
-    if (observation.wood < campCost || !idleBuilder || !tc) continue;
+    if (observation.wood < campCost) continue;
     if (camp.resource !== 'wood' && !woodIsHandy) continue;
     // Gold waits for the barracks: the mining camp was a hundred wood the
     // barracks was waiting for, and pushed it to minute eleven (measured,
@@ -798,13 +1213,13 @@ export function exampleAiCommands(
     if (!barracks && built.length >= 1) continue;
     // One at a time: a second would be sited against the same node anyway.
     if (built.some(e => e.buildProgress !== undefined)) continue;
-    for (const at of supply(camp.resource, true)) {
+    forEachSupply(camp.resource, true, node => {
       // Do not keep retrying a mill beside the old one as this fan rotates.
       // Its entire placement envelope must clear the existing service area.
       // #147 permits useful nearby wood/mining camps, but not duplicate mills.
-      const target = campTarget(buildingToUse, built, at.node, step);
-      if (target && build(buildingToUse, target)) break;
-    }
+      const target = campTarget(buildingToUse, built, node, step);
+      return !!(target && build(buildingToUse, target, idleBuilder, true));
+    });
   }
 
   // A paid foundation and its worker precede any later farm/military order.
@@ -821,25 +1236,25 @@ export function exampleAiCommands(
   // twenty tiles from the nearest forest on a full-size map. (`woodIsHandy`
   // asks about a drop site near *known* wood, not the town center: a player
   // whose camp served a different wood once never built a barracks at all.)
-  if (!range && barracks && barracks.buildProgress === undefined && idleBuilder && observation.age >= 1 && observation.wood >= 175) {
+  if (!builderTasked && !range && barracks && barracks.buildProgress === undefined && idleBuilder && observation.age >= 1 && observation.wood >= 175) {
     const spot = clearSpot(RANGE_SPOTS, 'archery-range') ?? clearSpot(BARRACKS_SPOTS, 'archery-range')
       ?? clearSpot(HOUSE_SPOTS, 'archery-range');
-    if (spot) build('archery-range', spot);
+    if (spot) build('archery-range', spot, idleBuilder, true);
   }
 
   // The blacksmith, after the range is up (Q2). Its lines arm the whole army
   // at once, and the strategy had never seen them: its wish list was three
   // technologies long against sixty-six researchable.
-  if (options.blacksmith !== false && !smith && range && idleBuilder
+  if (!builderTasked && options.blacksmith !== false && !smith && range && idleBuilder
       && observation.age >= 1 && observation.wood >= 150) {
     // Any spot list will do -- on some boards the range's five candidates
     // are down to one, and a strategy with no smith buys no technology.
     const spot = clearSpot(RANGE_SPOTS, 'blacksmith') ?? clearSpot(BARRACKS_SPOTS, 'blacksmith')
       ?? clearSpot(HOUSE_SPOTS, 'blacksmith');
-    if (spot) build('blacksmith', spot);
+    if (spot) build('blacksmith', spot, idleBuilder, true);
   }
 
-  if (!barracks && idleBuilder && observation.wood >= 175 && woodIsHandy) {
+  if (!builderTasked && !barracks && idleBuilder && observation.wood >= 175 && woodIsHandy) {
     // Cycle candidate spots like houses do, and fall back to the other rings
     // plus an observation-only local search when all five nominal sites are
     // blocked so military production is never stranded (#368).
@@ -847,12 +1262,12 @@ export function exampleAiCommands(
       ?? clearSpot(RANGE_SPOTS, 'barracks')
       ?? clearSpot(HOUSE_SPOTS, 'barracks')
       ?? fallbackSite('barracks');
-    if (spot) build('barracks', spot);
+    if (spot) build('barracks', spot, idleBuilder, true);
   }
 
-  if (siege?.needsCastle && observation.stone >= CASTLE_STONE && idleBuilder) {
+  if (!builderTasked && siege?.needsCastle && observation.stone >= CASTLE_STONE && idleBuilder) {
     const spot = clearSpot(RANGE_SPOTS, 'castle') ?? clearSpot(BARRACKS_SPOTS, 'castle') ?? clearSpot(HOUSE_SPOTS, 'castle');
-    if (spot) build('castle', spot);
+    if (spot) build('castle', spot, idleBuilder, true);
   }
 
   // The Castle-Age half of the finishing plan (#124): a siege workshop beside
@@ -860,12 +1275,12 @@ export function exampleAiCommands(
   // finish needs a ram, and a ram needs somewhere to come from. Its wood
   // waits behind the military buildings' own reserve, like every other
   // discretionary build here.
-  if (siege?.needsWorkshop && idleBuilder
+  if (!builderTasked && siege?.needsWorkshop && idleBuilder
       && observation.wood >= SIEGE_WORKSHOP_WOOD + forageReserve
         + Math.max(militaryWoodReserve, dockReserve)) {
     const spot = clearSpot(RANGE_SPOTS, 'siege-workshop') ?? clearSpot(BARRACKS_SPOTS, 'siege-workshop')
       ?? clearSpot(HOUSE_SPOTS, 'siege-workshop');
-    if (spot) build('siege-workshop', spot);
+    if (spot) build('siege-workshop', spot, idleBuilder, true);
   }
 
   // Farms keep the food supply alive once the berries and the herd are gone.
@@ -876,12 +1291,23 @@ export function exampleAiCommands(
   // not to farm. Anything more than a walk away is not food you are eating, so
   // the question is what is near home -- and from the Feudal Age a player
   // farms whatever else it has, which is what pays for the Castle Age.
-  const foodNearby = known.some(e => e.resource === 'food' && (e.amount ?? 0) > 0
-    && !isFishKind(e.node)
-    && (e.kind === 'resource' || dinnerAnimal(e))
-    && tc && distance(e, tc) <= FOOD_WALK);
-  const farms = mine.filter(e => e.kind === 'farm');
-  const farmsUnderway = farms.some(e => (e.buildProgress ?? 1) < 1);
+  let foodNearby = false;
+  if (tc) {
+    const foodRes = nonFishResourcesByKind.food;
+    for (let i = 0, len = foodRes.length; i < len; i++) {
+      const e = foodRes[i];
+      if ((e.amount ?? 0) > 0 && distance(e, tc) <= FOOD_WALK) { foodNearby = true; break; }
+    }
+    if (!foodNearby) {
+      for (let i = 0, len = dinnerAnimals.length; i < len; i++) {
+        const e = dinnerAnimals[i];
+        if (e.resource === 'food' && (e.amount ?? 0) > 0 && !isFishKind(e.node) && distance(e, tc) <= FOOD_WALK) {
+          foodNearby = true;
+          break;
+        }
+      }
+    }
+  }
   // Only when the food is actually short. "Farm from the Feudal Age" without
   // that condition asked for a farm every single decision -- twenty-four
   // thousand build commands across sixteen matches, almost all of them
@@ -896,16 +1322,14 @@ export function exampleAiCommands(
   // longer beat an opponent who did nothing. One farm before the barracks, so
   // a starving opening is not fatal; the rest afterwards. Farms also require
   // a completed Mill or Inca Settlement (#405).
-  const farmVenue = mine.find(e => e.kind === foodCamp && e.buildProgress === undefined);
-  const venueUnderway = mine.some(e => e.kind === foodCamp && e.buildProgress !== undefined);
-  const mayFarm = farmVenue !== undefined && (barracks !== undefined || farms.length < 1);
-  if ((!foodNearby || (observation.age >= 1 && foodShort)) && mayFarm && idleBuilder
-      && !farmsUnderway && farms.length < FARM_SPOTS.length
-      && observation.wood >= 60 + forageReserve + (farms.length ? Math.max(militaryWoodReserve, dockReserve) : 0)) {
+  const mayFarm = farmVenue !== undefined && (barracks !== undefined || farmsCount < 1);
+  if (!builderTasked && (!foodNearby || (observation.age >= 1 && foodShort)) && mayFarm && idleBuilder
+      && !farmsUnderway && farmsCount < FARM_SPOTS.length
+      && observation.wood >= 60 + forageReserve + (farmsCount ? Math.max(militaryWoodReserve, dockReserve) : 0)) {
     const spot = clearSpot(FARM_SPOTS, 'farm');
-    if (spot) build('farm', spot);
-  } else if (foodShort && (!foodNearby || observation.age >= 1) && farmVenue === undefined
-      && !venueUnderway && !foragePlan && idleBuilder && (barracks !== undefined || farms.length < 1)
+    if (spot) build('farm', spot, idleBuilder, true);
+  } else if (!builderTasked && foodShort && (!foodNearby || observation.age >= 1) && farmVenue === undefined
+      && !venueUnderway && !foragePlan && idleBuilder && (barracks !== undefined || farmsCount < 1)
       && observation.wood >= foodCampCost + forageReserve) {
     // A map whose food never drew a camp has nothing to unlock farms, and
     // measured, those seats boomed visibly slower once the starting food
@@ -914,7 +1338,7 @@ export function exampleAiCommands(
     // A comfortable stockpile still buys nothing, so a shore-fish economy
     // keeps its #147 contract of not paying for a land mill.
     const spot = clearSpot(VENUE_SPOTS, foodCamp);
-    if (spot) build(foodCamp, spot);
+    if (spot) build(foodCamp, spot, idleBuilder, true);
   }
 
   // Farms go fallow, and the option that re-sows them is off until somebody
@@ -924,9 +1348,6 @@ export function exampleAiCommands(
   // banks of 1160 and 1480 beside 164 and 28 food. Enable the toggle as soon
   // as a completed venue is available; no fallow farm is required.
   // For Inca, use their Settlement since they cannot build a Mill (#321).
-  const reseedVenue = inca
-    ? mine.find(e => e.kind === 'settlement' && (e.buildProgress ?? 1) >= 1)
-    : mine.find(e => e.kind === 'mill' && (e.buildProgress ?? 1) >= 1);
   if (reseedVenue && !observation.autoReseedFarms) {
     commands.push({ kind: 'reseed', player, buildingId: reseedVenue.id, enabled: true });
   }
@@ -1133,9 +1554,8 @@ export function exampleAiCommands(
     if (!enemyTc && (!tc || observation.enemies)) {
       let bestDist = Infinity;
       const leader = idleMilitia[0];
-      for (let i = 0, len = known.length; i < len; i++) {
-        const e = known[i];
-        if (!observedEnemy(observation, e.owner) || !isBuilding(e.kind as EntityKind)) continue;
+      for (let i = 0, len = enemyBuildings.length; i < len; i++) {
+        const e = enemyBuildings[i];
         const d = distance(leader, e);
         if (d < bestDist || (d === bestDist && (!enemyBuilding || e.id < enemyBuilding.id))) {
           bestDist = d;
@@ -1166,5 +1586,6 @@ export function exampleAiCommands(
       commands.push({ kind: 'train', player, buildingId: producer.id, unit: 'fishing-ship' });
     }
   }
+  if (siteAllowed?.dispose) siteAllowed.dispose();
   return commands;
 }

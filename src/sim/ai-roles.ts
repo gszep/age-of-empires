@@ -120,27 +120,55 @@ export function planAlliedDefenseCommands(
   role: CoopAiRole = 'frontline-infantry',
 ): Command[] {
   if (observation.winner || observation.teamVictory || observation.defeated?.includes(observation.player)) return [];
-  const allies = (observation.allies ?? []).filter(id => !observation.defeated?.includes(id));
-  if (!allies.length) return [];
+  const rawAllies = observation.allies;
+  if (!rawAllies || rawAllies.length === 0) return [];
+  const defeated = observation.defeated;
+  let allyMask = 0;
+  for (let i = 0; i < rawAllies.length; i++) {
+    const id = rawAllies[i];
+    if (!defeated || !defeated.includes(id)) allyMask |= 1 << id;
+  }
+  if (allyMask === 0) return [];
 
   const profile = COOP_ROLE_PROFILES[role];
-  const alliedAssets = observation.entities.filter(e =>
-    e.owner !== 0 && allies.includes(e.owner) && e.hp > 0
-    && (e.kind === 'town-center' || e.kind === 'villager'));
-  if (!alliedAssets.length) return [];
+  const player = observation.player;
+  const entities = observation.entities;
+  type ObsEnt = SimulationObservation['entities'][number];
+  const alliedAssets: ObsEnt[] = [];
+  const visibleEnemies: ObsEnt[] = [];
+  const defenders: number[] = [];
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const e = entities[i];
+    if (e.kind === 'resource' || e.hp <= 0) continue;
+    const owner = e.owner;
+    if (owner === 0) continue;
+    if (owner === player) {
+      if (e.order === 'idle' && isMilitaryKind(e.kind)) defenders.push(e.id);
+    } else if ((allyMask & (1 << owner)) !== 0) {
+      if (e.kind === 'town-center' || e.kind === 'villager') alliedAssets.push(e);
+    } else if (observedEnemy(observation, owner) && isMilitaryKind(e.kind)) {
+      visibleEnemies.push(e);
+    }
+  }
+  if (!alliedAssets.length || !visibleEnemies.length || !defenders.length) return [];
 
-  const visibleEnemies = observation.entities.filter(e =>
-    e.hp > 0 && observedEnemy(observation, e.owner) && isMilitaryKind(e.kind));
-  if (!visibleEnemies.length) return [];
-
-  let bestThreat: { enemy: (typeof visibleEnemies)[number]; score: number } | undefined;
-  for (const enemy of visibleEnemies) {
-    for (const asset of alliedAssets) {
-      const dist = Math.hypot(enemy.x - asset.x, enemy.y - asset.y);
-      const radius = asset.hp < asset.maxHp ? profile.defenseRadius + 4 : profile.defenseRadius;
+  const baseRadius = profile.defenseRadius;
+  let bestThreat: { enemy: ObsEnt; score: number } | undefined;
+  for (let ei = 0, eLen = visibleEnemies.length; ei < eLen; ei++) {
+    const enemy = visibleEnemies[ei];
+    const ex = enemy.x, ey = enemy.y;
+    for (let ai = 0, aLen = alliedAssets.length; ai < aLen; ai++) {
+      const asset = alliedAssets[ai];
+      const damaged = asset.hp < asset.maxHp;
+      const radius = damaged ? baseRadius + 4 : baseRadius;
+      const dx = ex - asset.x;
+      if (dx > radius || dx < -radius) continue;
+      const dy = ey - asset.y;
+      if (dy > radius || dy < -radius) continue;
+      const dist = Math.hypot(dx, dy);
       if (dist > radius) continue;
       // Prioritize threats near allied Town Centers and damaged assets.
-      const priority = dist - (asset.kind === 'town-center' ? 6 : 0) - (asset.hp < asset.maxHp ? 4 : 0);
+      const priority = dist - (asset.kind === 'town-center' ? 6 : 0) - (damaged ? 4 : 0);
       if (!bestThreat || priority < bestThreat.score
         || (priority === bestThreat.score && enemy.id < bestThreat.enemy.id)) {
         bestThreat = { enemy, score: priority };
@@ -149,15 +177,10 @@ export function planAlliedDefenseCommands(
   }
   if (!bestThreat) return [];
 
-  const defenders = observation.entities
-    .filter(e => e.owner === observation.player && e.hp > 0 && e.order === 'idle' && isMilitaryKind(e.kind))
-    .map(e => e.id)
-    .sort((a, b) => a - b);
-  if (!defenders.length) return [];
-
+  defenders.sort((a, b) => a - b);
   return [{
     kind: 'order',
-    player: observation.player,
+    player,
     entityIds: defenders,
     target: { x: bestThreat.enemy.x, y: bestThreat.enemy.y },
     targetId: bestThreat.enemy.id,
@@ -215,10 +238,14 @@ export function planAlliedTributeCommands(
   // significantly in score, send our largest surplus resource above reserve.
   const selfScore = observation.scores?.[observation.player] ?? 0;
   const laggingAlly = allies.find(ally => {
-    const allyTcDamaged = observation.entities.some(e =>
-      e.owner === ally && e.kind === 'town-center' && e.hp > 0 && e.hp < e.maxHp);
     const allyScore = observation.scores?.[ally] ?? 0;
-    return allyTcDamaged || (selfScore > 200 && allyScore < selfScore * 0.75);
+    if (selfScore > 200 && allyScore < selfScore * 0.75) return true;
+    const entities = observation.entities;
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const e = entities[i];
+      if (e.owner === ally && e.kind === 'town-center' && e.hp > 0 && e.hp < e.maxHp) return true;
+    }
+    return false;
   });
   if (!laggingAlly) return [];
 
@@ -259,10 +286,20 @@ export function coopAiCommands(
   if (!observation.allies?.length) return baseCommands;
 
   const defense = planAlliedDefenseCommands(observation, role);
-  const defendedIds = new Set(defense.flatMap(c => c.kind === 'order' ? c.entityIds : []));
-  const filteredBase = defendedIds.size
-    ? baseCommands.filter(c => !(c.kind === 'order' && c.entityIds.some(id => defendedIds.has(id))))
-    : baseCommands;
+  let filteredBase = baseCommands;
+  if (defense.length) {
+    const defendedIds = new Set<number>();
+    for (let i = 0; i < defense.length; i++) {
+      const c = defense[i];
+      if (c.kind === 'order') {
+        for (let j = 0; j < c.entityIds.length; j++) defendedIds.add(c.entityIds[j]);
+      }
+    }
+    if (defendedIds.size) {
+      filteredBase = baseCommands.filter(c => !(c.kind === 'order' && c.entityIds.some(id => defendedIds.has(id))));
+    }
+  }
   const tribute = planAlliedTributeCommands(observation, options);
+  if (!defense.length && !tribute.length) return filteredBase;
   return [...filteredBase, ...defense, ...tribute];
 }
