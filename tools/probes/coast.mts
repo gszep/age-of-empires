@@ -19,6 +19,9 @@ const PORT = 5309;
 const BASE = `http://127.0.0.1:${PORT}`;
 const SEED = Number(process.env.SEED ?? 2);
 const MAP = process.env.MAP ?? 'islands';
+// A fresh browser needs `solo=1` to start a match instead of sitting on the
+// setup screen (the #284 repro note); default empty keeps the old URL.
+const SOLO = process.env.SOLO ?? '';
 const rules = rulesFromManifest(JSON.parse(readFileSync(join(ROOT, 'public/imported/aoe2/manifest.json'), 'utf8')) as ContentManifest);
 const state = createGame(SEED, rules, undefined, MAP);
 const { width, height } = state;
@@ -57,7 +60,7 @@ try {
   const page = await browser.newPage();
   await page.setViewport({ width: 1280, height: 800 });
   page.on('pageerror', error => console.log('page error:', error.message));
-  await page.goto(`${BASE}/?map=${MAP}&seed=${SEED}`, { waitUntil: 'networkidle2', timeout: 120_000 });
+  await page.goto(`${BASE}/?${SOLO ? `${SOLO}=1&` : ''}map=${MAP}&seed=${SEED}`, { waitUntil: 'networkidle2', timeout: 120_000 });
   await page.waitForFunction(() => document.querySelector('canvas.battlefield') !== null, { timeout: 120_000 });
   await sleep(5000);
   await page.keyboard.press('F4');

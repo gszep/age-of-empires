@@ -34,6 +34,32 @@ describe('private lobby (#380)', () => {
     expect(state.settings.seed).toBe('random');
   });
 
+  it('deals smaller co-op rooms (#316) and keeps the roster bounds', () => {
+    // The 2v1 co-op shape: two allied humans against one model opponent.
+    const three = createLobby(rules, 'match', 3);
+    expect(three.seats.map(s => [s.id, s.team, s.controller.kind]))
+      .toEqual([[1, 1, 'human'], [2, 1, 'human'], [3, 2, 'live-model']]);
+    expect(parseArmyRoster({ seats: three.seats }, rules).ok).toBe(true);
+    expect(lobbyAccess(three, host, rules)).toMatchObject({ waiting: [1, 2], unauthorized: [3], canStart: false });
+    const four = createLobby(rules, 'match', 4);
+    expect(four.seats.map(s => [s.id, s.team])).toEqual([[1, 1], [2, 1], [3, 2], [4, 2]]);
+    // A three-seat room readies and starts exactly like a five-seat one.
+    let state = three;
+    state = send(state, grant(3), server);
+    state = send(state, ready(1));
+    state = send(state, ready(2), guest);
+    expect(lobbyAccess(state, host, rules).canStart).toBe(true);
+    expect(send(state, start).startRequested).toBe(true);
+    // Out-of-range seat counts and shrunken drafts never launch.
+    expect(() => createLobby(rules, 'match', 1)).toThrow('A lobby needs 3 to 5 army seats.');
+    expect(() => createLobby(rules, 'match', 6)).toThrow('A lobby needs 3 to 5 army seats.');
+    expect(lobbyAccess({ ...three, seats: three.seats.slice(0, 1) }, host, rules).errors)
+      .toContain('Three to 5 army seats are required.');
+    // An imported draft may carry 3..5 seats, never more.
+    expect(loadLobby(JSON.parse(JSON.stringify({ ...three, scope: 'match' })), 'match', rules)!.seats).toHaveLength(3);
+    expect(loadLobby(JSON.parse(JSON.stringify({ ...four, scope: 'match' })), 'match', rules)!.seats).toHaveLength(4);
+  });
+
   it('requires every distinct human Ready and each server authorization, then accepts only one host Start', () => {
     let s = createLobby(rules);
     for (const id of [3, 4, 5]) {
@@ -240,12 +266,18 @@ describe('private lobby (#380)', () => {
     ] satisfies LobbyAction[]) expect(send(s, action)).toBe(s);
   });
 
-  it('revalidates the current policy, exact five seats and opposing teams at start', () => {
+  it('revalidates the current policy, the three-to-five seat range and opposing teams at start', () => {
     const s = prepared();
     expect(reduceLobby(s, host, start, { ...rules, enabledModels: [] })).toBe(s);
-    const fewer = { ...s, seats: s.seats.slice(0, 4) };
-    expect(parseArmyRoster({ seats: fewer.seats }, rules).ok).toBe(true);
+    // Within the 3..5 bounds a four-seat co-op draft starts cleanly (#316).
+    const four = { ...s, seats: s.seats.slice(0, 4) };
+    expect(parseArmyRoster({ seats: four.seats }, rules).ok).toBe(true);
+    expect(send(four, start).startRequested).toBe(true);
+    // Two seats is below the household 3..5 room range.
+    const fewer = { ...s, seats: s.seats.slice(0, 2), models: {} };
+    expect(parseArmyRoster({ seats: fewer.seats }, rules).ok).toBe(false);
     expect(send(fewer, start)).toBe(fewer);
+    expect(lobbyAccess(fewer, host, rules).errors).toContain('Three to 5 army seats are required.');
     const oneTeam = { ...s, seats: s.seats.map(seat => ({ ...seat, team: 1 })) };
     expect(send(oneTeam, start)).toBe(oneTeam);
     expect(lobbyAccess(oneTeam, host, rules).errors).toContain('a roster needs at least two teams across its seats');
@@ -269,5 +301,42 @@ describe('private lobby (#380)', () => {
     expect(failed.models[4]).toMatchObject({ grant: null, phase: 'failed', remaining: 0 });
     expect(JSON.stringify(failed)).not.toContain(failure.reason);
     expect(send(failed, start)).toBe(failed);
+  });
+});
+
+describe('variable household seat counts (2v1, 2v2, 2v3)', () => {
+  it.each([[3, 1], [4, 2], [5, 3]])('creates a %i-seat room with two humans on team 1 and %i opposing seat(s)', (count, opponents) => {
+    const state = createLobby({ ...rules, enabledModels: rules.enabledModels.slice(0, opponents) }, 'match', count);
+    expect(state.seats).toHaveLength(count);
+    expect(state.seats.map(seat => seat.team)).toEqual([1, 1, ...Array(opponents).fill(2)]);
+    expect(state.seats.slice(0, 2).every(seat => seat.controller.kind === 'human')).toBe(true);
+    expect(state.seats.slice(2).every(seat => seat.controller.kind === 'live-model')).toBe(true);
+    expect(Object.keys(state.models).map(Number)).toEqual(state.seats.slice(2).map(seat => seat.id));
+    expect(lobbyAccess(state, host, rules).errors).toEqual([]);
+  });
+
+  it('keeps the default at five seats and refuses a count outside 3 to 5', () => {
+    expect(createLobby(rules).seats).toHaveLength(5);
+    for (const count of [0, 1, 2, 6, 2.5, Number.NaN]) {
+      expect(() => createLobby(rules, 'match', count)).toThrow(/army seats/);
+    }
+  });
+
+  it('starts a three-seat 2v1 room only after both humans are ready and the model is granted', () => {
+    const roomRules = { ...rules, enabledModels: rules.enabledModels.slice(0, 1) };
+    const dispatch = (s: LobbyState, a: LobbyAction, who: LobbyActor = host) => reduceLobby(s, who, a, roomRules);
+    let s = createLobby(roomRules, 'match', 3);
+    expect(dispatch(s, start)).toBe(s);
+    s = dispatch(dispatch(s, ready(1)), ready(2), guest);
+    expect(dispatch(s, start)).toBe(s);
+    s = dispatch(s, grant(3), server);
+    expect(dispatch(s, start).startRequested).toBe(true);
+  });
+
+  it('loads a saved three-seat draft and rejects sizes outside 3 to 5', () => {
+    const state = createLobby({ ...rules, enabledModels: rules.enabledModels.slice(0, 1) }, 'match', 3);
+    expect(loadLobby(JSON.parse(JSON.stringify(state)), 'match', { ...rules, enabledModels: rules.enabledModels.slice(0, 1) })?.seats).toHaveLength(3);
+    const two = { ...state, seats: state.seats.slice(0, 2), models: {} };
+    expect(loadLobby(JSON.parse(JSON.stringify(two)), 'match', rules)).toBeUndefined();
   });
 });

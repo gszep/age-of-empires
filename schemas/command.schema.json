@@ -62,8 +62,15 @@
       "type": "object", "additionalProperties": false,
       "properties": { "kind": { "const": "tribute" }, "player": { "enum": [1, 2] },
         "recipient": { "enum": [1, 2] }, "resource": { "enum": ["wood", "food", "gold", "stone"] },
-        "amount": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } },
+        "amount": { "type": "integer", "minimum": 1, "maximum": 10000 } },
       "required": ["kind", "player", "recipient", "resource", "amount"]
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "properties": { "kind": { "const": "tribute" }, "player": { "enum": [1, 2] },
+        "to": { "enum": [1, 2] }, "resource": { "enum": ["wood", "food", "gold", "stone"] },
+        "amount": { "type": "integer", "minimum": 1, "maximum": 10000 } },
+      "required": ["kind", "player", "to", "resource", "amount"]
     },
     {
       "type": "object",
@@ -74,6 +81,17 @@
         "enabled": { "type": "boolean" }
       },
       "required": ["kind", "player", "buildingId", "enabled"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "lock-gate" },
+        "player": { "enum": [1, 2] },
+        "buildingId": { "type": "integer" },
+        "locked": { "type": "boolean" }
+      },
+      "required": ["kind", "player", "buildingId", "locked"],
       "additionalProperties": false
     },
     {
@@ -561,6 +579,10 @@
         "target": {
           "$ref": "#/definitions/point",
           "$comment": "For transports: sail to this shoreline before unloading."
+        },
+        "unitId": {
+          "type": "integer",
+          "$comment": "Optional garrisoned passenger id to ungarrison individually; omit to ungarrison all."
         }
       },
       "required": [
@@ -599,7 +621,7 @@
     }
   ],
   "definitions": {
-    "tributeAmount": { "oneOf": [{ "const": "all" }, { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }] },
+    "tributeAmount": { "oneOf": [{ "const": "all" }, { "type": "integer", "minimum": 1, "maximum": 10000 }] },
     "point": {
       "type": "object",
       "properties": {

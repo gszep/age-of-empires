@@ -6,6 +6,11 @@ import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
 import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
+import { createArmyGame } from './sim/army-scenario';
+import { buildCoopSeats, soloArmyAiCommands } from './view/setup-screen';
+import { launchBattleAccount, stepCampaignAiCommands } from './view/campaign-picker';
+import type { CoopAiRole } from './sim/ai-roles';
+import type { HistoricalScenarioId } from './sim/historical-scenarios';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { MAPS } from './sim/mapgen';
@@ -38,9 +43,9 @@ import { loadAudioAssets, loadContentAssets, loadUiAssets } from './view/assets'
 import { worldToIso, isoToWorld, snapPlacement, wallLine, TILE_W, TILE_H } from './view/iso';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity } from './sim/rules';
 import { researchSecondsFor } from './sim/technologies';
-import { type Commodity } from './sim/market';
+import { COMMODITIES, marketQuote, tributeFee, resolveTributeTransfers, type Commodity } from './sim/market';
 import { buildMarketCommandButtons, formatMarketRatesSummary } from './view/market-panel';
-import { diplomacyModel } from './view/diplomacy';
+import { diplomacyModel, formatTributeNotice } from './view/diplomacy';
 import { SEAT_DOT_COLORS } from './view/minimap';
 import {
   ReplayControls,
@@ -54,7 +59,7 @@ import {
   matchMinimapHotkey,
 } from './view/minimap-modes';
 import { techTreeModel } from './view/techtree';
-import { objectivesAvailable, objectivesModel } from './view/objectives';
+import { buildObjectivesBriefing } from './view/objectives-dialog';
 import { civilizationRules } from './sim/civilizations';
 import { profileArtKey, renderShotPosition } from './view/sprites';
 import { sharedMotionTime } from './view/unit-motion';
@@ -65,6 +70,8 @@ import {
   dedupeBindingHotkeys,
   farmReseedButtons,
   farmReseedIcon,
+  gateLockButton,
+  gateLockToggle,
   gridKey,
   patrolButton,
   placeCommands,
@@ -96,6 +103,7 @@ import {
   describeBuildingPrerequisites,
   evaluateBuildCommand,
   evaluateResearchCommand,
+  gateLockTooltip,
   matchEnabledCommandHotkey,
   parseHelpMarkup,
   researchCommandsForSelection,
@@ -155,6 +163,7 @@ import { Hud, civilizationSelection, matchScoreRows, type CommandButton, type Se
 import { applySelectionMemberClick, countResourceWorkers } from './view/eco-counters';
 import { buildPostGameSummary } from './view/post-game';
 import { attachScoreBreakdownTooltips } from './view/score-breakdown';
+import type { ChatDraft } from './view/chat';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
 
 /**
@@ -302,7 +311,14 @@ let recordedCommands: { tick: number; command: Parameters<typeof applyLocalComma
 let recordedChecksums: { tick: number; hash: string }[] = [{ tick: game.tick, hash: checksumState(game) }];
 const applyCommand: typeof applyLocalCommand = (state, command) => {
   if (isSpectatorMode()) return { ok: false, reason: SPECTATOR_READ_ONLY_REASON };
+  const localTribute = !shared && (command.kind === 'tribute' || command.kind === 'tribute-batch')
+    ? resolveTributeTransfers(state, command)
+    : undefined;
   const result = shared ? shared.command(command) : applyLocalCommand(state, command);
+  if (result.ok && localTribute?.ok) {
+    const notice = formatTributeNotice(localTribute, localPlayer, seatNames(scoreRows()));
+    if (notice) hud.showMessage(notice);
+  }
   if (result.ok && !shared && !replay) {
     recordedCommands.push({ tick: state.tick, command });
   }
@@ -673,11 +689,21 @@ function reject(reason: string): void {
   playSound('error');
 }
 
+/** Active pulsing battlefield flare rings (local and allied, 4s lifetime). */
+const BATTLEFIELD_FLARE_MS = 4000;
+const battlefieldFlares: { x: number; y: number; at: number; owner: PlayerId; ring: THREE.Mesh }[] = [];
+
 /** The flare's pulse and sound at a world spot: the one signal both the
- * minimap and the map canvas drop (#389). */
-function dropFlare(world: Point): void {
-  hud.minimap.flare(world.x, world.y);
+ * minimap and the map canvas drop (#389), relayed to same-team allies over shared play. */
+function dropFlare(world: Point, owner: PlayerId = localPlayer, relay = true): void {
+  hud.minimap.flare(world.x, world.y, owner);
+  const ringColor = new THREE.Color(playerColorHex(assets, owner) ?? SEAT_DOT_COLORS[owner] ?? '#ffffff').getHex();
+  const ring = view.createSelectionRing(ringColor);
+  ring.renderOrder = 6100;
+  scene.add(ring);
+  battlefieldFlares.push({ x: world.x, y: world.y, at: performance.now(), owner, ring });
   playSound('flare');
+  if (relay && shared) shared.flare(world.x, world.y);
 }
 
 function setSpectatorPerspective(next: SpectatorPerspective): void {
@@ -739,6 +765,9 @@ function createHud(): Hud {
     onCancelCommand: (id, shift) => {
       if (id === 'reseed-farm') runUiCommand('cancel-reseed-farm', shift);
     },
+    // Enter'd chat (#318): the relay echoes to the sender too, so the line
+    // shows once, from the host, for every delivered seat.
+    onChatSend: draft => sendChat(draft),
     onTribute: (amounts, recipient) => {
       if (isSpectatorMode() || matchOver(game)) return { ok: false, reason: 'read-only' };
       return applyCommand(game, { kind: 'tribute-batch', player: localPlayer, recipient, amounts });
@@ -774,6 +803,12 @@ function createHud(): Hud {
       if (!critical.length) return true;
       hud.showMessage(formatSafeDeleteWarning(critical, displayName));
       return false;
+    },
+    onUngarrisonUnit: (buildingId, unitId) => {
+      if (replay) return;
+      const result = applyCommand(game, { kind: 'ungarrison', player: localPlayer, buildingId, unitId });
+      if (!result.ok) reject(result.reason);
+      hud.setSelection(selectionInfo());
     },
     onWonderFocus: id => {
       const e = game.entities.find(e => e.id === id && e.kind === 'wonder' && !e.dead);
@@ -872,6 +907,26 @@ function createHud(): Hud {
       }
     },
     onSound: alias => playSound(alias),
+    onLaunchCampaign: (entry, difficulty) => {
+      if (shared) { hud.showMessage('Historical solo campaigns launch in standalone mode'); return false; }
+      try {
+        const launched = launchBattleAccount(entry.account, { difficulty, rules, scenarioId: entry.scenarioId });
+        replay = undefined;
+        clearSession();
+        activeCampaign = { scenarioId: launched.scenarioId, roles: launched.roles };
+        activeSetup = { map: launched.account.map, seed: launched.account.defaultSeed };
+        setupKnown = true;
+        matchEngaged = true;
+        game = launched.state;
+        paused = false;
+        resetMatchView();
+        startScreen.close();
+        return true;
+      } catch (error) {
+        hud.showPopup(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    },
     onStartMatch: setup => {
       if (!restart(setup)) return false;
       // The menu now owns setup. Keep solo/player flags, and let ordinary
@@ -911,7 +966,7 @@ function createHud(): Hud {
 function configureMapMenu(target: Hud): void {
   const canConfigure = !shared ? true : shared.spectator ? shared.canControlPlayback : localPlayer === 1;
   target.configureMapMenu(mapChoices(messages), { ...activeSetup, mode: game.mode ?? 'random-map',
-    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, canConfigure, messages, setupKnown && matchEngaged);
+    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, canConfigure, messages, setupKnown && matchEngaged, shared !== undefined);
   const profiles = [rules, ...Object.values(rules.civilizations ?? {}).filter(profile => profile.civilization.enabled !== false)];
   // #374: an army roster deals its own sparse seats, so the two-slot
   // civilization setup has no seat pair to read and must not invent one;
@@ -939,7 +994,17 @@ const startBoot = startScreenBoot(pageParams, restored !== undefined, shared !==
 let matchEngaged = !startBoot.show || startBoot.liveMatch;
 if (matchEngaged && setupKnown && !shared && !restored) saveMapPreference(activeSetup);
 let ended = false;
+/** Chat lines wear their sender's score-panel name and colour (#318), also
+ * after a HUD rebuild. */
+function wireHudChat(): void {
+  hud.chat.presence = seat => {
+    const presence = seatPresence(seat as PlayerId);
+    return { name: presence.name, color: presence.color };
+  };
+}
+
 let hud = createHud();
+wireHudChat();
 const startScreen = new StartScreen(app, uiAssets, {
   onSinglePlayer: () => hud.openLab(),
   onReturnToMatch: () => {
@@ -1105,6 +1170,18 @@ function setPaused(value: boolean): void {
   syncClockAndPauseHud();
 }
 
+/** One composed chat line (#318). On the shared host the relay decides
+ * delivery and echoes it back, so nothing is added locally; solo and
+ * replays have no audience and the line echoes on the spot, like the
+ * reference's own local-only chat. */
+function sendChat(draft: ChatDraft): void {
+  if (shared) {
+    if (!shared.chat(draft.audience, draft.text)) hud.showMessage('Chat was not sent — reconnecting to the host…');
+    return;
+  }
+  hud.chat.show({ from: localPlayer, audience: draft.audience, text: draft.text });
+}
+
 if (shared) {
   paused = shared.settings.paused;
   speedIndex = shared.settings.speed;
@@ -1115,11 +1192,19 @@ if (shared) {
     syncClockAndPauseHud();
   };
   shared.onNotice = notice => hud.showMessage(notice);
+  shared.onTributeApplied = tribute => {
+    const notice = formatTributeNotice(tribute, localPlayer, seatNames(scoreRows()));
+    if (notice) hud.showMessage(notice);
+  };
   shared.onLiveSeats = () => {
     const rows = scoreRows();
     hud.updateScore(rows);
     updateSpectatorHud(rows);
   };
+  shared.onFlare = ({ player, x, y }) => {
+    if (player !== localPlayer) dropFlare({ x, y }, player, false);
+  };
+  shared.onChat = chat => hud.chat.show(chat);
   shared.onSnapshot = (state, changedMap) => {
     visibilityFor(state, localPlayer);
     game = state;
@@ -1161,7 +1246,11 @@ async function installDevelopmentDebug(): Promise<void> {
     flashTarget: () => targetFlashes.latestEntityId(),
     apply: command => applyCommand(game, command),
     select: ids => { selectEntities(ids); },
-    lookAt: point => { cameraCenter = elevatedWorldToIso(game, point.x, point.y); },
+    lookAt: point => {
+      cameraCenter = elevatedWorldToIso(game, point.x, point.y);
+      camera.position.set(cameraCenter.x, cameraCenter.y, 10);
+      camera.updateMatrixWorld();
+    },
     renderer,
     scene,
     camera,
@@ -1186,6 +1275,32 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
     return shared.send({ ...setup, type: 'restart' });
   }
   const sides = setup.civilizations ?? { 1: game.players[1].civilization, 2: game.players[2].civilization };
+  if (setup.preset === '2v1' || setup.preset === '2v2') {
+    const seats = buildCoopSeats(setup.preset, sides[1], sides[2]);
+    let nextState: GameState;
+    try {
+      nextState = createArmyGame(setup.seed, rules, seats, {
+        map: setup.map,
+        populationLimit: setup.populationLimit,
+        mode: setup.mode,
+        wonderVictory: setup.wonderVictory,
+      });
+    } catch (error) {
+      hud.showPopup(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+    nextState.players[1].autoReseedFarms = true;
+    replay = undefined;
+    activeCampaign = undefined;
+    clearSession();
+    activeSetup = { ...setup, civilizations: sides };
+    setupKnown = true;
+    matchEngaged = true;
+    game = nextState;
+    paused = false;
+    resetMatchView();
+    return true;
+  }
   const next = trySoloLaunch({ ...setup, civilizations: sides }, rules, message => hud.showPopup(message));
   if (!next) return false;
   const wasReplay = replay !== undefined;
@@ -1196,6 +1311,7 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
     spectatorPerspective = 1;
     replaySpeedMultiplier = undefined;
   }
+  activeCampaign = undefined;
   clearSession();
   activeSetup = next.setup;
   setupKnown = true;
@@ -1207,6 +1323,8 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
   resetMatchView();
   return true;
 }
+
+let activeCampaign: { scenarioId?: HistoricalScenarioId; roles: Map<PlayerId, CoopAiRole> } | undefined;
 
 function resetMatchView(): void {
   resetFeedbackEffects();
@@ -1297,9 +1415,15 @@ const armedInputs = createArmedIntentController({
 });
 
 function runUiCommand(id: string, shift = false): void {
+  if (id === 'chat') {
+    // The menu-panel chat button (#318): the same box Enter opens, to everyone.
+    hud.chat.open(shift ? 'team' : 'all');
+    return;
+  }
   if (id === 'objectives') {
-    if (objectivesAvailable(uiAssets)) hud.objectives.show(objectivesModel(game, localPlayer, uiAssets?.objectivesStrings,
-      seatNames(scoreRows())));
+    hud.objectives.show(buildObjectivesBriefing(game, localPlayer, {
+      map: activeSetup.map, scenarioId: activeCampaign?.scenarioId, strings: uiAssets?.objectivesStrings, names: seatNames(scoreRows()),
+    }));
     return;
   }
   if (id === 'techtree') {
@@ -1428,6 +1552,17 @@ function runUiCommand(id: string, shift = false): void {
       else accepted = true;
     }
     if (accepted) playSound(enabled ? 'townbell_start' : 'townbell_stop');
+    return;
+  }
+  if (id === 'lock-gate') {
+    const gates = selection.filter(e => isGateKind(e.kind) && e.buildProgress === undefined);
+    const toggle = gateLockToggle(gates, localPlayer,
+      { lockHelp: messages.lockGateHelp, unlockHelp: messages.unlockGateHelp });
+    if (!toggle) return;
+    for (const gate of gates) {
+      const result = applyCommand(game, { kind: 'lock-gate', player: localPlayer, buildingId: gate.id, locked: toggle.locked });
+      if (!result.ok) reject(result.reason);
+    }
     return;
   }
   if (id === 'cancel-train') {
@@ -1995,7 +2130,13 @@ function announceTrained(): void {
 // Keyboard: camera, hotkeys, menu.
 const heldKeys = new Set<string>();
 addEventListener('keydown', event => {
-  if (hud.modalOpen || startScreen.shown) return;
+  if (hud.modalOpen || startScreen.shown) {
+    if (hud.techtree.open && event.key === 'Escape') {
+      hud.techtree.close();
+      event.preventDefault();
+    }
+    return;
+  }
   const key = event.key;
   if (hud.menuOpen) {
     // While the modal pause menu is open, only Escape/F10 dismiss it; never
@@ -2102,6 +2243,20 @@ addEventListener('keydown', event => {
     hud.toggleClock();
     syncClockAndPauseHud();
     event.preventDefault();
+    return;
+  }
+  if ((!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === 'F7')
+    || matchesHotkey(event, selectedHotkeys()?.names.DIPLOMACY)) {
+    runUiCommand('diplomacy');
+    event.preventDefault();
+    return;
+  }
+  // Enter opens the chat box to everyone; Shift+Enter to allies (#318),
+  // the reference's own audience split. A focused control keeps its Enter.
+  if (key === 'Enter' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    const focused = document.activeElement instanceof HTMLElement
+      && document.activeElement.closest('button, input, select, textarea, [contenteditable="true"]');
+    if (!focused) { hud.chat.open(event.shiftKey ? 'team' : 'all'); event.preventDefault(); }
     return;
   }
   if (key === 'Delete') {
@@ -2502,6 +2657,20 @@ function currentCommands(): CommandButton[] {
       messages,
     }));
   }
+  // An owned completed gate offers the reference's own Lock/Unlock toggle
+  // (`LOCK_UNLOCK_GATE`): a locked gate stays shut and stops allied units too,
+  // which the tooltip says outright rather than leaving a teammate to find it
+  // at the wall.
+  const gateToggle = gateLockToggle(selection, localPlayer, {
+    lockLabel: messages.lockGate, unlockLabel: messages.unlockGate,
+    lockHelp: messages.lockGateHelp, unlockHelp: messages.unlockGateHelp,
+  });
+  if (gateToggle) {
+    buttons.push({
+      ...gateLockButton(gateToggle, { slot: GRID_SLOT.gateLock }),
+      tooltip: gateLockTooltip(gateToggle),
+    });
+  }
   // Every completed production building offers the units the rules train there.
   const producer = selection.find(e => isBuilding(e.kind) && e.buildProgress === undefined
     && trainableAt(e.kind as BuildingKind).length > 0);
@@ -2643,6 +2812,7 @@ function currentCommands(): CommandButton[] {
     const actions: Record<string, number> = { 'page-economic': 116, 'page-military': 115, repair: 31,
       stop: 5, 'auto-scout': 213, pack: 110, unpack: 111, 'attack-ground': 23, 'set-gather-point': 51, 'town-bell': 163,
       ungarrison: ungarrisonActionId ?? 78,
+      'lock-gate': 157,
       'reseed-farm': MILL_ADD_FARM_ACTION, reseed: MILL_AUTO_RESEED_ACTION };
     const profile = selectedHotkeys();
     const training = producer && button.id.startsWith('train-')
@@ -2654,6 +2824,7 @@ function currentCommands(): CommandButton[] {
       button.id.startsWith('exchange-') ? `MARKET_${button.id.slice(9).replaceAll('-', '_').toUpperCase()}`
         : button.id === 'treason' ? 'CASTLE_TREASON'
           : button.id === 'garrison' ? 'GARRISON'
+            : button.id === 'lock-gate' ? 'LOCK_UNLOCK_GATE'
             : button.id === 'reseed-farm' ? 'MILL_ADD_FARM'
               : button.id === 'reseed' ? 'MILL_AUTO_QUEUE_SEEDS' : undefined);
     const hotkey = binding ? hotkeyLabel(binding) : undefined;
@@ -2674,7 +2845,7 @@ function currentCommands(): CommandButton[] {
  * Q and W, Stop at G, Unpack at Q and Pack at W. Cancel and Back have no
  * letter of their own there (they are Escape) and take the last cell.
  */
-const GRID_SLOT = { buildEconomic: 1, buildMilitary: 2, repair: 3, stop: 10, unpack: 1, pack: 2, cancel: 15 } as const;
+const GRID_SLOT = { buildEconomic: 1, buildMilitary: 2, repair: 3, stop: 10, unpack: 1, pack: 2, cancel: 15, gateLock: 1 } as const;
 
 /**
  * Which page of the villager's build menu is open, or none: selecting a
@@ -2733,30 +2904,33 @@ function playerColorName(player: PlayerId): string | undefined {
   return name === 'teal' ? 'Aqua' : name ? name[0].toUpperCase() + name.slice(1) : undefined;
 }
 
-/** Solo's computer keeps its civilization-specific, seed-selected name (#67). */
+/** Solo's computer keeps its civilization-specific, seed-selected name (#67).
+ * The same presence names the score panel and chat lines (#318). */
+function seatPresence(player: PlayerId) {
+  const civ = playerRules(player).civilization;
+  const icon = civ.internalName ?? civ.displayName;
+  const fallback = playerColorHex(assets, player) ?? SEAT_DOT_COLORS[player];
+  // The shared client has labels for two humans, not controller identities.
+  let name = `Player ${player}`;
+  const liveSeat = (player === 1 || player === 2) ? shared?.liveSeats?.[player] : undefined;
+  if (liveSeat) name = `${liveSeat.providerID}/${liveSeat.modelID}`;
+  else if (shared && player === 1) name = 'Ysgramor';
+  else if (shared && player === 2) name = 'Artemis';
+  else if (!game.armies && player === 2) {
+    const names = civ.computerNames ?? [];
+    name = names.length ? names[(game.matchSeed ?? 0) % names.length] : 'Computer';
+  }
+  return {
+    name,
+    color: hud.uiColor(playerColorName(player), 'Icons', fallback)!,
+    textColor: hud.textColor(playerColorName(player), fallback),
+    civIcon: assets && icon ? `${icon}Icon` : undefined,
+    ...(game.armies ? { civilization: civ.displayName ?? civ.name } : {}),
+  };
+}
+
 function scoreRows(): ScoreRow[] {
-  const rows = matchScoreRows(game, localPlayer, player => {
-    const civ = playerRules(player).civilization;
-    const icon = civ.internalName ?? civ.displayName;
-    const fallback = playerColorHex(assets, player) ?? SEAT_DOT_COLORS[player];
-    // The shared client has labels for two humans, not controller identities.
-    let name = `Player ${player}`;
-    const liveSeat = (player === 1 || player === 2) ? shared?.liveSeats?.[player] : undefined;
-    if (liveSeat) name = `${liveSeat.providerID}/${liveSeat.modelID}`;
-    else if (shared && player === 1) name = 'Ysgramor';
-    else if (shared && player === 2) name = 'Artemis';
-    else if (!game.armies && player === 2) {
-      const names = civ.computerNames ?? [];
-      name = names.length ? names[(game.matchSeed ?? 0) % names.length] : 'Computer';
-    }
-    return {
-      name,
-      color: hud.uiColor(playerColorName(player), 'Icons', fallback)!,
-      textColor: hud.textColor(playerColorName(player), fallback),
-      civIcon: assets && icon ? `${icon}Icon` : undefined,
-    };
-  });
-  return attachScoreBreakdownTooltips(game, localPlayer, rows, {
+  return attachScoreBreakdownTooltips(game, localPlayer, matchScoreRows(game, localPlayer, seatPresence), {
     revealAll: Boolean(replay && revealMap),
     defeatedTemplate: messages.playerDefeated,
   });
@@ -2950,6 +3124,20 @@ function selectionInfo(): SelectionInfo | undefined {
     ownerColor,
     details,
     progress,
+    garrison: entity.owner === localPlayer && selection.length === 1 && entity.garrison?.length ? {
+      buildingId: entity.id,
+      ungarrisonLabel: messages.ungarrisonUnit ?? 'Click to ungarrison this unit.',
+      units: entity.garrison.map(passenger => ({
+        id: passenger.id,
+        kind: entityKey(passenger),
+        name: assets ? nameOf(passenger) : fallbackName(passenger),
+        icon: hud.iconFor('Units', view.portraitIconId(assets, game, passenger), passenger.owner),
+        hp: passenger.hp,
+        maxHp: passenger.maxHp,
+        hpColor: preferences.palette !== 'default' && passenger.owner !== 0
+          ? hud.uiColor(playerColorName(passenger.owner), 'HealthBar') : undefined,
+      })),
+    } : undefined,
   };
 }
 
@@ -3285,6 +3473,25 @@ function syncScene(time: number): void {
   for (let index = ringsUsed; index < ringPool.length; index++) ringPool[index].visible = false;
   for (let index = outlinesUsed; index < outlinePool.length; index++) outlinePool[index].visible = false;
 
+  // Pulsing battlefield flare rings (local & allied).
+  const flareNow = performance.now();
+  for (let i = battlefieldFlares.length - 1; i >= 0; i--) {
+    const flare = battlefieldFlares[i];
+    const age = (flareNow - flare.at) / BATTLEFIELD_FLARE_MS;
+    if (age >= 1) {
+      scene.remove(flare.ring);
+      flare.ring.geometry.dispose();
+      (flare.ring.material as THREE.Material).dispose();
+      battlefieldFlares.splice(i, 1);
+      continue;
+    }
+    const iso = elevatedWorldToIso(game, flare.x, flare.y);
+    const radius = 0.65 + 0.85 * (0.5 + 0.5 * Math.sin(age * Math.PI * 8));
+    view.updateSelectionRing(flare.ring, radius);
+    flare.ring.position.set(iso.x, iso.y, 0);
+    flare.ring.visible = true;
+  }
+
   // Placement preview.
   if (buildMode) {
     const shape = buildingFootprint(game, buildMode, orientationOf(buildMode, placementTarget()), localPlayer);
@@ -3463,7 +3670,13 @@ renderer.setAnimationLoop(now => {
         stepGame(game);
         aiClock += TICK_SECONDS;
         if (aiClock >= 0.5) {
-          for (const command of exampleAiCommands(observe(game, 2))) applyCommand(game, command);
+          if (activeCampaign) {
+            for (const command of stepCampaignAiCommands(game, localPlayer, activeCampaign.roles)) applyCommand(game, command);
+          } else if (game.armies) {
+            for (const command of soloArmyAiCommands(game, localPlayer)) applyCommand(game, command);
+          } else {
+            for (const command of exampleAiCommands(observe(game, 2))) applyCommand(game, command);
+          }
           aiClock = 0;
         }
       }
@@ -3506,10 +3719,15 @@ renderer.setAnimationLoop(now => {
     if (hud.techtree.open && tree) {
       hud.techtree.update(techTreeModel(tree, game, localPlayer, uiAssets?.techTreeStrings, viewedCiv, Object.keys(uiAssets!.techTrees!)));
     }
-    const objectivesEnabled = objectivesAvailable(uiAssets);
-    hud.setMenuButtonEnabled('objectives', objectivesEnabled,
-      objectivesEnabled ? uiAssets!.objectivesStrings!['10910'] : 'Objectives — requires imported owned definitions');
-    if (hud.objectives.open) hud.objectives.update(objectivesModel(game, localPlayer, uiAssets?.objectivesStrings, names));
+    // The objectives modal composes its own strings (#316 briefing, fog-safe
+    // countdowns), so it no longer needs imported definitions to be usable.
+    hud.setMenuButtonEnabled('objectives', true,
+      uiAssets?.objectivesStrings?.['10910'] ?? 'Objectives');
+    if (hud.objectives.open) {
+      hud.objectives.update(buildObjectivesBriefing(game, localPlayer, {
+        map: activeSetup.map, scenarioId: activeCampaign?.scenarioId, strings: uiAssets?.objectivesStrings, names,
+      }));
+    }
     hud.updateProduction(productionItems());
     hud.updateScore(rows);
     updateSpectatorHud(rows);
@@ -3588,6 +3806,7 @@ function rebuildPresentation(): void {
   const endWasOpen = hud.endOpen;
   hud.destroy();
   hud = createHud();
+  wireHudChat();
   if (menuWasOpen) hud.toggleMenu(true);
   hud.updateResources(game, localPlayer, resourceStatus());
   hud.updateProduction(productionItems());

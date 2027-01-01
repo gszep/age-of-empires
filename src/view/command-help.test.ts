@@ -1092,13 +1092,15 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
     incaState.players[1].age = 1;
     expect(describeBuildingPrerequisites(incaState, 1, 'market')).toEqual(['Requires: Settlement (0/1)']);
 
-    // If local imported manifest is present, rulesFromManifest preserves zero extra keys when requiresBuildings is absent
+    // If local imported manifest is present, rulesFromManifest mirrors the manifest's requiresBuildings presence
+    // (preserving zero extra keys when absent, and carrying DAT prerequisites when freshly imported)
     // and enforces prerequisites across both Britons and Incas.
     const manifestPath = 'public/imported/aoe2/manifest.json';
     if (existsSync(manifestPath)) {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ContentManifest;
       const imported = rulesFromManifest(manifest);
-      expect(Object.hasOwn(imported.buildings['archery-range'], 'requiresBuildings')).toBe(false);
+      expect(Object.hasOwn(imported.buildings['archery-range'], 'requiresBuildings'))
+        .toBe(Object.hasOwn(manifest.entities['archery-range'], 'requiresBuildings'));
       const liveMatch = createGame(405, imported, { 1: 'britons', 2: 'incas' });
       liveMatch.players[1].age = 2;
       liveMatch.players[2].age = 2;

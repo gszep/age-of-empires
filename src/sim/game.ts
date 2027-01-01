@@ -1137,6 +1137,14 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     return { ok: true };
   }
   if (command.kind === 'exchange' || command.kind === 'tribute' || command.kind === 'tribute-batch') return applyMarketCommand(state, command);
+  if (command.kind === 'lock-gate') {
+    const gate = state.entities.find(e => e.id === command.buildingId && e.owner === command.player && !e.dead);
+    if (!gate || !isGateKind(gate.kind)) return rejected(`building ${command.buildingId} is not an owned gate`);
+    if (gate.buildProgress !== undefined) return rejected('gate is under construction');
+    gate.gateLocked = command.locked ? true : undefined;
+    if (command.locked) gate.gateState = 'closed';
+    return { ok: true };
+  }
   if (command.kind === 'treason') return applyTreason(state, command);
   if (command.kind === 'cheat-resources') {
     const player = state.players[command.player];
@@ -1450,6 +1458,15 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   if (command.kind === 'ungarrison') {
     const building = state.entities.find(e => e.id === command.buildingId && e.owner === command.player && !e.dead);
     if (!building) return rejected(`building ${command.buildingId} is not owned`);
+    if (command.unitId !== undefined) {
+      if (!Number.isInteger(command.unitId)) return rejected('unit is not garrisoned');
+      const passenger = building.garrison?.find(u => u.id === command.unitId);
+      if (!passenger) return rejected('unit is not garrisoned');
+      const released = ungarrisonUnits(state, building, [passenger]);
+      if (!released.length) return rejected('no room to ungarrison');
+      for (const unit of released) unit.bellReturn = undefined;
+      return { ok: true };
+    }
     if (building.relics?.length) {
       releaseRelics(state, building, isBuilding(building.kind) ? spawnPoint(state, building, 0.5) : building.position);
       if (!building.garrison?.length) return { ok: true };
@@ -3218,7 +3235,8 @@ function resumeAfterDrop(state: GameState, grid: NavGrid, entity: Entity): void 
 /** A transition always goes to the other pose; repeated requests preserve its
  * clock. Reversing to the current pose cancels it at the command boundary. */
 function startPacking(entity: Entity, seconds: number): void {
-  entity.packingTicks ??= Math.max(1, Math.round(seconds * TICKS_PER_SECOND));
+  const safeSeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : TICK_SECONDS;
+  entity.packingTicks ??= Math.max(1, Math.round(safeSeconds * TICKS_PER_SECOND));
   entity.attackWindup = undefined;
   entity.attackVolley = undefined;
   entity.activity = 'idle';
@@ -3919,14 +3937,19 @@ function updateGarrison(state: GameState, building: Entity): void {
  * places round its footprint, in a fixed order so a replay agrees.
  */
 export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
+  return ungarrisonUnits(state, building, building.garrison ?? []);
+}
+
+function ungarrisonUnits(state: GameState, building: Entity, targets: readonly Entity[]): Entity[] {
   if (unitTeleportObserver && !motionObserverBoundaryActive()) {
-    return withMotionObserverErrors(() => ungarrisonAll(state, building));
+    return withMotionObserverErrors(() => ungarrisonUnits(state, building, targets));
   }
   const teleports: UnitTeleport[] | undefined = unitTeleportObserver ? [] : undefined;
   const inside = building.garrison ?? [];
+  const selected = inside.filter(unit => targets.includes(unit));
   if (isUnit(building.kind) && unitRulesForEntity(state, building).transportCapacity) {
     const released: Entity[] = [];
-    for (const unit of inside) {
+    for (const unit of selected) {
       let landing: Point | undefined;
       // Adjacent coast only: cargo must not teleport across a strip of water.
       for (let step = 0; step < 32 && !landing; step++) {
@@ -3948,10 +3971,10 @@ export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
     if (teleports) for (const event of teleports) notifyMotionObserver(unitTeleportObserver!, state, event);
     return released;
   }
-  if (!inside.length) return [];
+  if (!selected.length) return [];
   const half = halfExtent(building);
   const released: Entity[] = [];
-  for (const unit of inside) {
+  for (const unit of selected) {
     let spot: Point | undefined;
     for (let ring = 0; ring < 4 && !spot; ring++) {
       const rx = half.x + unit.radius + 0.5 + ring;

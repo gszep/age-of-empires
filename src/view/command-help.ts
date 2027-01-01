@@ -719,6 +719,36 @@ export function researchCommandsForSelection(
   return descriptors;
 }
 
+/** What the gate's Lock/Unlock toggle says, overridable from the manifest's
+ * own strings. */
+export interface GateLockCopy {
+  lockLabel?: string;
+  unlockLabel?: string;
+  lockHelp?: string;
+  unlockHelp?: string;
+}
+
+/**
+ * The toggle's default copy. The reference names the pair "Lock/Unlock Gate"
+ * (its hotkey string 19122) and explains each direction ("Lock the Gate so it
+ * does not open when your units try to pass through it", string 41104), but
+ * says nothing of co-op allies, whom a locked gate here stops too -- so the
+ * help says that outright instead of leaving a teammate to discover it at the
+ * wall.
+ */
+export const GATE_LOCK_COPY: Required<GateLockCopy> = {
+  lockLabel: 'Lock Gate',
+  unlockLabel: 'Unlock Gate',
+  lockHelp: 'Lock the gate so it stays closed and blocks every unit that tries to pass, allies included, until it is unlocked.',
+  unlockHelp: 'Unlock the gate so friendly units, allies included, can pass through it again.',
+};
+
+/** The toggle's structured hover help (#392's panel): the state a click enters
+ * as the title, its explanation as the body. */
+export function gateLockTooltip(toggle: { label: string; help?: string }): CommandHelp {
+  return { title: toggle.label, body: toggle.help ? [toggle.help] : undefined };
+}
+
 export function formatCommandAriaLabel(button: {
   label: string;
   hotkey?: string;

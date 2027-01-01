@@ -31,6 +31,7 @@
       }
       #live button { min-height: 34px; padding: 6px 14px; color: #f3ead2; background: #241c10; border: 1px solid #8a7340; font: 15px Georgia, serif; cursor: pointer; }
       #live button:disabled { opacity: .6; cursor: default; }
+      #live button.active { outline: 2px solid #ffd966; }
       #live .chip { padding: 2px 8px; border-bottom: 4px solid transparent; background: #21170880; }
     </style>
   </head>
@@ -62,14 +63,20 @@
       </div>
       <div class="row">
         <button id="train" disabled>Train villager</button>
+        <button id="flare" disabled>Flare for your ally</button>
         <button id="delete" disabled>Delete selected (no undo)</button>
-        <span>Deleting your town centre concedes · arrow keys pan · wheel zooms</span>
+        <span>Flares are shared with your ally · deleting your town centre concedes · arrow keys pan · wheel zooms</span>
       </div>
       <div id="note" aria-live="polite"></div>
       <div class="row">
         <span>Left-click one of your units to select it, then right-click the board to send it there. Select your town centre to train.</span>
         <a id="view-switch" href="#">Isometric view (experimental)</a>
       </div>
+      <div class="row">
+        <input id="chatbox" maxlength="200" placeholder="Chat: Enter sends to everyone, Shift+Enter to your team, Escape clears"
+          style="flex: 1 1 340px; min-height: 30px; padding: 4px 8px; color: #f3ead2; background: #1a140a; border: 1px solid #8a7340; font: 15px Georgia, serif" />
+      </div>
+      <div id="chatlog" role="log" aria-live="polite" style="white-space: pre-wrap; margin: 0 0 8px"></div>
       <div class="row">
         <span>Your seat’s public observation only; memory is not drawn and unexplored terrain is omitted. Memory only: nothing is saved, and stopping the host ends the match.</span>
       </div>

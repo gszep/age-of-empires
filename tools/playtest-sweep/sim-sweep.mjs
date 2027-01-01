@@ -18,8 +18,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { rulesFromManifest } from '../../src/sim/data.ts';
-import { applyCommand, createGame, gameTimeSeconds, placementLegal, stepGame } from '../../src/sim/game.ts';
+import { FALLBACK_RULES, rulesFromManifest } from '../../src/sim/data.ts';
+import { civilizationRules } from '../../src/sim/civilizations.ts';
+import { applyCommand, createGame, GameSetupError, gameTimeSeconds, placementLegal, stepGame } from '../../src/sim/game.ts';
 import { createCueWatcher, pollCues } from '../../src/view/cues.ts';
 import {
   SINGLE_TICK_JUMP_THRESHOLD,
@@ -512,6 +513,66 @@ function checkMilitaryPrerequisites(seed, map, rules) {
   };
 }
 
+/**
+ * Real Steam AoE2:DE telemetry wood parity on Arabia (#349/#398), measured on
+ * the imported Britons civilisation. Validated against offline single-player
+ * OEL349Probe.xsdat (181/181, SHA 51fadede…): 3 Briton villagers chopping a TC
+ * straggler tree from 59s..182s (123s active) made their first deposit at
+ * 93.0s and banked +100.29 wood total.
+ *
+ * Open-content builds load no imported civilisations, so there is no Britons
+ * ruleset to probe. Rather than throw GameSetupError out of the sweep — or
+ * quietly measure a substitute civilisation whose gather rates are not the
+ * telemetry these numbers claim to match — the check is recorded 'absent', a
+ * finding but not a failure, exactly like the other owned-only audits. An
+ * unexpected setup failure while Britons *are* loaded is still recorded as a
+ * failed check so one broken probe cannot crash the remaining sweep. The
+ * scenario's other `createGame` calls take the default civilisation, which
+ * always resolves, so runScenario can no longer raise GameSetupError at all.
+ * Returns `{ name, ok, detail, status? }` for the scenario's `add`.
+ */
+function checkDeTelemetryWoodParity(seed, rules) {
+  const name = 'DE telemetry parity: 3 Briton lumberjacks on TC straggler (#349/#398)';
+  if (!civilizationRules(rules ?? FALLBACK_RULES, 'britons')) {
+    const detail = rules
+      ? `imported rules (origin '${rules.origin}') load no 'britons' civilisation: the DE telemetry probe`
+        + ` needs the owned import, so it is skipped rather than measured on a substitute civilisation`
+      : `open-content mode (rules origin '${FALLBACK_RULES.origin}') loads no 'britons' civilisation: the DE`
+        + ` telemetry probe needs the owned import, so it is skipped rather than measured on a substitute civilisation`;
+    return { name, ok: false, status: 'absent', detail };
+  }
+  try {
+    const deProbe = createGame(seed, rules, { 1: 'britons', 2: 'britons' }, 'arabia');
+    const deTc = tcOf(deProbe);
+    const deVills = own(deProbe, 'villager').slice(0, DE_LUMBERJACK_TELEMETRY.villagers);
+    const nearestStraggler = nearest(nodesOf(deProbe, 'tree'), deTc.position);
+    const startWood = deProbe.players[1].wood;
+    let firstBankSec = null;
+    if (nearestStraggler && deVills.length === DE_LUMBERJACK_TELEMETRY.villagers) {
+      applyCommand(deProbe, {
+        kind: 'order', player: 1, entityIds: deVills.map(v => v.id),
+        target: { ...nearestStraggler.e.position }, targetId: nearestStraggler.e.id,
+      });
+      for (let t = 1; t <= DE_LUMBERJACK_TELEMETRY.activeSeconds * TICKS_PER_SECOND; t++) {
+        stepGame(deProbe);
+        if (firstBankSec === null && deProbe.players[1].wood > startWood) {
+          firstBankSec = DE_LUMBERJACK_TELEMETRY.startSeconds + t / TICKS_PER_SECOND;
+        }
+      }
+    }
+    const banked = deProbe.players[1].wood - startWood;
+    return { name,
+      ok: lumberjackParityOk({ firstBankSeconds: firstBankSec, woodBanked: banked }),
+      detail: `tree=${nearestStraggler?.d.toFixed(2) ?? '?'}t, firstBank=${firstBankSec?.toFixed(1) ?? 'never'}s (DE ${DE_LUMBERJACK_TELEMETRY.firstBankSeconds.toFixed(1)}s), banked=+${banked} wood over ${DE_LUMBERJACK_TELEMETRY.activeSeconds}s (DE +${DE_LUMBERJACK_TELEMETRY.woodBanked.toFixed(1)})` };
+  } catch (error) {
+    if (error instanceof GameSetupError) {
+      return { name, ok: false,
+        detail: `the probe could not set up its Britons game: ${error.message}` };
+    }
+    throw error;
+  }
+}
+
 /** One scripted opening "think" every 50 ticks: keep training rallied onto
  * real work, keep a house of headroom, walk the scout in real legs. */
 function soakThink(state, script) {
@@ -929,32 +990,11 @@ function runScenario(map, seed, minutes, publication = undefined) {
   }
 
   // ---- Real Steam AoE2:DE telemetry wood parity on Arabia (#349/#398) ----
-  // Validated against offline single-player OEL349Probe.xsdat (181/181, SHA 51fadede...):
-  // 3 Briton villagers chopping a TC straggler tree from 59s..182s (123s active)
-  // made their first deposit at 93.0s and banked +100.29 wood total.
+  // Runs on the imported Britons civilisation; in open-content mode it is
+  // recorded 'absent' instead of throwing GameSetupError (see the function).
   if (map === 'arabia') {
-    const deProbe = createGame(seed, rules, { 1: 'britons', 2: 'britons' }, 'arabia');
-    const deTc = tcOf(deProbe);
-    const deVills = own(deProbe, 'villager').slice(0, DE_LUMBERJACK_TELEMETRY.villagers);
-    const nearestStraggler = nearest(nodesOf(deProbe, 'tree'), deTc.position);
-    const startWood = deProbe.players[1].wood;
-    let firstBankSec = null;
-    if (nearestStraggler && deVills.length === DE_LUMBERJACK_TELEMETRY.villagers) {
-      applyCommand(deProbe, {
-        kind: 'order', player: 1, entityIds: deVills.map(v => v.id),
-        target: { ...nearestStraggler.e.position }, targetId: nearestStraggler.e.id,
-      });
-      for (let t = 1; t <= DE_LUMBERJACK_TELEMETRY.activeSeconds * TICKS_PER_SECOND; t++) {
-        stepGame(deProbe);
-        if (firstBankSec === null && deProbe.players[1].wood > startWood) {
-          firstBankSec = DE_LUMBERJACK_TELEMETRY.startSeconds + t / TICKS_PER_SECOND;
-        }
-      }
-    }
-    const banked = deProbe.players[1].wood - startWood;
-    add('DE telemetry parity: 3 Briton lumberjacks on TC straggler (#349/#398)',
-      lumberjackParityOk({ firstBankSeconds: firstBankSec, woodBanked: banked }),
-      `tree=${nearestStraggler?.d.toFixed(2) ?? '?'}t, firstBank=${firstBankSec?.toFixed(1) ?? 'never'}s (DE ${DE_LUMBERJACK_TELEMETRY.firstBankSeconds.toFixed(1)}s), banked=+${banked} wood over ${DE_LUMBERJACK_TELEMETRY.activeSeconds}s (DE +${DE_LUMBERJACK_TELEMETRY.woodBanked.toFixed(1)})`);
+    const de = checkDeTelemetryWoodParity(seed, rules);
+    add(de.name, de.ok, de.detail, de.status);
   }
 
   // ---- earned Dark -> Feudal progression & per-tick #371 motion-jump audit ----
@@ -1074,6 +1114,7 @@ if (invoked) main();
 export {
   runScenario,
   runAudioManifestChecks,
+  checkDeTelemetryWoodParity,
   checkGoldMiningCrowding,
   checkOuterFarmAutoReseed,
   checkOrderQueueSupremacy,

@@ -22,6 +22,7 @@ The project should not build commodity infrastructure from scratch, but it also 
 | MCP strategies | `@modelcontextprotocol/sdk` 1.30 | Maintained protocol handshake and stdio transport behind one strategy adapter; fixture-tested with a real MCP server/tool |
 | WebSocket strategies/shared play | `ws` 8.21 for Node test/server fixtures; native `WebSocket` client | Narrow transport boundary; negotiated snapshot-only DEFLATE is fixture-tested for real wire bytes, byte identity, plain controls and extension opt-out (#174) |
 | Dev-host HTTP compression | `compression` 1.8.2 (MIT) | Maintained gzip/Brotli negotiation and streaming; fixture-tested byte identity, conditional requests, opt-out, HEAD/range and uncompressed assets/control routes before adoption (#154) |
+| AoE2:DE scenario census | own `tools/scenario_census.py`, stdlib `zlib`+`struct` | Only six of twelve body sections are needed, the format is a small per-version family, and the GPL AoE2ScenarioParser stays a local external oracle (never imported or committed); validated against oracle-written, bundled and owned campaign files, including the 1.35 save the oracle cannot read (#309) |
 
 `aoe2-genie-tooling` 1.2.4 was also tested, but rejected for this pinned manifest because its parser reported 22,449 trailing bytes. This is why every library choice needs a real fixture rather than relying only on advertised format support.
 

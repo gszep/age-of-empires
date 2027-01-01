@@ -183,7 +183,7 @@ describe('private lobby controls (#380)', () => {
   it('greys unsupported rows with reasons and omits hidden settings', () => {
     const nodes = screen().root.all();
     expect(unavailable.map(([label]) => label)).toEqual(['Password prompt', 'Hidden civ', 'Chat', 'Map size',
-      'Map preview', 'Team placement', 'Shared exploration', 'AI difficulty', 'Resources', 'Reveal map',
+      'Map preview', 'Team placement', 'AI difficulty', 'Resources', 'Reveal map',
       'Starting/ending age', 'Treaty length', 'Team locks', 'Team assist', 'Allow cheats', 'Farms', 'Rematch']);
     for (const label of [...unavailable.map(([name]) => name), 'Reset', 'Randomize']) {
       const control = nodes.find(el => el.tag === 'button' && el.textContent === label)!;

@@ -114,6 +114,16 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   read the DAT's own unit classes and trade data, not name lists.
 - The flare button arms one signal: the next left click on the map or the minimap drops the flare there, a click off the map keeps it armed, and the button again or **Escape** cancels it. Arming any intent — the flare, a build, a repair, an attack-ground, an attack-move, a patrol, a gather point, a ram board or an unload — clears the others, so a stale mode never takes the click after.
 - `H` cycles and centers your town centers (`Shift+H` selects all); `.` cycles idle villagers (`Shift+.` selects all); `,` cycles idle military (`Shift+,` selects all).
+- **Enter** opens the chat line to everyone; **Shift+Enter** opens it to your
+  team only. Type and press **Enter** to send, **Escape** to discard, and the
+  menu panel's chat button opens the same box. Lines appear as translucent
+  strips under the resources and fade after a while; opening the box brings
+  recent history back up while you compose. A click anywhere else dismisses a
+  half-typed line. On a shared host the relay decides who hears you — team
+  chat stays inside your team, and a household 1v1 without teams refuses it —
+  while solo and replay matches have nobody else to reach, so the line stays
+  on your own screen. Chat never touches the simulation, a replay or the
+  match checksum.
 - `Ctrl` + a letter walks your buildings of that kind one at a time, and
   `Ctrl+Shift` + the same letter selects the lot — `B` barracks, `A` archery
   range, `L` stable, `S` blacksmith, `M` market, `I` mill, `U` university,

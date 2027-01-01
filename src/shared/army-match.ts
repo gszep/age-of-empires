@@ -187,6 +187,9 @@ export class ArmyMatch {
     if ('recipient' in command && !isOccupied(this.state, command.recipient)) {
       ArmyMatch.refuse(reject, 'unknown player'); return;
     }
+    if ('to' in command && !isOccupied(this.state, command.to)) {
+      ArmyMatch.refuse(reject, 'unknown player'); return;
+    }
     // Never let an unknown kind skip the build gate and fall through to
     // placement in applyCommand. Use the same army schema as model seats.
     if (!validateCommandForState(this.state, command)) { ArmyMatch.refuse(reject, 'Invalid command'); return; }

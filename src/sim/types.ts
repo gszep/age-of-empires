@@ -188,6 +188,8 @@ export interface Entity {
   /** Authoritative gate pose; blocked is closed by an enemy at the doorway.
    * Absent in older snapshots means closed until the next simulation tick. */
   gateState?: 'closed' | 'open' | 'blocked';
+  /** Player-locked gate: stays closed and blocks all units including allies. */
+  gateLocked?: boolean;
   buildProgress?: number; // 0..1; undefined once complete
   training?: { kind: UnitKind; remainingTicks: number; paidCost?: Cost };
   /**
@@ -468,6 +470,7 @@ export type Command =
   | { kind: 'attack-ground'; player: PlayerId; entityIds: number[]; target: Point }
   | { kind: 'attack-move'; player: PlayerId; entityIds: number[]; target: Point; queue?: boolean }
   | { kind: 'patrol'; player: PlayerId; entityIds: number[]; target: Point; queue?: boolean }
+  | { kind: 'lock-gate'; player: PlayerId; buildingId: number; locked: boolean }
   | { kind: 'treason'; player: PlayerId; castleId: number }
   | { kind: 'exchange'; player: PlayerId; marketId: number; resource: 'wood' | 'food' | 'stone'; side: 'buy' | 'sell'; amount: 100 | 500 }
   /** Local testing cheat: 1000 of each resource, as AoE2's four resource cheat
@@ -475,6 +478,7 @@ export type Command =
    * servers and agents refuse it. */
   | { kind: 'cheat-resources'; player: PlayerId }
   | { kind: 'tribute'; player: PlayerId; recipient: PlayerId; resource: ResourceKind; amount: number }
+  | { kind: 'tribute'; player: PlayerId; to: PlayerId; resource: ResourceKind; amount: number }
   | { kind: 'tribute-batch'; player: PlayerId; recipient: PlayerId; amounts: Partial<Record<ResourceKind, number | 'all'>> }
   | { kind: 'order'; player: PlayerId; entityIds: number[]; target: Point; targetId?: number;
       /** Fall in behind what the unit is already doing instead of replacing
@@ -508,8 +512,8 @@ export type Command =
   | { kind: 'cancel-train'; player: PlayerId; buildingId: number; index?: number }
   /** Index 0 is active; omitted means last, as with cancel-train. */
   | { kind: 'cancel-research'; player: PlayerId; buildingId: number; index?: number }
-  /** Everybody sheltering in this building comes out onto the ground round it. */
-  | { kind: 'ungarrison'; player: PlayerId; buildingId: number; target?: Point }
+  /** Everybody sheltering in this building comes out onto the ground round it, or one named passenger when `unitId` is set. */
+  | { kind: 'ungarrison'; player: PlayerId; buildingId: number; target?: Point; unitId?: number }
   | { kind: 'town-bell'; player: PlayerId; buildingId: number; enabled: boolean }
   /**
    * Destroy your own things, as the reference's Delete does: a unit you no

@@ -34,7 +34,7 @@ export const validateCommand = validator('command');
 const armyCommandSchema = JSON.parse(readFileSync(join(schemaDirectory, 'command.schema.json'), 'utf8'));
 armyCommandSchema.$id = 'https://open-empires-lab/army-command.schema.json';
 for (const variant of armyCommandSchema.oneOf) {
-  for (const key of ['player', 'recipient']) {
+  for (const key of ['player', 'recipient', 'to']) {
     if (variant.properties[key]) variant.properties[key] = { enum: [...PLAYER_IDS] };
   }
 }
@@ -47,7 +47,9 @@ export function validateCommandForState(state: Pick<GameState, 'players' | 'visi
   if (!validateArmyCommand(input)) return false;
   if (typeof input !== 'object' || input === null || !('player' in input)
     || !isOccupied(state, input.player)) return false;
-  return !('recipient' in input) || isOccupied(state, input.recipient);
+  if ('recipient' in input && !isOccupied(state, input.recipient)) return false;
+  if ('to' in input && !isOccupied(state, input.to)) return false;
+  return true;
 }
 export const validateObservation = validator('observation');
 export const validateStrategyMessage = validator('strategy-message');

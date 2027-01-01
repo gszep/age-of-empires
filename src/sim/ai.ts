@@ -3,7 +3,7 @@ import { isBuilding, isFishKind } from './data';
 import { distance } from './nav';
 import type { SimulationObservation } from './observe';
 import { DOCK_WOOD, FISHING_SHIP_WOOD, fishingWater, fishingDockSite, fishingOrders, fishingProducer, plannedWood } from './ai-fishing';
-import { CASTLE_STONE, TREBUCHET_BUDGET, enemyWonderDeadline, observedEnemy, siegePlan } from './ai-siege';
+import { CASTLE_STONE, RAM_GOLD, RAM_WOOD, SIEGE_WORKSHOP_WOOD, TREBUCHET_BUDGET, enemyWonderDeadline, observedEnemy, siegePlan } from './ai-siege';
 import { observedBuildingSites } from './ai-placement';
 
 interface Spotted {
@@ -140,21 +140,71 @@ const AGE_UP: { tech: string; food: number; gold: number }[] = [
  *
  * Prices are written out like every other price here, because a strategy sees
  * only its observation and the observation carries what it has researched
- * rather than what everything costs.
+ * rather than what everything costs. Ages are written out for the same
+ * reason: the engine enforces the DAT's own `requiresAge` for real, and a
+ * wish that names an age it cannot have yet is a command its venue refuses
+ * for the whole age before it, starving every entry behind it (#124).
+ *
+ * Every price, age and prerequisite below is the DAT's own row, probed from
+ * the owned depot on 2027-01-01 (Fletching 199, Iron Casting 68, Double-Bit
+ * Axe 202, Arbalester 237 and the rest); a price written higher than the
+ * DAT's would only wait, while one written lower would be refused for ever.
+ * Dependencies are listed before their dependents, so a wish that is refused
+ * cannot starve the line behind it. #124's `finishing` control plays the
+ * list as it stood after Q2: seven entries long.
  */
+/**
+ * The civilisations whose imported tech trees these prices were pinned from.
+ * The open-content fallback carries none of the finishing lines, so proposing
+ * them there is a command the venue refuses for the whole match (#86's
+ * always-refused wish): measured, the fallback's two refused commands a
+ * match became one hundred and seventy-four the moment the economy lines
+ * fired against its table. Britons and Inca are the selected roster; a
+ * third civilisation extends this set with its own pins.
+ */
+const FINISHING_CIVILIZATIONS: string[] = ['britons', 'incas'];
 const WISH_LIST: {
-  tech: string; at: 'town-center' | 'barracks' | 'archery-range' | 'blacksmith';
-  food: number; wood: number; gold: number; minAge: number;
+  tech: string;
+  at: 'town-center' | 'barracks' | 'archery-range' | 'blacksmith'
+    | 'lumber-camp' | 'mining-camp' | 'mill';
+  age: number;
+  food: number; wood: number; gold: number;
+  finishing?: boolean;
 }[] = [
-  { tech: 'loom', at: 'town-center', food: 0, wood: 0, gold: 50, minAge: 0 },
-  { tech: 'man-at-arms', at: 'barracks', food: 100, wood: 0, gold: 40, minAge: 1 },
+  { tech: 'loom', at: 'town-center', age: 0, food: 0, wood: 0, gold: 50 },
+  { tech: 'man-at-arms', at: 'barracks', age: 1, food: 100, wood: 0, gold: 40 },
   // The blacksmith lines are the best value in the tree (Q2): +1 attack or
-  // armour for every soldier at once, for the price of two of them.
-  { tech: 'fletching', at: 'blacksmith', food: 100, wood: 0, gold: 50, minAge: 1 },
-  { tech: 'forging', at: 'blacksmith', food: 150, wood: 0, gold: 0, minAge: 1 },
-  { tech: 'padded-archer-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0, minAge: 1 },
-  { tech: 'scale-mail-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0, minAge: 1 },
-  { tech: 'crossbowman', at: 'archery-range', food: 175, wood: 0, gold: 100, minAge: 2 },
+  // armour for every soldier at once, for the price of two of them. #124
+  // finishes the set -- one attack and one armour line per age, each behind
+  // the one before it exactly as the DAT sequences them.
+  { tech: 'fletching', at: 'blacksmith', age: 1, food: 100, wood: 0, gold: 50 },
+  { tech: 'forging', at: 'blacksmith', age: 1, food: 150, wood: 0, gold: 0 },
+  { tech: 'padded-archer-armor', at: 'blacksmith', age: 1, food: 100, wood: 0, gold: 0 },
+  { tech: 'scale-mail-armor', at: 'blacksmith', age: 1, food: 100, wood: 0, gold: 0 },
+  { tech: 'crossbowman', at: 'archery-range', age: 2, food: 175, wood: 0, gold: 100 },
+  { tech: 'bodkin-arrow', at: 'blacksmith', age: 2, food: 200, wood: 0, gold: 100, finishing: true },
+  { tech: 'iron-casting', at: 'blacksmith', age: 2, food: 220, wood: 0, gold: 120, finishing: true },
+  { tech: 'leather-archer-armor', at: 'blacksmith', age: 2, food: 150, wood: 0, gold: 150, finishing: true },
+  { tech: 'chain-mail-armor', at: 'blacksmith', age: 2, food: 200, wood: 0, gold: 100, finishing: true },
+  // The economy lines. Its own measured deaths were a wood bank that bought
+  // nothing and farms that ran food-dead beside a gold mountain, and these
+  // four are the DAT's answers to exactly those two. The Inca cannot build
+  // the camps or the mill (#321); the DAT lists their Settlement2556 as a
+  // research venue for all four, so the settlement is where they are bought.
+  { tech: 'double-bit-axe', at: 'lumber-camp', age: 1, food: 100, wood: 50, gold: 0, finishing: true },
+  { tech: 'gold-mining', at: 'mining-camp', age: 1, food: 100, wood: 75, gold: 0, finishing: true },
+  { tech: 'horse-collar', at: 'mill', age: 1, food: 75, wood: 75, gold: 0, finishing: true },
+  { tech: 'heavy-plow', at: 'mill', age: 2, food: 125, wood: 125, gold: 0, finishing: true },
+  { tech: 'bracer', at: 'blacksmith', age: 3, food: 300, wood: 0, gold: 200, finishing: true },
+  { tech: 'blast-furnace', at: 'blacksmith', age: 3, food: 275, wood: 0, gold: 225, finishing: true },
+  { tech: 'ring-archer-armor', at: 'blacksmith', age: 3, food: 250, wood: 0, gold: 250, finishing: true },
+  { tech: 'plate-mail-armor', at: 'blacksmith', age: 3, food: 300, wood: 0, gold: 150, finishing: true },
+  // The units those lines were arming, upgraded in the DAT's own order so
+  // each stands behind its predecessor.
+  { tech: 'long-swordsman', at: 'barracks', age: 2, food: 150, wood: 0, gold: 65, finishing: true },
+  { tech: 'two-handed-swordsman', at: 'barracks', age: 3, food: 200, wood: 0, gold: 100, finishing: true },
+  { tech: 'champion', at: 'barracks', age: 3, food: 650, wood: 0, gold: 350, finishing: true },
+  { tech: 'arbalester', at: 'archery-range', age: 3, food: 450, wood: 0, gold: 350, finishing: true },
 ];
 
 /**
@@ -231,6 +281,11 @@ export interface ExampleAiOptions {
   siege?: boolean;
   /** Technologies already rejected by the host as unknown in this ruleset. */
   unavailableTechs?: ReadonlySet<string>;
+  /** #124's control: `false` plays the strategy as it was before the
+   * finishing repertoire -- the Castle and Imperial blacksmith lines, the
+   * economy technologies, the unit upgrades and the Castle-Age ram plan --
+   * so the two can be run against each other and measured. */
+  finishing?: boolean;
 }
 
 const ARMY_UNIT_KINDS = new Set<string>([
@@ -314,7 +369,8 @@ export function exampleAiCommands(
   const army = mine.filter(
     e => ARMY_UNIT_KINDS.has(e.kind)
       || (inca && CHAMPI.includes(e.kind as UnitKind) && e.id !== champiScout?.id));
-  const siege = options.siege === false ? undefined : siegePlan(observation, army.length);
+  const siege = options.siege === false ? undefined
+    : siegePlan(observation, army.length, options.finishing !== false);
   const stoneWorkers = new Set(villagers.map((_, index) => index)
     .filter(index => ASSIGNMENT[index % ASSIGNMENT.length] !== 'food').slice(-2));
   const wantedResource = (index: number): ResourceKind => siege?.gatherStone && stoneWorkers.has(index)
@@ -329,13 +385,15 @@ export function exampleAiCommands(
   const place = (offset: { x: number; y: number }) =>
     tc ? { x: tc.x + direction * offset.x, y: tc.y + offset.y } : offset;
 
-  // A foundation is already paid for. Recover unstaffed houses/docks before buying
-  // another building or assigning gatherers; a builder walking there counts
-  // just as much as one hammering. Presence of buildProgress means unfinished,
-  // even if its rounded public value has reached 1 (#146).
+  // A foundation is already paid for. Recover unstaffed houses, docks,
+  // castles and siege workshops before buying another building or assigning
+  // gatherers; a builder walking there counts just as much as one hammering.
+  // Presence of buildProgress means unfinished, even if its rounded public
+  // value has reached 1 (#146).
   const constructionWorkers = new Set<number>();
   const staffed = new Set(villagers.filter(e => e.order === 'build').map(e => e.buildTargetId));
-  for (const house of mine.filter(e => (e.kind === 'house' || e.kind === 'dock' || e.kind === 'castle') && e.buildProgress !== undefined)
+  for (const house of mine.filter(e => (e.kind === 'house' || e.kind === 'dock' || e.kind === 'castle'
+    || e.kind === 'siege-workshop') && e.buildProgress !== undefined)
     .sort((a, b) => a.id - b.id)) {
     if (staffed.has(house.id)) continue;
     const worker = villagers.filter(e => !constructionWorkers.has(e.id) && (e.order === 'idle' || e.order === 'gather'))
@@ -797,6 +855,19 @@ export function exampleAiCommands(
     if (spot) build('castle', spot);
   }
 
+  // The Castle-Age half of the finishing plan (#124): a siege workshop beside
+  // the castle, once the castle stands -- a raze an archer ball can never
+  // finish needs a ram, and a ram needs somewhere to come from. Its wood
+  // waits behind the military buildings' own reserve, like every other
+  // discretionary build here.
+  if (siege?.needsWorkshop && idleBuilder
+      && observation.wood >= SIEGE_WORKSHOP_WOOD + forageReserve
+        + Math.max(militaryWoodReserve, dockReserve)) {
+    const spot = clearSpot(RANGE_SPOTS, 'siege-workshop') ?? clearSpot(BARRACKS_SPOTS, 'siege-workshop')
+      ?? clearSpot(HOUSE_SPOTS, 'siege-workshop');
+    if (spot) build('siege-workshop', spot);
+  }
+
   // Farms keep the food supply alive once the berries and the herd are gone.
   //
   // Waiting for the map to be empty of food was too late, and measurably so:
@@ -876,11 +947,13 @@ export function exampleAiCommands(
     && observation.food < nextAge.food + 50;
   // Track cumulative bank and population across research + training in the
   // same decision batch so one order never double-spends another's food,
-  // gold, wood, or population headroom (#372).
+  // gold, wood, or population headroom (#372). Trains count their wood in
+  // the same bank the wishes and later trains check (#124's rams included).
   let foodLeft = observation.food;
   let goldLeft = observation.gold;
   let researchWoodSpent = 0;
-  const availableWood = () => unreservedWood() - researchWoodSpent;
+  let trainWoodSpent = 0;
+  const availableWood = () => unreservedWood() - researchWoodSpent - trainWoodSpent;
   const researchingBuildings = new Set<number>();
 
   if (ageing && nextAge && tc && !tc.researching
@@ -891,28 +964,61 @@ export function exampleAiCommands(
     researchingBuildings.add(tc.id);
   }
 
-  const siegeGold = siege?.reserve ?? 0;
+  const siegeGold = siege?.goldReserve ?? 0;
+  // The trains this decision proposes spend from the same running bank every
+  // later gate checks: their food and gold through `foodLeft`/`goldLeft`, and
+  // their wood through `trainWoodSpent`, so a trebuchet's two hundred wood is
+  // never also promised to a ram, an archer batch or a fishing ship. An
+  // affordable age-up keeps proposing the recruit beside it (#199's
+  // contract) without either order double-spending the other (#372).
   if (siege?.producer && availableWood() >= TREBUCHET_BUDGET
     && goldLeft >= TREBUCHET_BUDGET && headroom > 0) {
     commands.push({ kind: 'train', player, buildingId: siege.producer.id, unit: 'trebuchet' });
     goldLeft -= TREBUCHET_BUDGET;
+    trainWoodSpent += TREBUCHET_BUDGET;
+  }
+  // Rams are the Castle-Age engine of the same plan; the Imperial Age never
+  // runs both at once. Like the trebuchet, the ram's own budget is what
+  // every other spender is kept above by `reserve` and `siegeGold`.
+  if (siege?.ramProducer && availableWood() >= RAM_WOOD
+    && goldLeft >= RAM_GOLD && headroom > 0) {
+    commands.push({ kind: 'train', player, buildingId: siege.ramProducer.id, unit: 'battering-ram' });
+    goldLeft -= RAM_GOLD;
+    trainWoodSpent += RAM_WOOD;
   }
   const plannedPopulation = commands.filter(c => c.kind === 'train').length;
   const wantVillagers = VILLAGERS_BY_AGE[Math.min(observation.age, VILLAGERS_BY_AGE.length - 1)];
   // Spend what the age is not waiting for. Anything on the list it can afford
   // outright, at a building of its own that is standing idle.
   for (const entry of WISH_LIST) {
+    // #124's control keeps the pre-finishing repertoire measurable.
+    if (options.finishing === false && entry.finishing) continue;
+    // The finishing lines exist in the pinned trees, not in the open table.
+    if (entry.finishing && !FINISHING_CIVILIZATIONS.includes(observation.civilization)) continue;
+    // The engine enforces the DAT's age for real; knowing it here keeps a
+    // wish from being a command its venue refuses until the age arrives.
+    if (observation.age < entry.age) continue;
     const want = inca && entry.tech === 'man-at-arms'
       ? { ...entry, tech: 'champi-runner', food: 90, gold: 60 } : entry;
-    if (observation.age < want.minAge) continue;
     if (options.unavailableTechs?.has(want.tech)) continue;
     if (observation.researched.includes(want.tech)) continue;
     // Saving for an age is saving food; a technology that costs none of it
     // -- loom is fifty gold -- is not what the age is waiting for.
     if (banking && want.food > 0) continue;
-    if (foodLeft < want.food || observation.wood - researchWoodSpent < want.wood + (siege?.reserve ?? 0)
+    // A wish that spends wood also waits behind the military buildings'
+    // reserve, exactly as the camps and farms do: the range the strategy has
+    // not built yet is worth more than any economy technology.
+    if (foodLeft < want.food
+      || observation.wood - researchWoodSpent - trainWoodSpent < want.wood + (want.wood > 0
+        ? Math.max(siege?.reserve ?? 0, militaryWoodReserve)
+        : (siege?.reserve ?? 0))
       || goldLeft < want.gold + siegeGold) continue;
-    const at = mine.find(e => e.kind === want.at && (e.buildProgress ?? 1) >= 1
+    // The Inca build Settlements where the others build camps and mills, and
+    // the DAT names that same Settlement2556 as the venue for all four
+    // economy lines, so that is where the Inca strategy buys them.
+    const venue = inca && (want.at === 'lumber-camp' || want.at === 'mining-camp' || want.at === 'mill')
+      ? 'settlement' as const : want.at;
+    const at = mine.find(e => e.kind === venue && (e.buildProgress ?? 1) >= 1
       && !e.researching && !researchingBuildings.has(e.id));
     if (!at) continue;
     commands.push({ kind: 'research', player, buildingId: at.id, tech: want.tech });
@@ -933,13 +1039,16 @@ export function exampleAiCommands(
     barracks && (barracks.buildProgress ?? 1) >= 1 && !barracks.training && !banking &&
     foodLeft >= 50 && goldLeft >= infantryGold + siegeGold && headroom > plannedPopulation
   ) {
-    // Whatever the barracks actually offers: once the upgrade lands the
-    // militia is gone from it, and asking for one is refused for ever.
+    // Whatever the barracks actually offers: once an upgrade lands the unit
+    // below it is gone from the menu, and asking for one is refused for ever.
     const infantry = inca
       ? observation.researched.includes('elite-champi-warrior') ? 'dat-unit-2554'
         : observation.researched.includes('champi-warrior') ? 'dat-unit-2552'
           : observation.researched.includes('champi-runner') ? 'dat-unit-2588' : 'dat-unit-2550'
-      : observation.researched.includes('man-at-arms') ? 'man-at-arms' : 'militia';
+      : observation.researched.includes('champion') ? 'champion'
+        : observation.researched.includes('two-handed-swordsman') ? 'two-handed-swordsman'
+          : observation.researched.includes('long-swordsman') ? 'long-swordsman'
+            : observation.researched.includes('man-at-arms') ? 'man-at-arms' : 'militia';
     commands.push({ kind: 'train', player, buildingId: barracks.id, unit: infantry });
     foodLeft -= 50;
     goldLeft -= infantryGold;
@@ -959,6 +1068,7 @@ export function exampleAiCommands(
       : observation.researched.includes('crossbowman') ? 'crossbowman' : 'archer';
     commands.push({ kind: 'train', player, buildingId: range.id, unit: archer });
     goldLeft -= 45;
+    trainWoodSpent += 25;
   }
 
   // March only with an army the age would call one. Three militia marched
@@ -1052,7 +1162,7 @@ export function exampleAiCommands(
     const producer = fishingProducer(water);
     const plannedPopulation = commands.filter(command => command.kind === 'train').length;
     if (producer && headroom > plannedPopulation
-      && unreservedWood() >= FISHING_SHIP_WOOD + militaryWoodReserve) {
+      && availableWood() >= FISHING_SHIP_WOOD + militaryWoodReserve) {
       commands.push({ kind: 'train', player, buildingId: producer.id, unit: 'fishing-ship' });
     }
   }

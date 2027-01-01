@@ -10,8 +10,9 @@ checkpoint counts remain in git and [reviews](reviews/2026-10-01.md).
 Human play and agent experimentation reinforce each other. The immediate target
 is engaging shared play on Ysgramor and Artemis; the north star is historical
 co-op campaigns generated from accounts and geography, then open-ended strategic
-experimentation as the environment hardens. Current two-seat competitive play
-does not yet deliver co-op teams or generated campaigns. [Priorities](product.md)
+experimentation as the environment hardens. The smallest playable two-human
+co-op scenario is delivered on the opt-in private live lobby (#316); the
+household two-seat path remains competitive 1v1. [Priorities](product.md)
 and [research decisions](research-directions.md) guide the next playable subset.
 
 ## Opt-in team simulation (#374)
@@ -29,6 +30,34 @@ host settings, Start gating and pre-authorized model seats shipped as dev
 tooling (#380, [ledger](ledger.md#private-loopback-live-lobby-380)); match
 records v1–v19 remain strictly two-player, so no army wire format, household
 multi-seat service or public lobby exists.
+
+## Smallest playable two-human co-op scenario (#316)
+
+The hand-authored scenario is pure shared data
+([`src/shared/coop-scenario.ts`](../src/shared/coop-scenario.ts)): two humans
+on **separate allied seats** — one army each, Britons and Inca when both are
+loaded, substituted honestly from the loaded policy otherwise — versus one or
+two live-model opponents, on a fixed seed (316), Arabia, population 200; the
+objective is conquest under the engine's own team rules. The live lobby host
+accepts `preset: 'coop-2v1' | 'coop-2v2'` and deals the room pre-configured
+through ordinary host lobby actions, so 3–4 seat co-op rooms are now launchable
+(five seats remains the default lobby). **Allied flares** are new on the live
+wire: a flare message is checked against the dealt board and shared with the
+sender's team only — the sender included — and the tactical board page can
+drop and draw them; the builtin example AI is the tool's injected opponent
+(`npx tsx tools/lobby_live.mts --coop-2v1`, loopback host, open content).
+Evidence: `src/sim/coop-scenario.test.ts` (deterministic authored 2v1 battle —
+an ally-shared sighting decides a real engagement, a fallen ally's team fights
+on to the shared team victory — plus a lockstep 2v2 replay),
+`src/shared/coop-scenario.test.ts` (preset data, fail-closed roster, lobby
+actions) and `src/shared/lobby-live.test.ts` (the preset room over real
+sockets: allied vision on the wire, allied flares both ways, invalid spots
+refused, team-only delivery, a scripted concession ends the match for both
+allies, and the recording replays from seed 316). Limits: the private live
+host is loopback-only by design, so two-machine Ysgramor+Artemis play needs a
+deliberate binding/origin decision; opponents are injected strategies (the
+builtin observation-only example AI in the tool — no provider, no difficulty
+calibration); Regicide and Wonder victory stay unavailable in army matches.
 
 ## Play
 
@@ -56,12 +85,12 @@ release-pinned; bulk art/dependencies remain shared local resources.
 | Civilisations | Britons, Franks, Goths, Teutons, Japanese, Chinese, Byzantines, Saracens, Turks, Vikings, Mongols, Celts and Inca (first playable slice, #199) with roster/research/bonus/art integration | [coverage](civilization-coverage.md), [bonus contract](civilization-bonuses.md); October 5–6 current-build (185872) calibrations: Turks #302, Vikings #301, Mongols #305 (Nomads persistent housing), Byzantines #267, Chinese #260, Saracen Bimaristan #285, conversion stats #178; Celts livestock #304 and Stronghold geometry #306 remain open, shared Trade Cart audio gaps #271; Inca free-llama team bonus delivered (observation v12, shared v10); Settlement auto-reseed toggle delivered (#321, recording v13/shared v11; marker-less saves remain Mill-only), counted farm queues remain #345; wider catalogue is inventory only |
 | Buildings/specialists | Additional TCs, fortifications with authoritative automatic gate state, monasteries/relics (stored relics raise the building flag, #291), siege, ram foot-gunner crews (#302), conversion snapshots, nested cargo capacity and owner-preserving mobile-carrier conversion | [buildings](civ-buildings-integration.md), [specialists](civ-specialists-integration.md), [conversion](conversion-reference-checklist.md); gate trigger distance/timing remain inferred ([ledger](ledger.md), [gate calibration](gate-calibration.md)) |
 | Naval | Briton dock roster, transports, trade cogs and fish traps; enabled profiles' regional ships; distinct snapper/salmon/dorado and shore fish | Owned DAT/task/art imports; all four fish identities gather/deplete/bank in open and imported modes and retain original art in fog; no claim of every native exception |
-| Modes/shared play | Solo and household two-seat play (including an owner-run live model player 2 through a verified OpenCode session, #397), reconnect/checkpoints, Regicide/Treason, locked diplomacy/tribute, configurable population ceilings and opt-in Wonder victory through menu/headless/replays | [shared play](shared-play.md), [Wonder evidence](wonder-victory.md); the installed Ysgramor release is in [shared play](shared-play.md#installed-arrangement) |
+| Modes/shared play | Solo and household two-seat play (including an owner-run live model player 2 through a verified OpenCode session, #397), reconnect/checkpoints, Regicide/Treason, locked diplomacy/tribute, configurable population ceilings and opt-in Wonder victory through menu/headless/replays; in-game chat with team/all audiences on the household host and the private live lobby (#318); opt-in private live lobby (#380) dealing the hand-authored two-human co-op scenario (#316: separate allied seats, shared allied vision, allied flares, team victory) as 2v1/2v2 presets | [shared play](shared-play.md), [Wonder evidence](wonder-victory.md), [co-op scenario](#smallest-playable-two-human-co-op-scenario-316); chat is relayed out of band and never enters commands, checkpoints, replays or checksums (`src/shared/chat.*`, relay tests in `server.test.ts`/`lobby-live.test.ts`); the installed Ysgramor release is in [shared play](shared-play.md#installed-arrangement) |
 | Maps | Arabia, Black Forest, Islands, Windsor, Senlac and painted proof; RMS-inspired phases, surveys, elevation, relics and corrected spacing; global Islands fish reach both resource-islet coasts; new matches deal all eleven Arabia biomes (#118), place Islands deep-water fish offshore per RMS zone clearance (#95) and use Arabia's DE-calibrated v5 opening — straggler trees, starting rings, woodlines and level pond skirts (#398/#399) | [generation design](map-generation-design.md); home-land mirroring and native placement/slope semantics remain inferred; native Islands seasons/additional objects tracked in #274; Arabia snow dusting (#118), native fish counts/water mask (#95) and relic masks (#130) remain open; legacy seeds unchanged via map markers |
-| Rendering | Owned x1/x2 sprites and ordinary A/B attack graphics, masks/contours/shadows, fog memory, source-backed water/foam, native blend families with shoreline tile-grid correction (#284), terrain plants and their shadows, Town Center DAT cast-shadow deltas and annex shadows (#288), ground-cast tree/unit/ship/rally-flag/scatter shadows through the shared clamp-and-double pass (#395/#396), and draped sloped farms over world hillshade (#404/#417); multi-layer projectiles (#297), staged farm construction terrains (#296) and per-age annex player colour (#294) | [blend coverage and shoreline evidence](terrain-blend-coverage.md), [decode contract](block-decode-contract.md), October 5 smokes in [handoff](handoff.md); farm stage thresholds are inferred; native compositor and exact calibration remain open |
+| Rendering | Owned x1/x2 sprites and ordinary A/B attack graphics, masks/contours/shadows, fog memory, source-backed water/foam, native blend families with composed blend windows joined across tile edges (#320, the #284 tile-grid seams) and shoreline tile-grid correction (#284), terrain plants and their shadows, Town Center DAT cast-shadow deltas and annex shadows (#288), ground-cast tree/unit/ship/rally-flag/scatter shadows through the shared clamp-and-double pass (#395/#396), and draped sloped farms over world hillshade (#404/#417); multi-layer projectiles (#297), staged farm construction terrains (#296) and per-age annex player colour (#294) | [blend coverage and shoreline evidence](terrain-blend-coverage.md), [decode contract](block-decode-contract.md), October 5 smokes in [handoff](handoff.md); farm stage thresholds are inferred; native compositor and exact calibration remain open |
 | UI | Native command cells/icons/cursors, garrison/training/production controls, notifications/confirmation/end screens, map menu and persistent options; units selectable over farms while right-click retains crop targeting (#289); research shown in the production slot and cancelled with a refund (#295), with queued research icons and indexed cancel (#293); in-game command help with the immediate next age's prerequisite status (#392), minimap right-click and Shift-queued ground orders (#391), the one-shot flare with exclusive armed intents (#389) and the ram Garrison board intent (#418); score panel totals (#139); owned-mode technology tree from CivTechTrees (#138); top-bar labels from the owned distance-font atlas (#92); `Ctrl+Alt+R` solo resource cheat for testing | [UI reference](ui-reference.md), [feedback review](reviews/2026-09-24-issue58.md), owned/fallback `tools/farm_selection_smoke.mts`, `tools/research_cancel_smoke.mts`; browser text rasterisation and some surfaces remain approximations |
 | Audio | Voices, combat/construction/ambient playback, layered action timing, herdable-discovery cue and villager work foley (#400), and 27-track soundtrack | [audio reference](audio-reference.md); missing streams and native mix/spatial behaviour remain tracked |
-| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return and bounded late-game castle/trebuchet production and attacks | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege chain passes, AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281) | natural-start progression/balance remains #124 (a queue/Market slice was measured and not merged) |
+| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return, bounded late-game castle/trebuchet production and attacks, and the #124 finishing repertoire: full blacksmith attack/armour lines, the four economy technologies, unit upgrades (pinned Britons/Inca prices, `finishing` A/B control) and a Castle-Age siege-workshop/ram follow-through | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege and ram chains pass; AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281); deterministic repertoire, ram-plan and faster-decisive-victory tests in `src/sim/ai-finishing.test.ts`; the Dark-Age integrated acceptance now passes on the open ruleset | natural-start progression/balance remains #124 (a queue/Market slice was measured and not merged) |
 | Agents/replays | Browser/Node share commands; versioned observations (protocol 12: research queues, scores, own effective ceiling, announced Wonder timers and optional livestock identity) and records (format 19: DAT building prerequisites, Shift-queue preemption, manual drop-off, tower aim, fallow-reseed patience and solid resource stand-off; formats 14–18 added in-field farm motion and the separation family; historical formats retain their simulation policies), subprocess/WebSocket/MCP agents, deterministic batch/replay tools | Provider-dependent tests opt-in; open fallback stops at Castle Age |
 
 <!-- current-claims:start -->

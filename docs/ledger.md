@@ -1,5 +1,29 @@
 # Ledger of approximations
 
+## In-game chat relay and overlay (#318)
+
+**Our own chat surface, not imported widget art or DE multiplayer parity.**
+The wire contract (`src/shared/chat.ts`) is ours end to end: two audiences
+(`all`, `team`), a 200-code-point text cap, control characters stripped at
+the relay and again on display, five messages per socket per second, and
+delivery decided by `chatDeliveredTo` — everyone hears `all`, `team` stays
+inside the sender's team, and spectators (defined in the routing contract
+for future seats; no spectator wire surface exists yet) never see a team
+line. Chat rides both WebSocket relays (household `server.ts`, private live
+lobby `lobby-live.ts`) strictly out of band: it is never a `Command`, so
+ticks, checkpoints, the synchronization hash, the in-memory live recording
+and replay playback stay byte-identical; the household test asserts the
+state checksum across a chat exchange and the live-lobby test asserts the
+command log carries no chat text. The HUD overlay (`src/view/chat.ts`) is
+our own translucent top-left strips plus the Enter composition box, with a
+12-second line linger, a 64-line retained tail (12 shown while composing)
+and per-seat names/colours from the score panel — the reference's exact
+linger time, cap and layout are unverified, and no owned chat widget
+geometry or strings were imported. A legacy household 1v1 has no army
+marker, so team chat is refused there rather than silently dropped; solo
+and replay matches echo the line locally. The standalone live-lobby page
+gets a plain input and log, not the WEST chat overlay.
+
 ## Private loopback live lobby (#380)
 
 **Chosen Lab transport and UI adapter, not DE multiplayer parity:** `tools/lobby_live.mts`
@@ -68,7 +92,11 @@ repair, auras, steering and gate passage. A siege blast that can hurt the
 shooter’s army can hurt allies too, without enemy kill credit. No allied
 farm/herd seizure. Orders, building work, garrisons, deposits, research and
 civilisation effects remain owner-specific. Trade still needs a different
-owner; tribute is not restricted to allies.
+owner; tribute is not restricted to allies at the simulation level (`tribute`
+accepts `to` or `recipient` for living occupied non-self seats up to `10000`
+per transfer under DAT `tributeInefficency` `30%` / Coinage `20%` / Banking
+`0%`, while the locked-team Diplomacy UI enables tribute buttons for allied
+teammates only and surfaces HUD notices exclusively to sender and recipient).
 
 Conquest retains the Lab predicate per seat: no living Town Center, **or**
 neither units nor production. At tick end defeat sticks; survivors remain
@@ -143,6 +171,27 @@ segments and stopping flush at blocked woodlines). Formats through 18 omit
 `solidResourceVersion`; format 19 keeps `solidResourceVersion: 1` (gold, stone
 and berries only, gatherer-only steering) so recorded v19 matches and snapshots
 replay byte-identically.
+
+## Co-miner unstack yielding (#413, #365; match format 20)
+
+**Lab approximation.** The v16 traveling-pair steering contributes at most a
+quarter-stride of separation, which lets two same-side co-miners walking to
+adjacent stand-off slots on the same face of a gold cluster funnel onto one
+pile-rim line and hold `0.158` tiles of centre distance (below the severe
+`0.5*(r1+r2)` stacking bound) for over a game-second — where the #349 native
+trace keeps `>= 0.2968` tiles between moving villagers. Under format 20
+(`controlFeelVersion` with `solidResourceVersion: 2`), a traveling pair of solid
+gatherers overlapped past half the contact distance now unstacks by *yielding*:
+the stacked walker commits its correction from its proposed walking endpoint
+along the accumulated push, with the magnitude capped both to one walking step
+of separation from that endpoint and to one stride of net displacement from the
+tick start (the #371 discipline, so the motion audit still attributes every
+move within budget). The correction is still refused by solid stand-off discs
+and blocked tiles; pushes with no room (a full stride sideways) fall back to the
+recorded quarter-stride steering, and settling, melee, formation and
+non-gatherer traffic keep their existing commits. Formats through 19 keep the
+recorded steering byte-identically. This is a chosen white-box spacing rule, not
+native collision calibration.
 
 ## Melee approach spacing (#365, #381; match format 18)
 
@@ -1685,7 +1734,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Fog sampler | cubic B-spline | chosen; the shader names bilinear (pulls the contour inward a fraction of a tile) | `world.ts` | — |
 | Fog levels | unseen 1.0, explored 0.5 | owned (`colorcorrection.json`); current-build native OFF is near black with postprocessing retained. [Native fog reference](fog-animation-reference.md) records ON/OFF colour/scale and restored settings; clouds were static in two running fixtures, so speed, direction and border animation remain uncalibrated. No runtime change | `world.ts` | #117 |
 | Whole sprites at a fog boundary | ground fog below bodies; current visibility admits the whole sprite; last-seen sprites retain opaque silhouettes with RGB ×0.5; scenery obeys its anchor tile too | **human** comparison supplied for #88 shows whole trees over the ground contour; reusing Default's explored-ground multiplier for remembered sprites is **inferred**, pending the full reference compositor | `world.ts`, `sprites.ts` `dimFogSnapshot`, `scatter.ts` | #88, #149 |
-| Blend shapes | all eight mapped land/farm/road/snow/ice/water families use DE square windows when present; each missing family falls back to classic diamond masks | **Owned** red-channel pixels from `terrain/blends/*.png`, with source hashes. **Inferred** window cuts:64×64 except 96×96 `watershore` (#284); quarter windows for adjacent edge pairs, classic-table family binding and maximum-alpha unions for opposite/three-edge cases remain inferred. The old shore cuts stopped mid-fade (up to15.2% exposed sand in160 GPU opaque-water join samples), revealing the tile grid. The wider shore cuts include the authored fade and avoid neighbouring atlas motifs; family-specific layout metadata preserves the other seven families and old-import compatibility. **Reopened October10:** square outlines remain. On the real Islands seed2 coast, adjoining native watershore22/19 windows jump0.360 alpha and landland22/8 jump0.359216 at the same shared-edge point. Published cuts match original source bytes; the inferred windows do not join consistently. Existing green source/opaque-water checks do not cover that failure. No repair or native UV equivalence is claimed. No synthetic noise, contrast gain or alpha remapping is applied. `TerrainBlend_vs` passes UVs through and does not establish these window dimensions or their exact native physical crossing width. Source sampling is not DE parity; `herbwatershore`/`reserved` remain unmapped. See `terrain-blend-coverage.md` | `world.ts`, `assets.ts`, `import_blends.py`, `tools/land_blend_smoke.mts`, `tools/shore_blend_smoke.mts` | #284/#148/#116/#113 |
+| Blend shapes | all eight mapped land/farm/road/snow/ice/water families compose every configuration's window from the family's own authored fade ramp, plus its authored four-edge hole; each missing family falls back to classic diamond masks | **Owned:** `terrain/blends/*.png` red channel, with source hashes. **Measured:** each sheet fades along its borders; the top and left bands are complete fades, the bottom/right run off the sheet part-faded, so the published ramp is the mean of the two complete bands normalized (endpoints forced 0/1). **Inferred:** windows composed as edge fades `r(±u/±v)`, corner wedges = products of adjacent edge fades, configuration field = max over contributions, one window per neighbour-bit pattern; the classic per-column variant selection and corner suppression become redundant under the max. **Why:** the old hand-cut windows disagreed across shared edges — adjoining watershore 22/19 jumped 0.360 alpha and landland 22/8 jumped 0.359 at the same edge point (#320/#284's pale tile-grid seams), and a tile compositing an edge plus corner window disagreed with the union its neighbour presented. One world-anchored field per family closes every join: the blend-join test enumerates all 1969 adjoining two-sided boards × both edge orientations byte for byte, and the authored shore cuts (which stopped mid-fade, up to 15.2% exposed sand) are gone because every edge a water neighbour touches reads exactly 1.0. No synthetic noise, contrast gain or alpha remapping; the hole is published as authored because it meets only water. `TerrainBlend_vs` passes UVs through and does not establish the engine's own window UVs; source sampling is not DE parity; `herbwatershore`/`reserved` remain unmapped. See `terrain-blend-coverage.md` | `world.ts`, `assets.ts`, `blend-windows.ts`, `import_blends.py`, `tools/land_blend_smoke.mts`, `tools/shore_blend_smoke.mts` | #284/#320/#148/#116/#113 |
 | Land crossings through the overlay masks, both ways | the higher terrain over the lower's tile at shape × its `overlay_mask_name`, and the lower back over the higher's tile the same way | **Owned:** `TerrainBlend_ps` uses an RGB lerp through `g_MaskTexture` at terrain UV and independent shape alpha. **Inferred:** texture-role assignments, the equivalent coverage model at overlaps, the reverse pass and land-on/water-off gating. **Sampler correction,2026-10-01:** reflection/instructions bind mask/blend through `sBilinear` s1 and terrain pictures through `sAnisotropic` s4; overlay masks now use anisotropy 1 rather than 16. The existing two-way-policy probe's error falls 0.030495→0.001896 without widening its limit. Exact mip/minification state and native junction ordering remain uncalibrated | `world.ts` `masked`, `assets.ts`; `terrain-blend-coverage.md` | #116 |
 | Farm blend families and corners | select the receiving terrain pair's family, refresh moved previews, use native diagonal corner windows; classic fallback retains the side-only ring | Farm7/construction29 blend type 1 and absent overlay mask are **owned**. Pair-table use fixes confusing a terrain category with a family index (farm/grass uses 3, not watershore 1). Native25-tile versus classic 21-tile patch coverage follows the existing inferred neighbour topology, not a recovered engine UV table. Mixed-family material groups and preview invalidation are **implementation**. Both stages pass 450 source-alpha samples; furrow scale/orientation are preserved | `world.ts`, `sprites.ts`, `tools/land_blend_smoke.mts` | #116 |
 | Water surface arithmetic | `Water_ps`'s SM2 build, read: height field summed over rgb, three drifting layers, central difference at 0.05, normal over 0.1, dome through `skyDomeMtx`, glint at `specularPower` | owned; register map c0 = (seaFloorIntensity, skyIntensity, specularIntensity, specularPower), c1 = (waveAnimationSpeed, waveRepeatLength, waveAmplitude, mapScale), c2 = (seaFloorScale, lightDirection), c3-c5 specularColor/waterColour/skyColor, c6-c7.xy skyDomeMtx, c7.z time, c7.w terrainScale, c8.x SampleBlendTexture; s4 surface, s5 floor, s0 dome, s1 visibility, s2 depth, s3 beach blend | `water.ts` | #94 |
@@ -2297,6 +2346,44 @@ when the result looks right. When a row is later read from a file, delete it
   the inert open Settlement placeholder's otherwise zero cost. This is an
   observation-only strategy priority, not new native placement or economy rules.
 
+## Example AI finishing repertoire (#124)
+
+- **Strategy policy, not native AI:** the wish list grew from Q2's seven
+  technologies to the DAT's full Britons/Inca-relevant lines -- the Castle and
+  Imperial blacksmith attack/armour rows, the four economy technologies, and
+  the infantry/archer unit upgrades -- with every price, `requiresAge` and
+  prerequisite written out from the owned DAT (probed 2027-01-01) exactly like
+  the strategy's other price knowledge. Entries list dependencies before
+  dependents; wood-costing wishes wait behind the military buildings' wood
+  reserve; food-costing wishes still wait behind the age fund. The
+  `finishing: false` option replays the pre-#124 strategy for A/B
+  measurement, the same shape as Q2's `blacksmith` control.
+- **Pinned-civilisation gate:** the finishing lines are bought only for the
+  civilisations whose imported trees the prices were pinned from (Britons,
+  Inca). The open-content fallback table carries none of them, and proposing
+  them there is an always-refused command -- the #86 wish-list lesson,
+  measured again here as 2 rejected commands a match becoming 174 the moment
+  the economy lines fired against the open table. A third civilisation
+  extends the gate with its own pins. The Inca buy their economy lines at the
+  Settlement because the DAT names Settlement2556 as those technologies' own
+  research venue, not as a convenience.
+- **Castle-Age ram follow-through:** once the #131 castle stands and the
+  winning-game posture is active (ten soldiers, known enemy buildings), the
+  strategy builds a Siege Workshop behind its 200 wood and trains a bounded
+  pack of battering rams (DAT unit35: 160 wood, 75 gold; cap three, counting
+  queued). One ram's budget at a time is held back from houses, farms and
+  discretionary units exactly as the trebuchet's is, and the plan stops at
+  the Imperial Age, where the trebuchet policy owns the finish. Idle rams
+  take the same visible-first target orders as trebuchets: a fog memory is a
+  coordinate, never an attack on a hidden entity.
+- **One decision, one coherent batch:** trains proposed in the same decision
+  now count their food, wood and gold against the later train gates in that
+  decision, so a fifty-food villager no longer leaves a man-at-arms proposed
+  behind food that is no longer there when the batch lands. Researches stay
+  deliberately uncounted: an affordable age-up keeps proposing the recruit
+  beside it (#199's contract). This is bookkeeping inside the stateless
+  strategy, not a simulation change.
+
 ## Farmer movement while harvesting (#350)
 
 From match format 14, every two food carried selects a new point on a ring
@@ -2351,6 +2438,12 @@ Shift-queued gather completing in order.
 - **Foundation legality recheck on Shift-held:** if a Shift-queued placement fails (e.g., overlaps with another building placed in the meantime), we reject it and keep the mode active. The player sees the rejection once and may click again or release Shift.
 - **Queue length cap:** the queue accepts as many Shift-queued entries as the player clicks; a long palisade drag queues one entry per segment, with no cap yet.
 - **Shift-placing behind a gathering villager waits for the node:** a queued foundation behind a working gatherer starts only when that work ends (or the node runs out), matching "fall in behind what it is doing"; the reference behaves the same way, but the delay can surprise (a house queued behind a 100-wood tree waits for the tree).
+
+## Siege mechanics audit (ram garrison, trebuchet pack/unpack, splash & pass-through)
+
+- **Battering Ram:** infantry garrison boosts movement speed and anti-building damage, never heals passengers, and ejects passengers onto `spawnFree` ground (avoiding water/obstacles) when the Ram is destroyed.
+- **Trebuchet:** packed -> unpacking -> unpacked firing -> repacking transitions clamp `packingTicks >= 1` against non-finite durations, enforce DAT `minRange`, and stop cleanly on death/cancel.
+- **Mangonel & Scorpion:** enforce `minRange` refusal (`tooClose`), `applyBlast` guards non-finite radius/damage and skips `dead`/`directHitId` (preventing double-kills), and Scorpion pass-through tracks `bolt.hitIds` so each enemy along the line is hit at most once.
 
 ## Herdable collection cue fallback (`animal_found`) and villager work foley volume (#400)
 

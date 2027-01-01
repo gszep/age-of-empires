@@ -1,7 +1,9 @@
-/** #116: source alpha through production terrain/farm geometry and materials.
- * Diagnostic terrain categories isolate all eight family routes. */
+/** #116/#320: composed-window alpha through production terrain/farm geometry
+ * and materials. Diagnostic terrain categories isolate all eight family
+ * routes; the atlases are built at load from the families' authored ramps,
+ * and the fixture reads those atlases' own texels as the expected alpha. */
 import * as THREE from 'three/webgpu';
-import { loadContentAssets, maskU, nativeMaskLayout } from '../src/view/assets';
+import { loadContentAssets, maskU, nativeMaskLayout, nativeWindowAtlas } from '../src/view/assets';
 import { createGround, createTerrainPatch } from '../src/view/world';
 import { worldToIso, isoToWorld } from '../src/view/iso';
 import { createGame } from '../src/sim/game';
@@ -9,9 +11,10 @@ import { checksumState } from '../src/sim/checksum';
 
 async function run() {
   const assets = await loadContentAssets();
-  if (!assets?.blends?.native) throw new Error('full owned import required');
+  if (!assets?.blends?.native?.ramps) throw new Error('full owned import required');
   const native = assets.blends.native;
-  for (let mode = 0; mode < 8; mode++) if (!native.modes[mode]) throw new Error(`missing family ${mode}`);
+  for (let mode = 0; mode < 8; mode++) if (!native.ramps[mode]) throw new Error(`missing family ${mode}`);
+  const built = Array.from({ length: 8 }, (_, mode) => nativeWindowAtlas(assets.blends!, mode)!);
   const originalTextures = new Map(assets.textures);
   const ground = Object.values(assets.terrain).find(t => t.terrainId === 0)!;
   const beach = Object.values(assets.terrain).find(t => t.terrainId === 2)!;
@@ -25,25 +28,35 @@ async function run() {
   ground.overlayMask = beach.overlayMask = undefined;
   if (!(beach.blendPriority > ground.blendPriority)) throw new Error('priority fixture changed');
 
-  function sampler(t: THREE.Texture, repeat = false) {
-    const canvas = document.createElement('canvas');
-    canvas.width = t.image.width; canvas.height = t.image.height;
-    const ctx = canvas.getContext('2d')!; ctx.drawImage(t.image, 0, 0);
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  function sampler(t: THREE.DataTexture, repeat = false) {
+    // Composed atlases are DataTextures with rows stored flipped (no upload
+    // flip); overlay masks are PNG Image textures that do flip on upload.
+    const atlas = (t.image as { data?: Uint8Array }).data !== undefined;
+    const image = t.image as unknown as {
+      width: number; height: number; data?: Uint8Array;
+    };
+    let pixels: Uint8ClampedArray | undefined;
+    if (!atlas) {
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width; canvas.height = image.height;
+      const ctx = canvas.getContext('2d')!; ctx.drawImage(t.image as unknown as CanvasImageSource, 0, 0);
+      pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    }
+    const flipped = atlas;   // atlas rows are pre-flipped
+    const read = (px: number, py: number) =>
+      atlas ? image.data![(py * image.width + px) * 4] : pixels![(py * image.width + px) * 4];
     return (u: number, v: number) => {
-      const x = u * canvas.width - .5, y = v * canvas.height - .5;
+      const x = u * image.width - .5, y = (flipped ? 1 - v : v) * image.height - .5;
       const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
-      const at = (px: number, py: number) => {
-        const bound = (n: number, size: number) => repeat ? (n % size + size) % size : Math.max(0, Math.min(size - 1, n));
-        return data[(bound(py, canvas.height) * canvas.width + bound(px, canvas.width)) * 4] / 255;
-      };
+      const bound = (n: number, size: number) => repeat ? (n % size + size) % size : Math.max(0, Math.min(size - 1, n));
+      const at = (px: number, py: number) => read(bound(px, image.width), bound(py, image.height)) / 255;
       return (1-fy)*((1-fx)*at(ix,iy)+fx*at(ix+1,iy)) + fy*((1-fx)*at(ix,iy+1)+fx*at(ix+1,iy+1));
     };
   }
   const shape = Array.from({ length: 8 }, (_, mode) => {
-    const sample = sampler(native.modes[mode]!);
+    const sample = sampler(native.modes[mode]! as THREE.DataTexture);
     const layout = nativeMaskLayout(assets.blends!, mode)!;
-    return (column: number, u: number, v: number) => sample(maskU(layout, column, u), v);
+    return (bits: number, u: number, v: number) => sample(maskU(layout, built[mode].columnOf(bits), u), v);
   });
   const renderer = new THREE.WebGPURenderer();
   renderer.setSize(512,512); renderer.toneMapping = THREE.NoToneMapping;
@@ -90,20 +103,23 @@ async function run() {
   let samples = 0, maxError = 0, changedFromClassic = 0;
   for (const [mode, pair] of pairs.entries()) {
     [ground.blendType, beach.blendType] = pair;
-    for (const [column, bits] of configurations.entries()) {
-      const x = column < 16 ? 2+column%4 : 2, y = 2;
+    for (const bits of configurations) {
+      // The composed atlas maps one window per configuration, so the tile's
+      // placement no longer varies the shape; keep the placements spread
+      // anyway to pin that the geometry keys on bits alone.
+      const x = 2 + (bits % 3), y = 2;
       state.terrain = new Array(48).fill(0);
       offsets.forEach(([dx,dy], bit) => { if (bits & 1<<bit) state.terrain[(y+dy)*8+x+dx] = 2; });
       const hash = checksumState(state);
       assets.blends.native = native;
       const values = measurements(await draw(x,y),x,y);
       // Partial old imports fall back only for the family that is missing.
-      assets.blends.native = { ...native, modes: { ...native.modes, [mode]: undefined } };
+      assets.blends.native = { ...native, ramps: { ...native.ramps, [mode]: undefined } };
       const fallback = measurements(await draw(x,y),x,y);
       values.forEach((p,i) => {
         const alpha = p.green/(p.red+p.green), old = fallback[i].green/(fallback[i].red+fallback[i].green);
         if (!Number.isFinite(alpha)) throw new Error('empty terrain sample');
-        maxError = Math.max(maxError,Math.abs(alpha-shape[mode](column,p.u,p.v)));
+        maxError = Math.max(maxError,Math.abs(alpha-shape[mode](bits,p.u,p.v)));
         if (Math.abs(alpha-old) > .02) changedFromClassic++;
         samples++;
       });
@@ -117,14 +133,14 @@ async function run() {
   const hash = checksumState(state);
   let gatedError = 0;
   let gatedWorst: unknown;
-  for (const [x,y,column,invert,slot] of [[2,2,0,false,beach],[2,3,30,true,ground]] as const) {
+  for (const [x,y,bits,invert,slot] of [[2,2,8,false,beach],[2,3,0b10101010,true,ground]] as const) {
     const mask = sampler(assets.textures.get(slot.overlayMask!)!,true);
     for (const p of measurements(await draw(x,y),x,y)) {
-      const alpha = shape[2](column,p.u,p.v)*mask(p.x/slot.dimensions[0],1-p.y/slot.dimensions[1]);
+      const alpha = shape[2](bits,p.u,p.v)*mask(p.x/slot.dimensions[0],1-p.y/slot.dimensions[1]);
       const observed = p.green/(p.red+p.green), expected = invert ? 1-alpha : alpha;
       const error = Math.abs(observed-expected);
       if (error > gatedError) { gatedError = error; gatedWorst = { slot:slot.name, ...p, observed, expected,
-        shape:shape[2](column,p.u,p.v), overlay:mask(p.x/slot.dimensions[0],1-p.y/slot.dimensions[1]),
+        shape:shape[2](bits,p.u,p.v), overlay:mask(p.x/slot.dimensions[0],1-p.y/slot.dimensions[1]),
         anisotropy:assets.textures.get(slot.overlayMask!)!.anisotropy }; }
     }
   }
@@ -133,16 +149,23 @@ async function run() {
   ground.overlayMask = beach.overlayMask = undefined;
   state.terrain.fill(0);
   let farmSamples = 0, farmError = 0, cornerAlpha = 0;
-  const cells = [[-1,1,8],[3,1,4],[1,-1,0],[1,3,12],[-1,-1,17],[3,-1,16],[-1,3,19],[3,3,18],[1,1,31]];
+  // Each ring cell's influence bits through the shipped rules (which of its
+  // eight neighbours lie inside the farm), and the farm's own tiles draw the
+  // atlas's solid column.
+  const cells: [number, number, number | null][] = [
+    [-1, 1, 32], [3, 1, 2], [1, -1, 8], [1, 3, 128],
+    [-1, -1, 16], [3, -1, 4], [-1, 3, 64], [3, 3, 1],
+    [1, 1, null],   // inside the farm: the solid column, alpha 1
+  ];
   for (const slot of ['farm','farm-construction']) {
     assets.textures.set(assets.terrain[slot].image,solid(0,255,255));
     const hash = checksumState(state);
-    for (const [dx,dy,baseColumn] of cells) {
+    for (const [dx,dy,bits] of cells) {
       const x = 2+dx, y = 2+dy;
-      const column = baseColumn < 16 ? baseColumn+((x+y*3)&3) : baseColumn;
       for (const p of measurements(await draw(x,y,slot),x,y)) {
-        farmError = Math.max(farmError,Math.abs(p.green-shape[3](column,p.u,p.v)));
-        if (column >= 16 && column < 20) cornerAlpha += p.green;
+        const expected = bits === null ? 1 : shape[3](bits,p.u,p.v);
+        farmError = Math.max(farmError,Math.abs(p.green-expected));
+        if (bits !== null && (bits & 0b01010101)) cornerAlpha += p.green;
         farmSamples++;
       }
     }

@@ -98,7 +98,7 @@ export function buildKnownNavGrid(state: GameState, owner: PlayerId, restriction
     const building = entity.convertedBuildingRules
       ?? rulesForPlayer(state, entity.owner).buildings[entity.kind as BuildingKind];
     if (building?.passable) continue;
-    const open = entity.buildProgress === undefined && building?.passableForOwner
+    const open = entity.buildProgress === undefined && building?.passableForOwner && !entity.gateLocked
       && (entity.gateState === 'open' || (sameSide(state, entity.owner, owner) && entity.gateState !== 'blocked'));
     if (open && building.gateOpening === undefined) continue;
     stampFootprint(grid, entity.position.x, entity.position.y, halfExtent(entity),

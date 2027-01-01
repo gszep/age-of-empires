@@ -518,7 +518,7 @@ describe('five-seat army boards on generated maps (#374 real boards)', () => {
   }, 180_000);
 
   it('refuses unsupported army maps fail-closed and keeps the flat default and two-player boards unchanged', () => {
-    for (const map of ['islands', 'senlac', 'made-up']) {
+    for (const map of ['islands', 'painted-proof', 'made-up']) {
       expect(() => createArmyGame(42, FALLBACK_RULES, armySeats(), { map })).toThrow(/not dealt on/);
     }
     // The default army board stays the flat prototype, byte for byte.

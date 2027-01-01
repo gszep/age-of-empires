@@ -1,6 +1,8 @@
-/** #148: authored square masks through production geometry and the real GPU. */
+/** #148/#320: the composed shore windows through production geometry and the
+ * real GPU. The atlas is built at load from the family's authored ramp; the
+ * fixture reads that atlas's own texels as the expected alpha. */
 import * as THREE from 'three/webgpu';
-import { loadContentAssets, maskU, nativeMaskLayout } from '../src/view/assets';
+import { loadContentAssets, maskU, nativeMaskLayout, nativeWindowAtlas } from '../src/view/assets';
 import { createGround } from '../src/view/world';
 import { worldToIso, isoToWorld } from '../src/view/iso';
 import { createGame } from '../src/sim/game';
@@ -8,21 +10,21 @@ import { checksumState } from '../src/sim/checksum';
 
 async function run() {
   const assets = await loadContentAssets();
-  if (!assets?.blends?.native) throw new Error('run the full owned import first');
+  if (!assets?.blends?.native?.ramps?.[1]) throw new Error('run the full owned import first');
   const native = assets.blends.native;
+  const built = nativeWindowAtlas(assets.blends, 1)!;
   const layout = nativeMaskLayout(assets.blends, 1)!;
-  const sheet = native.modes[1]!;
-  const canvas = document.createElement('canvas');
-  canvas.width = sheet.image.width; canvas.height = sheet.image.height;
-  const context = canvas.getContext('2d')!;
-  context.drawImage(sheet.image, 0, 0);
-  const source = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  const sheet = native.modes[1]! as THREE.DataTexture;
+  const image = sheet.image as { width: number; height: number; data: Uint8Array };
   const sampleSource = (column: number, u: number, v: number) => {
-    const x = maskU(layout, column, u) * canvas.width - 0.5;
-    const y = v * canvas.height - 0.5;
+    // The atlas stores its rows flipped (a DataTexture does not flip on
+    // upload where the PNG sheets load flipped), so the window's world v
+    // reads at texture v = 1 - v.
+    const x = maskU(layout, column, u) * image.width - 0.5;
+    const y = (1 - v) * image.height - 0.5;
     const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
-    const at = (px: number, py: number) => source[(Math.max(0, Math.min(canvas.height - 1, py)) * canvas.width
-      + Math.max(0, Math.min(canvas.width - 1, px))) * 4] / 255;
+    const at = (px: number, py: number) => image.data[(Math.max(0, Math.min(image.height - 1, py)) * image.width
+      + Math.max(0, Math.min(image.width - 1, px))) * 4] / 255;
     return (1 - fy) * ((1 - fx) * at(ix, iy) + fx * at(ix + 1, iy))
       + fy * ((1 - fx) * at(ix, iy + 1) + fx * at(ix + 1, iy + 1));
   };
@@ -55,8 +57,9 @@ async function run() {
     4, 16, 1, 64, 34, 136, 160, 130, 40, 10, 42, 168, 162, 138, 170];
   let maxError = 0, samples = 0, changedFromClassic = 0;
   let maxSeamExposure = 0, seamSamples = 0;
-  for (const [column, bits] of configurations.entries()) {
-    const cx = column < 16 ? 2 + column % 4 : 2, cy = 2;
+  for (const [entry, bits] of configurations.entries()) {
+    const column = built.columnOf(bits);
+    const cx = entry < 16 ? 2 + entry % 4 : 2, cy = 2;
     state.terrain = new Array(48).fill(2);
     offsets.forEach(([dx, dy], bit) => { if (bits & 1 << bit) state.terrain[(cy + dy) * state.width + cx + dx] = 1; });
     const initial = checksumState(state);
@@ -77,9 +80,10 @@ async function run() {
     };
     const pixels = await draw(true), classic = await draw(false);
     // Unlike the interior source-sampling test, these probe the join to an
-    // opaque water tile. A truncated fade exposes sand along the tile grid.
-    if (column < 16) for (const t of [.05, .15, .25, .35, .45, .55, .65, .75, .85, .95]) {
-      const [u, v] = [[t, .99], [.01, t], [.99, t], [t, .01]][Math.floor(column / 4)];
+    // opaque water tile. A window that had not finished its fade would
+    // expose sand along the tile grid.
+    if (entry < 16) for (const t of [.05, .15, .25, .35, .45, .55, .65, .75, .85, .95]) {
+      const [u, v] = [[t, .99], [.01, t], [.99, t], [t, .01]][Math.floor(entry / 4)];
       const iso = worldToIso(cx + u, cy + v);
       const px = Math.floor((iso.x - centre.x) * 2 + size / 2);
       const py = Math.floor((iso.y - centre.y) * 2 + size / 2);

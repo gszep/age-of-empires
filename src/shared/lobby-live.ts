@@ -27,6 +27,10 @@
  *   attached. Humans command through `ArmyMatch.submitHuman`, bound to the
  *   seat of the authenticated socket. A browser is sent only its own seat's
  *   observation.
+ * - Chat (#318) is relayed out of band: sanitized, rate-limited per socket,
+ *   routed by the audience — everyone for `all`, only the sender's team for
+ *   `team` — and never enqueued as a command, so ticks, hashes, the in-memory
+ *   recording and replay playback stay byte-identical.
  * - The authoritative result is read after every tick. The match ends once:
  *   the timer and every model controller stop, every attached browser gets
  *   the result, later commands are refused, and a reconnect is shown the same
@@ -42,19 +46,23 @@ import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Strategy } from '../headless/runner';
 import { ARMY_DISABLED_SETTINGS, type ArmyScenarioOptions, type ArmySeatSetup } from '../sim/army-scenario';
+import { sameSide } from '../sim/army-teams';
 import { civilizationRules } from '../sim/civilizations';
+import { FlareRateLimiter, validateFlareCoords } from './flare';
 import { FALLBACK_RULES, TICK_SECONDS, type GameRules } from '../sim/data';
 import { validPopulationLimit } from '../sim/population';
 import { matchOver } from '../sim/regicide';
 import type { Command, GameState, PlayerId } from '../sim/types';
 import { ArmyMatch, type AppliedCommandBatch } from './army-match';
-import type { RosterRules } from './army-roster';
+import { SEAT_COUNT_MAX, type RosterRules } from './army-roster';
+import { coopLobbyActions, coopScenario, type CoopScenarioKind } from './coop-scenario';
 import { IN_FLIGHT, PER_MINUTE, type LobbyControlAction, type LobbyState } from './lobby';
 import { createLobbyRoom, HOST_SEAT, LOBBY_ROOM_ERRORS, type LobbyLaunch, type LobbyRoomError } from './lobby-room';
 import {
   LOBBY_LIVE_PATH, LOBBY_LIVE_REFUSED, LOBBY_LIVE_REPLACED,
   type LiveLaunchInfo, type LiveResult, type LiveServerMessage, type LiveView,
 } from './lobby-live-protocol';
+import { CHAT_PER_SECOND, ChatRateWindow, chatAudienceOf, chatDeliveredTo, sanitizeChatText, type ChatSeatInfo } from './chat';
 import { DEFAULT_GAME_SPEED, SHARED_SPEEDS } from './protocol';
 
 /** Boards `createArmyGame` deals for an army match. */
@@ -71,7 +79,11 @@ export const LIVE_REFUSALS = Object.freeze({
   notStarted: 'The match has not started.',
   command: 'Invalid command',
   flood: 'Too many orders; slow down.',
+  flare: 'Invalid flare: it needs a spot on the map.',
   over: 'The match is over.',
+  chat: 'Invalid chat message.',
+  chatTeam: 'Team chat needs a seat on a team.',
+  chatFlood: 'Too many chat messages; slow down.',
 });
 
 const HELLO_TIMEOUT_MS = 5_000;
@@ -95,9 +107,17 @@ export interface AuthorizedModelSeat {
 export interface PrivateLobbyHostOptions {
   /** Lobby roster policy. `enabledModels: []` is an all-human room. */
   readonly rules: RosterRules;
+  /** Army seats in the room, 3 to 5 (2v1, 2v2 or 2v3); default five. */
+  readonly seats?: number;
   /** Exact `Origin` values of the pages allowed to connect. */
   readonly allowedOrigins: readonly string[];
-  /** Loopback port; omitted or 0 picks a free one. */
+  /** Explicit bind address; defaults strictly to loopback `127.0.0.1`. */
+  readonly host?: string;
+  /** Explicit `Host` hostnames/IPs allowed on upgrade when binding a LAN host or proxy. */
+  readonly allowedHosts?: readonly string[];
+  /** Must be explicitly true (and paired with `allowedHosts`) to bind `0.0.0.0` or `::`. */
+  readonly allowWildcardBind?: boolean;
+  /** Loopback or LAN port; omitted or 0 picks a free one. */
   readonly port?: number;
   readonly gameRules?: GameRules;
   /** Pre-authorized model seats by seat id. Omitted: no model seat is ever granted. */
@@ -110,6 +130,11 @@ export interface PrivateLobbyHostOptions {
   readonly decisionIntervalMs?: number;
   /** Minimum milliseconds between observations sent to a seat. */
   readonly viewIntervalMs?: number;
+  /** Hand-authored co-op scenario (#316): the room opens pre-dealt with two
+   * allied human seats and one or two live-model opponents, on the scenario's
+   * fixed seed and map. The opponents need pre-authorized `models` grants
+   * exactly like any model seat; nothing is silently substituted. */
+  readonly preset?: CoopScenarioKind;
 }
 
 export interface PrivateLobbyHostStatus {
@@ -142,6 +167,7 @@ export interface LiveRecording {
 
 /** The capability handed to the creating process only. */
 export interface PrivateLobbyHost {
+  readonly host: string;
   readonly port: number;
   readonly roomId: string;
   readonly hostToken: string;
@@ -160,10 +186,49 @@ interface Connection {
   lastFog?: string;
   windowStart: number;
   commands: number;
+  /** #318: chat is rate-limited per socket, out of band from commands. */
+  readonly chatWindow: ChatRateWindow;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '::', '[::]', '*']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function normalizeHostname(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) return trimmed.slice(1, -1);
+  return trimmed;
+}
+
+function validHostToken(raw: string): boolean {
+  const h = normalizeHostname(raw);
+  return h.length > 0 && !/[\s/?#@\\]/.test(h);
+}
+
+function formatHostHeader(hostname: string, port: number): string {
+  const norm = normalizeHostname(hostname);
+  return norm.includes(':') ? `[${norm}]:${port}` : `${norm}:${port}`;
+}
+
+function extractHostHeaderHostname(hostHeader: string): string | undefined {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end > 1 ? trimmed.slice(1, end) : undefined;
+  }
+  const colon = trimmed.lastIndexOf(':');
+  return colon > 0 ? trimmed.slice(0, colon) : trimmed || undefined;
+}
+
+/** Format ready-to-paste human seat join URLs for the private links file. */
+export function formatSeatJoinLinks(links: { readonly hostLink: string; readonly inviteLink: string }): string[] {
+  return [
+    `Seat 1 (Host/Ysgramor): ${links.hostLink}`,
+    `Seat 2 (Ally/Artemis): ${links.inviteLink}`,
+  ];
+}
 
 /** The authoritative terminal result of a state, or nothing while it is live. */
 export function liveResult(state: Pick<GameState, 'winner' | 'draw' | 'teamVictory'>): LiveResult | undefined {
@@ -191,6 +256,18 @@ function limited(strategy: Strategy, perMinute: number): Strategy {
 }
 
 export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): Promise<PrivateLobbyHost> {
+  const bindHost = (options.host ?? '127.0.0.1').trim();
+  if (!validHostToken(bindHost)) throw new Error('invalid lobby host bind address');
+  const isWildcard = WILDCARD_HOSTS.has(normalizeHostname(bindHost));
+  if (isWildcard && (!options.allowWildcardBind || !options.allowedHosts?.length)) {
+    throw new Error('refusing wildcard lobby host bind without explicit allowWildcardBind and allowedHosts');
+  }
+  const explicitAllowedHosts = (options.allowedHosts ?? []).map(h => {
+    if (!validHostToken(h) || WILDCARD_HOSTS.has(normalizeHostname(h))) {
+      throw new Error('invalid allowed host entry');
+    }
+    return normalizeHostname(h);
+  });
   const origins = new Set(options.allowedOrigins);
   if (!origins.size || [...origins].some(origin => typeof origin !== 'string' || !/^https?:\/\/[^/\s]+$/.test(origin))) {
     throw new Error('a private lobby host needs explicit page origins');
@@ -205,21 +282,39 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
       throw new Error('invalid pre-authorized model seat');
     }
   }
-  const decisionTicks = Math.max(1, Math.floor(options.decisionIntervalTicks ?? 20));
-  const viewIntervalMs = Math.max(10, options.viewIntervalMs ?? 125);
   const tickMs = TICK_SECONDS * 1000 / speed;
+  const decisionTicks = options.decisionIntervalTicks !== undefined
+    ? Math.max(1, Math.floor(options.decisionIntervalTicks))
+    : options.decisionIntervalMs !== undefined
+      ? Math.max(1, Math.min(20, Math.floor(options.decisionIntervalMs / tickMs)))
+      : 20;
+  const viewIntervalMs = Math.max(10, options.viewIntervalMs ?? 125);
+  // A bad scenario name is refused before anything opens.
+  const preset = options.preset !== undefined ? coopScenario(options.preset) : undefined;
   const policy: RosterRules = {
     availableCivs: [...options.rules.availableCivs],
     enabledModels: options.rules.enabledModels.map(({ providerID, id, variant }) =>
       ({ providerID, id, ...(variant !== undefined ? { variant } : {}) })),
   };
 
-  const { room, host, inviteToken } = createLobbyRoom(options.rules);
+  const { room, host, inviteToken } = createLobbyRoom(options.rules, preset ? preset.seatCount : options.seats);
+  if (preset) {
+    // The hand-authored co-op draft (#316) is dealt through the reviewed
+    // reducer as ordinary host actions, before any browser connects: the
+    // room opens pre-dealt, and a human host could have clicked the same
+    // setup. An unfavourable action is a startup error, never a half-dealt
+    // room; a no-op (value already dealt) is fine.
+    for (const action of coopLobbyActions(preset, options.rules)) {
+      const applied = room.dispatch(host.sessionToken, action);
+      if (!applied.ok) throw new Error(`the co-op scenario could not be dealt: ${applied.error}`);
+    }
+  }
   // No browser is attached yet: the host must authenticate like everyone else.
   room.seatDisconnected(HOST_SEAT);
 
   const all = new Set<Connection>();
   const seats = new Map<number, Connection>();
+  const flareLimiter = new FlareRateLimiter();
   let match: ArmyMatch | undefined;
   let launchInfo: LiveLaunchInfo | undefined;
   let launches = 0;
@@ -473,17 +568,68 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
     broadcastLobby();
   }
 
+  /** One shared per-second admission window for orders and flares (#316):
+   * either kind of burst is bounded by the same ceiling. */
+  function admit(conn: Connection): boolean {
+    const now = Date.now();
+    if (now - conn.windowStart >= 1000) { conn.windowStart = now; conn.commands = 0; }
+    return ++conn.commands <= MAX_COMMANDS_PER_SECOND;
+  }
+
   function command(conn: Connection, input: unknown): void {
     const reject = (reason: string) => send(conn, { type: 'rejected', reason });
     if (!match) { reject(LIVE_REFUSALS.notStarted); return; }
     if (ended) { reject(LIVE_REFUSALS.over); return; }
-    const now = Date.now();
-    if (now - conn.windowStart >= 1000) { conn.windowStart = now; conn.commands = 0; }
-    if (++conn.commands > MAX_COMMANDS_PER_SECOND) { reject(LIVE_REFUSALS.flood); return; }
+    if (!admit(conn)) { reject(LIVE_REFUSALS.flood); return; }
     if (!isRecord(input)) { reject(LIVE_REFUSALS.command); return; }
     // The seat comes from the authenticated socket, never from the message:
     // `submitHuman` refuses an order that names any other seat.
     match.submitHuman(conn.seat as PlayerId, input as unknown as Command, reject);
+  }
+
+  function flare(conn: Connection, message: Record<string, unknown>): void {
+    const reject = (reason: string) => send(conn, { type: 'rejected', reason });
+    if (!match) { reject(LIVE_REFUSALS.notStarted); return; }
+    if (ended) { reject(LIVE_REFUSALS.over); return; }
+    const coords = validateFlareCoords(message.x, message.y, match.state.width, match.state.height);
+    if (!coords) { reject(LIVE_REFUSALS.flare); return; }
+    if (!flareLimiter.allow(conn)) { reject('Too many flares'); return; }
+    const sender = conn.seat as PlayerId;
+    const packet: LiveServerMessage = { type: 'flare', player: sender, x: coords.x, y: coords.y };
+    for (const [seatId, targetConn] of seats) {
+      if (sameSide(match.state, seatId as PlayerId, sender)) send(targetConn, packet);
+    }
+  }
+
+  /** Every seat's team as the relay currently knows it: the lobby draft before
+   * launch, the launched roster after (#318). Teamless seats stay undefined. */
+  function seatTeams(): Map<number, number | undefined> {
+    const teams = new Map<number, number | undefined>();
+    if (room.phase === 'lobby') {
+      for (const seat of room.snapshot().lobby.seats) teams.set(seat.id, seat.team);
+    } else if (launchInfo) {
+      for (const seat of launchInfo.seats) teams.set(seat.id, seat.team);
+    }
+    return teams;
+  }
+
+  /** Relay one chat line (#318). Out of band by construction: no command is
+   * enqueued, so ticks, hashes and `recording()` stay byte-identical. Chat is
+   * allowed in both phases and after the match ends — the seats may talk —
+   * but only the audience the sender's team covers hears it. */
+  function chat(conn: Connection, message: Record<string, unknown>): void {
+    const reject = (reason: string) => send(conn, { type: 'rejected', reason });
+    const audience = chatAudienceOf(message.audience);
+    const text = sanitizeChatText(message.text);
+    if (!audience || !text) { reject(LIVE_REFUSALS.chat); return; }
+    if (!conn.chatWindow.allows(Date.now())) { reject(LIVE_REFUSALS.chatFlood); return; }
+    const teams = seatTeams();
+    const sender: ChatSeatInfo = { seat: conn.seat!, team: teams.get(conn.seat!) };
+    if (audience === 'team' && sender.team === undefined) { reject(LIVE_REFUSALS.chatTeam); return; }
+    for (const [seat, other] of seats) {
+      if (!chatDeliveredTo(sender, audience, { seat, team: teams.get(seat) })) continue;
+      send(other, { type: 'chat', chat: { from: sender.seat, audience, text } });
+    }
   }
 
   function receive(conn: Connection, message: unknown): void {
@@ -496,6 +642,8 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
     if (seats.get(conn.seat) !== conn) return;
     if (message.type === 'lobby') lobbyAction(conn, message.action);
     else if (message.type === 'command') command(conn, message.command);
+    else if (message.type === 'flare') flare(conn, message);
+    else if (message.type === 'chat') chat(conn, message);
     else conn.ws.close(LOBBY_LIVE_REFUSED);
   }
 
@@ -505,12 +653,20 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
   });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
   let port = 0;
+  let boundHost = bindHost;
+  let allowedHostHeaders = new Set<string>();
   const admissible = (request: IncomingMessage): boolean => {
     if (request.url !== LOBBY_LIVE_PATH) return false;
     const hostHeader = request.headers.host;
-    if (hostHeader !== `127.0.0.1:${port}` && hostHeader !== `localhost:${port}`) return false;
+    if (typeof hostHeader !== 'string' || !allowedHostHeaders.has(hostHeader.toLowerCase())) return false;
     const origin = request.headers.origin;
-    return typeof origin === 'string' && origins.has(origin);
+    if (typeof origin !== 'string' || !origins.has(origin)) return false;
+    let originHost: string;
+    try { originHost = normalizeHostname(new URL(origin).hostname); } catch { return false; }
+    const reqHost = extractHostHeaderHostname(hostHeader);
+    if (!reqHost) return false;
+    if (originHost !== reqHost && !(LOOPBACK_HOSTS.has(originHost) && LOOPBACK_HOSTS.has(reqHost))) return false;
+    return true;
   };
   http.on('upgrade', (request, socket, head) => {
     if (closed || all.size >= MAX_SOCKETS || !admissible(request)) {
@@ -518,7 +674,7 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
       return;
     }
     sockets.handleUpgrade(request, socket, head, ws => {
-      const conn: Connection = { ws, windowStart: 0, commands: 0 };
+      const conn: Connection = { ws, windowStart: 0, commands: 0, chatWindow: new ChatRateWindow(CHAT_PER_SECOND) };
       all.add(conn);
       const helloTimer = setTimeout(() => { if (conn.seat === undefined) ws.close(LOBBY_LIVE_REFUSED); }, HELLO_TIMEOUT_MS);
       ws.on('message', (bytes, isBinary) => {
@@ -538,12 +694,21 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
   });
   await new Promise<void>((resolve, reject) => {
     http.once('error', reject);
-    http.listen(options.port ?? 0, '127.0.0.1', resolve);
+    http.listen(options.port ?? 0, bindHost, resolve);
   });
-  port = (http.address() as AddressInfo).port;
+  const address = http.address() as AddressInfo;
+  port = address.port;
+  boundHost = address.address;
+  const hostCandidates = new Set<string>(explicitAllowedHosts);
+  if (!isWildcard) hostCandidates.add(normalizeHostname(bindHost));
+  if (normalizeHostname(bindHost) === '127.0.0.1' && explicitAllowedHosts.length === 0) {
+    hostCandidates.add('localhost');
+  }
+  allowedHostHeaders = new Set([...hostCandidates].map(h => formatHostHeader(h, port)));
   reconcileGrants();
 
   return {
+    host: boundHost,
     port,
     roomId: room.id,
     hostToken: host.sessionToken,

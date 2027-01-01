@@ -40,7 +40,8 @@ export interface OpenCodeLiveOptions {
   model: OpenCodeModelRef;
   /** Seat this factory's strategies issue commands for (#374). Defaults to
    * the legacy live P2 seat; army seats 3..5 validate replies with the
-   * strict opt-in army command schema instead of the two-player wire enum. */
+   * strict opt-in army command schema instead of the two-player wire enum.
+   * Private lobby model seats play their own seat through this field (#380). */
   seat?: PlayerId;
   /** Per-call timeout in ms. Defaults to strategy default (30s). */
   timeoutMs?: number;

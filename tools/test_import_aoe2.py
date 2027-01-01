@@ -2897,70 +2897,88 @@ class UiImportIntegrationTest(unittest.TestCase):
         self.assertGreater(int(surrounded[24, 44:53].mean()), 120)
         self.assertLess(int(surrounded[24, 0:4].mean()), 20)
 
-    def test_de_blend_windows_face_their_neighbours_and_keep_authored_contours(self):
+    def test_de_blend_ramps_are_authored_complete_fades_and_hole_keeps_an_islet(self):
+        """The renderer composes every configuration's window from one ramp
+        per family (#320), so the ramp itself is the published contract: it
+        must be the sheet's own border fades, complete at both ends, and the
+        four-edge window must keep a surrounded tile's centre."""
         import numpy as np
-        from import_blends import DE_FAMILIES, de_masks
+        from import_blends import DE_FAMILIES, DE_SHORE_TILE, DE_TILE, border_ramp, hole_window
         directory = ROOT / "depot_813782/resources/_common/terrain/blends"
-        for family in DE_FAMILIES.values():
-            masks = de_masks(directory / f"{family}.png")
-            self.assertEqual(len(masks), 31)
-            for index, mask in enumerate(masks[:16]):
-                # Sample the middle of the edge to exclude its two corner fades.
-                middle = slice(mask.shape[0] // 4, mask.shape[0] * 3 // 4)
-                edges = [mask[-8:, middle].mean(), mask[middle, :8].mean(),
-                         mask[middle, -8:].mean(), mask[:8, middle].mean()]
-                facing = index // 4
-                opposite = [3, 2, 1, 0][facing]
-                self.assertGreater(edges[facing] - edges[opposite], 150, (family, index))
-            for index, corner in [(16, 3), (17, 2), (18, 0), (19, 1)]:
-                mask = masks[index]
-                corners = [mask[:8, :8].mean(), mask[:8, -8:].mean(),
-                           mask[-8:, -8:].mean(), mask[-8:, :8].mean()]
-                self.assertEqual(int(np.argmax(corners)), corner, (family, index))
-            centre = masks[30].shape[0] // 2
-            self.assertLess(masks[30][centre-4:centre+4, centre-4:centre+4].mean(), 30, family)
-            self.assertGreater(masks[30][:8, :8].mean(), 220, family)
-            # Adjacent edge pairs leave only the opposite corner uncovered.
-            for index, low_corner in [(22, 3), (23, 2), (24, 0), (25, 1)]:
-                mask = masks[index]
-                corners = [mask[:4, :4].mean(), mask[:4, -4:].mean(),
-                           mask[-4:, -4:].mean(), mask[-4:, :4].mean()]
-                self.assertEqual(int(np.argmin(corners)), low_corner, (family, index))
-            for index, missing in [(26, 3), (27, 1), (28, 0), (29, 2)]:
-                mask = masks[index]
-                centre = mask.shape[0] // 2
-                middle = slice(centre - 4, centre + 4)
-                edges = [mask[-4:, middle].mean(), mask[middle, :4].mean(),
-                         mask[middle, -4:].mean(), mask[:4, middle].mean()]
-                for edge in range(4):
-                    if edge != missing:
-                        self.assertGreater(edges[edge] - edges[missing], 40, (family, index))
-            # The source's 50%-alpha contour varies within a tile. It must not
-            # turn into a synthetic constant-width diagonal feather.
-            crossings = (masks[0][:, 4:-4] >= 128).argmax(axis=0)
-            self.assertGreater(int(crossings.max() - crossings.min()), 4, family)
+        for mode, family in DE_FAMILIES.items():
+            tile = DE_SHORE_TILE if family == "watershore" else DE_TILE
+            with Image.open(directory / f"{family}.png") as image:
+                sheet = np.asarray(image.convert("RGB"))[:, :, 0].astype(float) / 255
+            ramp = border_ramp(sheet, tile)
+            self.assertEqual(len(ramp), tile, family)
+            # A fade completes: fully transparent at the tile's far side,
+            # fully opaque at the blend edge it meets water along. The ends
+            # are forced so the composed algebra closes exactly.
+            self.assertEqual(float(ramp[0]), 0.0, family)
+            self.assertEqual(float(ramp[-1]), 1.0, family)
+            # The bands the ramp averages must themselves be complete fades:
+            # a band that stopped mid-fade would have its shortfall stretched
+            # to full instead of composed away. The sheets end their fades
+            # within a few percent of full (edge dither, not truncation).
+            top = sheet[0:tile, tile:512 - tile].mean(axis=1)
+            left = sheet[tile:512 - tile, 0:tile].mean(axis=0)
+            self.assertGreater(float(top[-1]), 0.8, family)
+            self.assertGreater(float(left[-1]), 0.8, family)
+            # The fade is the authored one, not an invented curve: the two
+            # complete bands normalized, averaged and normalized once more,
+            # exactly as border_ramp builds it.
+            normalized = [top / top[-1], left / left[-1]]
+            mean = np.mean(normalized, axis=0)
+            expected = np.clip(mean / mean[-1], 0, 1)
+            expected[0] = 0.0
+            self.assertTrue(np.allclose(ramp, expected, atol=1e-12), family)
+            # A real fade: non-decreasing within the sheets' dither, and
+            # nearly complete before the forced inner end. Where along the
+            # tile each family places its transition is the sheet's own
+            # choice (landland spreads it, farmland keeps the tile flat and
+            # fades at the edge); the composition only needs the curve.
+            self.assertGreaterEqual(float(np.diff(ramp).min()), -0.005, family)
+            self.assertGreaterEqual(float(ramp[:-1].max()), 0.9, family)
+            # The four-edge window keeps a surrounded tile's centre (an
+            # islet) rather than the union's mid-fade middle.
+            hole = hole_window(np.round(sheet * 255).astype(np.uint8), tile)
+            centre = tile // 2
+            self.assertLess(hole[centre - 4:centre + 4, centre - 4:centre + 4].mean(), 30, family)
+            for corner in (hole[:8, :8], hole[:8, -8:], hole[-8:, -8:], hole[-8:, :8]):
+                self.assertGreater(corner.mean(), 200, family)
+            # The hole meets only water, but a authored fade floor still
+            # shows: record how close its edges come to full opacity.
+            edges = [hole[0, :].mean(), hole[:, -1].mean(), hole[-1, :].mean(), hole[:, 0].mean()]
+            self.assertGreater(min(edges), 200, family)
 
-    def test_de_blend_publication_is_deterministic_and_contains_original_samples(self):
+    def test_de_blend_publication_is_deterministic_and_carries_the_authored_fades(self):
         import numpy as np
-        from import_blends import DE_FAMILIES, GUTTER, de_masks, publish_de_masks
+        from import_blends import DE_FAMILIES, DE_SHORE_TILE, DE_TILE, border_ramp, hole_window, publish_de_masks
         directory = ROOT / "depot_813782/resources/_common/terrain/blends"
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             (out / "blends").mkdir()
             metadata, hashes = publish_de_masks(directory, out)
-            first = {entry["image"]: (out / entry["image"]).read_bytes() for entry in metadata["modes"].values()}
+            first = {name: (out / name).read_bytes() for name in metadata["holes"].values()}
             again, again_hashes = publish_de_masks(directory, out)
             self.assertEqual((metadata, hashes), (again, again_hashes))
             for name, data in first.items():
                 self.assertEqual(data, (out / name).read_bytes())
+            self.assertEqual(sorted(metadata["ramps"]), sorted(str(mode) for mode in DE_FAMILIES))
+            self.assertEqual(
+                metadata["holes"],
+                {str(mode): f"blends/de-hole-{family}.png" for mode, family in DE_FAMILIES.items()},
+            )
             for mode, family in DE_FAMILIES.items():
-                entry = metadata["modes"][str(mode)]
-                sheet = np.asarray(Image.open(out / entry["image"]))
-                tile = entry.get("tile", metadata["tile"])[0]
-                for index, mask in enumerate(de_masks(directory / f"{family}.png")):
-                    x = index * (tile + 2 * GUTTER)
-                    self.assertTrue(np.array_equal(sheet[:, x + GUTTER:x + GUTTER + tile], mask))
-                    self.assertTrue((sheet[:, x:x + GUTTER] == mask[:, :1]).all())
+                tile = DE_SHORE_TILE if family == "watershore" else DE_TILE
+                with Image.open(directory / f"{family}.png") as image:
+                    sheet = np.asarray(image.convert("RGB"))[:, :, 0].astype(float) / 255
+                self.assertEqual(
+                    metadata["ramps"][str(mode)],
+                    [round(float(value), 5) for value in border_ramp(sheet, tile)],
+                )
+                hole = np.asarray(Image.open(out / metadata["holes"][str(mode)]))
+                self.assertTrue(np.array_equal(hole, hole_window(np.round(sheet * 255).astype(np.uint8), tile)))
             published = Path("public/imported/aoe2/manifest.json")
             if published.is_file():
                 manifest = json.loads(published.read_text())

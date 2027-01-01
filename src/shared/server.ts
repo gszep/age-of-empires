@@ -9,11 +9,13 @@ import { launchSeed, validGameMode, validMatchSetup } from '../match-setup';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
-import { assertSeatInvariant } from '../sim/army-teams';
+import { assertSeatInvariant, sameSide, teamOfSeat } from '../sim/army-teams';
+import { FlareRateLimiter, validateFlareCoords } from './flare';
 import { validateCommand } from '../protocol/validate';
 import { observe, describeObservation } from '../sim/observe';
 import type { PlayerId } from '../sim/types';
 import { SharedMatch, type LiveControllerMap } from './match';
+import { CHAT_PER_SECOND, ChatRateWindow, chatAudienceOf, chatDeliveredTo, sanitizeChatText, type ChatWire } from './chat';
 import { SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage, type SharedLiveSeatStatus } from './protocol';
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
@@ -142,6 +144,10 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024,
         perMessageDeflate: SNAPSHOT_COMPRESSION });
       const players = new Map<WebSocket, PlayerId>();
+      const flareLimiter = new FlareRateLimiter();
+      // #318: one chat send window per socket; chat is out-of-band, so it has
+      // no place in the tick stream, the checkpoint or any hash.
+      const chatWindows = new Map<WebSocket, ChatRateWindow>();
       const spectators = new Set<WebSocket>();
       const allViewers = () => [...players.keys(), ...spectators];
       const hasActiveViewers = () => players.size > 0 || (dualAgents && spectators.size > 0);
@@ -394,6 +400,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 }
                 pristine = false;
                 players.set(ws, player);
+                chatWindows.set(ws, new ChatRateWindow(CHAT_PER_SECOND));
                 if (player === 2) match.humanTwo = true;
                 updateLiveActivity();
                 send(ws, match.snapshot());
@@ -407,6 +414,30 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
               if (message.type === 'command') {
                 if (!validateCommand(message.command)) { error('Invalid command'); return; }
                 match.enqueue(player, message.command, error);
+              } else if (message.type === 'flare') {
+                const coords = validateFlareCoords(message.x, message.y, match.state.width, match.state.height);
+                if (!coords) { error('Invalid flare coordinates'); return; }
+                if (!flareLimiter.allow(ws)) { error('Too many flares'); return; }
+                const packet: HostMessage = { type: 'flare', player, x: coords.x, y: coords.y };
+                for (const [targetWs, targetPlayer] of players) {
+                  if (sameSide(match.state, targetPlayer, player)) send(targetWs, packet);
+                }
+              } else if (message.type === 'chat') {
+                // #318: relayed as chat, never enqueued as a command. The
+                // sender is the socket's own seat; the text is sanitized
+                // before it reaches anyone. Team chat needs an army match —
+                // a legacy 1v1 has no team for it to stay inside.
+                const audience = chatAudienceOf(message.audience);
+                const text = sanitizeChatText(message.text);
+                if (!audience || !text) { error('Invalid chat message'); return; }
+                if (!chatWindows.get(ws)!.allows(Date.now())) { error('Chat: too many messages, slow down'); return; }
+                const teamOf = (seat: PlayerId) => teamOfSeat(match.state, seat);
+                if (audience === 'team' && teamOf(player) === undefined) { error('Team chat needs a team match'); return; }
+                const chat: ChatWire = { from: player, audience, text };
+                for (const [peer, seat] of players) {
+                  if (chatDeliveredTo({ seat: player, team: teamOf(player) }, audience, { seat, team: teamOf(seat) }))
+                    send(peer, { type: 'chat', chat });
+                }
               } else if (message.type === 'settings') {
                 if (typeof message.paused === 'boolean') match.settings.paused = message.paused;
                 if (Number.isInteger(message.speed) && message.speed >= 0 && message.speed < SHARED_SPEEDS.length) match.settings.speed = message.speed;
@@ -443,6 +474,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
             }
             if (!players.has(ws)) return;
             players.delete(ws);
+            chatWindows.delete(ws);
             snapshotBytes.delete(ws);
             if (![...players.values()].includes(player)) {
               match.settings.paused = true;
@@ -490,6 +522,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         for (const socket of sockets.clients) socket.terminate();
         players.clear();
         spectators.clear();
+        chatWindows.clear();
         snapshotBytes.clear();
         sockets.close();
         server.httpServer!.off('upgrade', upgrade);

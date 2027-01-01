@@ -516,7 +516,7 @@ function stampBuildingOntoGrid(
   // not it is finished — the DAT gives it no collision height and no
   // obstruction class (issue #40).
   if (building?.passable) return;
-  const open = entity.buildProgress === undefined && building?.passableForOwner
+  const open = entity.buildProgress === undefined && building?.passableForOwner && !entity.gateLocked
     && (entity.gateState === 'open' || (planGateApproach && forOwner !== undefined
       && sameSide(state, entity.owner, forOwner) && entity.gateState !== 'blocked'));
   if (open && building.gateOpening === undefined) return;
@@ -1309,6 +1309,17 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
   const solidPiles = solidPilesFor(state);
   const solidPileIds = solidPiles.length ? solidPileIdsFor(state) : undefined;
   const includeTrees = (state.solidResourceVersion ?? 0) >= 2;
+  // v20 motion: co-mining/foraging/chopping co-travellers whose discs overlap
+  // past half the contact distance are stacked on top of each other (#365,
+  // #413), not brushing past. The quarter-stride contribution let a
+  // gold-disc rim funnel hold two co-miners at 0.158 tiles for over a
+  // second, where native DE keeps >= 0.2968 tiles between moving
+  // villagers (#349 telemetry). Such a pair now unstacks by yielding from
+  // its proposed walking endpoint (#371 discipline: never more than one
+  // walking step of separation, never more than one stride of net
+  // displacement). Formats through 19 keep their recorded steering
+  // byte-identically; non-gatherer traffic keeps brushing past as before.
+  const severeUnstack = !!state.controlFeelVersion && (state.solidResourceVersion ?? 0) >= 2;
   const solidGatherer = (unit: Entity): boolean => {
     if (unit.kind !== 'villager') return false;
     const order = unit.order;
@@ -1321,7 +1332,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     && violatesSolidPile(solidPiles, px, py, unit.radius);
   const walkers: {
     unit: Entity; from: StepStart; settling: boolean; working: boolean; anchored: boolean;
-    resting: boolean; traveling: boolean; engaged: boolean; evasive: boolean;
+    resting: boolean; traveling: boolean; engaged: boolean; evasive: boolean; severe: boolean;
     dx: number; dy: number; left: number; x: number; y: number;
   }[] = [];
   for (let i = 0; i < units.length; i++) {
@@ -1345,7 +1356,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     const resting = holdGround && settling && !dx && !dy && !isTraveling(from);
     const anchored = (holdGround && working && (resting || !!unit.carrying)) || engaged;
     walkers.push({
-      unit, from, settling, working, anchored, resting, traveling, engaged, evasive: false,
+      unit, from, settling, working, anchored, resting, traveling, engaged, evasive: false, severe: false,
       dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0,
     });
   }
@@ -1378,6 +1389,14 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
       if (squared >= contact * contact) continue;
       const gap = contact - Math.sqrt(squared);
       if (gap < (solo ? 1e-5 : 2e-5)) continue;
+      // A pair of solid gatherers overlapped past half the contact
+      // distance is bodies stacked on top of each other (#365), not a
+      // passing stride: remember it so the commit below makes these
+      // co-travellers yield apart in v20 matches. The evasive sidestep
+      // already commits at full strength, and non-gatherer traffic keeps
+      // the recorded quarter-stride steering.
+      if (severeUnstack && !solo && gap + gap > contact
+        && solidGatherer(a.unit) && solidGatherer(b.unit)) { a.severe = true; b.severe = true; }
       // Retain the #83 symmetry breaker, without choosing a fixed axis.
       const bias = 1e-6;
       const idA = a.unit.id;
@@ -1399,7 +1418,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     }
   }
   const v20ArcCap = !!state.controlFeelVersion && includeTrees;
-  for (const { unit, from, settling, anchored, resting, engaged, evasive, dx, dy, x, y } of walkers) {
+  for (const { unit, from, settling, anchored, resting, engaged, evasive, severe, dx, dy, x, y } of walkers) {
     if (anchored || (!x && !y)) continue;
     const walked = Math.hypot(dx, dy);
     const step = settling
@@ -1430,6 +1449,39 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
         entityId: unit.id, from: proposed, to: { x: px, y: py },
       });
       continue;
+    }
+    // A stacked v20 gatherer unstacks by yielding from its proposed walking
+    // endpoint, never by a budget-breaking stride: the correction rides the
+    // accumulated push direction, capped both to one walking step of
+    // separation from the proposed endpoint and to one stride of net
+    // displacement from the tick start (#371), so a solid-disc rim funnel
+    // cannot hold the pair overlapped while both keep walking (#365, #413).
+    // A push with no room left (a full stride sideways) falls through to
+    // the ordinary gentle steering below; settling keeps its own commit.
+    if (severeUnstack && severe && !settling) {
+      const push = Math.hypot(x, y);
+      const stride = unitRulesForEntity(state, unit).speed * TICK_SECONDS;
+      if (push > 1e-12 && walked < stride + 1e-12) {
+        const ux = x / push, uy = y / push;
+        const along = dx * ux + dy * uy;
+        const room = Math.max(0, along * along + stride * stride - walked * walked);
+        const give = Math.min(push, stride, -along + Math.sqrt(room));
+        if (give > 1e-12) {
+          const px = unit.position.x + ux * give, py = unit.position.y + uy * give;
+          const tx = Math.floor(px), ty = Math.floor(py);
+          const blockedTile = (tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+            && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty);
+          if (!blockedTile && !refusesSolidPile(unit, from, px, py)) {
+            const proposed = separationObserver ? { ...unit.position } : undefined;
+            unit.position.x = px;
+            unit.position.y = py;
+            if (proposed) notifyMotionObserver(separationObserver!, state, {
+              entityId: unit.id, from: proposed, to: { x: px, y: py },
+            });
+            continue;
+          }
+        }
+      }
     }
     // Turn by at most a quarter-step and lose at most 5% of the stride.
     const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));

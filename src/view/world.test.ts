@@ -5,7 +5,7 @@ import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_
 import { MINIMAP_UNEXPLORED } from './minimap';
 import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
-import { maskU, type ContentAssets } from './assets';
+import { maskU, nativeMaskLayout, type ContentAssets } from './assets';
 
 /** Perpendicular distance from a point to the infinite line through a and b. */
 const lineDistance = (
@@ -414,7 +414,8 @@ describe('meshes that lie on the ground', () => {
     const uv = native.geometry.getAttribute('uv1');
     // Tile (0,0) has water across +x: mask 8. Square TL/TR/BR/BL maps
     // to north/west/south/east in the projected world, with PNG v inverted.
-    const layout = { ...assets.blends!.native, tile: [size, size] as [number, number] };
+    const layout = nativeMaskLayout(assets.blends!, 1)!;
+    expect(layout.tile).toEqual([size, size]);
     expect(uv.getX(0)).toBeCloseTo(maskU(layout, 8, 0), 7);
     expect(uv.getX(1)).toBeCloseTo(maskU(layout, 8, 1), 7);
     expect(uv.getY(0)).toBe(1);
@@ -464,8 +465,9 @@ describe('meshes that lie on the ground', () => {
       modes: { [mode]: new THREE.DataTexture(new Uint8Array(4), 1, 1) } };
     const native = createGround(state, assets).getObjectByName('blend-farm') as THREE.Mesh;
     const uv = native.geometry.getAttribute('uv1');
-    expect(uv.getX(0)).toBeCloseTo(maskU(assets.blends!.native, 8, 0));
-    expect(uv.getX(1)).toBeCloseTo(maskU(assets.blends!.native, 8, 1));
+    const nativeLayout = nativeMaskLayout(assets.blends!, mode)!;
+    expect(uv.getX(0)).toBeCloseTo(maskU(nativeLayout, 8, 0));
+    expect(uv.getX(1)).toBeCloseTo(maskU(nativeLayout, 8, 1));
     expect(uv.getY(1)).toBe(1);
     delete assets.blends!.native.modes[mode]; // partial old manifest, not only total absence
     const classic = createGround(state, assets).getObjectByName('blend-farm') as THREE.Mesh;
@@ -482,7 +484,7 @@ describe('meshes that lie on the ground', () => {
     const patch = createTerrainPatch(assets, slot, 1.5, { x: 2, y: 2 })!;
     expect((patch.material as THREE.MeshBasicMaterial).alphaMap).toBe(farmland);
     expect(patch.geometry.getAttribute('position').count).toBe(25 * 6);
-    expect(patch.geometry.getAttribute('uv1').getX(0)).toBeCloseTo(maskU(assets.blends!.native, 17, 0));
+    expect(patch.geometry.getAttribute('uv1').getX(0)).toBeCloseTo(maskU(nativeMaskLayout(assets.blends!, 3)!, 17, 0));
     delete assets.blends!.native;
     const classic = createTerrainPatch(assets, slot, 1.5)!;
     expect(classic.geometry.getAttribute('position').count).toBe(21 * 6);

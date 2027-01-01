@@ -17,7 +17,7 @@ export function updateGates(state: GameState): void {
   if (!gates.length) return;
   const units = state.entities.filter(e => !e.dead && e.hp > 0 && isUnit(e.kind));
   for (const gate of gates) {
-    if (gate.buildProgress !== undefined || gate.hp <= 0) {
+    if (gate.buildProgress !== undefined || gate.hp <= 0 || gate.gateLocked) {
       gate.gateState = 'closed';
       continue;
     }

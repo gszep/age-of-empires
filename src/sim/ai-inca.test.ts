@@ -281,6 +281,31 @@ describe('Inca AI public-command outcomes', () => {
     expect(settlement.researching).toBeUndefined();
   });
 
+  it('(f) buys Double-Bit Axe through its own decision at the completed Settlement (#124)', () => {
+    const state = arena();
+    const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    worker.position = { x: 47, y: 60 };
+    expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [worker.id],
+      building: 'settlement', target: { x: 50, y: 60 } }).ok).toBe(true);
+    const settlement = state.entities.find(e => e.owner === 1 && e.kind === 'settlement')!;
+    for (let tick = 0; tick < 60 / TICK_SECONDS && settlement.buildProgress !== undefined; tick++) {
+      stepGame(state);
+    }
+    expect(settlement.buildProgress).toBeUndefined();
+    // Feudal, with the axe's own price and nothing before it on the list: the
+    // DAT names the Inca Settlement2556 as the economy venue, so that is where
+    // the strategy buys it. No barracks stands, so no military wood reserve.
+    Object.assign(state.players[1], { age: 1, food: 200, wood: 200, gold: 0 });
+    state.players[1].researched = ['loom', 'feudal-age'];
+    const research = decide(state).find(c => c.kind === 'research' && c.tech === 'double-bit-axe');
+    expect(research).toEqual({ kind: 'research', player: 1, buildingId: settlement.id,
+      tech: 'double-bit-axe' });
+    const before = { food: state.players[1].food, wood: state.players[1].wood };
+    expect(applyCommand(state, research!).ok).toBe(true);
+    expect(state.players[1].food).toBe(before.food - 100);
+    expect(state.players[1].wood).toBe(before.wood - 50);
+  });
+
   it('(e) emits reseed command at a completed Settlement when autoReseedFarms is unset (#321)', () => {
     const state = arena();
     const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;

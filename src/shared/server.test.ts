@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as relics from '../sim/relic-placement';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -319,4 +319,103 @@ it('compresses real host snapshots but leaves a large command tick plain (#174)'
       } finally { client.close(); await once(client, 'close'); }
     }
   } finally { await server.close(); }
+});
+
+describe('in-game chat relay (#318)', () => {
+  it('delivers all chat with the sender from the socket, refuses team chat without teams, sanitizes and rate-limits, and leaves state, tick commands, hash and checkpoint untouched', async () => {
+    const { directory, checkpoint } = fixture();
+    const server = await createServer({ root: directory, configFile: false, logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 }, plugins: [sharedMatchPlugin(directory, checkpoint)] });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    const sockets: WebSocket[] = [];
+    const connect = async (player: 1 | 2) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}/__match/socket?player=${player}`);
+      sockets.push(socket);
+      const packets = new EventEmitter();
+      const chats: Record<string, unknown>[] = [];
+      socket.on('message', bytes => {
+        const packet = JSON.parse(bytes.toString());
+        if (packet.type === 'chat') chats.push(packet.chat);
+        packets.emit(packet.type, packet);
+      });
+      await once(socket, 'open', { signal: AbortSignal.timeout(10_000) });
+      const request = async (message: object, response: string) => {
+        const next = once(packets, response, { signal: AbortSignal.timeout(10_000) });
+        socket.send(JSON.stringify(message));
+        return (await next)[0] as Record<string, unknown>;
+      };
+      return { socket, packets, chats, request };
+    };
+    try {
+      const one = await connect(1);
+      const two = await connect(2);
+      await one.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      await two.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      await one.request({ type: 'settings', paused: true }, 'settings');
+      const before = (await one.request({ type: 'resync' }, 'snapshot')).state as GameState;
+      const checksumBefore = checksumState(before);
+
+      // All chat reaches both players, trimmed, with the socket's own seat.
+      const firstOne = once(one.packets, 'chat');
+      const firstTwo = once(two.packets, 'chat');
+      one.socket.send(JSON.stringify({ type: 'chat', audience: 'all', text: '  gl hf  ' }));
+      const echoed = (await firstOne)[0] as Record<string, unknown>;
+      expect(echoed.chat).toEqual({ from: 1, audience: 'all', text: 'gl hf' });
+      expect(((await firstTwo)[0] as Record<string, unknown>).chat).toEqual(echoed.chat);
+
+      // A legacy household 1v1 has no army marker, so there is no team to hear team chat.
+      expect(((await two.request({ type: 'chat', audience: 'team', text: 'secret' }, 'error')).reason as string))
+        .toContain('Team chat needs a team match');
+      // Unknown audiences and empty text are refused, not relayed.
+      expect(((await one.request({ type: 'chat', audience: 'everyone', text: 'hi' }, 'error')).reason as string))
+        .toBe('Invalid chat message');
+      expect(((await one.request({ type: 'chat', audience: 'all', text: '   ' }, 'error')).reason as string))
+        .toBe('Invalid chat message');
+      // Oversized text is sanitized at the relay: capped in code points, then relayed.
+      const cappedOne = once(one.packets, 'chat');
+      const cappedTwo = once(two.packets, 'chat');
+      one.socket.send(JSON.stringify({ type: 'chat', audience: 'all', text: 'a'.repeat(250) }));
+      expect((((await cappedOne)[0] as Record<string, unknown>).chat as Record<string, unknown>).text)
+        .toHaveLength(200);
+      expect((((await cappedTwo)[0] as Record<string, unknown>).chat as Record<string, unknown>).text)
+        .toHaveLength(200);
+      expect(one.chats).toHaveLength(2);
+      expect(two.chats).toHaveLength(2);
+
+      // The exchange mutated nothing: same state checksum at the same tick.
+      const after = (await one.request({ type: 'resync' }, 'snapshot')).state as GameState;
+      expect(after.tick).toBe(before.tick);
+      expect(checksumState(after)).toBe(checksumBefore);
+
+      // Chat is rate-limited per socket: a fresh tab gets its five, then is refused.
+      const flood = await connect(1);
+      await flood.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      const floodError = once(flood.packets, 'error');
+      for (let i = 0; i < 5; i++) flood.socket.send(JSON.stringify({ type: 'chat', audience: 'all', text: `burst ${i}` }));
+      flood.socket.send(JSON.stringify({ type: 'chat', audience: 'all', text: 'one too many' }));
+      expect((((await floodError)[0] as Record<string, unknown>).reason as string)).toContain('slow down');
+      expect(flood.chats).toHaveLength(5); // the five that passed, echoed back; the sixth never relayed
+      expect(flood.chats.every(chat => (chat as Record<string, unknown>).from === 1)).toBe(true);
+
+      // The last player-two socket leaving pauses and saves: chat never reached the checkpoint.
+      const pausedByClose = once(one.packets, 'settings');
+      two.socket.close();
+      await once(two.socket, 'close');
+      await pausedByClose;
+      const saved = JSON.parse(readFileSync(checkpoint, 'utf8')) as Record<string, unknown>;
+      expect(JSON.stringify(saved)).not.toContain('gl hf');
+      expect(JSON.stringify(saved)).not.toContain('burst');
+      expect(saved.chat).toBeUndefined();
+
+      // Unpausing shows the tick stream never turned chat into a command.
+      const nextTick = once(one.packets, 'tick');
+      one.socket.send(JSON.stringify({ type: 'settings', paused: false }));
+      expect((((await nextTick)[0] as Record<string, unknown>).commands as unknown[])).toEqual([]);
+    } finally {
+      for (const socket of sockets) { socket.terminate(); }
+      await server.close();
+    }
+  });
 });

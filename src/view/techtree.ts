@@ -1,7 +1,8 @@
+import { AGE_NAMES, type Cost } from '../sim/data';
 import type { GameState, PlayerId, BuildingKind, UnitKind } from '../sim/types';
 import { rulesForPlayer } from '../sim/civilizations';
 import { buildingPrerequisitesMet, civHas, trainableUnitsAt } from '../sim/game';
-import { technologyRequirementsMet } from '../sim/technologies';
+import { researchCostFor, technologyRequirementsMet } from '../sim/technologies';
 import type { UiAssets } from './assets';
 import { buildMenu } from './build-menu';
 import { plainHelp } from './names';
@@ -20,7 +21,10 @@ export interface TechTreeLayout {
   ages: { name: string; height: number }[]; title: string; close: string;
 }
 export type TreeStatus = 'disabled' | 'unsupported' | 'researched' | 'available' | 'locked';
-export interface TreeNodeModel extends TechTreeNode { name: string; help: string; status: TreeStatus; simKey?: string; category: 'Units' | 'Buildings' | 'Techs' }
+export interface TreeNodeModel extends TechTreeNode {
+  name: string; help: string; cost?: Cost; status: TreeStatus; simKey?: string;
+  category: 'Units' | 'Buildings' | 'Techs';
+}
 export interface CivSummary {
   civKey: string;
   name: string;
@@ -96,6 +100,19 @@ export function civTechTreeSummary(civKey: string, state: GameState, owner: Play
   };
 }
 
+const DEFAULT_TECHTREE_AGES: readonly { name: string; height: number }[] = AGE_NAMES.map(name => ({ name, height: 0 }));
+
+function cleanTreeToken(value: string | undefined): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  return trimmed === 'undefined' || trimmed === 'NaN' ? '' : trimmed;
+}
+
+function formatTreeHelp(node: Pick<TreeNodeModel, 'help' | 'cost'>): string {
+  const cleaned = cleanTreeToken(node.help);
+  return cleaned ? plainHelp(cleaned, node.cost).replace(/\s*\(\s*\)/g, '').trim() : '';
+}
+
 /** Read-only tree availability, not a promise that a command is payable or has
  * a producer. Use the same sim gates as the command grid, never native static
  * ResearchedCompleted as a player's research history. IDs are typed namespaces.
@@ -133,8 +150,12 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       isOwn: key === ownCiv,
     }))
     : undefined;
+  const civilization = cleanTreeToken(rules.civilization.displayName)
+    || cleanTreeToken(rules.civilization.name)
+    || cleanTreeToken(tree.civId)
+    || 'Civilization';
   return {
-    civilization: rules.civilization.displayName ?? rules.civilization.name,
+    civilization,
     civKey: targetCiv,
     currentAge: comparing ? undefined : player.age,
     comparing,
@@ -149,6 +170,9 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       const tech = techs.find(([, t]) => t.techId === (techNode ? node.nodeId : node.triggerTechId))
         ?? (!techNode && entity ? techs.find(([, t]) => t.upgrades?.some(u => u.to === entity[0])) : undefined);
       const simKey = techNode ? tech?.[0] : entity?.[0];
+      const cost = techNode
+        ? (tech ? researchCostFor(state, owner, tech[0]) : undefined)
+        : (entity?.[1].cost ?? (tech ? researchCostFor(state, owner, tech[0]) : undefined));
       let status: TreeStatus = 'locked';
       if (node.nodeStatus === 'NotAvailable') status = 'disabled';
       else if (!simKey) status = 'unsupported';
@@ -161,8 +185,13 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       else if (tech && player.researched.includes(tech[0])) status = 'researched';
       else if (techNode || tech) { if (tech && ready(tech[0])) status = 'available'; }
       else if (buildingNode ? buildable.has(simKey as BuildingKind) : trainable.get(node.buildingId)?.has(simKey as UnitKind)) status = 'available';
-      return { ...node, name: plainHelp(strings[node.nameStringId] ?? node.name ?? String(node.nodeId)).replace(/\n/g, ' '),
-        help: strings[node.helpStringId] ?? node.help ?? '', simKey, status,
+      const localizedName = Number.isFinite(node.nameStringId) ? strings[node.nameStringId] : undefined;
+      const parsedName = cleanTreeToken(plainHelp(cleanTreeToken(localizedName) || cleanTreeToken(node.name)).replace(/\s+/g, ' '));
+      const fallbackId = Number.isFinite(node.nodeId) ? String(node.nodeId) : '';
+      const name = parsedName || simKey || `${node.useType} ${fallbackId}`.trim() || 'Node';
+      const localizedHelp = Number.isFinite(node.helpStringId) ? strings[node.helpStringId] : undefined;
+      const help = cleanTreeToken(localizedHelp) || cleanTreeToken(node.help);
+      return { ...node, name, help, ...(cost ? { cost } : {}), simKey, status,
         category: techNode ? 'Techs' : buildingNode ? 'Buildings' : 'Units' };
     }),
   };
@@ -231,10 +260,12 @@ export class TechTreeDialog {
     const preview = document.createElement('section'); preview.className = 'techtree-preview'; preview.setAttribute('aria-label', 'Node details');
     dialog.append(headerEl, summaryEl, legend, scroll, preview);
     const layout = ui?.techTreeLayout;
-    if (layout) dialog.style.aspectRatio = `${layout.width} / ${layout.height}`;
+    if (layout && Number.isFinite(layout.width) && layout.width > 0 && Number.isFinite(layout.height) && layout.height > 0) {
+      dialog.style.aspectRatio = `${layout.width} / ${layout.height}`;
+    }
     const closeBtn = dialog.querySelector<HTMLButtonElement>('[data-techtree-close]') ?? close;
-    close.textContent = layout?.close ?? 'Back';
-    closeBtn.textContent = layout?.close ?? 'Back';
+    close.textContent = cleanTreeToken(layout?.close) || 'Back';
+    closeBtn.textContent = cleanTreeToken(layout?.close) || 'Back';
     closeBtn.addEventListener('click', () => { this.sound(); this.close(); });
     dialog.addEventListener('cancel', event => { event.preventDefault(); this.close(); });
     dialog.addEventListener('keydown', event => {
@@ -244,7 +275,12 @@ export class TechTreeDialog {
         this.sound();
         this.close();
       }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (this.open) { this.sound(); this.close(); }
+      }
     });
+    dialog.addEventListener('keypress', event => event.stopPropagation());
     this.preview = preview;
     root.append(dialog);
   }
@@ -255,7 +291,10 @@ export class TechTreeDialog {
     if (this.open && !civChanged) { this.update(model); return; }
     if (!this.open) this.previousFocus = document.activeElement as HTMLElement;
     this.activeCivKey = model.civKey;
-    this.element.querySelector('h2')!.textContent = `${this.ui?.techTreeLayout?.title ?? 'Technology Tree'} — ${model.civilization}${model.comparing ? ' (Compare)' : ''}`;
+    const layout = this.ui?.techTreeLayout;
+    const title = cleanTreeToken(layout?.title) || 'Technology Tree';
+    const civ = cleanTreeToken(model.civilization) || 'Civilization';
+    this.element.querySelector('h2')!.textContent = `${title} — ${civ}${model.comparing ? ' (Compare)' : ''}`;
     this.renderCivSwitcher(model);
     this.renderCivSummary(model);
     this.nodes = model.nodes; this.buttons = []; this.ageRows = []; this.selected = -1;
@@ -266,15 +305,22 @@ export class TechTreeDialog {
     const header = document.createElement('tr'); header.append(document.createElement('th'));
     for (const { id } of columns) {
       const th = document.createElement('th');
-      th.textContent = model.nodes.find(n => n.useType === 'Building' && n.nodeId === id)?.name ?? `Building ${id}`;
+      const colName = cleanTreeToken(model.nodes.find(n => n.useType === 'Building' && n.nodeId === id)?.name);
+      th.textContent = colName || (Number.isFinite(id) ? `Building ${id}` : 'Building');
       header.append(th);
     }
     head.append(header);
-    for (const [age, row] of (this.ui?.techTreeLayout?.ages ?? []).entries()) {
+    const ages = layout?.ages?.length ? layout.ages : DEFAULT_TECHTREE_AGES;
+    const validWidth = layout && Number.isFinite(layout.width) && layout.width > 0 && Number.isFinite(layout.ageWidth) && layout.ageWidth > 0;
+    const validHeight = layout && Number.isFinite(layout.height) && layout.height > 0;
+    for (const [age, row] of ages.entries()) {
       const tr = document.createElement('tr'), label = document.createElement('th');
-      label.textContent = row.name; label.scope = 'row';
-      label.style.minWidth = `${(this.ui!.techTreeLayout!.ageWidth / this.ui!.techTreeLayout!.width) * 100}vw`;
-      tr.style.height = `${row.height / this.ui!.techTreeLayout!.height * 65}vh`;
+      label.textContent = cleanTreeToken(row.name) || AGE_NAMES[age] || `Age ${age + 1}`;
+      label.scope = 'row';
+      if (validWidth) label.style.minWidth = `${(layout!.ageWidth / layout!.width) * 100}vw`;
+      if (validHeight && Number.isFinite(row.height) && row.height > 0) {
+        tr.style.height = `${(row.height / layout!.height) * 65}vh`;
+      }
       tr.append(label);
       this.ageRows[age] = tr;
       for (const column of columns) {
@@ -352,17 +398,22 @@ export class TechTreeDialog {
     for (const [i, node] of model.nodes.entries()) {
       const button = this.buttons[i]; if (!button) continue;
       button.dataset.status = node.status;
-      button.title = `${node.name} — ${labels[node.status]}\n${plainHelp(node.help)}`;
+      const detail = formatTreeHelp(node);
+      button.title = detail ? `${node.name} — ${labels[node.status]}\n${detail}` : `${node.name} — ${labels[node.status]}`;
       button.setAttribute('aria-label', `${node.name}: ${labels[node.status]}`);
     }
     this.describe();
   }
   private describe(): void {
     const node = this.nodes[this.selected]; if (!node) return;
-    const previous = this.nodes.find(n => n.nodeId === node.linkId && n.nodeType === node.linkType);
-    this.preview.textContent = `${node.name} — ${labels[node.status]}${node.simKey ? ` (${node.simKey})` : ''}\n${plainHelp(node.help).replace(/\s*\(\s*\)/g, '')}${previous ? `\nLinked from: ${previous.name}` : ''}`;
+    const previous = node.linkId !== undefined
+      ? this.nodes.find(n => n.nodeId === node.linkId && n.nodeType === node.linkType)
+      : undefined;
+    const detail = formatTreeHelp(node);
+    this.preview.textContent = `${node.name} — ${labels[node.status]}${node.simKey ? ` (${node.simKey})` : ''}${detail ? `\n${detail}` : ''}${previous ? `\nLinked from: ${previous.name}` : ''}`;
   }
   close(): void {
+    if (!this.element.open) return;
     this.element.close();
     if (this.previousFocus?.isConnected) this.previousFocus.focus();
   }

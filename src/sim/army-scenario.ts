@@ -25,10 +25,10 @@ import {
 } from './game';
 import { levelStartingFootprint } from './elevation';
 import { buildNavGrid, distance, halfExtent } from './nav';
-import { ARMY_MAP_TILES, armyStarts, generateArmyMap, MAPS } from './mapgen';
+import { ARMY_MAP_TILES, armyStarts, generateArmyMap, MAPS, surveyedArmyStarts } from './mapgen';
 import { createVisibility, updateVisibility } from './visibility';
 import { ARMY_TEAM_MAX, assertSeatInvariant, isSeat, SEAT_MAX, seatRecords } from './army-teams';
-import type { AnimalKind, GameMode, GameState, PlayerId, Point, ResourceKind } from './types';
+import type { AnimalKind, EntityKind, GameMode, GameState, PlayerId, Point, ResourceKind } from './types';
 
 /**
  * Neutral per-seat launch data: which seat, which team, which civilisation.
@@ -49,10 +49,10 @@ export interface ArmyScenarioOptions {
   mode?: GameMode;
   wonderVictory?: boolean;
   /**
-   * Opt-in real board (#374/#366): `'arabia'` or `'black-forest'` (dealt as
-   * v4) generates the match on a real generated map, one start per seat on
-   * team arcs, instead of the default fixed flat-land prototype board.
-   * Unsupported map names are refused fail-closed before any state exists.
+   * Opt-in real board (#374/#366): `'arabia'`, `'black-forest'` (dealt as v4),
+   * or surveyed historical maps `'senlac'` and `'windsor'` generate the match
+   * on a real map with team-grouped starts instead of the default fixed
+   * flat-land prototype board. Unsupported map names are refused fail-closed.
    */
   map?: string;
 }
@@ -150,11 +150,13 @@ export function createArmyGame(
   }
 
   const mapName = options.map;
-  if (mapName !== undefined && mapName !== 'arabia' && mapName !== 'black-forest') {
+  if (mapName !== undefined && mapName !== 'arabia' && mapName !== 'black-forest' && mapName !== 'senlac' && mapName !== 'windsor') {
     throw new Error(`army matches are not dealt on ${mapName} boards yet`);
   }
-  const board = mapName ? ARMY_MAP_TILES : MAP_TILES;
-  const size = board * board;
+  const descriptor = mapName ? MAPS[mapName] : undefined;
+  const width = descriptor?.baked?.width ?? (mapName ? ARMY_MAP_TILES : MAP_TILES);
+  const height = descriptor?.baked?.height ?? (mapName ? ARMY_MAP_TILES : MAP_TILES);
+  const size = width * height;
   const state: GameState = {
     scoreVersion: 1,
     researchQueueVersion: 1,
@@ -181,7 +183,7 @@ export function createArmyGame(
     rules,
     seed: seedFrom(seed || 1),
     matchSeed: seedFrom(seed || 1),
-    tick: 0, nextId: 1, width: board, height: board,
+    tick: 0, nextId: 1, width, height,
     entities: [], projectiles: [],
     // A generated board is dealt below, after the seats' own openings exist;
     // createGame generates the same way, from the same empty arrays.
@@ -204,8 +206,10 @@ export function createArmyGame(
   // opposing team the arc opposite, rotated per seed. The flat prototype
   // board keeps its fixed ring. The start stream is derived from the match
   // seed, so the board's own draws never depend on how many starts cost.
-  const starts = mapName
-    ? armyStarts({ seed: seedFrom((seed || 1) ^ 0x5eed5) }, board, board, ordered.map(seat => seat.team))
+  const starts = descriptor?.baked
+    ? surveyedArmyStarts({ seed: seedFrom((seed || 1) ^ 0x5eed5) }, descriptor, ordered.map(seat => seat.team))
+    : mapName
+    ? armyStarts({ seed: seedFrom((seed || 1) ^ 0x5eed5) }, width, height, ordered.map(seat => seat.team))
     : startsFor(ordered.length);
   ordered.forEach((seat, index) => {
     const start = starts[index];
@@ -225,9 +229,16 @@ export function createArmyGame(
       ? requestedScout : 'scout-cavalry';
     addStartingEntity(state, scoutKind, seat.id, tileCentre(start.x + 8, start.y), seatRules.units[scoutKind]);
   });
+  // Surveyed landmarks (e.g. Windsor Castle, Copper Horse) are Gaia points in
+  // the baked descriptor; place them before trees and resources so nothing
+  // grows through them.
+  for (const landmark of descriptor?.baked?.landmarks ?? []) {
+    addGaiaLandmark(state, landmark.kind, landmark.x, landmark.y);
+  }
   if (mapName) {
     // Keep the marker the view needs to reconstruct the dressing stream.
-    state.mapgenVersion = mapName === 'arabia' ? 5 : 4;
+    if (mapName === 'arabia') state.mapgenVersion = 5;
+    else if (mapName === 'black-forest') state.mapgenVersion = 4;
     const dealt = generateArmyMap({
       rng: state, width: state.width, height: state.height,
       mapgenVersion: state.mapgenVersion,
@@ -256,7 +267,7 @@ export function createArmyGame(
         const at = home.position;
         for (let y = Math.floor(at.y - half.y); y < at.y + half.y; y++) {
           for (let x = Math.floor(at.x - half.x); x < at.x + half.x; x++) {
-            const tile = y * board + x;
+            const tile = y * width + x;
             if (state.terrain[tile] === 46 && !groundAllows(profile, row, 46)) state.terrain[tile] = dealt.biome.base;
           }
         }
@@ -314,4 +325,20 @@ function addGaiaAnimal(state: GameState, kind: AnimalKind, at: Point): void {
     radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
     resourceKind: 'food', amount: rules.foodAmount ?? 0,
   });
+}
+
+function addGaiaLandmark(state: GameState, kind: EntityKind, x: number, y: number): void {
+  if (isBuilding(kind)) {
+    const spec = state.rules.buildings[kind];
+    state.entities.push({
+      id: state.nextId++, kind, owner: 0, position: { x, y }, hp: spec.hp, maxHp: spec.hp,
+      radius: spec.radius, activity: 'idle', order: { kind: 'idle' },
+    });
+  } else if (isUnit(kind)) {
+    const spec = state.rules.units[kind];
+    state.entities.push({
+      id: state.nextId++, kind, owner: 0, position: tileCentre(x, y), hp: spec.hp, maxHp: spec.hp,
+      radius: spec.radius, activity: 'idle', order: { kind: 'idle' },
+    });
+  }
 }

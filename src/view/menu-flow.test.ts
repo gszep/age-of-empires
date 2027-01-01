@@ -53,16 +53,32 @@ class StubElement extends EventTarget {
     for (const c of this.children) c.parentElement = null;
     this.children = [];
   }
+  value = '';
+  name = '';
   get innerHTML(): string { return this._innerHTML; }
   set innerHTML(v: string) {
     this._innerHTML = v;
     // Populate minimal child hooks needed by SetupScreen constructor.
     if (v.includes('setup-actions')) {
+      const playersPanel = new StubElement('div', this.doc);
+      const slots = new StubElement('div', this.doc);
+      slots.id = 'setup-slots';
+      playersPanel.append(slots);
+      const mapPanel = new StubElement('div', this.doc);
+      const mapLabel = new StubElement('label', this.doc);
+      mapLabel.dataset.mapLabel = 'mapType';
+      const mapChoice = new StubElement('select', this.doc);
+      mapChoice.id = 'map-choice';
+      const regicide = new StubElement('input', this.doc);
+      regicide.id = 'regicide-mode';
+      const wonder = new StubElement('input', this.doc);
+      wonder.id = 'wonder-victory';
+      mapPanel.append(mapLabel, mapChoice, regicide, wonder);
       const actions = new StubElement('div', this.doc);
       actions.className = 'setup-actions';
       const close = new StubElement('button', this.doc);
       close.dataset.labClose = '';
-      this.append(actions, close);
+      this.append(playersPanel, mapPanel, actions, close);
     }
   }
   append(...nodes: StubElement[]): void {
@@ -70,6 +86,21 @@ class StubElement extends EventTarget {
       n.parentElement = this;
       this.children.push(n);
     }
+  }
+  insertBefore(node: StubElement, ref: StubElement | null): StubElement {
+    node.parentElement = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, node);
+    else this.children.push(node);
+    return node;
+  }
+  insertAdjacentElement(position: string, node: StubElement): StubElement | null {
+    if (!this.parentElement) return null;
+    const idx = this.parentElement.children.indexOf(this);
+    if (idx < 0) return null;
+    node.parentElement = this.parentElement;
+    this.parentElement.children.splice(position === 'afterend' ? idx + 1 : idx, 0, node);
+    return node;
   }
   appendChild(node: StubElement): StubElement { this.append(node); return node; }
   remove(): void {

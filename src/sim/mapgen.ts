@@ -2276,6 +2276,129 @@ export function armyStarts(
   return starts;
 }
 
+/**
+ * Co-op start placement on surveyed historical maps (`senlac`, `windsor`):
+ * places each team on an opposing historical flank, snapping every seat to
+ * the nearest open meadow inside the primary connected walkable component
+ * (so no teammate spawns stranded across a river or inside a copse/landmark).
+ * Pure and deterministic over `rng`. Two-player `createGame` never calls this.
+ */
+export function surveyedArmyStarts(
+  rng: { seed: number }, descriptor: MapDescriptor, teams: number[],
+): Point[] {
+  const baked = descriptor.baked;
+  if (!baked) throw new Error('surveyed army starts require a baked descriptor');
+  if (teams.length < 2) throw new Error('army starts need at least two seats');
+  const teamIds = [...new Set(teams)].sort((a, b) => a - b);
+  if (teamIds.length < 2) throw new Error('army starts need at least two teams');
+  const { width, height } = baked;
+  const area = width * height;
+  const terrain = baked.terrain.slice();
+  beachify(terrain, width, height);
+  const walkable = (tile: number): boolean =>
+    terrain[tile] !== TERRAIN_FOREST && terrain[tile] !== TERRAIN_BEACH && !isOpenWater(terrain[tile]);
+
+  // Always select the largest connected walkable component so future surveyed
+  // maps can never seed onto an isolated riverbank or island.
+  const primary = new Uint8Array(area);
+  const floodFrom = (seedTile: number, target: Uint8Array): number => {
+    const queue = [seedTile];
+    target[seedTile] = 1;
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head], x = cur % width, y = Math.floor(cur / width);
+      for (const [dx, dy] of STEPS) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const next = ny * width + nx;
+        if (!target[next] && walkable(next)) { target[next] = 1; queue.push(next); }
+      }
+    }
+    return queue.length;
+  };
+  const visited = new Uint8Array(area);
+  let bestSeed = -1, bestSize = 0;
+  for (let i = 0; i < area; i++) {
+    if (visited[i] || !walkable(i)) continue;
+    const size = floodFrom(i, visited);
+    if (size > bestSize) { bestSize = size; bestSeed = i; }
+  }
+  if (bestSeed < 0) throw new Error('surveyed map has no walkable land');
+  floodFrom(bestSeed, primary);
+
+  const landmarks = baked.landmarks ?? [];
+  const margin = 12;
+  const validStart = (cx: number, cy: number): boolean => {
+    if (cx < margin || cx > width - margin || cy < margin || cy > height - margin) return false;
+    for (const lm of landmarks) {
+      if (Math.hypot(cx - lm.x, cy - lm.y) < 14) return false;
+    }
+    // Clear 9x9 meadow around TC (4x4 footprint + villagers at cx+2.8, dy=-1..1)
+    // and clear 3x3 around the starting scout at (cx+8, cy).
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        if (!primary[(cy + dy) * width + (cx + dx)]) return false;
+      }
+    }
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = 7; dx <= 9; dx++) {
+        if (!primary[(cy + dy) * width + (cx + dx)]) return false;
+      }
+    }
+    return true;
+  };
+
+  // Compute flank targets per team, then snap each seat to the nearest open
+  // meadow respecting minimum TC separation.
+  const targets: { seat: number; tx: number; ty: number }[] = [];
+  if (teamIds.length === 2) {
+    for (const [teamIdx, team] of teamIds.entries()) {
+      const members = teams.map((t, seat) => [t, seat] as const).filter(([t]) => t === team);
+      const tx = teamIdx === 0 ? width * 0.25 : width * 0.75;
+      for (const [at, [, seat]] of members.entries()) {
+        const baseY = members.length === 1
+          ? height * 0.5
+          : height * (0.26 + (at / (members.length - 1)) * 0.48);
+        const jitter = members.length === 1 ? 0 : (random01(rng) - 0.5) * height * 0.06;
+        targets.push({ seat, tx, ty: baseY + jitter });
+      }
+    }
+  } else {
+    const cx = width / 2, cy = height / 2;
+    const rx = width * 0.30, ry = height * 0.30;
+    const rotation = random01(rng) * 2 * Math.PI;
+    for (const [teamIdx, team] of teamIds.entries()) {
+      const members = teams.map((t, seat) => [t, seat] as const).filter(([t]) => t === team);
+      const anchor = rotation + (teamIdx * 2 * Math.PI) / teamIds.length;
+      for (const [at, [, seat]] of members.entries()) {
+        const angle = anchor + (at - (members.length - 1) / 2) * 0.45;
+        targets.push({ seat, tx: cx + rx * Math.cos(angle), ty: cy + ry * Math.sin(angle) });
+      }
+    }
+  }
+
+  const baseMinSep = Math.min(ARMY_START_CHORD, Math.floor(Math.min(width, height) * 0.28));
+  const starts: Point[] = new Array(teams.length);
+  const placed: Point[] = [];
+  for (const { seat, tx, ty } of targets) {
+    let chosen: Point | undefined;
+    for (let minSep = baseMinSep; minSep >= 20 && !chosen; minSep -= 4) {
+      let bestDist = Infinity;
+      for (let y = margin; y <= height - margin; y += 2) {
+        for (let x = margin; x <= width - margin; x += 2) {
+          if (!validStart(x, y)) continue;
+          if (placed.some(p => Math.hypot(p.x - x, p.y - y) < minSep)) continue;
+          const d = Math.hypot(x - tx, y - ty);
+          if (d < bestDist) { bestDist = d; chosen = { x, y }; }
+        }
+      }
+    }
+    if (!chosen) throw new Error(`surveyed map has no legal start for seat ${seat + 1}`);
+    starts[seat] = chosen;
+    placed.push(chosen);
+  }
+  return starts;
+}
+
 /** The cheapest tree of routes joining every start: carving more of the wood
  * than a spanning tree needs would turn Black Forest into a meadow. */
 function armyRouteTree(starts: Point[]): [number, number][] {
@@ -2318,13 +2441,43 @@ export function generateArmyMap(
   const spatial = withSpatialFreeCache(rawCtx);
   const ctx = Object.assign(spatial.ctx, { openingGrid: rawCtx.openingGrid });
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
-  if (descriptor.baked || descriptor.base === 'water') {
-    throw new Error('army matches are dealt on grown grass and forest boards only');
+  if (descriptor.base === 'water') {
+    throw new Error('army matches are dealt on grown grass, forest, and surveyed land boards only');
   }
   if (starts.length < 2) throw new Error('an army board needs at least two starts');
+  const area = ctx.width * ctx.height;
+  if (descriptor.baked) {
+    const baked = descriptor.baked;
+    const terrain = new Array<number>(area).fill(TERRAIN_GRASS);
+    const elevation = new Array<number>(area).fill(0);
+    const landIds = new Array<number>(area).fill(0);
+    const reserved = new Uint8Array(area);
+    for (let y = 0; y < Math.min(ctx.height, baked.height); y++) {
+      for (let x = 0; x < Math.min(ctx.width, baked.width); x++) {
+        const id = baked.terrain[y * baked.width + x];
+        const tile = y * ctx.width + x;
+        terrain[tile] = id;
+        elevation[tile] = baked.elevation?.[y * baked.width + x] ?? 0;
+        if (id !== TERRAIN_FOREST) continue;
+        const stride = descriptor.bakedTreeStride ?? 1;
+        const hash = (Math.imul(x, 73_856_093) ^ Math.imul(y, 19_349_663)) >>> 0;
+        if (hash % stride !== 0) continue;
+        const here = tileCentre(x, y);
+        if (ctx.free(here)) ctx.place('tree', here);
+      }
+    }
+    beachify(terrain, ctx.width, ctx.height);
+    for (let tile = 0; tile < area; tile++) {
+      if (terrain[tile] === TERRAIN_BEACH || isOpenWater(terrain[tile])) reserved[tile] = 1;
+    }
+    const free = (x: number, y: number): boolean =>
+      !reserved[y * ctx.width + x] && ctx.free(tileCentre(x, y));
+    ctx.beforeObjects?.({ terrain, elevation, landIds });
+    placeArmyOpeningResources(ctx, descriptor, starts, terrain, free);
+    return { terrain, elevation, landIds };
+  }
   const forestV4 = descriptor === BLACK_FOREST_V4 || descriptor === BLACK_FOREST_V5;
   const arabiaV5 = descriptor === ARABIA_V5;
-  const area = ctx.width * ctx.height;
   const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };
   const relief = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xe1e_4) } };
   const biome = (descriptor === ARABIA && ctx.mapgenVersion === 1) || arabiaV5
@@ -2629,6 +2782,19 @@ export function generateArmyMap(
   }
 
   ctx.beforeObjects?.({ terrain, elevation, landIds });
+  placeArmyOpeningResources(ctx, descriptor, starts, terrain, free);
+
+  return { terrain, elevation, landIds, biome };
+}
+
+function placeArmyOpeningResources(
+  ctx: MapgenContext & { openingGrid(terrain: number[]): NavGrid },
+  descriptor: MapDescriptor,
+  starts: Point[],
+  terrain: number[],
+  free: (x: number, y: number) => boolean,
+): void {
+  const area = ctx.width * ctx.height;
   const grid = ctx.openingGrid(terrain);
   for (const start of starts) {
     // A later seat's mine must not take an earlier seat's only approach.
@@ -2720,8 +2886,6 @@ export function generateArmyMap(
       }
     }
   }
-
-  return { terrain, elevation, landIds, biome };
 }
 
 /** Minimum tile steps from the middle starting villager (east TC face).

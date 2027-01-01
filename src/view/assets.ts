@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu';
 import { skinFamilies, type SkinFamily } from './skins';
 import { SpriteResidency } from './sprite-residency';
 import { expandAtlasFrames } from './atlas-metadata';
+import { composeNativeWindows, type NativeWindowAtlas } from './blend-windows';
 import { bcSupported, forcePng, loadBcTexture, uploadBcTexture, type BcRenderer } from './bc-pages';
 
 /** A frame's box on its page, in the page's pixels; `page` indexes `Atlas.pages` and is absent on a one-page atlas. */
@@ -215,17 +216,105 @@ export interface BlendMasks {
   /** The column past the owned masks: the whole diamond, opaque. Ours. */
   solid: number;
   /** DE square tile-axis terrain-family windows; absent/partial in old imports. */
-  native?: Pick<BlendMasks, 'tile' | 'gutter' | 'masksPerMode'> & {
+  native?: Partial<Pick<BlendMasks, 'tile' | 'gutter' | 'masksPerMode'>> & {
     modes: Partial<Record<number, THREE.Texture>>;
     /** Family-specific source windows; old imports use the common tile size. */
     tiles?: Partial<Record<number, [number, number]>>;
+    /** The authored fade ramp per family (new imports): `ramp[t]` is the
+     * overlay alpha at the fraction `t` from a tile's far side to its blend
+     * edge, so the length is the family's window side in pixels. The
+     * per-configuration windows are composed from it at load; see
+     * `blend-windows.ts` and issue #320. */
+    ramps?: Partial<Record<number, number[]>>;
+    /** The authored four-edge window (the whole-tile "islet" hole) per
+     * family, published as its own image. */
+    holes?: Partial<Record<number, string>>;
+    /** The hole images' red channel, cached at load for the runtime atlas. */
+    holePixels?: Partial<Record<number, Uint8Array>>;
+    /** The composed runtime atlases, built on first use per family. */
+    atlases?: Partial<Record<number, NativeWindowAtlas>>;
   };
 }
 
 export function nativeMaskLayout(blends: BlendMasks, mode: number): Pick<BlendMasks, 'tile' | 'gutter' | 'masksPerMode'> | undefined {
+  const atlas = nativeWindowAtlas(blends, mode);
+  if (atlas) {
+    return { tile: [atlas.tile, atlas.tile], gutter: atlas.gutter, masksPerMode: atlas.columns.length };
+  }
   const native = blends.native;
-  if (!native?.modes[mode]) return undefined;
+  if (!native?.modes[mode] || native.tile === undefined || native.gutter === undefined
+    || native.masksPerMode === undefined) return undefined;
   return { tile: native.tiles?.[mode] ?? native.tile, gutter: native.gutter, masksPerMode: native.masksPerMode };
+}
+
+/**
+ * The composed native window atlas for a family, built on first use from the
+ * manifest's authored ramp and the family's authored four-edge hole. Old
+ * imports (published window columns, no ramp) return undefined and the
+ * classic per-column selection applies.
+ */
+export function nativeWindowAtlas(blends: BlendMasks, mode: number): NativeWindowAtlas | undefined {
+  const native = blends.native;
+  if (!native) return undefined;
+  const ramp = native.ramps?.[mode];
+  if (!ramp) {
+    // A partial manifest (or a family the import does not carry) must fall
+    // back to the classic path even if an atlas was built earlier in the
+    // session: the cache is valid only while the family's ramp is present.
+    if (native.atlases) delete native.atlases[mode];
+    return undefined;
+  }
+  const built = native.atlases?.[mode];
+  if (built) return built;
+  const atlas = composeNativeWindows(ramp, native.holePixels?.[mode]);
+  (native.atlases ??= {})[mode] = atlas;
+  (native.modes ??= {})[mode] = atlasTexture(atlas);
+  return atlas;
+}
+
+/** One composed window atlas as a texture: the columns laid left to right,
+ * each padded by its replicated-edge gutters, clamped and linear within a
+ * column exactly like the published mask sheets. RGBA with the mask in
+ * every channel: the blend shaders read `.r`, and the farm patch's
+ * classic `alphaMap` material reads `.g`. Rows are stored flipped (texture
+ * row `y` carries field row `tile - 1 - y`) because a DataTexture does not
+ * flip on upload where the published PNG sheets load flipped: the geometry
+ * hands the north corner v1 = 1, which must read the field's north row. */
+function atlasTexture(atlas: NativeWindowAtlas): THREE.DataTexture {
+  const { tile, gutter, columns } = atlas;
+  const pitch = tile + 2 * gutter;
+  const width = pitch * columns.length;
+  const data = new Uint8Array(width * tile * 4);
+  const put = (index: number, value: number) => {
+    data[index * 4] = value;
+    data[index * 4 + 1] = value;
+    data[index * 4 + 2] = value;
+    data[index * 4 + 3] = 255;
+  };
+  for (let column = 0; column < columns.length; column++) {
+    const field = columns[column];
+    const start = column * pitch;
+    for (let y = 0; y < tile; y++) {
+      const source = (tile - 1 - y) * tile;
+      const left = field[source];
+      const right = field[source + tile - 1];
+      for (let g = 0; g < gutter; g++) {
+        put(y * width + start + g, left);
+        put(y * width + start + gutter + tile + g, right);
+      }
+      for (let x = 0; x < tile; x++) put(y * width + start + gutter + x, field[source + x]);
+    }
+  }
+  const texture = new THREE.DataTexture(data, width, tile);
+  texture.colorSpace = THREE.NoColorSpace;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  texture.channel = 1;
+  texture.needsUpdate = true;
+  return texture;
 }
 
 /**
@@ -650,7 +739,8 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
   type BlendEntry = { image: string; masks: number; tile?: [number, number] };
   const blendSpec = (manifest as { blends?: { tile: [number, number]; gutter?: number; modes: BlendEntry[];
     edges: Record<string, number[]>; solid: number;
-    native?: { tile: [number, number]; gutter: number; modes: Record<string, BlendEntry> };
+    native?: { ramps?: Record<string, number[]>; holes?: Record<string, string>;
+      tile?: [number, number]; gutter?: number; modes?: Record<string, BlendEntry> };
   } }).blends;
   if (blendSpec?.modes?.length) {
     const loadMask = (mode: BlendEntry) => loader.loadAsync(CONTENT_BASE + mode.image).then(texture => {
@@ -670,8 +760,30 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
       tile: blendSpec.tile, modes, edges: blendSpec.edges,
       masksPerMode: blendSpec.modes[0].masks, gutter: blendSpec.gutter ?? 0, solid: blendSpec.solid,
     };
-    if (blendSpec.native && Object.keys(blendSpec.native.modes).length) {
-      const entries = Object.entries(blendSpec.native.modes);
+    const nativeRamps = blendSpec.native?.ramps;
+    if (nativeRamps && Object.keys(nativeRamps).length) {
+      // New imports carry each family's authored fade ramp and its authored
+      // four-edge hole; the per-configuration windows are composed from them
+      // on first use (`nativeWindowAtlas`). Read the holes now, while the
+      // page is already fetching its content, so composition stays
+      // synchronous later.
+      const ramps: Partial<Record<number, number[]>> = {};
+      const holes: Partial<Record<number, string>> = {};
+      const holePixels: Partial<Record<number, Uint8Array>> = {};
+      for (const [mode, ramp] of Object.entries(nativeRamps)) {
+        ramps[Number(mode)] = ramp;
+        const hole = blendSpec.native?.holes?.[mode];
+        if (hole) {
+          holes[Number(mode)] = hole;
+          const pixels = await readPixels(CONTENT_BASE + hole);
+          const bytes = new Uint8Array(pixels.width * pixels.height);
+          for (let index = 0; index < bytes.length; index++) bytes[index] = pixels.data[index * 4];
+          holePixels[Number(mode)] = bytes;
+        }
+      }
+      blends.native = { ramps, holes, holePixels, modes: {} };
+    } else if (blendSpec.native && Object.keys(blendSpec.native.modes ?? {}).length) {
+      const entries = Object.entries(blendSpec.native.modes!);
       const nativeModes = await Promise.all(entries.map(async ([mode, entry]) => [Number(mode), await loadMask(entry)]));
       blends.native = { tile: blendSpec.native.tile, gutter: blendSpec.native.gutter,
         masksPerMode: entries[0][1].masks, modes: Object.fromEntries(nativeModes),

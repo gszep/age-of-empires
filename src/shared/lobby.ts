@@ -1,7 +1,7 @@
 /** Private lobby draft (#380). The caller supplies the authenticated actor and
  * current catalogue, never a role, grant or model secret from the draft. */
 import { MAX_MAP_SEED, validMatchSetup, type MatchSetup } from '../match-setup';
-import { parseArmyRoster, SEAT_COUNT_MAX, type ArmySeatDraft, type RosterRules, type SeatController } from './army-roster';
+import { parseArmyRoster, SEAT_COUNT_MAX, SEAT_COUNT_MIN, type ArmySeatDraft, type RosterRules, type SeatController } from './army-roster';
 import type { LiveControllerStatus } from './live-controller';
 
 type Settings = Readonly<Required<Pick<MatchSetup, 'map' | 'mode' | 'populationLimit' | 'wonderVictory'>> & {
@@ -65,10 +65,17 @@ function snapshot(state: LobbyState): LobbyState {
   return Object.freeze({ ...state, models: Object.freeze(models) });
 }
 
-export function createLobby(rules: RosterRules, scope: LobbyState['scope'] = 'match'): LobbyState {
+/** A household room can launch 2v1 (three seats), 2v2 (four) or 2v3 (five). */
+export const LOBBY_SEATS_MIN = 3;
+export const LOBBY_SEATS_MAX = SEAT_COUNT_MAX;
+const validSeatCount = (count: number): boolean =>
+  Number.isInteger(count) && count >= LOBBY_SEATS_MIN && count <= LOBBY_SEATS_MAX;
+
+export function createLobby(rules: RosterRules, scope: LobbyState['scope'] = 'match', seatCount = SEAT_COUNT_MAX): LobbyState {
   if (scope !== 'match' && scope !== 'preview') throw new Error('Unknown lobby scope.');
+  if (!validSeatCount(seatCount)) throw new Error(`A lobby needs ${LOBBY_SEATS_MIN} to ${LOBBY_SEATS_MAX} army seats.`);
   const models: Record<number, ModelSlot> = {};
-  const seats = Array.from({ length: SEAT_COUNT_MAX }, (_, index): ArmySeatDraft => {
+  const seats = Array.from({ length: seatCount }, (_, index): ArmySeatDraft => {
     const id = index + 1;
     const ref = rules.enabledModels[index - 2];
     if (ref) models[id] = newSlot();
@@ -97,7 +104,7 @@ export function loadLobby(input: unknown, scope: LobbyState['scope'], rules: Ros
   const draft = input as LobbyState;
   if (draft.scope !== scope || !consistentScope(draft) || !draft.settings || !validSettings(draft.settings)) return;
   const parsed = parseArmyRoster({ seats: draft.seats }, rules);
-  if (!parsed.ok || parsed.roster.seats.length !== SEAT_COUNT_MAX) return;
+  if (!parsed.ok || !validSeatCount(parsed.roster.seats.length)) return;
   const models: Record<number, ModelSlot> = {};
   for (const { id, controller } of parsed.roster.seats) {
     if (controller.kind === 'human') continue;
@@ -118,7 +125,7 @@ export function lobbyAccess(state: LobbyState, actor: LobbyActor, rules: RosterR
   const errors = parsed.ok ? [] : parsed.issues.map(issue => issue.message);
   const consistent = consistentScope(state);
   if (!consistent) errors.push('Lobby authorization does not match its mode.');
-  if (state.seats.length !== SEAT_COUNT_MAX) errors.push('Five army seats are required.');
+  if (!validSeatCount(state.seats.length)) errors.push(`Three to ${LOBBY_SEATS_MAX} army seats are required.`);
   if (!validSettings(state.settings)) errors.push(`Check the game settings. Use Random or a seed from 1 to ${MAX_MAP_SEED}.`);
   const required = state.scope === 'preview' ? 'preview-simulation' : 'server-match-grant';
   const waiting: number[] = [], unauthorized: number[] = [];

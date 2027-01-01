@@ -14,6 +14,8 @@
  * profile bindings are resolved separately, without moving the DAT cells.
  */
 import type { HotkeyProfile, ImportedHotkey } from './assets';
+import { GATE_LOCK_COPY, type GateLockCopy } from './command-help';
+import { isGateKind } from '../sim/buildings';
 import { commandHotkey, hotkeyLabel } from './hotkeys';
 
 export const GRID_CELLS = 15;
@@ -107,6 +109,85 @@ export function ramGarrisonIcon(): string {
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 }
 const garrisonIcon = ramGarrisonIcon();
+
+/** What the gate toggle reads from one selected entity: ownership, completion
+ * and lock. */
+export interface GateLockEntity {
+  kind: string;
+  owner: number;
+  /** 0..1 while rising; undefined once complete. */
+  buildProgress?: number;
+  gateLocked?: boolean;
+}
+
+/** Which way the gate's Lock/Unlock toggle would act, with its own copy. */
+export interface GateLockToggle {
+  /** The state a click enters, which the `lock-gate` command emits as `locked`. */
+  locked: boolean;
+  label: string;
+  help?: string;
+}
+
+/**
+ * The gate's Lock/Unlock toggle from the current selection (the reference's
+ * own `LOCK_UNLOCK_GATE` pair, actions 157/158): every selected owned
+ * completed gate takes the order -- an ally's or an enemy's gate, or one
+ * still rising, never does -- and the label names the state a click enters,
+ * 'Lock Gate' while any of them still opens for friends, 'Unlock Gate' once
+ * every one is locked shut, the same every/all reading the town bell uses.
+ * Nothing without a gate, so other selections are untouched.
+ */
+export function gateLockToggle(
+  selection: readonly GateLockEntity[],
+  player: number,
+  copy: GateLockCopy = {},
+): GateLockToggle | undefined {
+  const gates = selection.filter(entity => entity.owner === player
+    && entity.buildProgress === undefined && isGateKind(entity.kind));
+  if (!gates.length) return undefined;
+  const text = {
+    lockLabel: copy.lockLabel ?? GATE_LOCK_COPY.lockLabel,
+    unlockLabel: copy.unlockLabel ?? GATE_LOCK_COPY.unlockLabel,
+    lockHelp: copy.lockHelp ?? GATE_LOCK_COPY.lockHelp,
+    unlockHelp: copy.unlockHelp ?? GATE_LOCK_COPY.unlockHelp,
+  };
+  const locked = !gates.every(gate => gate.gateLocked === true);
+  return {
+    locked,
+    label: locked ? text.lockLabel : text.unlockLabel,
+    help: locked ? text.lockHelp : text.unlockHelp,
+  };
+}
+
+/** Distinct inline padlock art for the gate's Lock/Unlock toggle: no guessed
+ * owned asset and no borrowed action icon, the same rule the Garrison action
+ * keeps. A seated shackle for the locking click, a lifted one for unlocking. */
+export function gateLockIcon(locked: boolean): string {
+  const shackle = locked ? 'M11.5 14v-4a4.5 4.5 0 0 1 9 0V14' : 'M11.5 14v-4a4.5 4.5 0 0 1 9 0v1';
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='32' height='32'>"
+    + "<rect x='2' y='2' width='28' height='28' rx='4' fill='#57462a' stroke='#d8c38a' stroke-width='2'/>"
+    + `<path d='${shackle}' fill='none' stroke='#f3ead2' stroke-width='3' stroke-linecap='round'/>`
+    + "<rect x='9' y='14' width='14' height='11' rx='2' fill='#f3ead2'/>"
+    + "<circle cx='16' cy='19.5' r='1.7' fill='#57462a'/></svg>";
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+
+/** The command-card button for one `gateLockToggle`. Cell 1 is where the
+ * reference's definitive profile binds the pair, so the fallback letter
+ * (`gridKey`) and the profile agree. */
+export function gateLockButton(
+  toggle: GateLockToggle,
+  options: { slot: number; icon?: string } = { slot: 1 },
+) {
+  return {
+    id: 'lock-gate' as const,
+    label: toggle.label,
+    help: toggle.help,
+    slot: options.slot,
+    enabled: true as const,
+    icon: options.icon ?? gateLockIcon(toggle.locked),
+  };
+}
 
 /** The HUD's armed ram-boarding action for selected foot units. Cell 4 stays
  * clear of the villager build cells (1-3), Stop (10) and Cancel (15). */

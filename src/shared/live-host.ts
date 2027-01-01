@@ -5,6 +5,8 @@ import { LiveAiMindStore } from './live-mind';
 import { opencodeLiveFactory, validateModel } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
 import type { SharedLiveOptions, SharedLiveSeatOptions } from './server';
+import type { AuthorizedModelSeat } from './lobby-live';
+import type { Strategy } from '../headless/runner';
 
 export class LiveHostError extends VerificationError {
   readonly exitCode = 78;
@@ -204,6 +206,41 @@ export function prepareLiveRoute(
 
 /** Complete admission before creating the HTTP listener. Never propagate
  * service diagnostics, connection labels, catalogue names or owner input. */
+/** Fail-closed route admission shared by the household host and private lobby
+ * seats: approved provider, no API-key environment, healthy OAuth sign-in, and
+ * one enabled chat model, verified before any listener opens and again before
+ * every decision. */
+async function admitRoute(env: NodeJS.ProcessEnv, config: ParsedSingleLiveHost, discover: Discover) {
+  const { providerID } = config.model;
+  if (!providers.has(providerID)) throw new LiveHostError('Live provider must be openai, anthropic or google-ai-plan');
+  if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
+  const checkRoute = async (scope: HouseholdService, signal?: AbortSignal, cold = false) => {
+    const route = await verify(async bounded => {
+      // Startup validates the catalogue in the factory below. During play,
+      // repeat both reads on every attempt, not just the one that failed.
+      if (signal) await validateModel(scope.client, config.model, bounded);
+      return scope.route(providerID, bounded);
+    }, 'Cannot verify OpenCode routing and model on the approved provider', signal, cold);
+    if (route.providerID !== providerID || route.integrationID !== providerID || route.disabled !== false) {
+      throw new LiveHostError('OpenCode provider does not resolve to the selected integration');
+    }
+    if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
+    checkConnections(providerID, route.integrations);
+  };
+  const reverify = async (scope: HouseholdService, signal: AbortSignal, cold = false) => {
+    try { await checkRoute(scope, signal, cold); }
+    catch (error) {
+      signal.throwIfAborted();
+      throw new OpenCodeError(error instanceof LiveHostError ? error.code : 'route-refused', 'Live authorization failed');
+    }
+  };
+  const service = await verify(() => discover((scope, signal) => reverify(scope, signal, true)),
+    'Cannot reach the running OpenCode service or list its connections');
+  const { client } = service;
+  await checkRoute(service, undefined, true);
+  return { service, client, checkRoute, reverify: (signal: AbortSignal) => reverify(service, signal) };
+}
+
 export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover = discoverHouseholdClient): Promise<SharedLiveOptions | undefined> {
   const config = parseLiveHost(env);
   if (!config) return undefined;
@@ -327,5 +364,84 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
   return {
     ...seat2,
     seats: { 1: seat1, 2: seat2 },
+  };
+}
+
+/** Live OpenCode seats for a private household lobby (#380): the same fail-closed
+ * route admission as the shared host (approved OAuth provider, no API-key
+ * environment, one enabled chat model, rechecked before every decision), with
+ * one direct-strategy seat per requested lobby seat. Returns undefined without
+ * any `MATCH_LIVE_*` option, so an unset environment can never create a model
+ * seat. Grove plans are Briton/P2-specific and are refused here. */
+export interface LiveLobbyBudget {
+  readonly seatCount: number;
+  readonly perSeatLimit: number;
+  readonly totalLimit: number;
+}
+
+/** Format the per-seat and combined live model request budget for startup display. */
+export function formatLiveBudget(budget: LiveLobbyBudget): string {
+  const plural = budget.seatCount === 1 ? 'seat' : 'seats';
+  return `Live request budget: ${budget.seatCount} live ${plural} × ${budget.perSeatLimit} = ${budget.totalLimit} max requests (MATCH_LIVE_LIMIT=${budget.perSeatLimit} per seat).`;
+}
+
+export interface LiveLobbySeatsResult {
+  readonly enabledModels: readonly { providerID: string; id: string; variant?: string }[];
+  readonly models: Record<number, AuthorizedModelSeat>;
+  readonly decisionIntervalMs?: number;
+  readonly budget: LiveLobbyBudget;
+}
+
+export async function liveLobbySeats(env: NodeJS.ProcessEnv, seatIds: readonly number[], discover: Discover = discoverHouseholdClient): Promise<LiveLobbySeatsResult | undefined> {
+  const config = parseLiveHost(env);
+  if (!config) return undefined;
+  // Dual-agent spectator mode is the shared host's own shape (#352); a lobby's
+  // model seats are single-model, so a dual environment is refused fail-closed.
+  if ('agents' in config) {
+    throw new LiveHostError('Lobby model seats use the single-seat MATCH_LIVE_MODEL environment; dual-agent mode belongs to the shared host');
+  }
+  if (env.MATCH_LIVE_STRATEGY !== undefined && config.strategy !== 'direct') {
+    throw new LiveHostError('Lobby model seats use the direct strategy: set MATCH_LIVE_STRATEGY=direct or leave it unset');
+  }
+  if (!seatIds.length || seatIds.some(seat => !Number.isInteger(seat) || seat < 3 || seat > 5)) {
+    throw new LiveHostError('Model seats must be among seats 3 to 5');
+  }
+  const { providerID, id, variant } = config.model;
+  const { service, client, checkRoute, reverify } = await admitRoute(env, config, discover);
+  const ref = { providerID, id, ...(variant !== undefined ? { variant } : {}) };
+  const models: Record<number, AuthorizedModelSeat> = {};
+  for (const seat of seatIds) {
+    const options = await verify(admissionSignal => opencodeLiveFactory({ ...config, client, authorize: true, admissionSignal,
+      seat: seat as 3 | 4 | 5, reverify }),
+      'Cannot verify one enabled chat model in the OpenCode catalogue; check service and MATCH_LIVE_MODEL', undefined, true);
+    models[seat] = {
+      ref, inFlight: 1, perMinute: 4,
+      createStrategy: (): Strategy => {
+        // Deferred until the first fresh route check; never a cached approval.
+        const lifecycle = new AbortController();
+        const { signal } = lifecycle;
+        let strategy: Strategy | undefined;
+        return {
+          async decide(input) {
+            await checkRoute(service, signal);
+            signal.throwIfAborted();
+            strategy ??= options.createStrategy() as Strategy;
+            return strategy.decide(input);
+          },
+          async stop() { lifecycle.abort(); await strategy?.stop?.(); },
+          async drain() { await strategy?.drain?.(); },
+        };
+      },
+    };
+  }
+  return {
+    enabledModels: [ref],
+    models,
+    ...(config.decisionIntervalMs !== undefined ? { decisionIntervalMs: config.decisionIntervalMs } : {}),
+    budget: {
+      seatCount: seatIds.length,
+      perSeatLimit: config.lifetimeRequestCap,
+      totalLimit: seatIds.length * config.lifetimeRequestCap,
+    },
   };
 }

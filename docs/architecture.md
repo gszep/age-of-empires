@@ -95,9 +95,12 @@ single-runtime architecture.
 
 The slice has grown well past the first horizontal cut: deterministic
 pathfinding, obstruction, DAT-backed combat, fog of war, projectiles,
-construction, drop-sites, the Dark, Feudal and Castle Age building sets, ages
-and technologies, monks and siege, replay verification, and concurrent headless
-batches are all in. `docs/status.md` is the accurate
+construction, drop-sites, the Dark, Feudal, Castle and Imperial building sets,
+ages and technologies, monks and siege, naval transport/trade and markets,
+group-move formation slots and the shared attack-move/patrol orders, replay
+verification, and concurrent headless batches are all in, with an opt-in
+five-seat fixed-team slice (#374) behind the unchanged two-player schemas.
+`docs/status.md` is the accurate
 inventory; the issue tracker lists the known gaps (`docs/backlog.md` says how it is used). Desktop/laptop remains the
 canonical play target and mobile a remote verification surface only.
 

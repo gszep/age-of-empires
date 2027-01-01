@@ -27,7 +27,8 @@ function live() {
   const $ = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`)!;
   const lobbyRoot = $('lobby'), liveRoot = $('live'), hint = $('hint'), presence = $('presence');
   const bar = $('bar'), legend = $('legend'), note = $('note'), outcome = $('result');
-  const board = $<HTMLCanvasElement>('board'), train = $<HTMLButtonElement>('train'), remove = $<HTMLButtonElement>('delete');
+  const chatbox = $<HTMLInputElement>('chatbox'), chatlog = $('chatlog');
+  const board = $<HTMLCanvasElement>('board'), train = $<HTMLButtonElement>('train'), remove = $<HTMLButtonElement>('delete'), flare = $<HTMLButtonElement>('flare');
   const boardWrap = $('board-wrap'), switchView = $<HTMLAnchorElement>('view-switch');
   const seatedRoot = $('seated'), seatedCanvas = $<HTMLCanvasElement>('seated-board');
   const seatedResources = $('seated-resources'), seatedScores = $('seated-scores'), seatedSelection = $('seated-selection');
@@ -42,9 +43,9 @@ function live() {
   // never sent to a server or kept in a log. Consume it once and strip it.
   const fragment = new URLSearchParams(location.hash.slice(1));
   if (location.hash) history.replaceState(null, '', location.pathname + location.search);
-  const loopback = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
-  if (!loopback || !Number.isInteger(port) || port < 1024 || port > 65535 || !/^[0-9a-f]{16}$/.test(roomId)) {
-    hint.textContent = 'This page needs a private lobby link issued by the hosting process on this machine.';
+  const validOrigin = (location.protocol === 'http:' || location.protocol === 'https:') && location.hostname.length > 0;
+  if (!validOrigin || !Number.isInteger(port) || port < 1024 || port > 65535 || !/^[0-9a-f]{16}$/.test(roomId)) {
+    hint.textContent = 'This page needs a private lobby link issued by the hosting process.';
     return;
   }
 
@@ -78,6 +79,16 @@ function live() {
   let result: LiveResult | undefined;
   let seated: SeatedController | undefined;
   let reconnect: number | undefined;
+  /** Allied flares (#316) received from the host, in arrival order. */
+  const flares: { x: number; y: number; seat: number; at: number }[] = [];
+  /** How long a flare stays lit; a few seconds, as played in the HUD. */
+  const FLARE_MS = 6000;
+  let flareArmed = false;
+  const setFlareArmed = (armed: boolean) => {
+    flareArmed = armed;
+    flare.classList.toggle('active', armed);
+    flare.textContent = armed ? 'Flare: click the board' : 'Flare for your ally';
+  };
 
   const send = (message: LiveClientMessage) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -105,6 +116,7 @@ function live() {
     const canTrain = canDelete && chosen?.kind === 'town-center';
     if (train.disabled === canTrain) train.disabled = !canTrain;
     if (remove.disabled === canDelete) remove.disabled = !canDelete;
+    flare.disabled = !!result;
     const text = view
       ? `Tick ${tick} · ${view.time.toFixed(1)} s · Food ${Math.floor(view.food)} · Wood ${Math.floor(view.wood)}`
         + ` · Gold ${Math.floor(view.gold)} · Stone ${Math.floor(view.stone)} · Pop ${view.population}/${view.populationCap}`
@@ -150,6 +162,19 @@ function live() {
         context.lineWidth = 2;
         context.strokeRect(at.x - zoom * 0.7, at.y - zoom * 0.7, zoom * 1.4, zoom * 1.4);
       }
+    }
+    // Allied flares (#316): the sender's colour, a pulse that fades out.
+    const lit = performance.now();
+    while (flares.length && lit - flares[0].at >= FLARE_MS) flares.shift();
+    for (const beacon of flares) {
+      const at = toScreen(beacon.x, beacon.y);
+      context.globalAlpha = Math.max(0, 1 - (lit - beacon.at) / FLARE_MS);
+      context.strokeStyle = colorOf(beacon.seat);
+      context.lineWidth = 3;
+      context.beginPath();
+      context.arc(at.x, at.y, 6 + 4 * Math.sin(lit / 130), 0, Math.PI * 2);
+      context.stroke();
+      context.globalAlpha = 1;
     }
   }
 
@@ -229,6 +254,10 @@ function live() {
         if (home) { camera.x = home.x; camera.y = home.y; centred = true; }
       }
       draw();
+    } else if (message.type === 'flare') {
+      // The host shares an ally's flare with this seat's team only (#316).
+      flares.push({ x: message.x, y: message.y, seat: message.player, at: performance.now() });
+      draw();
     } else if (message.type === 'ended') {
       result = message.result;
       tick = message.tick;
@@ -241,6 +270,17 @@ function live() {
       draw();
     } else if (message.type === 'rejected') {
       note.textContent = `Order refused: ${message.reason}`;
+    } else if (message.type === 'chat') {
+      // #318: the relay already routed and sanitized this line; show it as-is.
+      const line = document.createElement('div');
+      const name = document.createElement('span');
+      name.style.color = colorOf(message.chat.from);
+      name.textContent = `Seat ${message.chat.from}${message.chat.audience === 'team' ? ' (allies)' : ''}: `;
+      const text = document.createElement('span');
+      text.textContent = message.chat.text;
+      line.append(name, text);
+      while (chatlog.childElementCount >= 30) chatlog.firstElementChild!.remove();
+      chatlog.append(line);
     }
   }
 
@@ -293,6 +333,16 @@ function live() {
   }
   board.addEventListener('mousedown', event => {
     if (seated || !view || event.button !== 0) return;
+    // An armed flare takes this press instead of a selection: signal the
+    // board spot to the whole team (#316). The host echoes it back to this
+    // screen too, so there is one draw path for every flare.
+    if (flareArmed) {
+      const at = pointer(event);
+      const spot = { x: Math.max(0.5, Math.min(view.mapWidth - 0.5, at.x)), y: Math.max(0.5, Math.min(view.mapHeight - 0.5, at.y)) };
+      setFlareArmed(false);
+      send({ type: 'flare', ...spot });
+      return;
+    }
     selected = pickOwnEntity(view, seat, pointer(event), Math.max(0.9, 8 / zoom))?.id;
     draw();
   });
@@ -320,6 +370,17 @@ function live() {
     event.preventDefault();
     draw();
   });
+  chatbox.addEventListener('keydown', event => {
+    // #318: while composing, no key pans the camera or picks a unit. Enter
+    // sends to everyone; Shift+Enter to the sender's team; Escape clears.
+    event.stopPropagation();
+    if (event.key === 'Escape') { chatbox.value = ''; chatbox.blur(); event.preventDefault(); return; }
+    if (event.key !== 'Enter') return;
+    const text = chatbox.value.trim();
+    chatbox.value = '';
+    event.preventDefault();
+    if (text) send({ type: 'chat', audience: event.shiftKey ? 'team' : 'all', text });
+  });
   train.addEventListener('click', () => {
     const chosen = view?.entities.find(entity => entity.id === selected);
     if (!result && chosen && chosen.owner === seat && chosen.kind === 'town-center') {
@@ -331,6 +392,10 @@ function live() {
     if (chosen && chosen.owner === seat && !result) {
       send({ type: 'command', command: { kind: 'delete', player: seat as PlayerId, entityIds: [chosen.id] } });
     }
+  });
+  flare.addEventListener('click', () => {
+    // Arming is the newest intent; the next left click on the board spends it.
+    if (!result) setFlareArmed(!flareArmed);
   });
 
   function showMode() {

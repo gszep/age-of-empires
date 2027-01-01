@@ -1,10 +1,23 @@
 #objectives-dialog { position: fixed; inset: 0; margin: auto; padding: 0; border: 0; max-width: 96vw; max-height: 94vh; background: #ead4ad center / 100% 100%; color: rgb(57,28,27); pointer-events: auto; }
 #objectives-dialog::backdrop { background: #0009; }
-#objectives-dialog h2, #objectives-dialog .objectives-lines, #objectives-dialog button { position: absolute; box-sizing: border-box; margin: 0; }
+#objectives-dialog.objectives-native h2, #objectives-dialog.objectives-native .objectives-lines, #objectives-dialog.objectives-native button { position: absolute; box-sizing: border-box; margin: 0; }
+#objectives-dialog.objectives-fallback { width: min(560px, 92vw); padding: 20px 24px; border: 2px solid #776345; border-radius: 6px; background: #221b12; color: #f3ead2; font-family: Georgia, 'Times New Roman', serif; }
+#objectives-dialog.objectives-fallback h2 { margin: 0 0 14px; color: #ffd966; font-size: 22px; text-align: center; }
+#objectives-dialog.objectives-fallback .objectives-lines { max-height: 68vh; overflow: auto; margin-bottom: 16px; }
+#objectives-dialog.objectives-fallback [data-objectives-close] { display: block; margin: 0 auto; padding: 8px 24px; border: 1px solid #9d8251; background: #5a3820; color: #f3ead2; border-radius: 4px; }
 #objectives-dialog h2 { text-align: center; font-weight: normal; }
 #objectives-dialog .objectives-lines { overflow: auto; white-space: pre-line; }
-#objectives-dialog .objectives-lines p { margin: 0 0 1em; }
+#objectives-dialog .objectives-lines p { margin: 0 0 0.6em; }
+#objectives-dialog .objectives-condition { margin-bottom: 0.9em; }
+#objectives-dialog .objectives-condition-label { font-weight: 600; }
+#objectives-dialog .objectives-condition-detail { margin-left: 0.8em; opacity: 0.9; font-size: 0.92em; }
+#objectives-dialog .objectives-briefing { margin-top: 1em; padding: 0.75em 0.9em; border-top: 1px solid rgba(120, 86, 48, 0.45); background: rgba(120, 86, 48, 0.12); border-radius: 4px; }
+#objectives-dialog .objectives-briefing-title { margin: 0 0 0.2em; font-size: 1.05em; }
+#objectives-dialog .objectives-briefing-subtitle { font-style: italic; opacity: 0.9; margin: 0 0 0.45em; }
+#objectives-dialog .objectives-briefing-geo { margin: 0 0 0.5em; font-size: 0.94em; }
+#objectives-dialog .objectives-briefing-notes { margin: 0; padding-left: 1.2em; font-size: 0.92em; }
+#objectives-dialog .objectives-briefing-notes li { margin-bottom: 0.3em; }
 #hud [data-objectives-close] { border: 0; padding: 0; font: inherit; cursor: pointer; background: var(--normal, #762e22) center / 100% 100%; }
 #hud [data-objectives-close]:hover { background-image: var(--hover); }
 #hud [data-objectives-close]:active { background-image: var(--pressed); }
-#hud.fallback #menu-panel .menu-button[data-command="objectives"]:disabled { display: block; width: auto; padding: 0 8px; border: 1px solid #776345; opacity: .6; }
+#hud.fallback #menu-panel .menu-button[data-command="objectives"] { display: block; width: auto; padding: 0 8px; border: 1px solid #776345; }

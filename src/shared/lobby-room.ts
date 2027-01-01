@@ -36,7 +36,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { launchSeed } from '../match-setup';
 import type { GameMode } from '../sim/types';
-import { parseArmyRoster, type ParsedArmyRoster, type RosterRules } from './army-roster';
+import { parseArmyRoster, SEAT_COUNT_MAX, type ParsedArmyRoster, type RosterRules } from './army-roster';
 import { createLobby, lobbyAccess, reduceLobby, type LobbyAction, type LobbyActor, type LobbyControlAction, type LobbyState } from './lobby';
 import type { LiveControllerStatus } from './live-controller';
 
@@ -202,13 +202,15 @@ export class LobbyRoom {
   #hostConnected = true;
   readonly #guests = new Map<number, GuestMembership>();
 
-  constructor(rules: RosterRules, hostToken: string, inviteToken: string) {
+  /** Seats the room occupies: 3..5, five by default. A co-op scenario (#316)
+   * deals a three- or four-seat room; the roster contract bounds the rest. */
+  constructor(rules: RosterRules, hostToken: string, inviteToken: string, seatCount = SEAT_COUNT_MAX) {
     this.#rules = rules;
     this.#hostToken = hostToken;
     this.#inviteToken = inviteToken;
     this.id = newRoomId();
     // A room is only ever a real match lobby; preview mode is refused here.
-    this.#state = createLobby(rules, 'match');
+    this.#state = createLobby(rules, 'match', seatCount);
   }
 
   get phase(): LobbyRoomPhase { return this.#phase; }
@@ -431,9 +433,11 @@ export class LobbyRoom {
 }
 
 /** Create a private match-mode room. The creator receives the host session
- * (seat 1 by default) and the opaque invitation token for invitation links. */
-export function createLobbyRoom(rules: RosterRules): LobbyRoomCreation {
+ * (seat 1 by default) and the opaque invitation token for invitation links.
+ * `seatCount` (3..5) occupies the first that many seats; the default five
+ * keeps every existing caller unchanged. */
+export function createLobbyRoom(rules: RosterRules, seatCount = SEAT_COUNT_MAX): LobbyRoomCreation {
   const hostToken = newSessionToken();
   const inviteToken = newSessionToken();
-  return { room: new LobbyRoom(rules, hostToken, inviteToken), host: { seat: HOST_SEAT, sessionToken: hostToken }, inviteToken };
+  return { room: new LobbyRoom(rules, hostToken, inviteToken, seatCount), host: { seat: HOST_SEAT, sessionToken: hostToken }, inviteToken };
 }

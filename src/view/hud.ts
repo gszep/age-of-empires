@@ -5,6 +5,7 @@
  * open skin when imported assets are absent.
  */
 import { garrisonCount } from '../sim/garrison';
+import { rulesForPlayer } from '../sim/civilizations';
 import { isBuilding, isUnit, type AttackValue } from '../sim/data';
 import { isCarcass } from '../sim/game';
 import { buildingRulesForEntity, unitRulesForEntity } from '../sim/rules';
@@ -33,7 +34,7 @@ import { DiplomacyDialog, scoreTeamTotals, type TributeDraft } from './diplomacy
 import { TechTreeDialog } from './techtree';
 import './techtree.css';
 import './objectives.css';
-import { ObjectivesDialog } from './objectives';
+import { ObjectivesBriefingDialog } from './objectives-dialog';
 import { AiMindDrawer } from './ai-mind';
 import { selectionMemberTooltip, type SelectionMemberModifiers } from './eco-counters';
 import { renderPostGameSummary, type PostGameSummary } from './post-game';
@@ -54,6 +55,7 @@ import { activeAgeAdvance, formatAgeBannerText, formatAgeBannerTooltip } from '.
 import { formatQueueCancelTooltip } from './queue-progress';
 import { resourceSlotTooltips } from './eco-tooltips';
 import { describeIdleHudBanners } from './idle-banners';
+import { ChatOverlay, type ChatDraft } from './chat';
 import type { GameState, PlayerId, Point, ReadonlyGameState, ResourceKind } from '../sim/types';
 import { seatValue, occupiedSeats, armySeat } from '../sim/army-teams';
 import { calculateScore } from '../sim/score';
@@ -88,6 +90,8 @@ export interface ScoreRow {
   textColor: string;
   /** Material of the civilisation's small icon, when imported. */
   civIcon?: string;
+  /** Human-readable civilisation name for team/co-op scoreboards (e.g. "Britons", "Incas"). */
+  civilization?: string;
   /** 0 Dark .. 3 Imperial. */
   age: number;
   score?: number;
@@ -99,25 +103,35 @@ export interface ScoreRow {
   own?: boolean;
   /** Optional fog-safe hover tooltip (`Military · Economy · Tech · Society` for own/allies, public total for enemies). */
   scoreTooltip?: string;
+  /** True when the seat belongs to the viewer's allied team in an army match. */
+  allied?: boolean;
 }
 
 /** One pass over occupied seats for the score panel, diplomacy and notices.
  * Presentation may supply names and colours, never a score or team. */
 export function matchScoreRows(
   state: ReadonlyGameState, viewer: PlayerId,
-  present?: (seat: PlayerId) => Partial<Pick<ScoreRow, 'name' | 'color' | 'textColor' | 'civIcon'>>,
+  present?: (seat: PlayerId) => Partial<Pick<ScoreRow, 'name' | 'color' | 'textColor' | 'civIcon' | 'civilization'>>,
 ): ScoreRow[] {
+  const viewerTeam = armySeat(state, viewer)?.team;
   return occupiedSeats(state).map(seat => {
     const roster = armySeat(state, seat);
+    const civ = roster ? rulesForPlayer(state as GameState, seat).civilization : undefined;
     return {
       number: seat,
       name: `Player ${seat}`,
       color: SEAT_DOT_COLORS[seat],
       textColor: '#ffffff',
+      ...(roster && civ ? { civilization: civ.displayName ?? civ.name } : {}),
       ...present?.(seat),
       age: seatValue(state.players, seat).age,
       score: calculateScore(state, seat).total,
-      ...(roster && { team: roster.team, defeated: !!roster.defeated, own: seat === viewer }),
+      ...(roster && {
+        team: roster.team,
+        defeated: !!roster.defeated,
+        own: seat === viewer,
+        allied: seat === viewer || (viewerTeam !== undefined && roster.team === viewerTeam),
+      }),
     };
   });
 }
@@ -217,11 +231,23 @@ export interface SelectionInfo {
    * clickable to single out that unit (issue #6).
    */
   members?: { id: number; name: string; icon?: string; hp: number; maxHp: number; hpColor?: string; controlGroup?: number }[];
+  /**
+   * Garrisoned passengers inside a single selected owned building or carrier
+   * (Town Center, Castle, Tower, Ram, Transport): each renders an icon + HP bar
+   * and clicks to ungarrison that individual unit (AoE2:DE standard).
+   */
+  garrison?: {
+    buildingId: number;
+    ungarrisonLabel: string;
+    units: { id: number; kind: string; name: string; icon?: string; hp: number; maxHp: number; hpColor?: string }[];
+  };
 }
 
 export interface HudCallbacks {
   onWonderFocus?(id: number): void;
   onOptions?(): void;
+  /** A chat line was composed and Enter'd (#318); delivery is the caller's. */
+  onChatSend?(draft: ChatDraft): void;
   onPreferences?(preferences: Preferences): void;
   /** A grid button was pressed; `shift` is the reference's batch modifier. */
   onCommand(id: string, shift?: boolean): void;
@@ -253,6 +279,8 @@ export interface HudCallbacks {
    * (#391). Never navigates, drags or opens a context menu. */
   onMinimapOrder(point: Point, queue: boolean): void;
   onSelectIdleVillager(): void;
+  /** A garrisoned passenger portrait was clicked: eject that single unit. */
+  onUngarrisonUnit?(buildingId: number, unitId: number): void;
   /** Return true when a second Delete press inside #confirm-dialog is within the 2.5s guard window. */
   onConfirmDeleteKey?(shiftKey: boolean): boolean;
   onMenu(action: 'resume' | 'restart' | 'pause' | 'quit' | 'resign'): void;
@@ -264,6 +292,7 @@ export interface HudCallbacks {
   onSound(alias: string): void;
   onStartMatch(setup: import('../match-setup').MatchSetup): boolean;
   onSpectatorPerspective?(perspective: SpectatorPerspective): void;
+  onLaunchCampaign?(entry: import('./campaign-picker').PlayableCampaignEntry, difficulty: import('../sim/historical-scenarios').CampaignDifficulty): boolean;
 }
 
 function escapeSelectionHtml(text: string): string {
@@ -384,12 +413,14 @@ export function civilizationSelection(state: {
 
 export class Hud {
   wonders: WonderPanel;
+  /** The in-game chat surface (#318): the translucent feed and Enter's box. */
+  chat: ChatOverlay;
   private civilizationName = 'Britons';
   root: HTMLElement;
   minimap: Minimap;
   diplomacy: DiplomacyDialog;
   techtree: TechTreeDialog;
-  objectives: ObjectivesDialog;
+  objectives: ObjectivesBriefingDialog;
   options: OptionsDialog;
   aiMind: AiMindDrawer;
   hotkeyGuide: HotkeyGuideDialog;
@@ -430,6 +461,7 @@ export class Hud {
   private lastCommandSignature = '';
   private lastQueueSignature = '';
   private lastSpectatorSignature = '';
+  private lastGarrisonSignature = '';
   /** The flare button was pressed: the next valid left click drops one, on
    * the map or the minimap (#389). */
   private flareArm = false;
@@ -477,8 +509,10 @@ export class Hud {
     if (!ui) {
       this.root.querySelector('[data-command="techtree"]')!.textContent = 'Tech Tree';
       this.root.querySelector<HTMLButtonElement>('[data-command="objectives"]')!.textContent = 'Objectives';
+      this.root.querySelector<HTMLButtonElement>('[data-command="chat"]')!.textContent = 'Chat';
     }
     this.wonders = new WonderPanel(this.root, ui, strings, text => this.showMessage(text), id => this.callbacks.onWonderFocus?.(id));
+    this.chat = new ChatOverlay(this.root, draft => this.callbacks.onChatSend?.(draft));
     installUiColors(this.root, ui, new URLSearchParams(location.search).get('uiPalette') ?? 'default');
     placeFeedback(this.root, ui);
     this.diplomacy = new DiplomacyDialog(this.root, ui, strings,
@@ -488,7 +522,7 @@ export class Hud {
       preferences => this.callbacks.onPreferences?.(preferences), () => this.callbacks.onSound('button_ui'));
     this.techtree = new TechTreeDialog(this.root, ui, (category, index) => this.iconFor(category, index),
       () => this.callbacks.onSound('button_ui'));
-    this.objectives = new ObjectivesDialog(this.root, ui, () => this.callbacks.onSound('button_ui'));
+    this.objectives = new ObjectivesBriefingDialog(this.root, ui, () => this.callbacks.onSound('button_ui'));
     this.aiMind = new AiMindDrawer(this.root, undefined, () => this.callbacks.onSound('button_ui'));
     this.hotkeyGuide = new HotkeyGuideDialog(this.root, () => this.callbacks.onSound('button_ui'));
     const canvas = this.root.querySelector<HTMLCanvasElement>('#minimap-canvas')!;
@@ -742,16 +776,16 @@ export class Hud {
       </div>
       <div id="menu-panel" class="panel">
         <button class="menu-button" data-command="techtree" data-icon="techtree" data-widget="Techtree" title="Technology tree — requires imported owned tech-tree data" disabled></button>
-        <button class="menu-button" data-command="objectives" data-icon="objectives" data-widget="Objectives" title="Objectives" disabled></button>
-        <button class="menu-button" data-icon="chat" data-widget="Chat" title="Chat (not yet available)" disabled></button>
-        <button class="menu-button" data-command="diplomacy" data-icon="diplomacy" data-widget="Diplomacy" title="Diplomacy"></button>
+        <button class="menu-button" data-command="objectives" data-icon="objectives" data-widget="Objectives" title="Objectives"></button>
+        <button class="menu-button" data-command="chat" data-icon="chat" data-widget="Chat" title="Chat (Enter)"></button>
+        <button class="menu-button" data-command="diplomacy" data-icon="diplomacy" data-widget="Diplomacy" title="Diplomacy (F7)"></button>
         <button data-options class="menu-button" data-icon="settings" data-widget="Settings" title="Options"></button>
         <button data-menu="open" class="menu-button" data-icon="menu" data-widget="Menu" title="Menu (F10)"></button>
       </div>
       <div id="bottombar-strip" class="panel"></div>
       <div id="command-panel" class="panel"><div id="command-grid"></div></div>
       <div id="command-tooltip" role="tooltip" hidden></div>
-      <div id="selection-panel" class="panel"><div id="civ-emblem"></div><div id="selection-content"></div><div id="training-active"></div><div id="training-queue"></div></div>
+      <div id="selection-panel" class="panel"><div id="civ-emblem"></div><div id="selection-content"></div><div id="training-active"></div><div id="training-queue"></div><div id="garrison-panel" hidden></div></div>
       <div id="map-panel" class="panel">
         <canvas id="minimap-canvas" width="240" height="130"></canvas>
         <button class="map-button" data-widget="ButtonFlare" data-map="flare" title="Flare: click the map or the minimap to signal a spot"></button>
@@ -887,7 +921,13 @@ export class Hud {
     this.stylePauseMenu();
     // The setup surface: its own module owns the #lab-dialog DOM (#349 stage 2
     // layout); every behaviour below stays wired exactly where it was.
-    this.setup = new SetupScreen(this.root, () => this.callbacks.onSound('button_ui'));
+    this.setup = new SetupScreen(
+      this.root,
+      () => this.callbacks.onSound('button_ui'),
+      (entry, difficulty) => {
+        if (this.callbacks.onLaunchCampaign?.(entry, difficulty)) this.toggleMenu(false);
+      },
+    );
     this.endDialog = this.root.querySelector('#end-dialog')!;
     const confirmation = this.root.querySelector<HTMLDialogElement>('#confirm-dialog')!;
     confirmation.addEventListener('cancel', event => { event.preventDefault(); this.resolveConfirmation?.('no'); });
@@ -966,7 +1006,9 @@ export class Hud {
       const limit = this.root.querySelector<HTMLSelectElement>('#population-limit')!.value;
       const populationLimit = limit === '' ? undefined : Number(limit);
       const wonderVictory = this.root.querySelector<HTMLInputElement>('#wonder-victory')!.checked;
-      if (this.callbacks.onStartMatch({ map, ...choice, civilizations, mode, populationLimit, wonderVictory })) this.toggleMenu(false);
+      const rawPreset = this.root.querySelector<HTMLInputElement>('#match-preset')?.value;
+      const preset = rawPreset === '2v1' || rawPreset === '2v2' ? rawPreset : undefined;
+      if (this.callbacks.onStartMatch({ map, ...choice, civilizations, mode, populationLimit, wonderVictory, ...(preset ? { preset } : {}) })) this.toggleMenu(false);
     });
 
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
@@ -1243,7 +1285,7 @@ export class Hud {
 
   configureMapMenu(
     choices: { id: string; label: string }[], setup: import('../match-setup').MatchSetup,
-    enabled: boolean, strings: Record<string, string>, setupKnown = true,
+    enabled: boolean, strings: Record<string, string>, setupKnown = true, shared = false,
   ): void {
     const select = this.root.querySelector<HTMLSelectElement>('#map-choice')!;
     select.replaceChildren(...choices.map(choice => new Option(choice.label, choice.id)));
@@ -1272,6 +1314,7 @@ export class Hud {
       if (control.dataset.unsupported !== undefined) continue;
       control.disabled = !enabled;
     }
+    this.setup.syncSelections(setup.map, setup.preset ?? '1v1', { enabled, shared });
     for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-menu="restart"]')) {
       button.disabled = !enabled || (!setupKnown && !button.closest('#end-dialog'));
     }
@@ -1842,6 +1885,11 @@ export class Hud {
     const placed = widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped') !== undefined;
     panel.classList.toggle('placed', placed);
     panel.style.display = info || placed ? '' : 'none';
+    this.setGarrisonPanel(
+      info && (!info.members || info.members.length <= 1) ? info.garrison : undefined,
+      Boolean(info?.progress || info?.trainingQueue),
+      placed,
+    );
     if (!info) {
       this.selectionPanel.innerHTML = '';
       return;
@@ -2044,6 +2092,69 @@ export class Hud {
     }
   }
 
+  private setGarrisonPanel(
+    garrison: SelectionInfo['garrison'],
+    hasProduction: boolean,
+    placed: boolean,
+  ): void {
+    const container = this.root.querySelector<HTMLElement>('#garrison-panel');
+    if (!container) return;
+    const signature = JSON.stringify([garrison ?? null, hasProduction, placed]);
+    if (signature === this.lastGarrisonSignature) return;
+    this.lastGarrisonSignature = signature;
+    container.replaceChildren();
+    if (!garrison || !garrison.units.length) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    if (placed) {
+      container.style.left = hasProduction ? 'calc(760px * var(--ui-scale))' : 'calc(410px * var(--ui-scale))';
+      container.style.top = 'calc(192px * var(--ui-scale))';
+      container.style.width = hasProduction ? 'calc(540px * var(--ui-scale))' : 'calc(890px * var(--ui-scale))';
+    } else {
+      container.style.left = '';
+      container.style.top = '';
+      container.style.width = '';
+    }
+    const blank = this.texture('ButtonCmdIconNormal');
+    for (const unit of garrison.units) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'garrison-unit selection-member';
+      button.dataset.unitId = String(unit.id);
+      button.dataset.kind = unit.kind;
+      const hpText = formatSelectionHp(unit.hp, unit.maxHp);
+      button.title = `${unit.name} (${hpText})\n${garrison.ungarrisonLabel}`;
+      button.setAttribute('aria-label', `${unit.name} (${hpText}) — ${garrison.ungarrisonLabel}`);
+      const portrait = document.createElement('span');
+      portrait.className = 'member-portrait';
+      portrait.style.backgroundImage = unit.icon
+        ? (blank !== 'none' ? `${unit.icon}, ${blank}` : unit.icon)
+        : blank;
+      if (!unit.icon) {
+        const fallback = document.createElement('span');
+        fallback.className = 'garrison-unit-fallback';
+        fallback.textContent = unit.name;
+        portrait.appendChild(fallback);
+      }
+      const hpBar = document.createElement('span');
+      hpBar.className = 'member-hp';
+      const hpFill = document.createElement('span');
+      hpFill.className = 'member-hp-fill';
+      const pct = Math.max(0, Math.min(1, unit.maxHp > 0 ? unit.hp / unit.maxHp : 0)) * 100;
+      hpFill.style.width = `${pct.toFixed(1)}%`;
+      if (unit.hpColor) hpFill.style.background = unit.hpColor;
+      hpBar.appendChild(hpFill);
+      button.append(portrait, hpBar);
+      button.addEventListener('click', () => {
+        this.callbacks.onSound('button_ui');
+        this.callbacks.onUngarrisonUnit?.(garrison.buildingId, unit.id);
+      });
+      container.appendChild(button);
+    }
+  }
+
   /**
    * The score panel (scorepanel.json): one row per player, anchored to the
    * bottom-right of a 400x400 `Surround` whose bottom edge is at y=1800 and
@@ -2088,8 +2199,11 @@ export class Hud {
     const totals = scoreTeamTotals(rows);
     panel.classList.toggle('team-match', totals.length > 0);
     const teamLabel = this.strings.team ?? 'Team';
+    const alliesLabel = this.strings.allies ?? 'Allies';
+    const enemiesLabel = this.strings.enemies ?? 'Enemies';
+    const viewerTeam = rows.find(row => row.own)?.team ?? rows.find(row => row.allied)?.team;
     panel.replaceChildren();
-    const renderRow = (row: ScoreRow) => {
+    const renderRow = (row: ScoreRow, container: HTMLElement) => {
       const line = document.createElement('div');
       line.className = 'score-row';
       line.dataset.player = String(row.number);
@@ -2099,6 +2213,9 @@ export class Hud {
         line.title = row.scoreTooltip;
         line.setAttribute('aria-label', row.scoreTooltip);
       }
+      if (row.defeated) {
+        line.title = (this.strings.playerDefeated ?? '%s was defeated').replace('%s', () => row.name);
+      }
       const cell = (className: string, text = '') => {
         const span = document.createElement('span');
         span.className = className;
@@ -2107,24 +2224,63 @@ export class Hud {
         return span;
       };
       cell('score-badge', String(row.number)).style.backgroundColor = row.color;
-      const name = cell('score-name', row.name);
-      name.style.color = row.textColor;
       if (row.team !== undefined) {
+        const isAlly = row.allied ?? (row.own === true || (viewerTeam !== undefined && row.team === viewerTeam));
+        const isEnemy = row.allied === false || (!isAlly && viewerTeam !== undefined);
+        line.dataset.team = String(row.team);
+        line.classList.toggle('ally', isAlly);
+        line.classList.toggle('enemy', isEnemy);
+        if (isAlly || isEnemy) line.dataset.stance = isAlly ? 'ally' : 'enemy';
+        const teamBadge = cell('score-team', `[${row.team}]`);
+        const stanceNote = isAlly ? ` (${alliesLabel})` : isEnemy ? ` (${enemiesLabel})` : '';
+        teamBadge.title = `${teamLabel} ${row.team}${stanceNote}`;
+        const name = cell('score-name', row.name);
+        name.style.color = row.textColor;
+        if (row.civilization) {
+          const civLabel = cell('score-civ-name', row.civilization);
+          civLabel.title = row.civilization;
+        }
+        if (row.civIcon) {
+          const civIcon = cell('score-civ');
+          civIcon.style.backgroundImage = this.texture(row.civIcon);
+          if (row.civilization) civIcon.title = row.civilization;
+        }
         if (row.score !== undefined) cell('score-value', String(row.score));
-        cell('score-team', `${teamLabel} ${row.team}`);
-      } else if (row.score !== undefined) name.append(`: ${row.score}`);
-      if (row.civIcon) cell('score-civ').style.backgroundImage = this.texture(row.civIcon);
+      } else {
+        const name = cell('score-name', row.name);
+        name.style.color = row.textColor;
+        if (row.score !== undefined) name.append(`: ${row.score}`);
+        if (row.civIcon) cell('score-civ').style.backgroundImage = this.texture(row.civIcon);
+      }
       cell('score-age').style.backgroundImage = this.texture(`PlayerAge${row.age + 1}Icon`);
-      panel.append(line);
+      container.append(line);
     };
-    for (const { team, total } of totals) {
-      rows.filter(row => row.team === team).forEach(renderRow);
-      const footer = document.createElement('div');
-      footer.className = 'score-team-total';
-      footer.textContent = `${teamLabel} ${team}: ${total}`;
-      panel.append(footer);
+    const orderedTotals = [...totals].sort((a, b) => {
+      if (viewerTeam !== undefined) {
+        const aRank = a.team === viewerTeam ? 0 : 1;
+        const bRank = b.team === viewerTeam ? 0 : 1;
+        if (aRank !== bRank) return aRank - bRank;
+      }
+      return a.team - b.team;
+    });
+    for (const { team, total } of orderedTotals) {
+      const group = document.createElement('div');
+      group.className = 'score-team-group';
+      group.dataset.team = String(team);
+      const isAllyTeam = viewerTeam !== undefined ? team === viewerTeam : undefined;
+      if (isAllyTeam !== undefined) {
+        group.classList.add(isAllyTeam ? 'ally' : 'enemy');
+        group.dataset.stance = isAllyTeam ? 'ally' : 'enemy';
+      }
+      const header = document.createElement('div');
+      header.className = 'score-team-total';
+      const stanceTag = isAllyTeam === true ? ` (${alliesLabel})` : isAllyTeam === false ? ` (${enemiesLabel})` : '';
+      header.textContent = `[${team}] ${teamLabel} ${team}${stanceTag}: ${total}`;
+      group.append(header);
+      rows.filter(row => row.team === team).forEach(row => renderRow(row, group));
+      panel.append(group);
     }
-    rows.filter(row => row.team === undefined).forEach(renderRow);
+    rows.filter(row => row.team === undefined).forEach(row => renderRow(row, panel));
   }
 
   private setResourceText(element: HTMLElement, text: string): void {

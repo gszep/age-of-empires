@@ -9,7 +9,7 @@ import type { Strategy } from '../headless/runner';
 import { ARMY_DISABLED_SETTINGS, createArmyGame } from '../sim/army-scenario';
 import { FALLBACK_RULES } from '../sim/data';
 import { applyCommand, stepGame } from '../sim/game';
-import type { Command } from '../sim/types';
+import type { Command, PlayerId } from '../sim/types';
 import { ArmyMatch } from './army-match';
 import { parseArmyRoster, type RosterRules } from './army-roster';
 import { synchronizationHash } from './checksum';
@@ -740,6 +740,304 @@ describe('private live lobby host', () => {
     for (const seat of [3, 4, 5]) {
       expect(entered[seat]).toBeGreaterThan(0);
       expect(entered[seat]).toBeLessThanOrEqual(granted[seat]);
+    }
+  });
+
+  it('deals the authored 2v1 co-op preset: allied vision, allied flares and one shared team victory', async () => {
+    // The scripted opponent plays the scenario's concession through its
+    // strategy boundary, from its own observation only — but not in the
+    // opening seconds, so the allied-vision and flare section below runs
+    // against a live match, not a finished one.
+    const conceded: number[] = [];
+    const conceding = (seat: number): Strategy => {
+      let spent = false;
+      return { decide: input => {
+        if (spent || input.observation.time < 30) return [];
+        const town = input.observation.entities.find(entity =>
+          entity.owner === seat && entity.kind === 'town-center');
+        if (!town) return [];
+        spent = true;
+        conceded.push(seat);
+        return [{ kind: 'delete', player: seat as PlayerId, entityIds: [town.id] }];
+      } };
+    };
+    const host = await start({ preset: 'coop-2v1', decisionIntervalTicks: 1, models: {
+      3: { ref: refs[0], inFlight: 1, perMinute: 60, createStrategy: () => conceding(3) } } });
+    const h = await asHost(host);
+    const g = await asGuest(host);
+
+    // Flares wait for the match. A flare refusal is a command-level
+    // rejection, so it arrives as `rejected`, not the lobby's `refused`.
+    h.send({ type: 'flare', x: 4, y: 4 });
+    await h.until(() => h.last('rejected')?.reason === LIVE_REFUSALS.notStarted);
+    expect(h.all('rejected').map(message => message.reason)).toEqual([LIVE_REFUSALS.notStarted]);
+
+    // The room opened pre-dealt as the hand-authored scenario (#316): two
+    // allied humans against one model opponent, on the authored board.
+    const seats = () => h.last('lobby')!.snapshot.lobby.seats;
+    await h.until(() => seats().length === 3);
+    expect(seats().map(seat => [seat.id, seat.team, seat.controller.kind]))
+      .toEqual([[1, 1, 'human'], [2, 1, 'human'], [3, 2, 'live-model']]);
+    expect(h.last('lobby')!.snapshot.lobby.settings)
+      .toMatchObject({ seed: 316, map: 'arabia', populationLimit: 200 });
+    // The opponent plays at the full local rate — its concession is timed
+    // in game time, and the grant must match the slot exactly.
+    lobby(h, { type: 'perMinute', seat: 3, value: 60 });
+    await h.until(() => h.last('lobby')!.snapshot.lobby.models[3]?.grant === 'server-match-grant'
+      && h.last('lobby')!.snapshot.lobby.models[3]?.perMinute === 60);
+    ready(h, 1);
+    ready(g.client, g.seat);
+    await h.until(() => h.ready().length === 2);
+    lobby(h, { type: 'start' });
+    const launch = await h.until(() => h.last('launched'));
+    await g.client.until(() => g.client.last('launched'));
+    expect(launch.launch.map).toBe('arabia');
+    expect(launch.launch.seats.map(seat => [seat.id, seat.team, seat.controller]))
+      .toEqual([[1, 1, 'human'], [2, 1, 'human'], [3, 2, 'live-model']]);
+    expect(g.client.last('launched')!.launch.seats).toEqual(launch.launch.seats);
+
+    // Allied vision over the wire: each human's own view carries the ally's
+    // army, and neither sees the opponent before scouting.
+    const first = await h.until(() => h.last('view'));
+    const second = await g.client.until(() => g.client.last('view'));
+    expect(first.view.player).toBe(1);
+    expect(first.view.allies).toEqual([2]);
+    expect(first.view.defeated).toEqual([]);
+    expect(first.view.entities.some(entity => entity.owner === 2)).toBe(true);
+    expect(second.view.entities.some(entity => entity.owner === 1)).toBe(true);
+    expect(first.view.entities.some(entity => entity.owner === 3)).toBe(false);
+
+    // Allied flares: the guest signals a spot; both allied screens —
+    // including the sender's — see the same flare with the sender named.
+    g.client.send({ type: 'flare', x: 10.5, y: 42.25 });
+    await h.until(() => h.last('flare'));
+    expect(h.last('flare')).toEqual({ type: 'flare', player: 2, x: 10.5, y: 42.25 });
+    await g.client.until(() => g.client.last('flare'));
+    expect(g.client.last('flare')).toEqual({ type: 'flare', player: 2, x: 10.5, y: 42.25 });
+    // The host answers; off-board and malformed spots are refused without
+    // closing the socket.
+    h.send({ type: 'flare', x: 1, y: 2 });
+    await g.client.until(() => g.client.last('flare')!.player === 1);
+    expect(g.client.last('flare')).toEqual({ type: 'flare', player: 1, x: 1, y: 2 });
+    for (const bad of [{ x: -3, y: 4 }, { x: 4, y: -3 }, { x: 999, y: 4 }, { x: 'no', y: 4 }, { x: 4, y: null }]) {
+      h.send({ type: 'flare', ...(bad as { x: number; y: number }) });
+    }
+    await h.until(() => h.all('rejected').filter(message => message.reason === LIVE_REFUSALS.flare).length === 5);
+    expect(h.all('flare')).toHaveLength(2); // the guest's flare and the host's own echo: no bad spot was admitted
+
+    // The scripted opponent concedes through its strategy: one shared team
+    // victory ends the match for both allies.
+    await h.until(() => conceded.includes(3), 30_000);
+    const end = await h.until(() => h.last('ended'), 30_000);
+    await g.client.until(() => g.client.last('ended'), 30_000);
+    expect(end.result).toEqual({ outcome: 'team-victory', team: 1, seats: [1, 2] });
+    expect(g.client.last('ended')).toEqual(end);
+    expect(h.last('view')!.view.teamVictory).toEqual({ team: 1, seats: [1, 2] });
+    expect(host.status()).toMatchObject({ ended: true, running: false, result: end.result });
+
+    // The match never resumes: orders and flares are closed.
+    for (const [client, seat] of [[h, 1], [g.client, 2]] as const) {
+      client.send({ type: 'flare', x: 4, y: 4 });
+      await client.until(() => client.all('rejected').some(message => message.reason === LIVE_REFUSALS.over));
+      client.send({ type: 'command', command: { kind: 'order', player: seat, entityIds: [1], target: { x: 5, y: 5 } } });
+      await client.until(() => client.all('rejected').filter(message => message.reason === LIVE_REFUSALS.over).length === 2);
+    }
+
+    // The authored record: the fixed seed and the three launch seats.
+    const recording = host.recording()!;
+    expect(recording.seed).toBe(316);
+    expect(recording.scenario).toMatchObject({ map: 'arabia', populationLimit: 200 });
+    expect(recording.launchSeats.map(seat => [seat.id, seat.team])).toEqual([[1, 1], [2, 1], [3, 2]]);
+    expect(recording.result).toEqual(end.result);
+
+    // And the authored scenario is replayable: the fixed seed plus the
+    // recorded batches rebuild the terminal state, hash for hash.
+    const rebuilt = createArmyGame(recording.seed, FALLBACK_RULES, recording.launchSeats, recording.scenario);
+    for (const batch of recording.batches) {
+      for (const command of batch.commands) applyCommand(rebuilt, command);
+      stepGame(rebuilt);
+    }
+    expect(recording.hash).toBe(synchronizationHash(rebuilt));
+    expect(liveResult(rebuilt)).toEqual(end.result);
+  });
+
+  it('shares a flare with the sender’s team only', async () => {
+    const all: RosterRules = { availableCivs: [civ], enabledModels: [] };
+    const host = await start({ rules: all, models: undefined });
+    const h = await asHost(host);
+    const guests: Awaited<ReturnType<typeof asGuest>>[] = [];
+    for (let index = 0; index < 4; index++) guests.push(await asGuest(host));
+    expect(guests.map(guest => guest.seat)).toEqual([2, 3, 4, 5]);
+    ready(h, 1);
+    for (const guest of guests) ready(guest.client, guest.seat);
+    await h.until(() => h.ready().length === 5);
+    lobby(h, { type: 'start' });
+    await h.until(() => h.last('launched'));
+
+    // Default teams: seats 1-2 against seats 3-5. Seat 3 flares: only its
+    // team may learn the spot.
+    guests[1].client.send({ type: 'flare', x: 42, y: 42 });
+    await guests[2].client.until(() => guests[2].client.last('flare'));
+    await guests[3].client.until(() => guests[3].client.last('flare'));
+    expect(guests[2].client.last('flare')).toEqual({ type: 'flare', player: 3, x: 42, y: 42 });
+    expect(guests[3].client.last('flare')).toEqual(guests[2].client.last('flare'));
+    await pause(150);
+    expect(h.all('flare')).toEqual([]);
+    expect(guests[0].client.all('flare')).toEqual([]);
+
+    // And the other direction: the host's team sees it, the enemy does not.
+    h.send({ type: 'flare', x: 1, y: 2 });
+    await guests[0].client.until(() => guests[0].client.last('flare')?.player === 1);
+    await pause(150);
+    for (const enemy of guests.slice(1)) {
+      expect(enemy.client.all('flare').some(flare => flare.player === 1)).toBe(false);
+    }
+  });
+});
+
+describe('household 2v1 private room (#380)', () => {
+  it('launches three seats: two humans on team 1 against one pre-authorized model', async () => {
+    const one = refs.slice(0, 1);
+    const host = await start({ seats: 3, rules: { availableCivs: [civ], enabledModels: one }, models: { 3: fixtures()[3] } });
+    const h = await asHost(host);
+    const g = await asGuest(host);
+    expect(g.seat).toBe(2);
+    // A third human cannot join: the only other seat is a model.
+    const third = await open(host);
+    third.send({ type: 'hello', room: host.roomId, as: 'guest', invite: host.inviteToken });
+    await third.until(() => third.refusals().length > 0 || third.closed !== undefined);
+    expect(third.last('welcome')).toBeUndefined();
+    ready(h, 1);
+    ready(g.client, g.seat);
+    await h.until(() => h.ready().length === 2);
+    lobby(h, { type: 'start' });
+    const launch = await h.until(() => h.last('launched'));
+    expect(launch.launch.seats.map(seat => [seat.id, seat.team])).toEqual([[1, 1], [2, 1], [3, 2]]);
+    const view = await g.client.until(() => g.client.last('view'));
+    expect(view.view.player).toBe(2);
+    expect(host.status()).toMatchObject({ phase: 'launched', launches: 1, connectedSeats: [1, 2] });
+  });
+
+  it('refuses a seat count outside 3 to 5 before listening', async () => {
+    for (const seats of [2, 6]) {
+      await expect(startPrivateLobbyHost({ rules, allowedOrigins: [ORIGIN], seats })).rejects.toThrow();
+    }
+  });
+});
+
+describe('in-room chat relay (#318)', () => {
+  /** All five seats human: teams 1,1 and 2,2,2, so a connected seat sits on
+   * each side and team routing is observable over the real wire. */
+  const humanRules: RosterRules = { availableCivs: [civ], enabledModels: [] };
+
+  const heard = (client: Client, from: number, text: string | RegExp) =>
+    client.until(() => client.all('chat').find(message =>
+      message.chat.from === from
+      && (typeof text === 'string' ? message.chat.text === text : text.test(message.chat.text))));
+  const heardNo = (client: Client, text: string) =>
+    !client.all('chat').some(message => message.chat.text === text);
+
+  it('routes lobby chat by the draft teams, sanitizes, and rate-limits per socket', async () => {
+    const host = await start({ rules: humanRules, models: {} });
+    const h = await asHost(host);   // seat 1, team 1
+    const a = await asGuest(host); // seat 2, team 1
+    const b = await asGuest(host); // seat 3, team 2
+    const c = await asGuest(host); // seat 4, team 2
+
+    // All chat reaches every seat with the sender from the authenticated socket.
+    h.send({ type: 'chat', audience: 'all', text: '  everyone hears this  ' });
+    expect((await heard(h, 1, 'everyone hears this')).chat)
+      .toEqual({ from: 1, audience: 'all', text: 'everyone hears this' });
+    await heard(a.client, 1, 'everyone hears this');
+    await heard(b.client, 1, 'everyone hears this');
+    await heard(c.client, 1, 'everyone hears this');
+
+    // Team chat stays inside the sender's team: seats 3 and 4 never see team one's line.
+    h.send({ type: 'chat', audience: 'team', text: 'team one only' });
+    await heard(h, 1, 'team one only');
+    await heard(a.client, 1, 'team one only');
+    b.client.send({ type: 'chat', audience: 'all', text: 'b confirms order' }); // b's own echo proves b's queue passed the team line
+    await heard(b.client, 3, 'b confirms order');
+    expect(heardNo(b.client, 'team one only')).toBe(true);
+    expect(heardNo(c.client, 'team one only')).toBe(true);
+
+    // A team-two sender reaches only itself here: no other team-two seat is connected.
+    b.client.send({ type: 'chat', audience: 'team', text: 'team two plans' });
+    await heard(b.client, 3, 'team two plans');
+    a.client.send({ type: 'chat', audience: 'all', text: 'a confirms order' });
+    await heard(a.client, 2, 'a confirms order');
+    expect(heardNo(a.client, 'team two plans')).toBe(true);
+    expect(heardNo(h, 'team two plans')).toBe(true);
+
+    // Unknown audiences and empty text are refused; the room stays a lobby.
+    h.send({ type: 'chat', audience: 'spectators', text: 'x' });
+    h.send({ type: 'chat', audience: 'all', text: '   ' });
+    await h.until(() => h.all('rejected').filter(message => message.reason === LIVE_REFUSALS.chat).length >= 2);
+    // Control characters are stripped and the code-point cap applied at the relay.
+    h.send({ type: 'chat', audience: 'all', text: `line\u0000break ${'y'.repeat(300)}` });
+    const sanitized = await heard(h, 1, /^linebreak y+$/);
+    expect(sanitized.chat.text).toHaveLength(200);
+    expect(host.status().phase).toBe('lobby');
+
+    // Five messages in one second pass; the sixth is refused until the window rolls.
+    for (let i = 0; i < 5; i++) c.client.send({ type: 'chat', audience: 'all', text: `burst ${i}` });
+    c.client.send({ type: 'chat', audience: 'all', text: 'one too many' });
+    await c.client.until(() => c.client.last('rejected')?.reason === LIVE_REFUSALS.chatFlood);
+    expect(c.client.all('chat').filter(message => message.chat.text.startsWith('burst'))).toHaveLength(5);
+    expect(heardNo(c.client, 'one too many')).toBe(true);
+  });
+
+  it('keeps launched chat inside teams and out of the command recording', async () => {
+    const host = await start({ rules: humanRules, models: {} });
+    const h = await asHost(host);   // seat 1, team 1
+    const seats = [await asGuest(host), await asGuest(host), await asGuest(host), await asGuest(host)];
+    ready(h, 1);
+    for (const guest of seats) ready(guest.client, guest.seat);
+    await h.until(() => h.ready().length === 5);
+    lobby(h, { type: 'start' });
+    await h.until(() => h.last('launched'));
+    for (const guest of seats) await guest.client.until(() => guest.client.last('launched'));
+    const [a, b, c, d] = seats; // seats 2 (team 1), 3-5 (team 2)
+
+    // One real command first, so an unchanged recording is a meaningful claim.
+    await moveOwnVillager(h, 1);
+    const batchesBefore = structuredClone(host.recording()!.batches);
+    expect(batchesBefore.length).toBeGreaterThan(0);
+
+    // All chat reaches every seat after launch too.
+    h.send({ type: 'chat', audience: 'all', text: 'gg everyone' });
+    for (const client of [h, a.client, b.client, c.client, d.client]) await heard(client, 1, 'gg everyone');
+
+    // Team one's line reaches team one only, across the launched roster.
+    h.send({ type: 'chat', audience: 'team', text: 'team one talk' });
+    await heard(h, 1, 'team one talk');
+    await heard(a.client, 1, 'team one talk');
+    b.client.send({ type: 'chat', audience: 'all', text: 'b sees the board' });
+    await heard(b.client, 3, 'b sees the board');
+    expect(heardNo(b.client, 'team one talk')).toBe(true);
+    expect(heardNo(c.client, 'team one talk')).toBe(true);
+    expect(heardNo(d.client, 'team one talk')).toBe(true);
+
+    // Team two's own line reaches its three seats only.
+    c.client.send({ type: 'chat', audience: 'team', text: 'team two talk' });
+    await heard(c.client, 4, 'team two talk');
+    await heard(b.client, 4, 'team two talk');
+    await heard(d.client, 4, 'team two talk');
+    a.client.send({ type: 'chat', audience: 'all', text: 'a still here' });
+    await heard(a.client, 2, 'a still here');
+    expect(heardNo(a.client, 'team two talk')).toBe(true);
+    expect(heardNo(h, 'team two talk')).toBe(true);
+
+    // Chat is out of band: the command recording kept its earlier batches
+    // exactly, and no chat text ever entered the command log (the match
+    // keeps ticking meanwhile, so later empty batches are no evidence).
+    const recording = host.recording()!;
+    expect(recording.batches.slice(0, batchesBefore.length)).toEqual(batchesBefore);
+    expect(JSON.stringify(recording.batches)).not.toContain('gg everyone');
+    expect(JSON.stringify(recording.batches)).not.toContain('team one talk');
+    expect(JSON.stringify(recording.batches)).not.toContain('team two talk');
+    for (const chat of h.all('chat')) {
+      expect(Object.keys(chat.chat).sort()).toEqual(['audience', 'from', 'text']);
     }
   });
 });

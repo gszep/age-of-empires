@@ -1,8 +1,10 @@
 import { applyCommand, stepGame, type CommandResult } from '../sim/game';
+import { resolveTributeTransfers, type TributeTransfer } from '../sim/market';
 import { synchronizationHash } from './checksum';
 import { isAnimal, isUnit } from '../sim/data';
 import type { Command, Entity, GameState, PlayerId, Point, Projectile } from '../sim/types';
 import { SHARED_VERSION, type HostMessage, type MatchSettings, type SharedLiveSeatStatus } from './protocol';
+import type { ChatAudience, ChatWire } from './chat';
 import { humanSeatsForLive } from '../launch-game';
 import { TickPlayback } from './playback';
 import { validGameMode, validMatchSetup, type MatchSetup } from '../match-setup';
@@ -91,7 +93,11 @@ export class SharedClient {
   onSnapshot?: (state: GameState, changedMap: boolean) => void;
   onSettings?: (settings: MatchSettings) => void;
   onNotice?: (notice: string) => void;
+  /** Out-of-band chat lines as the relay routed them (#318). */
+  onChat?: (chat: ChatWire) => void;
   onLiveSeats?: (seats: Partial<Record<1 | 2, SharedLiveSeatStatus>>) => void;
+  onTributeApplied?: (tribute: { sender: PlayerId; recipient: PlayerId; transfers: readonly TributeTransfer[] }) => void;
+  onFlare?: (flare: { player: PlayerId; x: number; y: number }) => void;
   private socket?: WebSocket;
   private liveStatusTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
@@ -170,7 +176,11 @@ export class SharedClient {
         }
         for (const projectile of this.state.projectiles) this.previousProjectiles.set(projectile.id, { ...projectile.position });
         for (const command of message.commands) {
+          const resolvedTribute = (command.kind === 'tribute' || command.kind === 'tribute-batch')
+            ? resolveTributeTransfers(this.state, command)
+            : undefined;
           if (!applyCommand(this.state, command).ok) { this.resync('command rejected'); return; }
+          if (resolvedTribute?.ok) this.onTributeApplied?.(resolvedTribute);
         }
         stepGame(this.state);
         const stepMs = performance.now() - started;
@@ -280,6 +290,12 @@ export class SharedClient {
             this.stats.maxQueuedTicks = Math.max(this.stats.maxQueuedTicks, this.pendingTicks);
             if (this.pendingTicks > 2000) { this.resync('client tick backlog'); return; }
             this.schedulePump(0);
+          } else if (message.type === 'flare') {
+            this.onFlare?.({ player: message.player, x: message.x, y: message.y });
+          } else if (message.type === 'chat') {
+            // Chat rides outside the tick stream, so it is delivered even
+            // while a snapshot resync is in flight (#318).
+            this.onChat?.(message.chat);
           } else if (message.type === 'error') this.onNotice?.(message.reason);
         };
         socket.onclose = () => {
@@ -319,6 +335,18 @@ export class SharedClient {
   command(command: Command): CommandResult {
     if (this.spectator) return { ok: false, reason: 'Spectator mode is read-only' };
     return this.send({ type: 'command', command }) ? { ok: true } : { ok: false, reason: 'Disconnected from host' };
+  }
+
+  flare(x: number, y: number): boolean {
+    return this.send({ type: 'flare', x, y });
+  }
+
+  /** Send one chat line. Needs no tick sync: the host relays it to every
+   * seat the audience covers, this one included (#318). */
+  chat(audience: ChatAudience, text: string): boolean {
+    if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify({ type: 'chat', audience, text }));
+    return true;
   }
 
   close(): void {

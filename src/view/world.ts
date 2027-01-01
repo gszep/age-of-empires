@@ -3,7 +3,7 @@ import { attribute, floor, fract, smoothstep as smoothstepNode, texture as textu
 import { TILE_W, TILE_H, worldToIso, isoToWorld } from './iso';
 import { isOpenWater } from '../sim/mapgen';
 import { isUnit } from '../sim/data';
-import { maskU, nativeMaskLayout, type ContentAssets, type ImportedEntity, type ImportedTerrain } from './assets';
+import { maskU, nativeMaskLayout, nativeWindowAtlas, type BlendMasks, type ContentAssets, type ImportedEntity, type ImportedTerrain } from './assets';
 import { directionalSlope, hillShade } from './hill-light';
 import { createFoam } from './foam';
 import { GROUND_FOG_ORDER } from './render-order';
@@ -292,7 +292,7 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
             overlays.set(key, bucket);
           }
           const [spanX, spanY] = slot.dimensions;
-          for (const column of blendMasksFor(bits, x, y)) {
+          for (const column of nativeColumns(blends!, mode, bits, x, y)) {
             // One mask column, either a classic diamond or a DE tile-axis
             // square. The corners below select the corresponding UV frame.
             const mu = (t: number): number => maskU(maskSheet, column, t);
@@ -486,6 +486,21 @@ export function blendMasksFor(bits: number, x: number, y: number): number[] {
 }
 
 /**
+ * The native window columns that draw `bits` over a tile: one composed
+ * window per configuration when the import carried the family's fade ramp
+ * (#320), else the classic per-column selection for old imports, which may
+ * draw an edge window and corner windows side by side.
+ */
+function nativeColumns(blends: BlendMasks, mode: number, bits: number, x: number, y: number): number[] {
+  const atlas = nativeWindowAtlas(blends, mode);
+  if (atlas) {
+    const column = atlas.columnOf(bits & 0xff);
+    return column >= 0 ? [column] : [];
+  }
+  return blendMasksFor(bits, x, y);
+}
+
+/**
  * Which family of mask shapes two meeting terrains blend with: the tile's
  * own blend type picks the row, the neighbour's the column. The DAT's blend
  * types are 0 grass, 1 farm, 2 beach, 3 water, 4 shallows, 5 road, 6 ice, 7
@@ -563,7 +578,11 @@ export function createTerrainPatch(
   // material, which is what the solid column in the mask atlas is for.
   const blends = assets?.blends;
   const ring = blends ? 1 : 0;
-  const solidColumn = blends?.solid ?? 0;
+  // The solid column is the mode's own atlas's: the composed runtime
+  // atlases lay their columns out per family, the classic solid index is
+  // shared by every classic mode.
+  const solidFor = (mode: number): number =>
+    blends ? nativeWindowAtlas(blends, mode)?.solid ?? blends.solid : 0;
   const byId = new Map(Object.values(assets?.terrain ?? {}).map(t => [t.terrainId, t]));
   const inside = (x: number, y: number) => x >= 0 && y >= 0 && x < tiles && y < tiles;
   for (let y = -ring; y < tiles + ring; y++) {
@@ -581,11 +600,11 @@ export function createTerrainPatch(
       const mu = (column: number, t: number): number => sheet ? maskU(sheet, column, t) : t;
       // Native windows also cover the four diagonal corner neighbours. Old
       // imports retain their historical side-only ring and diamond UVs.
-      let column = solidColumn;
+      let column = solidFor(mode);
       if (outside) {
         if (native) {
           const bits = blendInfluences(0, id => id, (dx, dy) => inside(x + dx, y + dy) ? 1 : 0).get(1) ?? 0;
-          column = blendMasksFor(bits, tx, ty)[0];
+          column = nativeColumns(blends!, mode, bits, tx, ty)[0];
           if (column === undefined) continue;
         } else {
           const towards = x < 0 ? '+x' : x >= tiles ? '-x' : y < 0 ? '+y' : '-y';

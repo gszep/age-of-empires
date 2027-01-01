@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Import classic blendomatic masks and DE's square terrain-family windows.
+"""Import classic blendomatic masks and DE's terrain-family fade ramps.
 
-DE's land/farm/road/snow/ice/water PNGs are sampled in tile-axis space.
-Their inferred window layout is recorded by `de_masks`; the classic masks
-remain published for older-import compatibility and unmapped modes.
-
-Terrain-to-terrain edges in the reference are not hard tile boundaries: where
-two terrains meet, the higher-priority one is drawn over its neighbour through
-a soft mask, which is what makes a farm fade into grass instead of stopping at
-a line.
+DE's land/farm/road/snow/ice/water PNGs author their fades as border bands.
+This script publishes, per family, the family's canonical fade ramp and its
+authored four-edge window; the renderer composes every configuration's
+window from the ramp at load (src/view/blend-windows.ts), so adjoining
+tiles' shared edges agree exactly (#320, the pale tile-grid seams of #284).
+The classic masks remain published for older-import compatibility and
+unmapped modes.
 
 **The format, proven rather than assumed.** The file is an 8-byte header
 (`nr_blending_modes`, `nr_tiles`) followed by one mode per blending mode, each
@@ -38,6 +37,20 @@ least of the quadrant that faces its neighbour -- and it comes out with the
 neighbour across the south-east edge (world +y) for masks 0-3, the
 north-east (-x) for 4-7, the south-west (+x) for 8-11 and the north-west
 (-y) for 12-15 -- world axes as AoE2 lays them, +x down-left on screen.
+
+**The DE ramp, measured from the sheets.** Each family sheet fades from
+transparent at its border to opaque inward, along all four borders. The
+top and left bands are complete fades (they reach fully opaque); the bottom
+and right bands run off the sheet's edge part-faded, so the canonical ramp
+is the mean of the two complete bands, each normalized so its inner end is
+exactly 1, with the far end forced to exactly 0 so a fade always completes.
+Composing windows from one shared ramp is what makes neighbour edges agree:
+a fixed hand-cut per configuration cannot, because two cuts from different
+parts of a sheet realize the fade at different depths (the #320 measurement
+put those jumps at 0.36 alpha). The four-edge window is published as
+authored, not composed: its interior keeps a surrounded tile's centre (an
+islet) rather than the union's mid-fade middle, and it only ever meets
+water, so no land-to-land join depends on it.
 
     uv run --locked python tools/import_blends.py
 """
@@ -73,72 +86,65 @@ DE_FAMILIES = {
 # herbwatershore/reserved have no established consumer in the current pair
 # table. Do not guess extra indices from their position in a directory listing.
 DE_TILE = 64
-# Shore fades extend beyond the old 64-pixel cuts. Keep their complete authored
-# transition; unlike a 128-pixel cut, 96 avoids the adjacent atlas motifs.
-# Engine UVs remain inferred: see the #284 entry in docs/ledger.md.
+# The shore family's fade extends past 64 pixels; a 96-pixel window holds the
+# complete authored transition without reaching the adjacent atlas motifs.
 DE_SHORE_TILE = 96
+#: RAMP_DECIMALS keeps the published ramp byte-deterministic in JSON.
+RAMP_DECIMALS = 5
 
 
-def de_masks(path: Path) -> list[np.ndarray]:
-    """Window the owned 512-square sheet in tile-axis space, not screen space.
+def border_ramp(sheet: np.ndarray, tile: int) -> np.ndarray:
+    """The family's canonical fade, from the sheet's own border bands.
 
-    Window interpretation is inferred (ledger #148). The sheet supplies four
-    border fades, outside corners, the four quarters of its inner diamond,
-    and an isolated centre hole. Opposite/three-edge masks union the authored
-    edge fades: no new noise or hand-painted coastline is synthesized.
-    """
-    with Image.open(path) as image:
-        if image.size != (512, 512):
-            raise ValueError(f"unexpected DE blend sheet size: {path}: {image.size}")
-        source = np.asarray(image.convert("RGB"))[:, :, 0]
-    shore = path.stem == "watershore"
-    tile = DE_SHORE_TILE if shore else DE_TILE
-    far = 512 - tile
-    def window(x: int, y: int) -> np.ndarray:
-        return source[y:y + tile, x:x + tile].copy()
-    masks = [
-        # +y, -x, +x, -y: alpha rises toward that world-tile edge.
-        *[window(x, 0) for x in ((64, 96, 128, 320) if shore else (64, 128, 192, 320))],
-        *[window(far, y) for y in ((192, 224, 256, 320) if shore else (64, 192, 320, 384))],
-        *[window(0, y) for y in ((96, 112, 128, 320) if shore else (64, 128, 192, 320))],
-        *[window(x, far) for x in ((192, 224, 256, 320) if shore else (64, 192, 320, 384))],
-        # Diagonal neighbour: -x/+y, +x/+y, -x/-y, +x/-y.
-        window(far, 0), window(0, 0), window(far, far), window(0, far),
-    ]
-    masks.extend([
-        np.maximum(masks[4], masks[8]),  # opposite x edges
-        np.maximum(masks[0], masks[12]),  # opposite y edges
-        window(320, 320 - tile),  # +x/-y: three white corners, low -x/+y corner
-        window(320 - tile, 320 - tile),  # -x/-y
-        window(320, 320),  # +x/+y
-        window(320 - tile, 320),  # -x/+y
-        np.maximum.reduce([masks[0], masks[4], masks[8]]),
-        np.maximum.reduce([masks[0], masks[8], masks[12]]),
-        np.maximum.reduce([masks[4], masks[8], masks[12]]),
-        np.maximum.reduce([masks[0], masks[4], masks[12]]),
-        window(160 - tile // 2, 160 - tile // 2),  # four higher neighbours, low centre
-    ])
-    return masks
+    The top and left bands are complete fades (transparent at the sheet's
+    border, opaque inward); the bottom and right bands run off the sheet's
+    edge part-faded. The ramp is the mean of the two complete bands, each
+    normalized so its inner end is exactly 1, with the far end forced to
+    exactly 0 so a fade always completes. Composing every window from this
+    one curve is what makes adjoining tiles' shared edges agree: the alpha a
+    tile presents along an edge becomes the same function of world position
+    its neighbour presents, where fixed hand-cut windows disagreed by up to
+    0.36 alpha (#320)."""
+    top = sheet[0:tile, tile:512 - tile].mean(axis=1)
+    left = sheet[tile:512 - tile, 0:tile].mean(axis=0)
+    ramp = np.mean([top / top[-1], left / left[-1]], axis=0)
+    ramp = np.clip(ramp / ramp[-1], 0.0, 1.0)
+    ramp[0] = 0.0
+    ramp[-1] = 1.0
+    return ramp
+
+
+def hole_window(sheet: np.ndarray, tile: int) -> np.ndarray:
+    """The authored four-edge window: the sheet's inner motif with three
+    opaque corners around a transparent centre, cut where #148 placed it."""
+    base = 160 - tile // 2
+    return sheet[base:base + tile, base:base + tile].copy()
 
 
 def publish_de_masks(directory: Path, out: Path) -> tuple[dict, dict[str, str]]:
-    """Keep original alpha bytes in square windows, with edge-replicated gutters."""
-    modes, hashes = {}, {}
+    """Publish each family's authored fade ramp and four-edge hole."""
+    ramps, holes, hashes = {}, {}, {}
     for mode, name in DE_FAMILIES.items():
         path = directory / f"{name}.png"
-        masks = de_masks(path)
-        tile = masks[0].shape[0]
-        pitch = tile + 2 * GUTTER
-        masks.append(np.full((tile, tile), 255, dtype=np.uint8))
-        sheet = np.concatenate([np.pad(mask, ((0, 0), (GUTTER, GUTTER)), mode="edge") for mask in masks], axis=1)
-        assert sheet.shape == (tile, pitch * len(masks))
-        image = f"blends/de-{name}.png"
-        Image.fromarray(sheet).save(out / image, optimize=True)
-        modes[str(mode)] = {"image": image, "masks": len(masks), "source": f"{name}.png"}
-        if tile != DE_TILE:
-            modes[str(mode)]["tile"] = [tile, tile]
+        with Image.open(path) as image:
+            if image.size != (512, 512):
+                raise ValueError(f"unexpected DE blend sheet size: {path}: {image.size}")
+            sheet = np.asarray(image.convert("RGB"))[:, :, 0]
+        tile = DE_SHORE_TILE if name == "watershore" else DE_TILE
+        ramp = border_ramp(sheet, tile)
+        hole = hole_window(sheet, tile)
+        hole_image = f"blends/de-hole-{name}.png"
+        Image.fromarray(hole, mode="L").save(out / hole_image, optimize=True)
+        ramps[str(mode)] = [round(float(value), RAMP_DECIMALS) for value in ramp]
+        holes[str(mode)] = hole_image
         hashes[f"blend-{name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {"tile": [DE_TILE, DE_TILE], "gutter": GUTTER, "modes": modes}, hashes
+    # The composed atlases are built in the renderer from these; the old
+    # 32-column window sheets of pre-ramp imports are no longer referenced.
+    for name in DE_FAMILIES.values():
+        stale = out / f"blends/de-{name}.png"
+        if stale.is_file():
+            stale.unlink()
+    return {"ramps": ramps, "holes": holes}, hashes
 
 
 def row_widths() -> list[int]:
@@ -321,7 +327,7 @@ def main() -> None:
     native, source_hashes = publish_de_masks(args.de_blends, args.out)
     manifest["blends"]["native"] = native
     manifest.setdefault("source", {}).setdefault("sha256", {}).update(source_hashes)
-    print(f"{len(native['modes'])} DE terrain families x 31 square windows -> {args.out / 'blends'}")
+    print(f"{len(native['ramps'])} DE terrain families: fade ramps + authored four-edge holes -> {args.out / 'blends'}")
     manifest.setdefault("source", {}).setdefault("sha256", {})["blendomatic"] = hashlib.sha256(
         args.blendomatic.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n")

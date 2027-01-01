@@ -160,7 +160,7 @@ export class Minimap {
   playerColor?: (owner: number) => string | undefined;
   private context: CanvasRenderingContext2D;
   /** Flares dropped on the map: where, and when they were lit (ms). */
-  private flares: { x: number; y: number; at: number }[] = [];
+  private flares: { x: number; y: number; at: number; owner?: number }[] = [];
   /** Under-attack combat pings: pulsing red/white rings on the minimap. */
   private attackAlerts: { x: number; y: number; at: number; town: boolean }[] = [];
 
@@ -496,11 +496,17 @@ export class Minimap {
       const age = (now - flare.at) / FLARE_MS;
       const p = this.toCanvas(state, flare.x, flare.y);
       const radius = 3 + 6 * (0.5 + 0.5 * Math.sin(age * Math.PI * 8));
-      ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - age).toFixed(2)})`;
+      const color = flare.owner !== undefined
+        ? (this.playerColor?.(flare.owner) ?? SEAT_DOT_COLORS[flare.owner])
+        : undefined;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - age);
+      ctx.strokeStyle = color ?? '#ffffff';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
     }
 
     // Combat under-attack alerts: pulsing red outer ring + white inner highlight.
@@ -525,9 +531,9 @@ export class Minimap {
     }
   }
 
-  /** Drop a flare at a world point; it shows for `FLARE_MS`. */
-  flare(x: number, y: number): void {
-    this.flares.push({ x, y, at: performance.now() });
+  /** Drop a flare at a world point; it shows for `FLARE_MS`, optionally tinted with `owner`'s color. */
+  flare(x: number, y: number, owner?: number): void {
+    this.flares.push({ x, y, at: performance.now(), ...(owner !== undefined ? { owner } : {}) });
   }
 
   /** Emit a pulsing red/white under-attack ring at a world point. Coalesces

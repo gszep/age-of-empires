@@ -5,7 +5,7 @@ import { observe } from '../sim/observe';
 import { LiveController } from './live-controller';
 import { OPENING } from './grove/plan';
 import type { StrategyInputMessage } from '../protocol/types';
-import { LiveHostError, liveHostOptions, parseLiveHost } from './live-host';
+import { LiveHostError, liveHostOptions, liveLobbySeats, parseLiveHost } from './live-host';
 
 const service = vi.hoisted(() => ({
   discover: vi.fn(), make: vi.fn(), provider: vi.fn(), integrations: vi.fn(), catalogue: vi.fn(),
@@ -309,4 +309,50 @@ describe('bounded read-only verification', () => {
       expect(f.generateText).not.toHaveBeenCalled();
       controller.stop();
     });
+});
+
+describe('private lobby live seats (#380)', () => {
+  it('returns nothing, and discovers nothing, without any MATCH_LIVE option', async () => {
+    const { discover } = fixture();
+    expect(await liveLobbySeats({ OPENAI_API_KEY: secret }, [3], discover)).toBeUndefined();
+    expect(discover).not.toHaveBeenCalled();
+  });
+
+  it('admits one OAuth route and returns one exact-limit direct seat per requested lobby seat', async () => {
+    const f = fixture();
+    const live = await liveLobbySeats({ ...env, MATCH_LIVE_STRATEGY: 'direct' }, [3, 4], f.discover);
+    expect(f.discover).toHaveBeenCalledTimes(1);
+    expect(Object.keys(live!.models).map(Number)).toEqual([3, 4]);
+    expect(live!.enabledModels).toEqual([{ providerID: 'openai', id: 'test-1.0', variant: 'high' }]);
+    for (const seat of Object.values(live!.models)) {
+      expect(seat).toMatchObject({ inFlight: 1, perMinute: 4, ref: { providerID: 'openai', id: 'test-1.0', variant: 'high' } });
+      expect(typeof seat.createStrategy).toBe('function');
+    }
+    // Admission never issues a generation; no model call exists before a decision.
+    expect(f.generateText).not.toHaveBeenCalled();
+  });
+
+  it('refuses Grove, seats outside 3 to 5, API-key environments and non-OAuth routes', async () => {
+    await expect(liveLobbySeats({ ...env, MATCH_LIVE_STRATEGY: 'grove' }, [3], fixture().discover)).rejects.toThrow(/direct strategy/);
+    for (const seats of [[], [2], [6], [3.5]]) {
+      await expect(liveLobbySeats(env, seats, fixture().discover)).rejects.toThrow(/seats 3 to 5/);
+    }
+    await expect(liveLobbySeats({ ...env, OPENAI_API_KEY: secret }, [3], fixture().discover)).rejects.toThrow(/API key/);
+    const apiKeyRoute = fixture([{ id: 'openai', name: 'OpenAI', connections: [{ type: 'env', name: 'OPENAI_API_KEY' }] }]);
+    await expect(liveLobbySeats(env, [3], apiKeyRoute.discover)).rejects.toThrow();
+    expect(apiKeyRoute.generateText).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the route before every decision and never falls back to a builtin bot', async () => {
+    const f = fixture();
+    const live = await liveLobbySeats(env, [3], f.discover);
+    const calls = f.route.mock.calls.length;
+    const strategy = live!.models[3].createStrategy();
+    // Revoke the route after admission: the next decision must fail closed.
+    f.route.mockRejectedValue(new OpenCodeError('route-refused', 'revoked'));
+    await expect(strategy.decide({ type: 'observation', observation: observe(createGame(380), 2), text: '', rejected: [] })).rejects.toBeDefined();
+    expect(f.route.mock.calls.length).toBeGreaterThan(calls);
+    expect(f.generateText).not.toHaveBeenCalled();
+    await strategy.stop?.();
+  });
 });

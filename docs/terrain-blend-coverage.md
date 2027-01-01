@@ -4,10 +4,17 @@
 existing terrain-pair table. Exact native engine UV selection and matched-DE
 crossing calibration remain open; source-alpha agreement is not that evidence.
 
+2027-01-02 (#320): the published window columns were replaced by one authored
+fade ramp per family; the renderer composes every configuration's window from
+it (`src/view/blend-windows.ts`), which is what makes adjoining tiles' shared
+edges agree (see the ledger's Blend shapes row and the `blend-join` tests).
+The eight families' published atlases are now built at load, not imported.
+
 ## Delivered
 
-The full importer publishes deterministic64×64 windows (96×96 for `watershore`
-after #284), replicated gutters and source hashes for these modes:
+The full importer publishes, per family, the family's canonical fade ramp
+(mean of the sheet's two complete border bands, normalized, endpoints forced)
+and its authored four-edge hole:
 
 | Mode | Owned sheet | Use in the current pair table |
 |---|---|---|
@@ -111,7 +118,58 @@ npx tsx tools/shore_blend_smoke.mts
 
 ## Remaining calibration
 
-### Reopened #284: square coast outline (2026-10-10)
+### #320 resolved: composed windows close every join (2027-01-02)
+
+The October 10 diagnosis stands: the hand-cut windows did not agree across
+shared tile edges, in both watershore and landland, because two windows cut
+from different parts of a sheet realize the fade at different depths, and a
+tile compositing an edge window plus corner windows presents a different
+alpha than the neighbour across the edge, which presents the union of the
+same influences. Reproducing those two joins from the published cuts gives
+0.351 and 0.374 (GPU bilinear of the same bytes reads 0.360/0.359) — the
+same defect, now from the source bytes rather than the GPU.
+
+The fix replaces the 31 hand-cut window columns per family with one authored
+fade ramp per family (the mean of the sheet's two complete border bands,
+normalized, endpoints forced 0/1) and composes every configuration's window
+from it: an edge fade reads `r(distance from that edge)`, a diagonal
+neighbour's wedge is the product of its two bordering edge fades, and the
+configuration's field is the maximum over its contributions. One window per
+neighbour-bit pattern also removes the per-tile over-compositing. The ramp
+is authored content; nothing is smoothed, remapped or synthesized. The
+four-edge window is published as authored (it keeps an islet's centre) and
+only ever meets water.
+
+The composition closes by construction because every contribution is a
+function of world position on a shared tile-edge coordinate: the blend-join
+test enumerates 1969 adjoining two-sided boards over both edge orientations
+and asserts byte-exact agreement, and asserts every water-shared edge reads
+exactly opaque. The per-configuration shape still varies within a tile
+(the maxima and products of the authored fade move the 50% contour), so the
+old guard against a synthetic constant-width feather keeps its purpose.
+
+The four-edge hole is published as authored and stays byte-identical to the
+old cut (the same source region), so hole-adjacent joins keep exactly their
+previous behaviour: a surrounded tile's edges face only tiles that draw over
+it, and for the shore/farm/snow/ice/road families those edges are fully
+opaque, while `waterwater` and `landland` keep the sheets' own softer edges.
+Composing those edges away would repair authored content to win a metric.
+
+The exact native UV rectangles remain uncalibrated (#308 boundary); the
+accepted contract is now self-consistency across joins plus the authored
+ramp, not DE window parity. `herbwatershore`/`reserved` remain unmapped.
+
+Evidence: both smokes green on the composed atlases (shore 775 samples
+max error 0.0019, 160 shoreline joins at zero exposure; land 6200 shape +
+50 crossing + 450 farm samples at 0.0020/0.0018/0.0013, 4104 pixels differ
+from classic). A real-coast capture of the human's reported repro
+(Islands seed2, gold 47.5,59.5) is `.local/blend113/coast-crop.png`
+(our renderer, output colour space): the shoreline blends run continuously
+across tile edges with no pale tile-grid bands. The October 10 contour
+baseline below was measured on the old cuts; a like-for-like contour rerun
+needs diagnostic terrain isolation and was not repeated here.
+
+### October 10 diagnosis (historical, on the old cut windows)
 
 The October 3 opaque-water join fix below does **not** resolve the human's
 square notches. Diagnosis reproduced the gold/scout/sheep coast at world
