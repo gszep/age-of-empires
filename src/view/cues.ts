@@ -15,7 +15,7 @@ import type { TechKey } from '../sim/data';
 import type { BuildingKind, Entity, GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 import { seatValue, armySeat } from '../sim/army-teams';
 import { matchOver } from '../sim/regicide';
-import { isTileVisible } from '../sim/visibility';
+import { getSpatialEntities, isTileVisible, type SpatialEntityIndex } from '../sim/visibility';
 
 /** How a finished match reads for one seat: a team result is the whole
  * roster's (#374), so an eliminated seat on the winning team still won. */
@@ -129,6 +129,57 @@ export const createCueWatcher = (): CueWatcher => ({
 });
 
 /**
+ * The view scanners' shared spatial index (#438). Outside a simulation step
+ * `getSpatialEntities` revalidates its whole cache on every call, which is
+ * the right price for one caller per frame but not for six, so the last
+ * result is kept here against a complete roster signature — the same one
+ * `findStateEntityById`'s cache in `sprites.ts` trusts — and revalidated
+ * only when the roster can actually have changed:
+ *
+ * - an added entity is pushed onto the array, so its length grows (unload
+ *   re-adds an old object without touching `nextId`, but still grows it),
+ * - a removed one reassigns the array — the simulation filters, it never
+ *   splices in place (`game.ts` owns all three removal sites) — so its
+ *   reference changes, and
+ * - the first and last elements guard the end slots against in-place writes.
+ *
+ * The tick is deliberately absent: a step with no roster change (movement,
+ * combat, death flags — dead entities stay in the array until the corpse
+ * window expires) cannot alter what the scanners see. Entity property edits
+ * (hit points, orders, positions, even `dead`) are not roster changes at
+ * all: every scanner reads them live through the entity references the
+ * index holds, so they need no invalidation for identical behaviour.
+ */
+interface ScannerSpatialMemo {
+  entitiesRef: ReadonlyGameState['entities'];
+  length: number;
+  nextId: number;
+  first: Entity | undefined;
+  last: Entity | undefined;
+  index: SpatialEntityIndex;
+}
+let scannerSpatialMemo: ScannerSpatialMemo | undefined;
+
+export function scannerSpatialIndex(
+  state: Pick<ReadonlyGameState, 'width' | 'height' | 'entities' | 'nextId'>,
+): SpatialEntityIndex {
+  const entities = state.entities;
+  const length = entities.length;
+  const first = entities[0] as Entity | undefined;
+  const last = entities[length - 1] as Entity | undefined;
+  const memo = scannerSpatialMemo;
+  if (memo !== undefined && memo.entitiesRef === entities && memo.length === length
+    && memo.nextId === state.nextId && memo.first === first && memo.last === last) {
+    return memo.index;
+  }
+  const index = getSpatialEntities(state);
+  scannerSpatialMemo = {
+    entitiesRef: entities, length, nextId: state.nextId, first, last, index,
+  };
+  return index;
+}
+
+/**
  * Cues to play for what changed since the last poll. The first poll only
  * records the world: a match resumed from a snapshot must not alert for every
  * unit that was already damaged.
@@ -162,7 +213,12 @@ export function pollCues(
   const pendingAlerts: AlertLocation[] = [];
   let priorityAlert: AlertLocation | undefined;
 
-  for (const entity of state.entities) {
+  // #438: only this seat's own things are watched, and a seat is never Gaia
+  // (`PlayerId` is 1..5), so the ~22,000 static trees of a large board — all
+  // in-bounds Gaia resource nodes — can be skipped wholesale through the
+  // cached spatial index. Order is the ascending entity order the full scan
+  // produced, so alert priority and farm bookkeeping stay identical.
+  for (const entity of scannerSpatialIndex(state).nonResRefs) {
     if (entity.owner !== player) continue;
     if (!entity.dead) {
       hp.set(entity.id, entity.hp);
@@ -308,6 +364,29 @@ export const createWorldAlertWatcher = (): WorldAlertWatcher => ({
   started: false,
 });
 
+/** Cached `id → (entity, state.entities index)` over the spatial index's
+ * in-bounds Gaia resource list (#438). Keyed by the index object itself:
+ * `getSpatialEntities` rebuilds a fresh index whenever resources change and
+ * never mutates a resource list in place, so index identity is the whole
+ * invalidation signal — a per-id lookup costs O(1) with no per-poll walk
+ * over the ~22,000 trees of a large board and no staleness window. */
+export function resourceTargetsById(
+  spatial: SpatialEntityIndex,
+): Map<number, { index: number; entity: Entity }> {
+  let targets = resourceTargetCache.get(spatial);
+  if (targets === undefined) {
+    targets = new Map<number, { index: number; entity: Entity }>();
+    for (let k = 0; k < spatial.resCount; k++) {
+      const entity = spatial.resRefs[k];
+      targets.set(entity.id, { index: spatial.resIndices[k], entity });
+    }
+    resourceTargetCache.set(spatial, targets);
+  }
+  return targets;
+}
+
+const resourceTargetCache = new WeakMap<SpatialEntityIndex, Map<number, { index: number; entity: Entity }>>();
+
 function depletionResourceKind(entity: Pick<Entity, 'kind' | 'resourceKind' | 'node'>): DepletedResourceKind | undefined {
   if (entity.kind !== 'resource') return undefined;
   if (entity.resourceKind === 'gold') return 'gold';
@@ -333,16 +412,26 @@ export function pollWorldAlerts(
   seconds: number,
 ): WorldAlert[] {
   const alerts: WorldAlert[] = [];
-  const livingResourceIds = new Set<number>();
+  // #438: own villagers and buildings are never Gaia resource nodes, so the
+  // cached spatial index's non-resource list carries them without walking
+  // the trees; the resource nodes themselves are resolved per id below.
+  const spatial = scannerSpatialIndex(state);
+  const nonRes = spatial.nonResRefs;
   const gatherTargetIds = new Set<number>();
   const buildings = new Map<number, { building: BuildingKind; position: { x: number; y: number } }>();
+  // Non-resource entities by id, with their true entity-array index so the
+  // gathered-target order below can match the full scan this replaces.
+  const nonResById = new Map<number, { index: number; entity: Entity }>();
+  // Resource nodes by id, built on first use: boards where nobody gathers
+  // never pay for it, and the map survives until the index is rebuilt.
+  let resourceById: Map<number, { index: number; entity: Entity }> | undefined;
+  const resourceTargets = (): Map<number, { index: number; entity: Entity }> =>
+    resourceById ??= resourceTargetsById(spatial);
 
-  for (const entity of state.entities) {
+  for (let m = 0, len = nonRes.length; m < len; m++) {
+    const entity = nonRes[m];
+    nonResById.set(entity.id, { index: spatial.nonResIndices[m], entity });
     if (entity.dead) continue;
-    if (entity.kind === 'resource' && (entity.amount ?? 0) > 0) {
-      livingResourceIds.add(entity.id);
-      continue;
-    }
     if (entity.owner !== player) continue;
     if (entity.kind === 'villager' && entity.order.kind === 'gather') {
       gatherTargetIds.add(entity.order.targetId);
@@ -353,17 +442,32 @@ export function pollWorldAlerts(
 
   const workedResources = new Map<number, { resource: DepletedResourceKind; position: { x: number; y: number } }>();
   if (gatherTargetIds.size > 0) {
-    for (const entity of state.entities) {
-      if (entity.dead || (entity.amount ?? 0) <= 0 || !gatherTargetIds.has(entity.id)) continue;
+    // Resolve each gathered node by id instead of scanning the board, then
+    // emit in the ascending entity-array order the full scan produced, so
+    // simultaneous depletions still announce in the same sequence.
+    const gathered: { index: number; id: number; resource: DepletedResourceKind; position: { x: number; y: number } }[] = [];
+    for (const id of gatherTargetIds) {
+      const hit = resourceTargets().get(id) ?? nonResById.get(id);
+      if (!hit) continue;
+      const entity = hit.entity;
+      if (entity.dead || (entity.amount ?? 0) <= 0) continue;
       const resource = depletionResourceKind(entity);
       if (!resource) continue;
-      workedResources.set(entity.id, { resource, position: { ...entity.position } });
+      gathered.push({ index: hit.index, id: entity.id, resource, position: { ...entity.position } });
+    }
+    gathered.sort((a, b) => a.index - b.index);
+    for (const target of gathered) {
+      workedResources.set(target.id, { resource: target.resource, position: target.position });
     }
   }
 
   if (watcher.started) {
     for (const [id, tracked] of watcher.workedResources) {
-      if (livingResourceIds.has(id)) continue;
+      // A tracked node is still living exactly when the entity with this id
+      // sits in the array alive with food left in it — the same membership
+      // the old full-board living set answered, read per id instead.
+      const living = resourceTargets().get(id) ?? nonResById.get(id);
+      if (living && !living.entity.dead && living.entity.kind === 'resource' && (living.entity.amount ?? 0) > 0) continue;
       if (!isTileVisible(state as GameState, player, tracked.position.x, tracked.position.y)) continue;
       const last = watcher.resourceAlertAt.get(tracked.resource);
       if (last !== undefined && seconds - last < RESOURCE_DEPLETED_COOLDOWN) continue;

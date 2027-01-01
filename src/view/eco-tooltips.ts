@@ -7,7 +7,8 @@
  */
 
 import { playerFor } from '../sim/army-teams';
-import type { PlayerId, ReadonlyGameState, ResourceKind } from '../sim/types';
+import { resourceTargetsById, scannerSpatialIndex } from './cues';
+import type { Entity, PlayerId, ReadonlyGameState, ResourceKind } from '../sim/types';
 
 export type FoodSubRole = 'farmer' | 'shepherd' | 'forager' | 'hunter' | 'fisher' | 'gatherer';
 type ReadonlyEntity = ReadonlyGameState['entities'][number];
@@ -31,10 +32,10 @@ function foodRoleForTarget(target: ReadonlyEntity | undefined, workerKind: strin
 
 function resourceOfGatherer(
   entity: ReadonlyEntity,
-  byId: ReadonlyMap<number, ReadonlyEntity>,
+  targetOf: (id: number) => ReadonlyEntity | undefined,
 ): { resource: ResourceKind; target?: ReadonlyEntity } | undefined {
   if (entity.order.kind === 'gather') {
-    const target = byId.get(entity.order.targetId);
+    const target = targetOf(entity.order.targetId);
     if (target?.kind === 'farm' || target?.kind === 'sheep' || target?.kind === 'boar' || target?.kind === 'deer') {
       return { resource: 'food', target };
     }
@@ -53,8 +54,18 @@ export function resourceSlotTooltips(
   owner: PlayerId,
 ): Record<ResourceKind, string> {
   const player = playerFor(state, owner);
+  // #438: the owner's economy is never a Gaia resource node, so the cached
+  // spatial index's non-resource list carries the whole tally; gather targets
+  // that are resource nodes (berry bushes, fish) resolve per id through the
+  // index's cached resource map instead of rebuilding an id map over the
+  // ~22,000 trees of a large board on every hover.
+  const spatial = scannerSpatialIndex(state);
+  const nonRes = spatial.nonResRefs;
   const byId = new Map<number, ReadonlyEntity>();
-  for (const entity of state.entities) byId.set(entity.id, entity);
+  for (const entity of nonRes) byId.set(entity.id, entity);
+  let resourceById: Map<number, { index: number; entity: Entity }> | undefined;
+  const targetOf = (id: number): ReadonlyEntity | undefined =>
+    byId.get(id) ?? (resourceById ??= resourceTargetsById(spatial)).get(id)?.entity;
 
   const workers: Record<ResourceKind, number> = { wood: 0, food: 0, gold: 0, stone: 0 };
   const carrying: Record<ResourceKind, number> = { wood: 0, food: 0, gold: 0, stone: 0 };
@@ -69,7 +80,7 @@ export function resourceSlotTooltips(
   let tradeCarts = 0;
   let storedRelics = 0;
 
-  for (const entity of state.entities) {
+  for (const entity of nonRes) {
     if (entity.dead || entity.owner !== owner) continue;
     if (entity.kind === 'trade-cart') tradeCarts++;
     if (entity.kind === 'monastery' && entity.buildProgress === undefined && entity.relics?.length) {
@@ -79,7 +90,7 @@ export function resourceSlotTooltips(
       carrying[entity.carrying.kind] += entity.carrying.amount;
     }
     if (entity.kind === 'villager' || entity.kind === 'fishing-ship') {
-      const assigned = resourceOfGatherer(entity, byId);
+      const assigned = resourceOfGatherer(entity, targetOf);
       if (assigned) {
         workers[assigned.resource]++;
         if (assigned.resource === 'food') {

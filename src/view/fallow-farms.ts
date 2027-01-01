@@ -15,6 +15,7 @@ import { isBuilding, TICK_SECONDS } from '../sim/data';
 import { sameSide, visibilityFor } from '../sim/army-teams';
 import { rulesForPlayer } from '../sim/civilizations';
 import { corpseAgeSeconds } from '../sim/game';
+import { scannerSpatialIndex } from './cues';
 import type { DeepReadonly, Entity, PlayerId, ReadonlyGameState } from '../sim/types';
 
 /** DAT unit 357 (`FARM_D`) type-12 lifetime storage: 180 game seconds. */
@@ -119,9 +120,13 @@ export class FallowFarmTracker {
     // Gather living buildings known to this viewer so replacements (auto-reseed
     // or manual rebuilds) immediately clear overlapping fallow plots without
     // leaking unseen enemy construction through fog of war.
+    // #438: farms and buildings are never Gaia resource nodes, so the cached
+    // spatial index's non-resource list carries both passes below without
+    // walking the ~22,000 trees of a large board.
+    const nonRes = scannerSpatialIndex(state).nonResRefs;
     const livingBuildings: FootprintBox[] = [];
     const currentDepletedIds = new Set<number>();
-    for (const entity of state.entities) {
+    for (const entity of nonRes) {
       if (isDepletedFarm(entity)) {
         currentDepletedIds.add(entity.id);
         continue;
@@ -176,7 +181,7 @@ export class FallowFarmTracker {
     }
 
     // Record newly observed depleted farms.
-    for (const entity of state.entities) {
+    for (const entity of nonRes) {
       if (!isDepletedFarm(entity) || !entityVisible(entity) || this.superseded.has(entity.id)) continue;
       const box: FootprintBox = {
         x: entity.position.x,

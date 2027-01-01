@@ -1,5 +1,6 @@
 import { rulesForPlayer } from '../sim/civilizations';
 import { isAnimal } from '../sim/data';
+import { scannerSpatialIndex } from './cues';
 import type { ContentAssets, AudioAssets } from './assets';
 import type { AudioChannel } from './audio';
 import { artKey, entityKey } from './sprites';
@@ -28,7 +29,10 @@ export class HerdableCues {
   poll(state: ReadonlyGameState, player: PlayerId, seconds = state.tick * 0.05): number[] {
     const claimed: number[] = [];
     const owned = new Set<number>();
-    for (const entity of state.entities) {
+    // #438: herdables are animals and never Gaia resource nodes, so the
+    // cached spatial index's non-resource list carries the whole poll without
+    // walking the ~22,000 trees of a large board.
+    for (const entity of scannerSpatialIndex(state).nonResRefs) {
       if (entity.dead || entity.owner !== player || !isAnimal(entity.kind, state.rules)) continue;
       if (rulesForPlayer(state, player).units[entity.kind]?.herdRange === undefined) continue;
       owned.add(entity.id);
@@ -59,8 +63,12 @@ export function resolveHerdableCollectionCue(
   if (audioAssets?.audio.animal_found?.files.length) {
     return { alias: 'animal_found', channel: 'ui' };
   }
+  // #438: claimed ids are always this player's herdables — animals are never
+  // Gaia resource nodes — so the small non-resource list resolves them where
+  // the full entity array used to be walked per id.
+  const nonRes = scannerSpatialIndex(state).nonResRefs;
   for (const id of claimedIds) {
-    const animal = state.entities.find(entity => entity.id === id && !entity.dead) as Entity | undefined;
+    const animal = nonRes.find(entity => entity.id === id && !entity.dead) as Entity | undefined;
     if (!animal) continue;
     const key = artKey(assets, animal, entityKey(animal), state.matchSeed ?? 0);
     const selectAlias = `${key}-select`;

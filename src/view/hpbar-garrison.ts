@@ -7,6 +7,7 @@ import { isBuilding } from '../sim/data';
 import { hasGarrisonFlag } from '../sim/garrison';
 import type { Entity, GameState, PlayerId, Point, ReadonlyGameState } from '../sim/types';
 import { isTileVisible } from '../sim/visibility';
+import { scannerSpatialIndex } from './cues';
 import { elevatedWorldToIso } from './world';
 
 export const HP_COLOR_HIGH = 0x2ecc40;
@@ -140,14 +141,18 @@ export class StatusBarOverlay {
     const selected = new Set(selectedIds);
     let used = 0;
 
-    for (const entity of state.entities) {
+    // #438: resource nodes never draw bars, and the cached spatial index's
+    // non-resource list skips the ~22,000 trees of a large board. Resource
+    // stragglers the index cannot exclude (owned or out-of-bounds nodes) still
+    // hit the guard below, so behaviour is unchanged.
+    for (const entity of scannerSpatialIndex(state).nonResRefs) {
       if (entity.dead || entity.kind === 'resource') continue;
       if (!revealMap && entity.owner !== viewer
         && !isTileVisible(state as GameState, viewer, entity.position.x, entity.position.y)) {
         continue;
       }
       const spec = computeStatusBar(
-        entity as Entity,
+        entity,
         selected.has(entity.id),
         hoveredId === entity.id,
         showAllBars,
@@ -162,7 +167,7 @@ export class StatusBarOverlay {
       }
       used++;
 
-      const at = positionOf(entity as Entity);
+      const at = positionOf(entity);
       const iso = elevatedWorldToIso(state, at.x, at.y);
       slot.group.position.set(iso.x, iso.y + spec.offsetY, 0);
       slot.group.visible = true;
