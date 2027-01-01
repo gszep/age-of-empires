@@ -234,6 +234,150 @@ class TrebuchetPackingImportTest(unittest.TestCase):
             extract_entity(dat, units, specs['trebuchet'], GRAPHICS, {})
 
 
+class AmbientParticleExtractionTest(unittest.TestCase):
+    """#441: a building's standing art can carry particle emitters (the
+    blacksmith's chimney smoke), read without the owned fixture through a
+    mock DAT -- the age-art dedup against the real DAT is covered beside it."""
+
+    def test_standing_delta_emitters_skip_placeholder_and_particle_free_deltas(self):
+        from import_content import ambient_particles
+        none = SimpleNamespace(deltas=None)
+        smoke = SimpleNamespace(deltas=None, particle_effect_name='smoke_chimney')
+        gulls = SimpleNamespace(deltas=None, particle_effect_name='dock_seagulls')
+        body = SimpleNamespace(deltas=None, particle_effect_name='')
+        dat = SimpleNamespace(graphics={
+            1: SimpleNamespace(deltas=[
+                SimpleNamespace(graphic_id=-1, offset_x=0, offset_y=0),
+                SimpleNamespace(graphic_id=2, offset_x=-84, offset_y=-110),
+                SimpleNamespace(graphic_id=4, offset_x=12, offset_y=4),
+            ]),
+            2: smoke, 3: body, 4: gulls, 5: none,
+        })
+        # The emitter list keeps the DAT's own delta order and offsets.
+        unit = SimpleNamespace(id=103, standing_graphic=[1, -1])
+        self.assertEqual(ambient_particles(dat, unit), [
+            {"effect": "smoke_chimney", "offset": [-84, -110]},
+            {"effect": "dock_seagulls", "offset": [12, 4]},
+        ])
+        self.assertEqual(ambient_particles(dat, SimpleNamespace(id=9, standing_graphic=[])), [])
+        self.assertEqual(ambient_particles(dat, SimpleNamespace(id=9, standing_graphic=[-1])), [])
+        # Only deltas are read: a particle carrier in the standing slot itself,
+        # or a graphic with no deltas at all, is not a building emitter.
+        self.assertEqual(ambient_particles(dat, SimpleNamespace(id=9, standing_graphic=[2])), [])
+        self.assertEqual(ambient_particles(dat, SimpleNamespace(id=9, standing_graphic=[5])), [])
+
+
+@unittest.skipUnless(DAT.is_file(), "owned AoE2DE fixture is not installed")
+class BlacksmithChimneySmokeImportTest(unittest.TestCase):
+    """#441: DE draws the blacksmith's chimney as the standing graphic's own
+    particle delta (5314 'Effect Blacksmith' -> `smoke_chimney`), placed
+    differently on each age's picture and per architecture set."""
+
+    @staticmethod
+    def _incas(dat):
+        common = DAT.parent.parent
+        definitions = json.loads((common / "dat/civilizations.json").read_text())["civilization_list"][1:]
+        return next(index for index, definition in enumerate(definitions, start=1)
+                     if definition["internal_name"] == "Incas")
+
+    def test_chimney_smoke_is_extracted_per_age_art_for_britons_and_incas(self):
+        from import_content import extract_entity
+        dat = _dat()
+        specs = {s['key']: s for s in SPEC['entities']}
+        for civ, idle, castle in ((1, [-84, -110], [-84, -108]), (self._incas(dat), [-93, -130], [-70, -145])):
+            units = dat.civs[civ].units
+            smithy = extract_entity(dat, units, specs['blacksmith'], SOURCES, {})
+            self.assertEqual(smithy["ambientParticles"], {
+                "idle": [{"effect": "smoke_chimney", "offset": idle}],
+                # The Castle art moves the chimney; the Imperial picture is the
+                # Castle one, so it adds no third entry -- the same dedup the
+                # damage fires use.
+                "idle-castle": [{"effect": "smoke_chimney", "offset": castle}],
+            }, civ)
+            # The values are the DAT's own standing-graphic delta, not prose:
+            # one particle delta per picture, at the age's variant offset.
+            for unit_id, offset in ((103, idle), (18, castle)):
+                deltas = [d for d in dat.graphics[units[unit_id].standing_graphic[0]].deltas
+                          if d.graphic_id >= 0 and dat.graphics[d.graphic_id].particle_effect_name]
+                self.assertEqual(len(deltas), 1, (civ, unit_id))
+                self.assertEqual(dat.graphics[deltas[0].graphic_id].particle_effect_name, "smoke_chimney")
+                self.assertEqual([deltas[0].offset_x, deltas[0].offset_y], offset, (civ, unit_id))
+
+    def test_other_standing_buildings_follow_their_deltas_and_particle_free_art_gets_no_entry(self):
+        from import_content import extract_entity
+        dat = _dat()
+        specs = {s['key']: s for s in SPEC['entities']}
+        units = dat.civs[1].units
+        # The dock's gulls sit at the same place on every age's art, so only
+        # the base key is published and the renderer's age chain finds them.
+        dock = extract_entity(dat, units, specs['dock'], SOURCES, {})
+        self.assertEqual(dock["ambientParticles"], {"idle": [{"effect": "dock_seagulls", "offset": [0, -120]}]})
+        for key in ("house", "barracks", "mill"):
+            entity = extract_entity(dat, units, specs[key], SOURCES, {})
+            self.assertNotIn("ambientParticles", entity, key)
+
+    def test_ambient_flipbooks_publish_with_the_damage_fires(self):
+        result = extracted_content()
+        for name, scale, cycle in (("smoke_chimney", 0.66, 3.0), ("dock_seagulls", 0.525, 10.0)):
+            effect = result["particles"][name]
+            self.assertTrue(effect["loop"], name)
+            self.assertEqual(effect["scale"], scale, name)
+            self.assertEqual(effect["cycleSeconds"], [cycle, cycle], name)
+        self.assertEqual(result["entities"]["blacksmith"]["ambientParticles"]["idle"][0]["effect"], "smoke_chimney")
+        incas = result["civilizations"]["incas"]["entities"]["blacksmith"]["ambientParticles"]
+        self.assertEqual(incas["idle"][0]["offset"], [-93, -130])
+        self.assertEqual(incas["idle-castle"][0]["offset"], [-70, -145])
+
+
+@unittest.skipUnless(DAT.is_file(), "owned AoE2DE fixture is not installed")
+class TrebuchetPackArtImportTest(unittest.TestCase):
+    """#442: the pack/unpack transition's art. Task 125
+    (`cTaskTypeUnpackAndAttack`) names no graphics -- every task graphic slot
+    is -1 -- and both DAT units of the engine point their
+    `construction_graphic_id` at one shared 'Foundation Trebuchet' sheet whose
+    zero-duration frames advance by the packing work."""
+
+    def test_pack_and_unpack_share_the_construction_graphic(self):
+        from import_content import extract_entity
+        dat = _dat()
+        specs = {s['key']: s for s in SPEC['entities']}
+        for civ in (1, 5):
+            units = dat.civs[civ].units
+            packed = extract_entity(dat, units, specs['trebuchet'], SOURCES, {})
+            deployed = extract_entity(dat, units, specs['trebuchet-unpacked'], SOURCES, {})
+            for entity, unit_id in ((packed, 331), (deployed, 42)):
+                pack = entity["animations"]["pack"]
+                self.assertEqual(pack["graphicId"], 137, (civ, unit_id))
+                self.assertEqual(pack["source"], sld("u_sie_construction_trebuchet"), (civ, unit_id))
+                self.assertEqual(pack["frames"], 3, (civ, unit_id))
+                self.assertEqual(pack["directions"], 32, (civ, unit_id))
+                self.assertEqual(pack["frameSeconds"], 0.0, (civ, unit_id))
+            self.assertEqual(dat.graphics[137].name, "Foundation Trebuchet")
+            # The task is the clock (50 work over the deployed 4.5 work rate),
+            # never the art: all four task graphic slots stay -1 in the DAT.
+            task = next(t for t in units[331].bird.tasks if t.action_type == 125)
+            self.assertEqual((task.moving_graphic_id, task.proceeding_graphic_id,
+                              task.working_graphic_id, task.carrying_graphic_id), (-1, -1, -1, -1))
+            self.assertEqual(units[331].building.construction_graphic_id,
+                             units[42].building.construction_graphic_id)
+            # The packing work itself is unchanged beside the new art.
+            self.assertEqual(packed["packingWork"], 50)
+            self.assertEqual(deployed["workRate"], 4.5)
+
+    def test_a_trebuchet_without_transition_art_fails_rather_than_falling_back(self):
+        from copy import deepcopy
+        from import_content import extract_entity
+        dat = _dat()
+        specs = {s['key']: s for s in SPEC['entities']}
+        units = list(dat.civs[1].units)
+        for unit_id in (331, 42):
+            units[unit_id] = deepcopy(units[unit_id])
+            units[unit_id].building.construction_graphic_id = -1
+            with self.assertRaisesRegex(ValueError, "names no pack/unpack construction graphic"):
+                extract_entity(dat, units, specs['trebuchet' if unit_id == 331 else 'trebuchet-unpacked'],
+                               SOURCES, {})
+
+
 @unittest.skipUnless(DAT.is_file(), "owned AoE2DE fixture is not installed")
 class ContentImportIntegrationTest(unittest.TestCase):
     @classmethod
@@ -1041,7 +1185,16 @@ class ContentImportIntegrationTest(unittest.TestCase):
         published = json.loads(manifest.read_text())
         if "particles" not in published:
             self.skipTest("published manifest predates the fires")
+        # The extraction names #441's ambient flipbooks (the blacksmith's
+        # chimney smoke, the dock's gulls) now; the published atlas gains
+        # them at the next regeneration. Until then they are the only names
+        # allowed to be missing -- anything else absent is a real gap, and
+        # once published they come back under the strict loop below.
+        ambient_pending = {"dock_seagulls", "smoke_chimney"} - set(published["particles"])
+        self.assertEqual(set(self.result["particles"]) - set(published["particles"]), ambient_pending)
         for name in self.result["particles"]:
+            if name in ambient_pending:
+                continue
             effect = published["particles"][name]
             atlas = effect["atlas"]
             source = self.result["particles"][name]
