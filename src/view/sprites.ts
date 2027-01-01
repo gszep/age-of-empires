@@ -1313,11 +1313,17 @@ interface OcclusionUnitCandidate {
 
 let occlusionCellMinDepth = new Float64Array(1024);
 
+export type StaticOccluderVisitor = (
+  minX: number, maxX: number, minY: number, maxY: number, minDepth: number,
+  visit: (depth: number, left: number, right: number, bottom: number, top: number) => void,
+) => void;
+
 export function updateOcclusion(
   views: Map<string, EntityView>,
   state: ReadonlyGameState,
   visibleLiveEntities?: readonly Entity[],
   nonResourceEntities?: readonly Entity[],
+  extraOccluders?: StaticOccluderVisitor,
 ): void {
   const candidates: OcclusionUnitCandidate[] = [];
   let minUnitX = Infinity;
@@ -1399,15 +1405,8 @@ export function updateOcclusion(
   }
 
   const buckets: (OccluderBox[] | undefined)[] = new Array(cellCount);
-  const addPieceOccluder = (mesh: THREE.Mesh, depth: number) => {
-    if (!mesh.visible) return;
-    const halfW = mesh.scale.x * 0.5;
-    const left = mesh.position.x - halfW;
-    const right = mesh.position.x + halfW;
+  const addBoxOccluder = (depth: number, left: number, right: number, bottom: number, top: number) => {
     if (right <= minUnitX || left >= maxUnitX) return;
-    const halfH = mesh.scale.y * 0.5;
-    const bottom = mesh.position.y - halfH;
-    const top = mesh.position.y + halfH;
     if (top <= minUnitY || bottom >= maxUnitY) return;
     const c0 = Math.max(0, Math.floor((left - minUnitX) / OCCLUSION_BUCKET_PX));
     const c1 = Math.min(cols - 1, Math.floor((right - minUnitX) / OCCLUSION_BUCKET_PX));
@@ -1433,6 +1432,12 @@ export function updateOcclusion(
       }
     }
   };
+  const addPieceOccluder = (mesh: THREE.Mesh, depth: number) => {
+    if (!mesh.visible) return;
+    const halfW = mesh.scale.x * 0.5;
+    const halfH = mesh.scale.y * 0.5;
+    addBoxOccluder(depth, mesh.position.x - halfW, mesh.position.x + halfW, mesh.position.y - halfH, mesh.position.y + halfH);
+  };
 
   const occluderSource = visibleLiveEntities ?? state.entities;
   for (let i = 0, occluderCount = occluderSource.length; i < occluderCount; i++) {
@@ -1448,6 +1453,9 @@ export function updateOcclusion(
     // annex, and they are what a unit walks behind.
     addPieceOccluder(view.body.mesh, depth);
     for (let j = 0; j < view.annexes.length; j++) addPieceOccluder(view.annexes[j].mesh, depth);
+  }
+  if (extraOccluders) {
+    extraOccluders(minUnitX, maxUnitX, minUnitY, maxUnitY, minUnitDepth, addBoxOccluder);
   }
 
   for (let i = 0; i < candidates.length; i++) {

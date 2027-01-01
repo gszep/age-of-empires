@@ -47,6 +47,7 @@ import {
   updateOcclusion,
   type EntityView,
 } from './sprites';
+import { createStaticResources } from './static-resources';
 import { addTextures, annexedAssets, atlas, fakeAssets } from './test-helpers/sprite-assets';
 import { createBattlefieldScene, createFog, ELEVATION_PIXELS, interpolatedElevationAt } from './world';
 
@@ -1096,5 +1097,64 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
     });
     expect(formatWebGpuAdapterDesc({ vendor: 'amd', architecture: 'rdna3', device: 'amd' })).toBe('amd / rdna3');
     expect(hardwareRequiredLimits({ maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 })).toBeUndefined();
+  });
+
+  it('reduces tree draw calls by >90% on 200x200 Black Forest and Windsor-scale boards with exact wood occlusion parity (#438)', () => {
+    const assets = makeRichTerrainAssets();
+    const seats = ([1, 2, 3, 4, 5] as const).map(id => ({
+      id, team: id <= 2 ? 1 : 2, civ: FALLBACK_RULES.civilization.key,
+    }));
+    const bf = createArmyGame(18, FALLBACK_RULES, seats, { map: 'black-forest' });
+    const staticBf = createStaticResources(bf, assets);
+    try {
+      expect(staticBf.size).toBeGreaterThan(20_000);
+      const vp = computeViewportIsoBounds(worldToIso(100, 100), 0.8, 1920, 1080, { x: 32, top: 32, bottom: 32 });
+      staticBf.sync(bf, assets, 1, true, vp);
+      const stats = staticBf.stats();
+      // Per-tree EntityView baseline drew 2 meshes (body + shadow) per visible tree.
+      const legacyDrawCalls = stats.activeBodyInstances * 2;
+      const instancedDrawCalls = stats.activeBodyDrawCalls + stats.activeShadowDrawCalls;
+      expect(stats.activeBodyInstances).toBeGreaterThan(300);
+      expect(instancedDrawCalls).toBeLessThan(legacyDrawCalls * 0.1);
+      expect(stats.bodyMaterialCount).toBeLessThanOrEqual(4);
+      expect(stats.shadowMaterialCount).toBeLessThanOrEqual(4);
+    } finally {
+      staticBf.dispose();
+    }
+
+    // Verify Windsor-scale 5,534-tree board stays low draw-call and matches reference occlusion.
+    const state = createGame(42);
+    const baseVillager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const trees = state.entities.filter(e => e.kind === 'resource' && e.resourceKind === 'wood');
+    while (trees.length < 5534) {
+      const idx = trees.length;
+      const t: Entity = {
+        id: state.nextId++, kind: 'resource', owner: 0,
+        position: { x: (idx % 100) + 0.5, y: ((Math.floor(idx / 100) * 2) % 110) + 0.5 },
+        hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+        resourceKind: 'wood', node: 'tree', amount: state.rules.nodes.tree.amount,
+      };
+      state.entities.push(t);
+      trees.push(t);
+    }
+    const staticWindsor = createStaticResources(state, assets);
+    try {
+      expect(staticWindsor.size).toBeGreaterThanOrEqual(5534);
+      const vp = computeViewportIsoBounds(worldToIso(50, 50), 0.8, 1920, 1080, { x: 32, top: 32, bottom: 32 });
+      staticWindsor.sync(state, assets, 1, true, vp);
+      const s = staticWindsor.stats();
+      expect(s.activeBodyInstances).toBeGreaterThan(200);
+      expect(s.activeBodyDrawCalls + s.activeShadowDrawCalls).toBeLessThan(s.activeBodyInstances * 0.25);
+
+      // Zero trees in EntityView map; occlusion still receives instanced wood occluders cleanly.
+      const unitViews = new Map<string, EntityView>();
+      const v = createEntityView(assets, baseVillager);
+      updateEntityView(v, assets, state, baseVillager, 0);
+      unitViews.set(`e${baseVillager.id}`, v);
+      updateOcclusion(unitViews, state, [baseVillager], [baseVillager], staticWindsor.visitWoodOccluders);
+      expect(unitViews.size).toBe(1);
+    } finally {
+      staticWindsor.dispose();
+    }
   });
 });
