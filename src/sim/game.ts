@@ -37,7 +37,7 @@ import { canConvert, conversionPermissionError, conversionWindow, rechargeFaith,
 import { placeMapRelics } from './relic-placement';
 import relicReference from './refdata/relic-placement.json';
 import { applyTreason, livingKings, matchOver, placeRegicideStart } from './regicide';
-import { createVisibility, getSpatialEntities, isEntityVisible, updateVisibility, type SpatialEntityIndex } from './visibility';
+import { createVisibility, getSpatialEntities, isEntityVisible, isTileVisible, lineOfSightOf, updateVisibility, type SpatialEntityIndex } from './visibility';
 import { buildKnownNavGrid, canAutoScout, pickAutoScoutTarget, targetStillReveals } from './auto-scout';
 export { canAutoScout } from './auto-scout';
 import { FORMATION_GAP, computeFormationSlots, offsetFormationWaypoints, planGroupFormationSlots } from './formation';
@@ -2451,6 +2451,25 @@ function hasElbowRoom(grid: NavGrid, node: Entity): boolean {
  * `autoContinueRange`; a worker with nothing in reach goes idle and waits to
  * be told, which is the honest answer and what AoE2 does.
  */
+function ecoPlaytestV20(state: GameState): boolean {
+  return !!state.controlFeelVersion && (state.solidResourceVersion ?? 0) >= 2;
+}
+
+/** Whether `kind` is a livestock/herdable animal (e.g. sheep, Inca llama). */
+function isHerdableKind(state: GameState, owner: Entity['owner'], kind: Entity['kind'] | undefined): boolean {
+  if (!kind || kind === 'resource' || isBuilding(kind)) return false;
+  const rules = rulesForPlayer(state, owner);
+  const ownUnit = rules.units[kind as UnitKind];
+  if (ownUnit) return isAnimal(kind, rules) && ownUnit.herdRange !== undefined;
+  if (state.rules.civilizations) {
+    for (const civ of Object.values(state.rules.civilizations)) {
+      const unit = civ.units[kind as UnitKind];
+      if (unit) return isAnimal(kind, civ) && unit.herdRange !== undefined;
+    }
+  }
+  return false;
+}
+
 function nextToWork(
   state: GameState, grid: NavGrid, entity: Entity, resource: ResourceKind,
   was: Entity['kind'] | undefined,
@@ -2459,6 +2478,8 @@ function nextToWork(
   const owner = entity.owner as PlayerId;
   const px = entity.position.x;
   const py = entity.position.y;
+  const v20 = ecoPlaytestV20(state);
+  const wasHerdable = v20 && (isHerdableKind(state, owner, was) || (!was && entity.carrying?.task === 'shepherd'));
   let best: Entity | undefined;
   let bestKey = Infinity;
   const entities = state.entities;
@@ -2474,9 +2495,12 @@ function nextToWork(
     if (!isGatherable(state, candidate, entity)) continue;
     // A claimed herdable is an asset its owner walked home, not a pile
     // anybody may wander onto. Carrying on from a bush onto the flock spends
-    // it without being asked (issue #21); carrying on from one sheep to the
-    // next is the same job and stays, and a carcass is already spent.
-    if (animal && !candidate.dead && candidate.kind !== was) continue;
+    // it without being asked (issue #21); carrying on from one herdable to the
+    // next (including sheep <-> Inca llama, #429) is the same job and stays,
+    // and a carcass is already spent.
+    const candidateHerdable = v20 && animal && isHerdableKind(state, candidate.owner, candidate.kind);
+    const sameKind = candidate.kind === was || (wasHerdable && candidateHerdable);
+    if (animal && !candidate.dead && !sameKind) continue;
     const d = Math.hypot(dx, dy);
     if (d > range) continue;
     if (!isEntityVisible(state, owner, candidate)) continue;
@@ -2491,7 +2515,7 @@ function nextToWork(
       worker.owner === entity.owner && !worker.dead && worker.order.kind === 'gather'
       && worker.order.targetId === candidate.id);
     const herdPriority = animal ? candidate.dead ? 0 : alreadyWorked ? 1 : 2 : 0;
-    const key = d + (candidate.kind === was ? 0 : 4 * (range + 1)) + herdPriority * (range + 1);
+    const key = d + (sameKind ? 0 : 4 * (range + 1)) + herdPriority * (range + 1);
     if (key < bestKey - 1e-9 || (Math.abs(key - bestKey) <= 1e-9 && best && candidate.id < best.id)) {
       best = candidate;
       bestKey = key;
@@ -2501,14 +2525,57 @@ function nextToWork(
 }
 
 /** #79's construction continuation is narrower than food drop-off acceptance:
- * a mill recruits foragers/farmers, never hunters, shepherds or fishermen. */
+ * drop-off buildings recruit wood/gold/stone/forager/farmer tasks that list
+ * the completed building in their DAT `dropSites` (#430: includes Inca
+ * Settlement and Town Center, while still excluding hunters, shepherds and
+ * fishermen). */
 function workAfterBuilding(state: GameState, grid: NavGrid, builder: Entity, site: Entity): Entity | undefined {
+  const v20 = ecoPlaytestV20(state);
   if (builder.dead || builder.kind !== 'villager' || builder.owner !== site.owner
-    || builder.activity !== 'building' || builder.orderQueue?.length) return;
-  if (site.kind !== 'lumber-camp' && site.kind !== 'mining-camp' && site.kind !== 'mill') return;
+    || (builder.activity !== 'building' && !(v20 && builder.activity === 'moving'))
+    || builder.orderQueue?.length) return;
+  let takesTree = false;
+  let takesGold = false;
+  let takesStone = false;
+  let takesBerries = false;
+  let takesFarm = false;
+  if (!v20) {
+    if (site.kind !== 'lumber-camp' && site.kind !== 'mining-camp' && site.kind !== 'mill') return;
+    takesTree = site.kind === 'lumber-camp';
+    takesGold = site.kind === 'mining-camp';
+    takesStone = site.kind === 'mining-camp';
+    takesBerries = site.kind === 'mill';
+    takesFarm = site.kind === 'mill';
+  } else {
+    const rules = rulesForPlayer(state, builder.owner);
+    const siteKind = site.kind as BuildingKind;
+    const siteAccepts = (site.convertedBuildingRules ?? rules.buildings[siteKind]).accepts;
+    const acceptsTask = (task: 'lumberjack' | 'goldminer' | 'stonemason' | 'forager' | 'farmer', res: ResourceKind): boolean =>
+      siteAccepts.includes(res) && (rules.villagerGather[task].dropSites?.includes(siteKind) ?? false);
+    takesTree = acceptsTask('lumberjack', 'wood');
+    takesGold = acceptsTask('goldminer', 'gold');
+    takesStone = acceptsTask('stonemason', 'stone');
+    takesBerries = acceptsTask('forager', 'food');
+    takesFarm = acceptsTask('farmer', 'food');
+    if (!takesTree && !takesGold && !takesStone && !takesBerries && !takesFarm) return;
+  }
   const range = autoContinueRange(state, builder);
   const bx = builder.position.x;
   const by = builder.position.y;
+  const owner = builder.owner as PlayerId;
+  const checkSiteRange = v20 && builder.activity === 'moving';
+  const sx = site.position.x;
+  const sy = site.position.y;
+  // Building foundations have 0 LOS until completion (`lineOfSightOf`), and
+  // `updateVisibility` runs later in this tick. When the builder itself has
+  // live vision, include tiles inside the just-completed building's own LOS
+  // circle so builders standing on the far side of a 3x3 Settlement or 4x4 TC
+  // see resources sitting right beside the opposite edge (#430).
+  const siteLos = v20 && isTileVisible(state, owner, Math.floor(bx), Math.floor(by))
+    ? lineOfSightOf(state, site)
+    : 0;
+  const siteLosSq = siteLos * siteLos;
+  let solidCtx: ReturnType<typeof solidContext> | undefined;
   let best: Entity | undefined;
   let bestDistance = Infinity;
   const entities = state.entities;
@@ -2520,18 +2587,78 @@ function workAfterBuilding(state: GameState, grid: NavGrid, builder: Entity, sit
     const dy = candidate.position.y - by;
     if (dy > range || dy < -range) continue;
     const node = candidate.kind === 'resource' ? nodeOf(candidate) : undefined;
-    const appropriate = site.kind === 'lumber-camp' ? node === 'tree'
-      : site.kind === 'mining-camp' ? node === 'gold' || node === 'stone'
-      : node === 'berries' || candidate.kind === 'farm';
-    if (!appropriate
-      || !isGatherable(state, candidate, builder)
-      || !isEntityVisible(state, builder.owner as PlayerId, candidate)
-      || !hasElbowRoom(grid, candidate)) continue;
+    const appropriate = node === 'tree' ? takesTree
+      : node === 'gold' ? takesGold
+      : node === 'stone' ? takesStone
+      : node === 'berries' ? takesBerries
+      : candidate.kind === 'farm' ? takesFarm
+      : false;
+    if (!appropriate || !isGatherable(state, candidate, builder)) continue;
+    let visible = isEntityVisible(state, owner, candidate);
+    if (!visible && siteLos > 0) {
+      const rx = Math.floor(candidate.position.x) + 0.5 - sx;
+      const ry = Math.floor(candidate.position.y) + 0.5 - sy;
+      visible = rx * rx + ry * ry <= siteLosSq;
+    }
+    if (!visible || !hasElbowRoom(grid, candidate)) continue;
     const d = Math.hypot(dx, dy);
     if (d > range) continue;
+    if (checkSiteRange && Math.hypot(candidate.position.x - sx, candidate.position.y - sy) > range) continue;
+    if (v20 && solidNodeOf(candidate, state.solidResourceVersion)) {
+      solidCtx ??= solidContext(state);
+      if (!solidWorkStanding(state, grid, builder, candidate, solidCtx)) continue;
+    }
     if (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && best && candidate.id < best.id)) {
       best = candidate;
       bestDistance = d;
+    }
+  }
+  return best;
+}
+
+/** Nearest visible unfinished own farm foundation within gather-continuation
+ * range of `builder` or the just-finished `site` (#436). Unlike `adjacentSite`,
+ * this bridges farms placed on opposite sides of a TC/Mill/Settlement. */
+function nearbyFarmFoundation(state: GameState, site: Entity, builder: Entity): Entity | undefined {
+  const range = autoContinueRange(state, builder);
+  const owner = builder.owner as PlayerId;
+  let best: Entity | undefined;
+  let bestDistance = Infinity;
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const candidate = blds[i];
+    if (candidate.dead || candidate.kind !== 'farm' || candidate.owner !== owner
+      || candidate.buildProgress === undefined || candidate.id === site.id) continue;
+    if (!isEntityVisible(state, owner, candidate)) continue;
+    const dBuilder = distance(builder.position, candidate.position);
+    const dSite = distance(site.position, candidate.position);
+    if (dBuilder > range && dSite > range) continue;
+    if (dBuilder < bestDistance - 1e-9 || (Math.abs(dBuilder - bestDistance) <= 1e-9 && best && candidate.id < best.id)) {
+      best = candidate;
+      bestDistance = dBuilder;
+    }
+  }
+  return best;
+}
+
+/** Nearest visible unoccupied completed own farm within gather-continuation
+ * range of `builder` or `origin` (#436). */
+function nearbyFreeFarmForBuilder(state: GameState, builder: Entity, origin: Point): Entity | undefined {
+  const range = autoContinueRange(state, builder);
+  const owner = builder.owner as PlayerId;
+  let best: Entity | undefined;
+  let bestDistance = Infinity;
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const candidate = blds[i];
+    if (candidate.kind !== 'farm' || !isGatherable(state, candidate, builder)
+      || !isEntityVisible(state, owner, candidate)) continue;
+    const dBuilder = distance(builder.position, candidate.position);
+    const dOrigin = distance(origin, candidate.position);
+    if (dBuilder > range && dOrigin > range) continue;
+    if (dBuilder < bestDistance - 1e-9 || (Math.abs(dBuilder - bestDistance) <= 1e-9 && best && candidate.id < best.id)) {
+      best = candidate;
+      bestDistance = dBuilder;
     }
   }
   return best;
@@ -5120,12 +5247,40 @@ function updateUnit(
     // inside it or walk to where it stood. Drop stale build entries and fall
     // through to whatever is queued behind them.
     if (state.orderQueueVersion !== undefined) {
+      let skippedFarm: Entity | undefined;
       while (entity.orderQueue?.length && entity.orderQueue[0].build) {
         const head = entity.orderQueue[0];
         const foundSite = head.targetId === undefined ? undefined : findEntity(state, head.targetId);
         const site = foundSite && !foundSite.dead ? foundSite : undefined;
         if (site && site.buildProgress !== undefined) break;
+        if (ecoPlaytestV20(state) && site && site.kind === 'farm' && site.owner === entity.owner
+          && site.buildProgress === undefined) {
+          skippedFarm = site;
+        }
         entity.orderQueue = entity.orderQueue.slice(1);
+      }
+      if (ecoPlaytestV20(state) && entity.orderQueue && entity.orderQueue.length === 0) {
+        entity.orderQueue = undefined;
+      }
+      if (ecoPlaytestV20(state) && !entity.orderQueue?.length && skippedFarm
+        && !entity.dead && entity.kind === 'villager') {
+        if (isGatherable(state, skippedFarm, entity)) {
+          assignOrder(state, entity, skippedFarm.position, skippedFarm);
+          clearPath(entity);
+        } else {
+          const nextFarmSite = nearbyFarmFoundation(state, skippedFarm, entity);
+          if (nextFarmSite) {
+            clearPath(entity);
+            entity.order = { kind: 'build', targetId: nextFarmSite.id };
+            entity.activity = 'moving';
+          } else {
+            const freeFarm = nearbyFreeFarmForBuilder(state, entity, skippedFarm.position);
+            if (freeFarm) {
+              assignOrder(state, entity, freeFarm.position, freeFarm);
+              clearPath(entity);
+            }
+          }
+        }
       }
     }
     if (entity.orderQueue?.length) {
@@ -5221,6 +5376,75 @@ function spawnFree(
   return true;
 }
 
+/** Nearest visible owned herdable or carcass near a depleted rallied herdable
+ * (or the producing building itself), prioritizing already-slaughtered
+ * carcasses, then already-worked herdables, then the nearest live herdable (#429). */
+function nextHerdableForRally(
+  state: GameState, building: Entity, origin: Point, excludeId?: number,
+): Entity | undefined {
+  if (!isOccupied(state, building.owner)) return undefined;
+  const owner = building.owner;
+  const vilLos = unitRulesFor(state, owner, 'villager').lineOfSight;
+  const originRange = Math.max(12, vilLos * 3);
+  const buildingRange = buildingRulesForEntity(state, building).lineOfSight + building.radius + 2;
+  const nonRes = nonResourcesOf(state);
+  const span = Math.max(originRange, buildingRange) + 1;
+  let best: Entity | undefined;
+  let bestKey = Infinity;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const candidate = nonRes[i];
+    if (candidate.id === excludeId || (candidate.amount ?? 0) <= 0) continue;
+    if (!isHerdableKind(state, candidate.owner, candidate.kind)) continue;
+    if (candidate.dead) {
+      if (!isCarcass(candidate) || (candidate.owner !== owner && candidate.owner !== 0)) continue;
+    } else if (candidate.owner !== owner) {
+      continue;
+    }
+    const dOrigin = distance(origin, candidate.position);
+    const dBuilding = distance(building.position, candidate.position);
+    if (dOrigin > originRange && dBuilding > buildingRange) continue;
+    if (!isEntityVisible(state, owner, candidate)) continue;
+    const alreadyWorked = nonRes.some(worker =>
+      worker.owner === owner && !worker.dead && worker.kind === 'villager'
+      && worker.order.kind === 'gather' && worker.order.targetId === candidate.id);
+    const priority = candidate.dead ? 0 : alreadyWorked ? 1 : 2;
+    const key = dOrigin + priority * span;
+    if (key < bestKey - 1e-9 || (Math.abs(key - bestKey) <= 1e-9 && best && candidate.id < best.id)) {
+      best = candidate;
+      bestKey = key;
+    }
+  }
+  return best;
+}
+
+/** Retarget a building's rally from a depleted herdable onto the next nearby
+ * owned herdable/carcass so both newly spawned villagers and the rally flag
+ * stay pinned to the flock (#429). */
+function retargetHerdableRally(state: GameState, building: Entity, depletedTarget: Entity): Entity | undefined {
+  if (!ecoPlaytestV20(state) || !building.rally || !isOccupied(state, building.owner)) return undefined;
+  if (!isHerdableKind(state, depletedTarget.owner, depletedTarget.kind)) return undefined;
+  const next = nextHerdableForRally(state, building, depletedTarget.position, depletedTarget.id);
+  if (!next) return undefined;
+  building.rally = { target: { ...next.position }, targetId: next.id };
+  return next;
+}
+
+/** Keep production building herdable rallies pinned onto the next herdable the
+ * moment their current sheep/llama depletes, before end-of-tick entity sweeps
+ * can erase its identity (#429). */
+function retargetDepletedHerdableRallies(state: GameState): void {
+  if (!ecoPlaytestV20(state)) return;
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const building = blds[i];
+    const targetId = !building.dead ? building.rally?.targetId : undefined;
+    if (targetId === undefined) continue;
+    const target = findEntity(state, targetId);
+    if (!target || (target.amount ?? 0) > 0) continue;
+    retargetHerdableRally(state, building, target);
+  }
+}
+
 /**
  * Resolve a building's rally destination and optional target entity, tracking
  * visible moving objects (such as sheep) while preserving fog privacy and safe
@@ -5236,7 +5460,16 @@ function resolveRally(state: GameState, building: Entity): { point: Point; targe
   const remembered = owner !== undefined ? visibilityFor(state, owner).memory[targetId] : undefined;
   if (live && owner !== undefined && isEntityVisible(state, owner, live)) {
     if (live.kind === 'resource' && (live.amount ?? 0) <= 0) return { point: building.rally.target };
+    if ((live.amount ?? 0) <= 0 && ecoPlaytestV20(state) && isHerdableKind(state, live.owner, live.kind)) {
+      const replacement = retargetHerdableRally(state, building, live);
+      if (replacement) return { point: replacement.position, target: replacement };
+      return { point: building.rally.target };
+    }
     return { point: live.position, target: live };
+  }
+  if (!live && found && (found.amount ?? 0) <= 0 && owner !== undefined && ecoPlaytestV20(state)) {
+    const replacement = retargetHerdableRally(state, building, found);
+    if (replacement) return { point: replacement.position, target: replacement };
   }
   const fallbackPoint = remembered?.owner === 0 ? { x: remembered.x, y: remembered.y } : building.rally.target;
   if (live && live.kind === 'resource' && live.owner === 0 && (live.amount ?? 0) > 0) {
@@ -5878,6 +6111,7 @@ function stepGameBody(state: GameState): void {
           if (farmAmount !== undefined) {
             site.resourceKind = 'food';
             site.amount = farmAmount;
+            const v20 = ecoPlaytestV20(state);
             for (let bi = 0; bi < postActive.length; bi++) {
               const builder = postActive[bi];
               if (!builder.dead && builder.kind === 'villager' && builder.owner === site.owner
@@ -5887,6 +6121,20 @@ function stepGameBody(state: GameState): void {
                 builder.order = { kind: 'gather', targetId: site.id };
                 invalidateFarmClaims();
                 builder.activity = 'moving';
+              }
+            }
+            if (v20 && !farmWorker(state, site)) {
+              for (let bi = 0; bi < postActive.length; bi++) {
+                const builder = postActive[bi];
+                if (!builder.dead && builder.kind === 'villager' && builder.owner === site.owner
+                  && builder.activity === 'moving' && !queuedPlanWaiting(state, builder)
+                  && builder.order.kind === 'build' && builder.order.targetId === site.id
+                  && farmAvailable(state, site, builder)) {
+                  clearPath(builder);
+                  builder.order = { kind: 'gather', targetId: site.id };
+                  invalidateFarmClaims();
+                  builder.activity = 'moving';
+                }
               }
             }
           }
@@ -5913,6 +6161,22 @@ function stepGameBody(state: GameState): void {
                 continue;
               }
               if (builder.orderQueue?.length) { becomeIdle(builder); continue; }
+              if (ecoPlaytestV20(state) && site.kind === 'farm' && !builder.dead
+                && builder.kind === 'villager' && builder.owner === site.owner) {
+                const nextFarmSite = nearbyFarmFoundation(state, site, builder);
+                if (nextFarmSite) {
+                  clearPath(builder);
+                  builder.order = { kind: 'build', targetId: nextFarmSite.id };
+                  builder.activity = 'moving';
+                  continue;
+                }
+                const freeFarm = nearbyFreeFarmForBuilder(state, builder, site.position);
+                if (freeFarm) {
+                  assignOrder(state, builder, freeFarm.position, freeFarm);
+                  clearPath(builder);
+                  continue;
+                }
+              }
               const next = adjacentSite(state, site, builder);
               if (next) { builder.order = { kind: 'build', targetId: next.id }; builder.activity = 'moving'; }
               else becomeIdle(builder);
@@ -5994,9 +6258,30 @@ function stepGameBody(state: GameState): void {
         }
       }
     }
+    retargetDepletedHerdableRallies(state);
     // A carcass outlasts the corpse window while it still has food on it: that is
     // what a hunted deer is for.
     if (expired) {
+      if (ecoPlaytestV20(state)) {
+        let expiringHerdables: Map<number, Entity> | undefined;
+        for (let i = 0, len = endNonRes.length; i < len; i++) {
+          const e = endNonRes[i];
+          if (e.dead && (e.decayTicks ?? 0) <= 0 && (e.amount ?? 0) <= 0
+            && isHerdableKind(state, e.owner, e.kind)) {
+            (expiringHerdables ??= new Map()).set(e.id, e);
+          }
+        }
+        if (expiringHerdables) {
+          for (let i = 0, len = endNonRes.length; i < len; i++) {
+            const worker = endNonRes[i];
+            if (worker.dead || worker.kind !== 'villager' || worker.order.kind !== 'gather') continue;
+            const exp = expiringHerdables.get(worker.order.targetId);
+            if (!exp) continue;
+            worker.lastWorked = exp.kind;
+            worker.lastResource = exp.resourceKind ?? 'food';
+          }
+        }
+      }
       state.entities = state.entities.filter(
         e => !e.dead || (e.decayTicks ?? 0) > 0 || (e.amount ?? 0) > 0,
       );
