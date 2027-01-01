@@ -9,7 +9,7 @@ import { createGround, elevatedWorldToIso, elevatedIsoToWorld, interpolatedEleva
 import { createEntityView, createFlagView, updateEntityView, updateFlagView } from './sprites';
 import { pickTarget } from './selection';
 import { EffectPlayer } from './effects';
-import { createScatter, fillScatter } from './scatter';
+import { createScatter, fillScatter, type ScatterBatchData } from './scatter';
 import { fakeAssets } from './test-helpers/sprite-assets';
 import { visibilityFor } from '../sim/army-teams';
 
@@ -267,14 +267,27 @@ describe('sprite slope anchors (#350)', () => {
       dimensions: [1, 1], blendPriority: 1, blendType: 0, minimapColor: [0, 0, 0],
       scatter: [{ unitId: 1358, density: 1000, maskedDensity: 0, centered: true, key: 'grass' }] };
     const scatter = createScatter(state, assets);
+    const matrix = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
     for (let i = 0; i < 5; i++) {
       fillScatter(scatter, assets, state);
-      const pieces = scatter.children.filter(p => p.userData.tile === 0);
+      const pieces = scatter.children.filter(c => {
+        const batch = c.userData.scatterBatch as ScatterBatchData | undefined;
+        return batch ? batch.tiles.indexOf(0) !== -1 : c.userData.tile === 0;
+      });
       expect(pieces).toHaveLength(2);
       for (const piece of pieces) {
-        expect(piece.visible).toBe(true);
-        const atlas = assets.entities.grass.atlases[piece.userData.shadow ? 'idle-shadow' : 'idle'];
-        const at = hotspot(piece as THREE.Mesh, atlas, 0);
+        const batch = piece.userData.scatterBatch as ScatterBatchData;
+        const idx = batch.tiles.indexOf(0);
+        const instanced = piece as THREE.InstancedMesh;
+        expect(instanced.visible).toBe(true);
+        expect(idx).toBeLessThan(instanced.count);
+        expect((batch.shadeAttr.array as Float32Array)[idx]).toBe(1);
+        instanced.getMatrixAt(idx, matrix);
+        pos.setFromMatrixPosition(matrix);
+        const atlas = assets.entities.grass.atlases[batch.shadow ? 'idle-shadow' : 'idle'];
+        const f = atlas.frames[0], scale = atlas.scale ?? 1;
+        const at = { x: pos.x - f.w / scale / 2 + f.cx / scale, y: pos.y + f.h / scale / 2 - f.cy / scale };
         expect(at.x).toBe(0); expect(at.y).toBe(-12); // (-24) + averaged triangle height .5 * 24
       }
     }

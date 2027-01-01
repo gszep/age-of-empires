@@ -88,9 +88,23 @@ function packMinimapRgba(r: number, g: number, b: number): number {
 }
 const UNEXPLORED_WORD = packMinimapRgba(UNEXPLORED[0], UNEXPLORED[1], UNEXPLORED[2]);
 const TERRAIN_LUT_CAP = 256;
-/** Per-(terrainId, shade 0..2): [inSightWord, rememberedWord] packed via Uint8ClampedArray. */
-const TERRAIN_WORD_LUT = new Uint32Array(TERRAIN_LUT_CAP * 6);
-const TERRAIN_HAS_SHADES = new Uint8Array(TERRAIN_LUT_CAP);
+
+const FOG_STATE_UNEXPLORED = 0;
+const FOG_STATE_REMEMBERED = 1;
+const FOG_STATE_VISIBLE = 2;
+const FOG_STATE_INVALID = 255;
+const FOG_PACK_BYTES = new Uint8Array(4);
+const FOG_PACK_I32 = new Int32Array(FOG_PACK_BYTES.buffer);
+function packFogQuad(a: number, b: number, c: number, d: number): number {
+  FOG_PACK_BYTES[0] = a;
+  FOG_PACK_BYTES[1] = b;
+  FOG_PACK_BYTES[2] = c;
+  FOG_PACK_BYTES[3] = d;
+  return FOG_PACK_I32[0];
+}
+const FOG_QUAD_UNEXPLORED = packFogQuad(0, 0, 0, 0);
+const FOG_QUAD_REMEMBERED = packFogQuad(1, 1, 1, 1);
+const FOG_QUAD_VISIBLE = packFogQuad(2, 2, 2, 2);
 
 function reliefColor(state: ReadonlyGameState, x: number, y: number, slot: ImportedTerrain) {
   return slot.minimapShades?.[minimapReliefShade(state, x, y)] ?? slot.minimapColor;
@@ -172,7 +186,60 @@ export class Minimap {
    * isometric mapping is linear, so the whole buffer can be laid down in one
    * `drawImage` under the matrix that reproduces it exactly.
    */
-  private tiles?: { canvas: HTMLCanvasElement; image: ImageData };
+  private tiles?: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; image: ImageData; pixels32: Uint32Array };
+  /** Per-tile fog state mirror (0=unexplored, 1=remembered, 2=visible) so steady
+   * frames diff 4 tiles per Int32 compare and skip `putImageData` when unchanged. */
+  private fogBytes?: Uint8Array;
+  private fog32?: Int32Array;
+  /** Precomputed elevation relief shade (0 | 1 | 2) per tile, rebuilt only when elevation changes. */
+  private reliefShades?: Uint8Array;
+  private reliefSource?: ReadonlyGameState['elevation'];
+  private reliefWidth = 0;
+  private reliefHeight = 0;
+  /** Per-(terrainId, shade 0..2): [inSightWord, rememberedWord] cached by (assets.terrain, colorMode). */
+  private terrainWordLut = new Uint32Array(TERRAIN_LUT_CAP * 6);
+  private terrainHasShades = new Uint8Array(TERRAIN_LUT_CAP);
+  private lutTerrainSource?: ContentAssets['terrain'];
+  private lutColorMode?: MinimapColorMode;
+  private lastTerrainRef?: ReadonlyGameState['terrain'];
+  private lastTerrainElevationRef?: ReadonlyGameState['elevation'];
+  private lastTerrainAssets?: ContentAssets['terrain'];
+  private lastTerrainColorMode?: MinimapColorMode;
+  private lastTerrainReveal?: boolean;
+  private lastTerrainPlayer?: PlayerId;
+  private lastTerrainWidth = 0;
+  private lastTerrainHeight = 0;
+
+  /** Cached partition of `state.entities` into static resources vs dynamic non-resources. */
+  private cachedEntitiesRef?: ReadonlyGameState['entities'];
+  private cachedEntitiesLen = 0;
+  private cachedEntitiesBoardW = 0;
+  private cachedFirstEntity?: DeepReadonly<Entity>;
+  private cachedLastEntity?: DeepReadonly<Entity>;
+  private liveResources: DeepReadonly<Entity>[] = [];
+  private liveResourceTiles = new Int32Array(0);
+  private liveNonResources: DeepReadonly<Entity>[] = [];
+  private rememberedNonRes: NonNullable<ReturnType<typeof visibilityFor>['memory'][number]>[] = [];
+
+  /** Cached offscreen static-resource dot layer (live visible + fog-remembered
+   * trees/gold/stone/berries), invalidated only when visibility, live/remembered
+   * resources, assets, or display dimensions change. */
+  private resourceLayer?: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; width: number; height: number };
+  private resourceLayerHasDots = false;
+  private resCacheValid = false;
+  private resCacheWidth = 0;
+  private resCacheHeight = 0;
+  private resCacheBoardW = 0;
+  private resCacheBoardH = 0;
+  private resCachePlayer?: PlayerId;
+  private resCacheReveal?: boolean;
+  private resCacheTerrainAssets?: ContentAssets['terrain'];
+  private resCacheNodesRules?: ReadonlyGameState['rules']['nodes'];
+  private resCacheElevationRef?: ReadonlyGameState['elevation'];
+  private resCacheLiveCount = -1;
+  private resCacheLiveHash = 0;
+  private resCacheMemCount = -1;
+  private resCacheMemHash = 0;
 
   colorMode: MinimapColorMode = 'color';
   filter: MinimapFilter = 'all';
@@ -200,33 +267,48 @@ export class Minimap {
   private colors?: Map<number, ImportedTerrain>;
   private colorSource?: ContentAssets['terrain'];
 
-  private terrain(
-    state: ReadonlyGameState,
-    reveal: boolean,
-    assets?: ContentAssets,
-    visibility = visibilityFor(state, this.player),
-  ): HTMLCanvasElement {
-    const { width, height } = state;
-    if (this.tiles?.image.width !== width || this.tiles.image.height !== height) {
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      this.tiles = {
-        canvas,
-        image: canvas.getContext('2d')!.createImageData(width, height),
-      };
+  private ensureReliefShades(state: ReadonlyGameState): Uint8Array | undefined {
+    const { width, height, elevation } = state;
+    if (!elevation || elevation.length === 0 || width <= 0 || height <= 0) {
+      this.reliefShades = undefined;
+      this.reliefSource = elevation;
+      this.reliefWidth = width;
+      this.reliefHeight = height;
+      return undefined;
+    }
+    if (this.reliefShades && this.reliefSource === elevation && this.reliefWidth === width && this.reliefHeight === height) {
+      return this.reliefShades;
     }
     const total = width * height;
-    const pixels = this.tiles.image.data;
-    const pixels32 = new Uint32Array(pixels.buffer, pixels.byteOffset, total);
-    const mode = this.colorMode;
-    if (mode === 'noterrain') {
-      pixels32.fill(UNEXPLORED_WORD);
-      this.tiles.canvas.getContext('2d')!.putImageData(this.tiles.image, 0, 0);
-      return this.tiles.canvas;
+    const shades = this.reliefShades?.length === total ? this.reliefShades : new Uint8Array(total);
+    const maxX = width - 1;
+    const maxY = height - 1;
+    let index = 0;
+    for (let ty = 0; ty < height; ty++) {
+      const row = ty * width;
+      const upRow = (ty > 0 ? ty - 1 : 0) * width;
+      const downRow = (ty < maxY ? ty + 1 : maxY) * width;
+      for (let tx = 0; tx < width; tx++, index++) {
+        const centre = elevation[row + tx] ?? 0;
+        const posX = elevation[row + (tx < maxX ? tx + 1 : maxX)] ?? centre;
+        const negX = elevation[row + (tx > 0 ? tx - 1 : 0)] ?? centre;
+        const negY = elevation[upRow + tx] ?? centre;
+        const posY = elevation[downRow + tx] ?? centre;
+        const gradient = posX - negX + negY - posY;
+        shades[index] = gradient > 1e-6 ? 0 : gradient < -1e-6 ? 2 : 1;
+      }
     }
+    this.reliefShades = shades;
+    this.reliefSource = elevation;
+    this.reliefWidth = width;
+    this.reliefHeight = height;
+    return shades;
+  }
 
-    const palette = this.terrainColors(assets);
+  private ensureTerrainLut(palette: Map<number, ImportedTerrain>, assets: ContentAssets | undefined, mode: MinimapColorMode): void {
+    if (this.lutTerrainSource === assets?.terrain && this.lutColorMode === mode) return;
+    const lut = this.terrainWordLut;
+    const hasShades = this.terrainHasShades;
     const packShadePair = (rgb: readonly [number, number, number]): [number, number] => {
       const moded = minimapTerrainColor(rgb, mode);
       if (!moded) return [UNEXPLORED_WORD, UNEXPLORED_WORD];
@@ -238,16 +320,16 @@ export class Minimap {
     const writeFlatEntry = (id: number, rgb: readonly [number, number, number]) => {
       const [visWord, remWord] = packShadePair(rgb);
       const base = id * 6;
-      TERRAIN_WORD_LUT[base] = TERRAIN_WORD_LUT[base + 2] = TERRAIN_WORD_LUT[base + 4] = visWord;
-      TERRAIN_WORD_LUT[base + 1] = TERRAIN_WORD_LUT[base + 3] = TERRAIN_WORD_LUT[base + 5] = remWord;
-      TERRAIN_HAS_SHADES[id] = 0;
+      lut[base] = lut[base + 2] = lut[base + 4] = visWord;
+      lut[base + 1] = lut[base + 3] = lut[base + 5] = remWord;
+      hasShades[id] = 0;
     };
     const [defaultVis, defaultRem] = packShadePair(IN_SIGHT);
     for (let id = 0; id < TERRAIN_LUT_CAP; id++) {
       const base = id * 6;
-      TERRAIN_WORD_LUT[base] = TERRAIN_WORD_LUT[base + 2] = TERRAIN_WORD_LUT[base + 4] = defaultVis;
-      TERRAIN_WORD_LUT[base + 1] = TERRAIN_WORD_LUT[base + 3] = TERRAIN_WORD_LUT[base + 5] = defaultRem;
-      TERRAIN_HAS_SHADES[id] = 0;
+      lut[base] = lut[base + 2] = lut[base + 4] = defaultVis;
+      lut[base + 1] = lut[base + 3] = lut[base + 5] = defaultRem;
+      hasShades[id] = 0;
     }
     writeFlatEntry(1, WATER);
     writeFlatEntry(10, FOREST);
@@ -258,56 +340,324 @@ export class Minimap {
         const base = id * 6;
         for (let s = 0; s < 3; s++) {
           const [visWord, remWord] = packShadePair(slot.minimapShades[s] ?? slot.minimapColor);
-          TERRAIN_WORD_LUT[base + s * 2] = visWord;
-          TERRAIN_WORD_LUT[base + s * 2 + 1] = remWord;
+          lut[base + s * 2] = visWord;
+          lut[base + s * 2 + 1] = remWord;
         }
-        TERRAIN_HAS_SHADES[id] = 1;
+        hasShades[id] = 1;
       } else {
         writeFlatEntry(id, slot.minimapColor);
       }
     }
+    this.lutTerrainSource = assets?.terrain;
+    this.lutColorMode = mode;
+  }
 
-    const { terrain, elevation } = state;
-    const hasElevation = !!elevation && elevation.length > 0 && width > 0 && height > 0;
+  private ensureEntityPartition(state: ReadonlyGameState): void {
+    const entities = state.entities;
+    const len = entities.length;
+    const width = state.width;
+    const first = len > 0 ? entities[0] : undefined;
+    const last = len > 0 ? entities[len - 1] : undefined;
+    if (this.cachedEntitiesRef === entities && this.cachedEntitiesBoardW === width && len >= this.cachedEntitiesLen
+      && (this.cachedEntitiesLen === 0 || (first === this.cachedFirstEntity
+        && entities[this.cachedEntitiesLen - 1] === this.cachedLastEntity))) {
+      if (len > this.cachedEntitiesLen) {
+        let addedRes = 0;
+        for (let i = this.cachedEntitiesLen; i < len; i++) {
+          if (entities[i].kind === 'resource') addedRes++;
+        }
+        const needed = this.liveResources.length + addedRes;
+        if (this.liveResourceTiles.length < needed) {
+          const grown = new Int32Array(Math.max(needed, this.liveResourceTiles.length * 2, 64));
+          grown.set(this.liveResourceTiles);
+          this.liveResourceTiles = grown;
+        }
+        for (let i = this.cachedEntitiesLen; i < len; i++) {
+          const e = entities[i];
+          if (e.kind === 'resource') {
+            this.liveResourceTiles[this.liveResources.length] = Math.floor(e.position.y) * width + Math.floor(e.position.x);
+            this.liveResources.push(e);
+          } else {
+            this.liveNonResources.push(e);
+          }
+        }
+        this.cachedEntitiesLen = len;
+        this.cachedFirstEntity = first;
+        this.cachedLastEntity = last;
+      }
+      return;
+    }
+    this.liveResources.length = 0;
+    this.liveNonResources.length = 0;
+    let resCount = 0;
+    for (let i = 0; i < len; i++) {
+      if (entities[i].kind === 'resource') resCount++;
+    }
+    if (this.liveResourceTiles.length < resCount) {
+      this.liveResourceTiles = new Int32Array(Math.max(resCount, 64));
+    }
+    let r = 0;
+    for (let i = 0; i < len; i++) {
+      const e = entities[i];
+      if (e.kind === 'resource') {
+        this.liveResourceTiles[r++] = Math.floor(e.position.y) * width + Math.floor(e.position.x);
+        this.liveResources.push(e);
+      } else {
+        this.liveNonResources.push(e);
+      }
+    }
+    this.cachedEntitiesRef = entities;
+    this.cachedEntitiesLen = len;
+    this.cachedEntitiesBoardW = width;
+    this.cachedFirstEntity = first;
+    this.cachedLastEntity = last;
+  }
+
+  private terrain(
+    state: ReadonlyGameState,
+    reveal: boolean,
+    assets?: ContentAssets,
+    visibility = visibilityFor(state, this.player),
+  ): { canvas: HTMLCanvasElement; fogChanged: boolean; reliefShades: Uint8Array | undefined } {
+    const { width, height } = state;
+    const total = width * height;
+    let resized = false;
+    if (this.tiles?.image.width !== width || this.tiles.image.height !== height) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d')!;
+      const image = context.createImageData(width, height);
+      this.tiles = {
+        canvas,
+        context,
+        image,
+        pixels32: new Uint32Array(image.data.buffer, image.data.byteOffset, total),
+      };
+      this.fogBytes = new Uint8Array(total);
+      this.fogBytes.fill(FOG_STATE_INVALID);
+      this.fog32 = new Int32Array(this.fogBytes.buffer, this.fogBytes.byteOffset, total >>> 2);
+      resized = true;
+    }
+
+    const mode = this.colorMode;
+    const reliefShades = this.ensureReliefShades(state);
+    const fullRedraw = resized
+      || this.lastTerrainRef !== state.terrain
+      || this.lastTerrainElevationRef !== state.elevation
+      || this.lastTerrainAssets !== assets?.terrain
+      || this.lastTerrainColorMode !== mode
+      || this.lastTerrainReveal !== reveal
+      || this.lastTerrainPlayer !== this.player
+      || this.lastTerrainWidth !== width
+      || this.lastTerrainHeight !== height;
+
+    const pixels32 = this.tiles.pixels32;
+    const fogBytes = this.fogBytes!;
+    const fog32 = this.fog32!;
     const { explored, visible } = visibility;
-    const maxX = width - 1;
-    const maxY = height - 1;
-    let index = 0;
-    for (let ty = 0; ty < height; ty++) {
-      const row = ty * width;
-      const upRow = (ty > 0 ? ty - 1 : 0) * width;
-      const downRow = (ty < maxY ? ty + 1 : maxY) * width;
-      for (let tx = 0; tx < width; tx++, index++) {
-        if (!reveal && explored[index] !== 1) {
-          pixels32[index] = UNEXPLORED_WORD;
+
+    // Track fog transitions independently of `noterrain` so the cached resource
+    // layer still invalidates when tiles enter or leave sight in No Terrain mode.
+    if (mode === 'noterrain') {
+      let fogChanged = false;
+      if (reveal) {
+        const quads = total >>> 2;
+        for (let q = 0; q < quads; q++) {
+          if (fog32[q] !== FOG_QUAD_VISIBLE) {
+            fog32[q] = FOG_QUAD_VISIBLE;
+            fogChanged = true;
+          }
+        }
+        for (let i = quads << 2; i < total; i++) {
+          if (fogBytes[i] !== FOG_STATE_VISIBLE) {
+            fogBytes[i] = FOG_STATE_VISIBLE;
+            fogChanged = true;
+          }
+        }
+      } else {
+        const quads = total >>> 2;
+        for (let q = 0, i = 0; q < quads; q++, i += 4) {
+          const f0 = explored[i] !== 1 ? 0 : (visible[i] === 1 ? 2 : 1);
+          const f1 = explored[i + 1] !== 1 ? 0 : (visible[i + 1] === 1 ? 2 : 1);
+          const f2 = explored[i + 2] !== 1 ? 0 : (visible[i + 2] === 1 ? 2 : 1);
+          const f3 = explored[i + 3] !== 1 ? 0 : (visible[i + 3] === 1 ? 2 : 1);
+          const word = (f0 | (f1 << 8) | (f2 << 16) | (f3 << 24));
+          if (fog32[q] !== word) {
+            fog32[q] = word;
+            fogChanged = true;
+          }
+        }
+        for (let i = quads << 2; i < total; i++) {
+          const f = explored[i] !== 1 ? 0 : (visible[i] === 1 ? 2 : 1);
+          if (fogBytes[i] !== f) {
+            fogBytes[i] = f;
+            fogChanged = true;
+          }
+        }
+      }
+      if (fullRedraw) {
+        pixels32.fill(UNEXPLORED_WORD);
+        this.tiles.context.putImageData(this.tiles.image, 0, 0);
+      }
+      this.lastTerrainRef = state.terrain;
+      this.lastTerrainElevationRef = state.elevation;
+      this.lastTerrainAssets = assets?.terrain;
+      this.lastTerrainColorMode = mode;
+      this.lastTerrainReveal = reveal;
+      this.lastTerrainPlayer = this.player;
+      this.lastTerrainWidth = width;
+      this.lastTerrainHeight = height;
+      return { canvas: this.tiles.canvas, fogChanged, reliefShades };
+    }
+
+    const palette = this.terrainColors(assets);
+    this.ensureTerrainLut(palette, assets, mode);
+    const lut = this.terrainWordLut;
+    const hasShades = this.terrainHasShades;
+    const { terrain } = state;
+
+    const writeTile = (index: number, fogState: number) => {
+      if (fogState === FOG_STATE_UNEXPLORED) {
+        pixels32[index] = UNEXPLORED_WORD;
+        return;
+      }
+      const remembered = fogState === FOG_STATE_REMEMBERED ? 1 : 0;
+      const t = terrain[index] ?? 0;
+      if (t >= 0 && t < TERRAIN_LUT_CAP) {
+        const shade = reliefShades && hasShades[t] ? reliefShades[index] : 1;
+        pixels32[index] = lut[(t * 3 + shade) * 2 + remembered];
+      } else {
+        const slot = palette.get(t);
+        const tx = index % width;
+        const ty = (index - tx) / width;
+        const baseColor = (slot && reliefColor(state, tx, ty, slot))
+          ?? (t === 1 ? WATER : t === 24 ? ROAD : t === 10 ? FOREST : IN_SIGHT);
+        const colorModed = minimapTerrainColor(baseColor, mode) ?? UNEXPLORED;
+        const factor = remembered ? REMEMBERED_FACTOR : 1;
+        pixels32[index] = packMinimapRgba(colorModed[0] * factor, colorModed[1] * factor, colorModed[2] * factor);
+      }
+    };
+
+    let fogChanged = false;
+    let pixelsChanged = fullRedraw;
+
+    if (fullRedraw) {
+      if (reveal) {
+        fogBytes.fill(FOG_STATE_VISIBLE);
+        fogChanged = true;
+        for (let index = 0; index < total; index++) writeTile(index, FOG_STATE_VISIBLE);
+      } else {
+        fogChanged = true;
+        for (let index = 0; index < total; index++) {
+          const f = explored[index] !== 1
+            ? FOG_STATE_UNEXPLORED
+            : (visible[index] === 1 ? FOG_STATE_VISIBLE : FOG_STATE_REMEMBERED);
+          fogBytes[index] = f;
+          writeTile(index, f);
+        }
+      }
+    } else if (!reveal) {
+      // Fast incremental diff: compare 4 tiles per Int32 word (8 tiles per loop)
+      // and only touch terrain/LUT/pixels32 for tiles whose fog state flipped.
+      const quads = total >>> 2;
+      const quads2 = quads & ~1;
+      let q = 0;
+      let i = 0;
+      for (; q < quads2; q += 2, i += 8) {
+        const e0 = explored[i], e1 = explored[i + 1], e2 = explored[i + 2], e3 = explored[i + 3];
+        const e4 = explored[i + 4], e5 = explored[i + 5], e6 = explored[i + 6], e7 = explored[i + 7];
+        if ((e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) === 0) {
+          if ((fog32[q] | fog32[q + 1]) !== 0) {
+            fog32[q] = FOG_QUAD_UNEXPLORED;
+            fog32[q + 1] = FOG_QUAD_UNEXPLORED;
+            pixels32[i] = UNEXPLORED_WORD;
+            pixels32[i + 1] = UNEXPLORED_WORD;
+            pixels32[i + 2] = UNEXPLORED_WORD;
+            pixels32[i + 3] = UNEXPLORED_WORD;
+            pixels32[i + 4] = UNEXPLORED_WORD;
+            pixels32[i + 5] = UNEXPLORED_WORD;
+            pixels32[i + 6] = UNEXPLORED_WORD;
+            pixels32[i + 7] = UNEXPLORED_WORD;
+            fogChanged = true;
+            pixelsChanged = true;
+          }
           continue;
         }
-        const remembered = !reveal && visible[index] !== 1 ? 1 : 0;
-        const t = terrain[index] ?? 0;
-        if (t >= 0 && t < TERRAIN_LUT_CAP) {
-          let shade = 1;
-          if (hasElevation && TERRAIN_HAS_SHADES[t]) {
-            const centre = elevation![row + tx] ?? 0;
-            const posX = elevation![row + (tx < maxX ? tx + 1 : maxX)] ?? centre;
-            const negX = elevation![row + (tx > 0 ? tx - 1 : 0)] ?? centre;
-            const negY = elevation![upRow + tx] ?? centre;
-            const posY = elevation![downRow + tx] ?? centre;
-            const gradient = posX - negX + negY - posY;
-            shade = gradient > 1e-6 ? 0 : gradient < -1e-6 ? 2 : 1;
+        const v0 = visible[i], v1 = visible[i + 1], v2 = visible[i + 2], v3 = visible[i + 3];
+        const v4 = visible[i + 4], v5 = visible[i + 5], v6 = visible[i + 6], v7 = visible[i + 7];
+        if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) === 0 && (e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
+          if (fog32[q] !== FOG_QUAD_REMEMBERED || fog32[q + 1] !== FOG_QUAD_REMEMBERED) {
+            fog32[q] = FOG_QUAD_REMEMBERED;
+            fog32[q + 1] = FOG_QUAD_REMEMBERED;
+            for (let k = 0; k < 8; k++) writeTile(i + k, FOG_STATE_REMEMBERED);
+            fogChanged = true;
+            pixelsChanged = true;
           }
-          pixels32[index] = TERRAIN_WORD_LUT[(t * 3 + shade) * 2 + remembered];
-        } else {
-          const slot = palette.get(t);
-          const baseColor = (slot && reliefColor(state, tx, ty, slot))
-            ?? (t === 1 ? WATER : t === 24 ? ROAD : t === 10 ? FOREST : IN_SIGHT);
-          const colorModed = minimapTerrainColor(baseColor, mode) ?? UNEXPLORED;
-          const factor = remembered ? REMEMBERED_FACTOR : 1;
-          pixels32[index] = packMinimapRgba(colorModed[0] * factor, colorModed[1] * factor, colorModed[2] * factor);
+          continue;
+        }
+        if ((v0 & v1 & v2 & v3 & v4 & v5 & v6 & v7 & e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
+          if (fog32[q] !== FOG_QUAD_VISIBLE || fog32[q + 1] !== FOG_QUAD_VISIBLE) {
+            fog32[q] = FOG_QUAD_VISIBLE;
+            fog32[q + 1] = FOG_QUAD_VISIBLE;
+            for (let k = 0; k < 8; k++) writeTile(i + k, FOG_STATE_VISIBLE);
+            fogChanged = true;
+            pixelsChanged = true;
+          }
+          continue;
+        }
+        const f0 = e0 !== 1 ? 0 : (v0 === 1 ? 2 : 1);
+        const f1 = e1 !== 1 ? 0 : (v1 === 1 ? 2 : 1);
+        const f2 = e2 !== 1 ? 0 : (v2 === 1 ? 2 : 1);
+        const f3 = e3 !== 1 ? 0 : (v3 === 1 ? 2 : 1);
+        const w0 = f0 | (f1 << 8) | (f2 << 16) | (f3 << 24);
+        if (fog32[q] !== w0) {
+          fog32[q] = w0;
+          writeTile(i, f0);
+          writeTile(i + 1, f1);
+          writeTile(i + 2, f2);
+          writeTile(i + 3, f3);
+          fogChanged = true;
+          pixelsChanged = true;
+        }
+        const f4 = e4 !== 1 ? 0 : (v4 === 1 ? 2 : 1);
+        const f5 = e5 !== 1 ? 0 : (v5 === 1 ? 2 : 1);
+        const f6 = e6 !== 1 ? 0 : (v6 === 1 ? 2 : 1);
+        const f7 = e7 !== 1 ? 0 : (v7 === 1 ? 2 : 1);
+        const w1 = f4 | (f5 << 8) | (f6 << 16) | (f7 << 24);
+        if (fog32[q + 1] !== w1) {
+          fog32[q + 1] = w1;
+          writeTile(i + 4, f4);
+          writeTile(i + 5, f5);
+          writeTile(i + 6, f6);
+          writeTile(i + 7, f7);
+          fogChanged = true;
+          pixelsChanged = true;
+        }
+      }
+      for (; i < total; i++) {
+        const f = explored[i] !== 1 ? 0 : (visible[i] === 1 ? 2 : 1);
+        if (fogBytes[i] !== f) {
+          fogBytes[i] = f;
+          writeTile(i, f);
+          fogChanged = true;
+          pixelsChanged = true;
         }
       }
     }
-    this.tiles.canvas.getContext('2d')!.putImageData(this.tiles.image, 0, 0);
-    return this.tiles.canvas;
+
+    if (pixelsChanged) {
+      this.tiles.context.putImageData(this.tiles.image, 0, 0);
+    }
+    this.lastTerrainRef = state.terrain;
+    this.lastTerrainElevationRef = state.elevation;
+    this.lastTerrainAssets = assets?.terrain;
+    this.lastTerrainColorMode = mode;
+    this.lastTerrainReveal = reveal;
+    this.lastTerrainPlayer = this.player;
+    this.lastTerrainWidth = width;
+    this.lastTerrainHeight = height;
+    return { canvas: this.tiles.canvas, fogChanged, reliefShades };
   }
 
   private toCanvas(state: ReadonlyGameState, x: number, y: number): { x: number; y: number } {
@@ -351,37 +701,17 @@ export class Minimap {
       ownerColorCache[owner] = resolved;
       return resolved;
     };
+    const ownerRulesCache: (ReturnType<typeof rulesForPlayer> | undefined)[] = [];
+    const ownerRules = (owner: PlayerId | 0) => {
+      let cached = ownerRulesCache[owner];
+      if (!cached) {
+        cached = rulesForPlayer(state, owner);
+        ownerRulesCache[owner] = cached;
+      }
+      return cached;
+    };
     const visibility = visibilityFor(state, this.player);
     const { width, height } = state;
-    const resourceDotSize = minimapResourceDotSize(width, height);
-    const forest = this.terrainColors(assets).get(10); // owned Forest terrain slot
-    const hasWoodRelief = !!forest?.minimapShades && !!state.elevation && state.elevation.length > 0
-      && !state.rules.nodes.tree?.minimapColor;
-    const defaultWoodColors: [string, string, string] = [
-      resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[0] ?? forest?.minimapColor),
-      resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[1] ?? forest?.minimapColor),
-      resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[2] ?? forest?.minimapColor),
-    ];
-    const defaultResourceColors: Record<string, string> = {
-      food: resourceColor(state, 'food'),
-      wood: defaultWoodColors[1],
-      gold: resourceColor(state, 'gold'),
-      stone: resourceColor(state, 'stone'),
-    };
-    const resolveResourceDotColor = (
-      resKind: string | undefined,
-      node: NodeKind | undefined,
-      x: number,
-      y: number,
-    ): string => {
-      if (resKind === 'wood' && (node === undefined || node === 'tree')) {
-        return hasWoodRelief ? defaultWoodColors[minimapReliefShade(state, x, y)] : defaultWoodColors[1];
-      }
-      if (resKind !== undefined && node === undefined) {
-        return defaultResourceColors[resKind] ?? resourceColor(state, resKind, node);
-      }
-      return resourceColor(state, resKind, node);
-    };
     const canvasW = this.canvas.width;
     const canvasH = this.canvas.height;
     ctx.clearRect(0, 0, canvasW, canvasH);
@@ -392,12 +722,201 @@ export class Minimap {
     const halfW = canvasW / 2;
     const scaleX = canvasW / (width + height);
     const scaleY = canvasH / (width + height);
+    const { canvas: terrainCanvas, fogChanged, reliefShades } = this.terrain(state, reveal, assets, visibility);
     ctx.save();
     ctx.setTransform(-scaleX, scaleY, scaleX, scaleY, halfW, 0);
-    ctx.drawImage(this.terrain(state, reveal, assets, visibility), 0, 0);
+    ctx.drawImage(terrainCanvas, 0, 0);
     ctx.restore();
 
-    // Entities: live visible ones plus remembered snapshots.
+    this.ensureEntityPartition(state);
+    const visibleTiles = visibility.visible;
+    const filter = this.filter;
+    const player = this.player;
+
+    // Collect remembered non-resources (~50 buildings) once while computing a
+    // fast signature over remembered resources so the static resource canvas
+    // stays cached across steady frames without re-stroking thousands of trees.
+    const rememberedNonRes = this.rememberedNonRes;
+    rememberedNonRes.length = 0;
+    let memResCount = 0;
+    let memResHash = 0;
+    if (!reveal) {
+      const memory = visibility.memory;
+      for (const key in memory) {
+        const remembered = memory[key];
+        if (!remembered) continue;
+        const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
+        if (visibleTiles[index] === 1) continue;
+        if (remembered.kind === 'resource') {
+          memResCount++;
+          memResHash ^= Math.imul(remembered.id, 2654435761) ^ Math.imul(index + 1, 2246822519);
+        } else {
+          rememberedNonRes.push(remembered);
+        }
+      }
+    }
+
+    // Layer 1 (cached offscreen): static trees & resources (live visible +
+    // remembered). Invalidated only when fog, resource set/count/positions,
+    // assets, or display dimensions change; dynamic units/buildings draw on top.
+    if (filter === 'all') {
+      const liveResources = this.liveResources;
+      const liveResourceTiles = this.liveResourceTiles;
+      let liveResCount = 0;
+      let liveResHash = 0;
+      if (reveal) {
+        for (let i = 0, len = liveResources.length; i < len; i++) {
+          const entity = liveResources[i];
+          if (entity.dead) continue;
+          liveResCount++;
+          liveResHash ^= Math.imul(entity.id, 2654435761) ^ Math.imul(liveResourceTiles[i] + 1, 2246822519);
+        }
+      } else {
+        for (let i = 0, len = liveResources.length; i < len; i++) {
+          const entity = liveResources[i];
+          if (entity.dead) continue;
+          const tile = liveResourceTiles[i];
+          if (entity.owner !== player && visibleTiles[tile] !== 1) continue;
+          liveResCount++;
+          liveResHash ^= Math.imul(entity.id, 2654435761) ^ Math.imul(tile + 1, 2246822519);
+        }
+      }
+
+      const needsResourceRebuild = !this.resCacheValid
+        || fogChanged
+        || this.resCacheWidth !== canvasW
+        || this.resCacheHeight !== canvasH
+        || this.resCacheBoardW !== width
+        || this.resCacheBoardH !== height
+        || this.resCachePlayer !== player
+        || this.resCacheReveal !== reveal
+        || this.resCacheTerrainAssets !== assets?.terrain
+        || this.resCacheNodesRules !== state.rules.nodes
+        || this.resCacheElevationRef !== state.elevation
+        || this.resCacheLiveCount !== liveResCount
+        || this.resCacheLiveHash !== liveResHash
+        || this.resCacheMemCount !== memResCount
+        || this.resCacheMemHash !== memResHash;
+
+      if (needsResourceRebuild) {
+        const hasAnyRes = liveResCount > 0 || memResCount > 0;
+        if (!hasAnyRes) {
+          if (this.resourceLayer && this.resourceLayerHasDots) {
+            this.resourceLayer.context.clearRect(0, 0, this.resourceLayer.width, this.resourceLayer.height);
+          }
+          this.resourceLayerHasDots = false;
+        } else {
+          if (!this.resourceLayer) {
+            const resCanvas = document.createElement('canvas');
+            resCanvas.width = canvasW;
+            resCanvas.height = canvasH;
+            this.resourceLayer = {
+              canvas: resCanvas,
+              context: resCanvas.getContext('2d')!,
+              width: canvasW,
+              height: canvasH,
+            };
+          } else if (this.resourceLayer.width !== canvasW || this.resourceLayer.height !== canvasH) {
+            this.resourceLayer.canvas.width = canvasW;
+            this.resourceLayer.canvas.height = canvasH;
+            this.resourceLayer.width = canvasW;
+            this.resourceLayer.height = canvasH;
+          }
+          const rCtx = this.resourceLayer.context;
+          rCtx.clearRect(0, 0, canvasW, canvasH);
+
+          const resourceDotSize = minimapResourceDotSize(width, height);
+          const halfDot = resourceDotSize / 2;
+          const forest = this.terrainColors(assets).get(10); // owned Forest terrain slot
+          const hasWoodRelief = !!forest?.minimapShades && !!reliefShades && !state.rules.nodes.tree?.minimapColor;
+          const defaultWoodColors: [string, string, string] = [
+            resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[0] ?? forest?.minimapColor),
+            resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[1] ?? forest?.minimapColor),
+            resourceColor(state, 'wood', 'tree', forest?.minimapShades?.[2] ?? forest?.minimapColor),
+          ];
+          const defaultResourceColors: Record<string, string> = {
+            food: resourceColor(state, 'food'),
+            wood: defaultWoodColors[1],
+            gold: resourceColor(state, 'gold'),
+            stone: resourceColor(state, 'stone'),
+          };
+          const maxX = width - 1;
+          const maxY = height - 1;
+          const resolveResourceDotColor = (
+            resKind: string | undefined,
+            node: NodeKind | undefined,
+            x: number,
+            y: number,
+          ): string => {
+            if (resKind === 'wood' && (node === undefined || node === 'tree')) {
+              if (!hasWoodRelief) return defaultWoodColors[1];
+              const tx = Math.max(0, Math.min(maxX, Math.floor(x)));
+              const ty = Math.max(0, Math.min(maxY, Math.floor(y)));
+              return defaultWoodColors[reliefShades![ty * width + tx]];
+            }
+            if (resKind !== undefined && node === undefined) {
+              return defaultResourceColors[resKind] ?? resourceColor(state, resKind, node);
+            }
+            return resourceColor(state, resKind, node);
+          };
+
+          let rFillStyle = '';
+          const drawResDot = (x: number, y: number, color: string) => {
+            if (color !== rFillStyle) {
+              rCtx.fillStyle = color;
+              rFillStyle = color;
+            }
+            const px = halfW + (y - x) * scaleX;
+            const py = (x + y) * scaleY;
+            rCtx.fillRect(px - halfDot, py - halfDot, resourceDotSize, resourceDotSize);
+          };
+
+          for (let i = 0, len = liveResources.length; i < len; i++) {
+            const entity = liveResources[i];
+            if (entity.dead) continue;
+            const pos = entity.position;
+            if (entity.owner !== player && !reveal) {
+              const index = Math.floor(pos.y) * width + Math.floor(pos.x);
+              if (visibleTiles[index] !== 1) continue;
+            }
+            drawResDot(pos.x, pos.y, resolveResourceDotColor(entity.resourceKind, entity.node, pos.x, pos.y));
+          }
+          if (!reveal && memResCount > 0) {
+            const memory = visibility.memory;
+            for (const key in memory) {
+              if (!Object.hasOwn(memory, key)) continue;
+              const remembered = memory[key];
+              if (!remembered || remembered.kind !== 'resource') continue;
+              const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
+              if (visibleTiles[index] === 1) continue;
+              drawResDot(remembered.x, remembered.y, resolveResourceDotColor(remembered.resource, remembered.node, remembered.x, remembered.y));
+            }
+          }
+          this.resourceLayerHasDots = true;
+        }
+        this.resCacheValid = true;
+        this.resCacheWidth = canvasW;
+        this.resCacheHeight = canvasH;
+        this.resCacheBoardW = width;
+        this.resCacheBoardH = height;
+        this.resCachePlayer = player;
+        this.resCacheReveal = reveal;
+        this.resCacheTerrainAssets = assets?.terrain;
+        this.resCacheNodesRules = state.rules.nodes;
+        this.resCacheElevationRef = state.elevation;
+        this.resCacheLiveCount = liveResCount;
+        this.resCacheLiveHash = liveResHash;
+        this.resCacheMemCount = memResCount;
+        this.resCacheMemHash = memResHash;
+      }
+
+      if (this.resourceLayerHasDots && this.resourceLayer) {
+        ctx.drawImage(this.resourceLayer.canvas, 0, 0);
+      }
+    }
+
+    // Layer 2 (dynamic): live visible units/buildings and remembered buildings,
+    // drawn cleanly on top of terrain and static resources.
     let currentFillStyle = '';
     const setFill = (color: string) => {
       if (color !== currentFillStyle) {
@@ -413,7 +932,7 @@ export class Minimap {
     };
     const drawBuilding = (kind: EntityKind, owner: PlayerId | 0, x: number, y: number, color: string): boolean => {
       if (!isBuilding(kind)) return false;
-      if (rulesForPlayer(state, owner).buildings[kind].minimapMode !== 0) {
+      if (ownerRules(owner).buildings[kind].minimapMode !== 0) {
         const px = halfW + (y - x) * scaleX;
         const py = (x + y) * scaleY;
         setFill(color);
@@ -423,45 +942,27 @@ export class Minimap {
       }
       return true;
     };
-    const visibleTiles = visibility.visible;
-    const filter = this.filter;
-    const player = this.player;
-    for (let i = 0, len = state.entities.length; i < len; i++) {
-      const entity = state.entities[i];
+
+    const liveNonRes = this.liveNonResources;
+    for (let i = 0, len = liveNonRes.length; i < len; i++) {
+      const entity = liveNonRes[i];
       if (entity.dead) continue;
-      if (filter !== 'all' && entity.kind === 'resource') continue;
       const pos = entity.position;
       if (entity.owner !== player && !reveal) {
         const index = Math.floor(pos.y) * width + Math.floor(pos.x);
         if (visibleTiles[index] !== 1) continue;
       }
       if (filter !== 'all' && !minimapShowsEntity(entity, state, player, filter)) continue;
-      const color = entity.kind === 'resource'
-        ? resolveResourceDotColor(entity.resourceKind, entity.node, pos.x, pos.y)
-        : (entity.owner === 0 && gaiaColor(state, entity.kind)) || ownerColor(entity.owner);
-      if (entity.kind !== 'resource' && drawBuilding(entity.kind, entity.owner, pos.x, pos.y, color)) continue;
-      const size = entity.kind === 'resource' ? resourceDotSize : 2.5;
-      drawDot(pos.x, pos.y, color, size);
+      const color = (entity.owner === 0 && gaiaColor(state, entity.kind)) || ownerColor(entity.owner);
+      if (drawBuilding(entity.kind, entity.owner, pos.x, pos.y, color)) continue;
+      drawDot(pos.x, pos.y, color, 2.5);
     }
-    if (!reveal) {
-      const memory = visibility.memory;
-      for (const key in memory) {
-        if (!Object.hasOwn(memory, key)) continue;
-        const remembered = memory[key];
-        if (!remembered) continue;
-        if (filter !== 'all' && remembered.kind === 'resource') continue;
-        const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
-        if (visibleTiles[index] === 1) continue;
-        if (filter !== 'all' && !minimapShowsEntity(remembered, state, player, filter)) continue;
-        const color = remembered.kind === 'resource'
-          ? resolveResourceDotColor(remembered.resource, remembered.node, remembered.x, remembered.y)
-          : (remembered.owner === 0 && gaiaColor(state, remembered.kind)) || ownerColor(remembered.owner);
-        if (remembered.kind !== 'resource' && drawBuilding(remembered.kind, remembered.owner, remembered.x, remembered.y, color)) continue;
-        drawDot(
-          remembered.x, remembered.y, color,
-          remembered.kind === 'resource' ? resourceDotSize : 3,
-        );
-      }
+    for (let i = 0, len = rememberedNonRes.length; i < len; i++) {
+      const remembered = rememberedNonRes[i];
+      if (filter !== 'all' && !minimapShowsEntity(remembered, state, player, filter)) continue;
+      const color = (remembered.owner === 0 && gaiaColor(state, remembered.kind)) || ownerColor(remembered.owner);
+      if (drawBuilding(remembered.kind, remembered.owner, remembered.x, remembered.y, color)) continue;
+      drawDot(remembered.x, remembered.y, color, 3);
     }
 
     // Camera viewport diamond.
@@ -477,57 +978,60 @@ export class Minimap {
     // Camera viewport diamond.
     ctx.strokeStyle = '#f5f0dc';
     ctx.lineWidth = 1;
-    const corners = [
-      this.toCanvas(state, viewCenter.x - viewTiles.w / 2, viewCenter.y - viewTiles.h / 2),
-      this.toCanvas(state, viewCenter.x + viewTiles.w / 2, viewCenter.y - viewTiles.h / 2),
-      this.toCanvas(state, viewCenter.x + viewTiles.w / 2, viewCenter.y + viewTiles.h / 2),
-      this.toCanvas(state, viewCenter.x - viewTiles.w / 2, viewCenter.y + viewTiles.h / 2),
-    ];
+    const vx0 = viewCenter.x - viewTiles.w / 2, vx1 = viewCenter.x + viewTiles.w / 2;
+    const vy0 = viewCenter.y - viewTiles.h / 2, vy1 = viewCenter.y + viewTiles.h / 2;
     ctx.beginPath();
-    ctx.moveTo(corners[0].x, corners[0].y);
-    for (const corner of corners.slice(1)) ctx.lineTo(corner.x, corner.y);
+    ctx.moveTo(halfW + (vy0 - vx0) * scaleX, (vx0 + vy0) * scaleY);
+    ctx.lineTo(halfW + (vy0 - vx1) * scaleX, (vx1 + vy0) * scaleY);
+    ctx.lineTo(halfW + (vy1 - vx1) * scaleX, (vx1 + vy1) * scaleY);
+    ctx.lineTo(halfW + (vy1 - vx0) * scaleX, (vx0 + vy1) * scaleY);
     ctx.closePath();
     ctx.stroke();
 
-    // Flares: a ring that pulses for a few seconds where somebody pointed.
-    const now = performance.now();
-    this.flares = this.flares.filter(flare => now - flare.at < FLARE_MS);
-    for (const flare of this.flares) {
-      const age = (now - flare.at) / FLARE_MS;
-      const p = this.toCanvas(state, flare.x, flare.y);
-      const radius = 3 + 6 * (0.5 + 0.5 * Math.sin(age * Math.PI * 8));
-      const color = flare.owner !== undefined
-        ? (this.playerColor?.(flare.owner) ?? SEAT_DOT_COLORS[flare.owner])
-        : undefined;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, 1 - age);
-      ctx.strokeStyle = color ?? '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
+    // Flares and combat under-attack alerts (skip performance.now()/filter when none active).
+    if (this.flares.length > 0 || this.attackAlerts.length > 0) {
+      const now = performance.now();
+      if (this.flares.length > 0) {
+        this.flares = this.flares.filter(flare => now - flare.at < FLARE_MS);
+        for (const flare of this.flares) {
+          const age = (now - flare.at) / FLARE_MS;
+          const p = this.toCanvas(state, flare.x, flare.y);
+          const radius = 3 + 6 * (0.5 + 0.5 * Math.sin(age * Math.PI * 8));
+          const color = flare.owner !== undefined
+            ? (this.playerColor?.(flare.owner) ?? SEAT_DOT_COLORS[flare.owner])
+            : undefined;
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - age);
+          ctx.strokeStyle = color ?? '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
 
-    // Combat under-attack alerts: pulsing red outer ring + white inner highlight.
-    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
-    for (const ping of this.attackAlerts) {
-      const age = (now - ping.at) / ATTACK_ALERT_MS;
-      const alpha = Math.max(0, 1 - age);
-      const pulse = 0.5 + 0.5 * Math.sin(age * Math.PI * 10);
-      const p = this.toCanvas(state, ping.x, ping.y);
-      const outer = (ping.town ? 4 : 3) + (ping.town ? 8 : 6) * pulse;
-      const inner = Math.max(1.5, outer - 2.2);
-      ctx.strokeStyle = `rgba(255, 48, 48, ${alpha.toFixed(2)})`;
-      ctx.lineWidth = ping.town ? 2.5 : 2;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, outer, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.9).toFixed(2)})`;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, inner, 0, Math.PI * 2);
-      ctx.stroke();
+      if (this.attackAlerts.length > 0) {
+        this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
+        for (const ping of this.attackAlerts) {
+          const age = (now - ping.at) / ATTACK_ALERT_MS;
+          const alpha = Math.max(0, 1 - age);
+          const pulse = 0.5 + 0.5 * Math.sin(age * Math.PI * 10);
+          const p = this.toCanvas(state, ping.x, ping.y);
+          const outer = (ping.town ? 4 : 3) + (ping.town ? 8 : 6) * pulse;
+          const inner = Math.max(1.5, outer - 2.2);
+          ctx.strokeStyle = `rgba(255, 48, 48, ${alpha.toFixed(2)})`;
+          ctx.lineWidth = ping.town ? 2.5 : 2;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, outer, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.9).toFixed(2)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, inner, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
     }
   }
 

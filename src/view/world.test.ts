@@ -818,4 +818,71 @@ describe('meshes that lie on the ground', () => {
     const shroudRgb = [(SHROUD_COLOR >> 16) & 0xff, (SHROUD_COLOR >> 8) & 0xff, SHROUD_COLOR & 0xff];
     expect([...MINIMAP_UNEXPLORED]).toEqual(shroudRgb);
   });
+
+  it('matches byte-for-byte across 8-tile uniform spans, mixed spans, and odd board sizes while skipping unchanged uploads', () => {
+    const state = createGame(11);
+    state.width = 23;
+    state.height = 19; // 437 tiles (odd size, exercises 8-tile chunks + 2-tile tail + odd tail)
+    const size = state.width * state.height;
+    state.terrain = new Array(size).fill(0);
+    state.elevation = new Array(size).fill(0);
+    const vis = visibilityFor(state, 1);
+    vis.visible = new Array(size).fill(0);
+    vis.explored = new Array(size).fill(0);
+
+    // Uniform explored-unseen span (tiles 16..31)
+    for (let i = 16; i < 32; i++) vis.explored[i] = 1;
+    // Uniform fully-visible span (tiles 40..55)
+    for (let i = 40; i < 56; i++) { vis.explored[i] = 1; vis.visible[i] = 1; }
+    // Mixed span + odd tail tile
+    vis.explored[65] = 1;
+    vis.visible[66] = 1; vis.explored[66] = 1;
+    vis.visible[67] = 1; // visible without explored edge case
+    vis.explored[size - 1] = 1;
+    vis.visible[size - 1] = 1;
+
+    const expected = () => {
+      const out = new Uint8Array(size * 2);
+      for (let i = 0; i < size; i++) {
+        out[i * 2] = vis.visible[i] ? 255 : 0;
+        out[i * 2 + 1] = vis.explored[i] ? 255 : 0;
+      }
+      return out;
+    };
+
+    const fog = createFog(state, 1);
+    try {
+      expect(fog.mesh.matrixAutoUpdate).toBe(false);
+      expect(fog.mesh.matrixWorldAutoUpdate).toBe(false);
+      expect(fog.texture.image.data as Uint8Array).toEqual(expected());
+      const v0 = fog.texture.version;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0);
+
+      // Transition uniform visible span -> uniform explored-unseen -> uniform unexplored
+      for (let i = 40; i < 56; i++) vis.visible[i] = 0;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 1);
+      expect(fog.texture.image.data as Uint8Array).toEqual(expected());
+
+      for (let i = 40; i < 56; i++) vis.explored[i] = 0;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 2);
+      expect(fog.texture.image.data as Uint8Array).toEqual(expected());
+
+      // Flip only the odd last tile
+      vis.visible[size - 1] = 0;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 3);
+      expect(fog.texture.image.data as Uint8Array).toEqual(expected());
+
+      // Flipping nothing again skips GPU upload
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 3);
+    } finally {
+      fog.mesh.geometry.dispose();
+      (fog.mesh.material as THREE.Material).dispose();
+      fog.dispose();
+    }
+  });
 });

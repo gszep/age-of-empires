@@ -2,9 +2,41 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three/webgpu';
 import { createGame } from '../sim/game';
 import { TERRAIN_BEACH, TERRAIN_WATER, TERRAIN_WATER_MEDIUM } from '../sim/mapgen';
-import { biomeOf, scatterPlacements, terrainPlantPlacements, createScatter, fillScatter } from './scatter';
+import { biomeOf, scatterPlacements, terrainPlantPlacements, createScatter, fillScatter, type ScatterBatchData } from './scatter';
 import type { ContentAssets, ImportedTerrain } from './assets';
+import { SpriteResidency } from './sprite-residency';
 import { visibilityFor } from '../sim/army-teams';
+
+/** Read one instance's placement, scale, UV rect, and shade out of an instanced scatter batch. */
+function findInstance(group: THREE.Group, tile: number, shadow: boolean) {
+  for (const child of group.children) {
+    const batch = child.userData.scatterBatch as ScatterBatchData | undefined;
+    if (!batch || batch.shadow !== shadow) continue;
+    const idx = batch.tiles.indexOf(tile);
+    if (idx === -1) continue;
+    const mesh = child as THREE.InstancedMesh;
+    const matrix = new THREE.Matrix4();
+    mesh.getMatrixAt(idx, matrix);
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    matrix.decompose(pos, quat, scale);
+    const shade = (batch.shadeAttr.array as Float32Array)[idx];
+    const uvBase = idx * 4;
+    const uvArr = batch.uvRectAttr.array as Float32Array;
+    return {
+      mesh,
+      batch,
+      idx,
+      pos,
+      scale,
+      shade,
+      visible: mesh.visible && idx < mesh.count && shade > 0,
+      uvRect: [uvArr[uvBase], uvArr[uvBase + 1], uvArr[uvBase + 2], uvArr[uvBase + 3]] as const,
+    };
+  }
+  return undefined;
+}
 
 describe('the aesthetic scatter', () => {
   const ground = (density = 60): ImportedTerrain => ({ terrainId: 0, name: 'Grass', texture: 'g_grs', image: 'ground.png',
@@ -30,7 +62,7 @@ describe('the aesthetic scatter', () => {
     expect(terrainPlantPlacements(state, {})).toEqual([]);
   });
 
-  it('hides plants beneath known foundations, retains fog memory, and handles unloaded art', () => {
+  it('hides plants beneath known foundations, retains fog memory, and handles unloaded art via instanced batches', () => {
     const state = createGame(55);
     state.terrain.fill(0);
     const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
@@ -42,43 +74,68 @@ describe('the aesthetic scatter', () => {
     } } }, terrain: { ground: slot }, ages: [], skins: new Map(), textures: new Map(), playerRamps: new Map(),
       shadows: { profile: 'fixture', strength: 0.7, color: [0.1, 0.2, 0.3] } };
     const group = createScatter(state, assets);
-    expect(group.children.length).toBe(state.width * state.height * 2);
+    // 14,400 body + 14,400 shadow placements collapse to 2 InstancedMesh batches (1 shadow, 1 body).
+    expect(group.children.length).toBe(2);
+    expect(group.children.every(c => c instanceof THREE.InstancedMesh)).toBe(true);
+    const totalInstances = group.children.reduce((sum, c) => sum + (c.userData.scatterBatch as ScatterBatchData).count, 0);
+    expect(totalInstances).toBe(state.width * state.height * 2);
+
     const tile = Math.floor(home.position.y) * state.width + Math.floor(home.position.x);
-    const plant = group.children.find(c => c.userData.tile === tile && !c.userData.shadow)!;
-    const shadow = group.children.find(c => c.userData.tile === tile && c.userData.shadow)! as THREE.Mesh;
-    expect(plant.scale.x).toBe(2);
-    expect(shadow.scale.x).toBe(4);
-    expect(shadow.position.toArray()).toEqual(plant.position.toArray());
-    expect(shadow.renderOrder).toBeLessThan(900); // receives ground fog, below bodies
+    const plant0 = findInstance(group, tile, false)!;
+    const shadow0 = findInstance(group, tile, true)!;
+    expect(plant0.scale.x).toBe(2);
+    expect(shadow0.scale.x).toBe(4);
+    expect(shadow0.pos.toArray()).toEqual(plant0.pos.toArray());
+    expect(shadow0.mesh.renderOrder).toBeLessThan(900); // receives ground fog, below bodies
+    expect(plant0.mesh.renderOrder).toBeGreaterThan(950); // above ground fog & selection rings
+    expect(plant0.mesh.renderOrder).toBeLessThan(1000); // cleanly below dynamic entity sprites
+
     const visibility = visibilityFor(state, 1); visibility.explored.fill(1); visibility.visible.fill(1);
-    fillScatter(group, assets, state);
+    expect(fillScatter(group, assets, state)).toBe(true); // both textures still cold
     expect(group.children.every(c => !c.visible)).toBe(true);
+
     assets.textures.set('grass.png', new THREE.Texture());
-    fillScatter(group, assets, state);
-    expect(plant.visible).toBe(false);
+    expect(fillScatter(group, assets, state)).toBe(true); // shadow still cold
+    expect(findInstance(group, tile, false)!.visible).toBe(false); // covered by TC footprint
+    expect(findInstance(group, 0, false)!.visible).toBe(true); // uncovered tile is drawn
     expect(group.children.filter(c => c.userData.shadow).every(c => !c.visible)).toBe(true);
+
     assets.textures.set('grass-shadow.png', new THREE.Texture());
-    expect(group.children.some(c => c.visible)).toBe(true);
+    expect(fillScatter(group, assets, state)).toBe(false);
+    expect(group.children.every(c => c.visible)).toBe(true);
+    expect(findInstance(group, tile, true)!.visible).toBe(false); // shadow under TC hidden too
+
     home.owner = 2; visibility.visible.fill(0);
     visibility.memory[home.id] = { id: home.id, kind: home.kind, owner: 2, x: home.position.x, y: home.position.y,
       hp: home.hp, maxHp: home.maxHp, lastSeenAt: state.tick };
     state.entities = [];
     fillScatter(group, assets, state);
-    expect(plant.visible).toBe(false);
-    expect(shadow.visible).toBe(false);
+    expect(findInstance(group, tile, false)!.visible).toBe(false);
+    expect(findInstance(group, tile, true)!.visible).toBe(false);
+
     delete visibility.memory[home.id]; visibility.visible.fill(1);
     fillScatter(group, assets, state);
-    expect(plant.visible).toBe(true);
-    expect(shadow.visible).toBe(true);
-    expect((shadow.material as THREE.MeshBasicMaterial).opacity).toBe(0.7);
-    expect((shadow.material as THREE.MeshBasicMaterial).color.toArray()).toEqual([0.1, 0.2, 0.3]);
+    const plantRevealed = findInstance(group, tile, false)!;
+    const shadowRevealed = findInstance(group, tile, true)!;
+    expect(plantRevealed.visible).toBe(true);
+    expect(plantRevealed.shade).toBe(1);
+    expect(shadowRevealed.visible).toBe(true);
+    expect(shadowRevealed.shade).toBe(1);
+    expect((shadowRevealed.mesh.material as THREE.MeshBasicNodeMaterial).opacity).toBe(0.7);
+    expect((shadowRevealed.mesh.material as THREE.MeshBasicNodeMaterial).color.toArray()).toEqual([0.1, 0.2, 0.3]);
+
+    // Explored-but-unseen: body dims to 0.5, shadow keeps full strength & color (not double-dimmed).
     visibility.visible[tile] = 0;
     fillScatter(group, assets, state);
-    expect((shadow.material as THREE.MeshBasicMaterial).color.toArray()).toEqual([0.1, 0.2, 0.3]);
+    expect(findInstance(group, tile, false)!.shade).toBe(0.5);
+    expect(findInstance(group, tile, true)!.shade).toBe(1);
+    expect((shadowRevealed.mesh.material as THREE.MeshBasicNodeMaterial).color.toArray()).toEqual([0.1, 0.2, 0.3]);
+
+    // Terrain change hides both body and shadow instances on that tile.
     state.terrain[tile] = 7;
     fillScatter(group, assets, state);
-    expect(plant.visible).toBe(false);
-    expect(shadow.visible).toBe(false);
+    expect(findInstance(group, tile, false)!.visible).toBe(false);
+    expect(findInstance(group, tile, true)!.visible).toBe(false);
   });
 
   it('strews the biome\'s own objects, off the water, the woods and the players', () => {
@@ -125,25 +182,97 @@ describe('the aesthetic scatter', () => {
       }])), ages: [], skins: new Map(), terrain: {}, textures: new Map([['scatter.png', new THREE.Texture()]]), playerRamps: new Map(),
     };
     const scatter = createScatter(state, assets);
-    expect(scatter.children.length).toBeGreaterThan(0);
+    expect(scatter.children.length).toBe(1);
+    const mesh = scatter.children[0] as THREE.InstancedMesh;
+    const batch = mesh.userData.scatterBatch as ScatterBatchData;
+    expect(batch.count).toBeGreaterThan(20);
+
     const visibility = visibilityFor(state, 1);
     visibility.explored.fill(0); visibility.visible.fill(0);
     fillScatter(scatter, assets, state);
-    expect(scatter.children.every(child => !child.visible)).toBe(true);
-    const first = scatter.children[0] as THREE.Mesh;
-    const tile = first.userData.tile as number;
+    expect(mesh.visible).toBe(false);
+    expect(mesh.count).toBe(0);
+
+    const tile = batch.tiles[0];
     visibility.explored[tile] = 1;
     fillScatter(scatter, assets, state);
-    expect(first.visible).toBe(true);
-    expect((first.material as THREE.MeshBasicMaterial).color.r).toBe(0.5);
-    expect((first.material as THREE.MeshBasicMaterial).opacity).toBe(1);
+    expect(mesh.visible).toBe(true);
+    expect(mesh.count).toBe(1);
+    expect(findInstance(scatter, tile, false)!.shade).toBe(0.5);
+    expect((mesh.material as THREE.MeshBasicNodeMaterial).opacity).toBe(1);
+
     visibility.visible[tile] = 1;
     fillScatter(scatter, assets, state);
-    expect((first.material as THREE.MeshBasicMaterial).color.r).toBe(1);
+    expect(findInstance(scatter, tile, false)!.shade).toBe(1);
+
     visibility.explored[tile] = 0; visibility.visible[tile] = 0;
     fillScatter(scatter, assets, state);
-    expect(first.visible).toBe(false);
+    expect(mesh.visible).toBe(false);
+    expect(mesh.count).toBe(0);
+
     fillScatter(scatter, assets, state, 1, true);
-    expect(scatter.children.every(child => child.visible)).toBe(true);
+    expect(mesh.visible).toBe(true);
+    expect(mesh.count).toBe(batch.count);
+    expect(Array.from(batch.shadeAttr.array as Float32Array).every(s => s === 1)).toBe(true);
+  });
+
+  it('touches spriteResidency only for active batches, skips dirty uploads when unchanged, and adapts to BC4 shadows', () => {
+    const state = createGame(3);
+    state.terrain.fill(0);
+    state.entities = [];
+    const slot = ground(1000); slot.scatter![0].centered = true;
+    let now = 0;
+    const textures = new Map<string, THREE.Texture>();
+    const bodyTex = new THREE.Texture();
+    bodyTex.image = { width: 16, height: 16 };
+    const shadowTex = new THREE.Texture();
+    shadowTex.image = { width: 16, height: 16 };
+    const residency = new SpriteResidency(textures, () => now);
+    residency.add('grass.png', bodyTex);
+    residency.add('grass-shadow.png', shadowTex);
+    const requested: string[] = [];
+    const assets: ContentAssets = {
+      entities: { grass: { category: 'decoration', animations: {}, atlases: {
+        idle: { image: 'grass.png', size: [16, 16], framesInFile: 1, frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] },
+        'idle-shadow': { image: 'grass-shadow.png', size: [16, 16], framesInFile: 1, frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] },
+      } } },
+      terrain: { ground: slot },
+      ages: [],
+      skins: new Map(),
+      textures,
+      spriteResidency: residency,
+      loadTexture: image => { requested.push(image); },
+      playerRamps: new Map(),
+    };
+    const scatter = createScatter(state, assets);
+    const visibility = visibilityFor(state, 1);
+    visibility.explored.fill(0); visibility.visible.fill(0);
+
+    // Completely unexplored: batches stay hidden and never request or touch textures.
+    fillScatter(scatter, assets, state);
+    expect(requested).toEqual([]);
+    now = 130_000;
+    visibility.explored[0] = 1; visibility.visible[0] = 1;
+    fillScatter(scatter, assets, state);
+    residency.sweep();
+    expect(residency.stats.evictions).toBe(0);
+
+    // Calling fillScatter again with unchanged visibility must not bump aShade buffer version.
+    const bodyBatch = (scatter.children.find(c => !c.userData.shadow)!.userData.scatterBatch as ScatterBatchData);
+    const shadowBatch = (scatter.children.find(c => c.userData.shadow)!.userData.scatterBatch as ScatterBatchData);
+    const vBefore = bodyBatch.shadeAttr.version;
+    fillScatter(scatter, assets, state);
+    expect(bodyBatch.shadeAttr.version).toBe(vBefore);
+
+    // Binding a BC4 (RED_RGTC1_Format) shadow texture switches coverage channel to `.r`.
+    expect(shadowBatch.redChannelUniform?.value).toBe(0);
+    const bc4Shadow = new THREE.CompressedTexture(
+      [{ data: new Uint8Array(8), width: 4, height: 4 }],
+      4, 4, THREE.RED_RGTC1_Format, THREE.UnsignedByteType,
+    );
+    textures.set('grass-shadow.png', bc4Shadow);
+    fillScatter(scatter, assets, state);
+    expect(shadowBatch.mapNode.value).toBe(bc4Shadow);
+    expect(shadowBatch.redChannelUniform?.value).toBe(1);
   });
 });
