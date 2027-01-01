@@ -95,7 +95,7 @@ interface CachedSolidPiles {
 }
 const solidPileCache = new WeakMap<GameState, CachedSolidPiles>();
 
-interface PileIndex {
+export interface PileIndex {
   byId: Map<number, SolidPile>;
   ox: number;
   oy: number;
@@ -108,7 +108,7 @@ interface PileIndex {
 
 const pileIndexCache = new WeakMap<SolidPile[], PileIndex>();
 
-function indexForPiles(piles: SolidPile[]): PileIndex {
+export function indexForPiles(piles: SolidPile[]): PileIndex {
   let cached = pileIndexCache.get(piles);
   if (cached) return cached;
   const byId = new Map<number, SolidPile>();
@@ -186,6 +186,7 @@ export function someSolidPileInBox(
 export function invalidateSolidPiles(state: GameState): void {
   const cached = solidPileCache.get(state);
   if (cached) cached.tick = -1;
+  invalidateNavStep(state);
 }
 
 function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
@@ -266,12 +267,38 @@ function solidPileIdsFor(state: GameState): ReadonlySet<number> {
 }
 
 /** Exact disc contact is legal; tolerate only numerical roundoff. */
-export const violatesSolidPile = (piles: SolidPile[], x: number, y: number, radius: number): boolean =>
-  someSolidPileInBox(piles, x, y, x, y, radius, pile => {
-    const dx = x - pile.x, dy = y - pile.y;
-    const need = pile.radius + radius - 1e-9;
-    return dx * dx + dy * dy < need * need;
-  });
+export function violatesSolidPile(piles: SolidPile[], x: number, y: number, radius: number): boolean {
+  const len = piles.length;
+  if (len === 0) return false;
+  if (len <= 32) {
+    for (let i = 0; i < len; i++) {
+      const pile = piles[i]!;
+      const dx = x - pile.x, dy = y - pile.y;
+      const need = pile.radius + radius - 1e-9;
+      if (dx * dx + dy * dy < need * need) return true;
+    }
+    return false;
+  }
+  const idx = indexForPiles(piles);
+  const reach = idx.maxRadius + radius;
+  const c0 = Math.max(0, Math.floor(x - reach) - idx.ox);
+  const c1 = Math.min(idx.cols - 1, Math.floor(x + reach) - idx.ox);
+  const r0 = Math.max(0, Math.floor(y - reach) - idx.oy);
+  const r1 = Math.min(idx.rows - 1, Math.floor(y + reach) - idx.oy);
+  const head = idx.head!, next = idx.next!;
+  for (let r = r0; r <= r1; r++) {
+    const rowBase = r * idx.cols;
+    for (let c = c0; c <= c1; c++) {
+      for (let i = head[rowBase + c]!; i !== -1; i = next[i]!) {
+        const pile = piles[i]!;
+        const dx = x - pile.x, dy = y - pile.y;
+        const need = pile.radius + radius - 1e-9;
+        if (dx * dx + dy * dy < need * need) return true;
+      }
+    }
+  }
+  return false;
+}
 
 export const halfExtent = (entity: Entity): { x: number; y: number } =>
   entity.footprint ?? { x: entity.radius, y: entity.radius };
@@ -313,6 +340,8 @@ export function buildNavGrid(
  * board and kept against the board's own array; building it per tick for
  * every row in play doubled the tick.
  */
+const terrainLayerIds = new WeakMap<Uint8Array, number>();
+let nextTerrainLayerId = 1;
 const terrainLayers = new WeakMap<number[], WeakMap<GameRules['terrainRestrictions'], Map<number, Uint8Array>>>();
 export function terrainLayer(state: GameState, restriction: number, owner: Entity['owner'] = 0): Uint8Array {
   const terrain = state.terrain;
@@ -359,14 +388,37 @@ export function terrainLayer(state: GameState, restriction: number, owner: Entit
       if (blocked) layer[tile] = 1;
     }
   }
+  terrainLayerIds.set(layer, nextTerrainLayerId++);
   rows.set(restriction, layer);
   return layer;
 }
 
-/** Cached static resource rasterization for `entityGrid`. Resource `footprint`
- * and `radius` are invariant after creation; `validResourceGridCache` checks
- * reference identity, `dead`, solid-pile `amount > 0`, and `position` (`x, y`)
- * on every call, plus any non-resource tail growth. */
+/** Snapshot of living building obstruction state used to cache complete
+ * terrain+resource+building `NavGrid` layers across ticks when no building
+ * or resource changed (#438). */
+interface BuildingSnapshot {
+  rulesRef: object;
+  armiesRef: object | undefined;
+  ownerRules: (object | undefined)[];
+  count: number;
+  refs: Entity[];
+  kinds: string[];
+  owners: number[];
+  convertedRules: (object | undefined)[];
+  completed: Uint8Array;
+  gateLocked: Uint8Array;
+  gateStates: (string | undefined)[];
+  xs: Float64Array;
+  ys: Float64Array;
+  hxs: Float64Array;
+  hys: Float64Array;
+  hasOpenableGate: boolean;
+}
+
+/** Cached static resource rasterization + derived building-stamped nav layers.
+ * Resource `footprint` and `radius` are invariant after creation;
+ * `validResourceGridCache` checks reference identity, `dead`, solid-pile
+ * `amount > 0`, and `position` (`x, y`), plus any non-resource tail growth. */
 interface CachedResourceGrid {
   width: number;
   height: number;
@@ -385,9 +437,182 @@ interface CachedResourceGrid {
   nonResRefs: Entity[];
   resourceBlocked: Uint8Array;
   resourceSolidMask?: Uint8Array;
+  obstacleEpoch: number;
+  buildingSnap?: BuildingSnapshot;
+  layerGrids: Map<string, NavGrid>;
+  routedGrids: Map<string, NavGrid>;
 }
 
 const resourceGridCache = new WeakMap<Entity[], CachedResourceGrid>();
+let nextObstacleEpoch = 1;
+
+/** Scoped within `stepGameBody` so repeated queries (`sharedEntityGrid`,
+ * `navObstacleEpoch`, `solidDropApproach`) validate resources & buildings once
+ * per tick and re-validate immediately whenever a mid-tick mutation fires. */
+let navStepState: GameState | undefined;
+let navStepEntitiesRef: Entity[] | undefined;
+let navStepEntitiesLen = -1;
+let navStepCached: CachedResourceGrid | undefined;
+let navStepSolidVersion = -1;
+
+export function beginNavStep(state: GameState): void {
+  navStepState = state;
+  navStepCached = undefined;
+  navStepEntitiesRef = undefined;
+  navStepEntitiesLen = -1;
+  navStepSolidVersion = -1;
+}
+
+export function endNavStep(): void {
+  navStepState = undefined;
+  navStepCached = undefined;
+  navStepEntitiesRef = undefined;
+  navStepEntitiesLen = -1;
+  navStepSolidVersion = -1;
+}
+
+export function invalidateNavStep(state: GameState): void {
+  if (navStepState === state) {
+    navStepCached = undefined;
+  }
+}
+
+function validBuildingSnapshot(state: GameState, nonRes: Entity[], snap: BuildingSnapshot): boolean {
+  if (snap.rulesRef !== state.rules || snap.armiesRef !== state.armies) return false;
+  const ownerRules = snap.ownerRules;
+  for (let owner = 0; owner < ownerRules.length; owner++) {
+    const expected = ownerRules[owner];
+    if (expected !== undefined && rulesForPlayer(state, owner as Entity['owner']) !== expected) return false;
+  }
+  const {
+    count, refs, kinds, owners, convertedRules, completed, gateLocked, gateStates, xs, ys, hxs, hys,
+  } = snap;
+  let k = 0;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
+    if (entity.dead || !isBuilding(entity.kind)) continue;
+    if (k >= count || refs[k] !== entity || kinds[k] !== entity.kind || owners[k] !== entity.owner) return false;
+    if (entity.convertedBuildingRules !== convertedRules[k]) return false;
+    if ((entity.buildProgress === undefined ? 1 : 0) !== completed[k]) return false;
+    if ((entity.gateLocked ? 1 : 0) !== gateLocked[k]) return false;
+    if (entity.gateState !== gateStates[k]) return false;
+    const pos = entity.position;
+    if (pos.x !== xs[k] || pos.y !== ys[k]) return false;
+    const fp = entity.footprint;
+    const hx = fp ? fp.x : entity.radius;
+    const hy = fp ? fp.y : entity.radius;
+    if (hx !== hxs[k] || hy !== hys[k]) return false;
+    k++;
+  }
+  return k === count;
+}
+
+function buildBuildingSnapshot(state: GameState, nonRes: Entity[]): BuildingSnapshot {
+  let count = 0;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
+    if (!entity.dead && isBuilding(entity.kind)) count++;
+  }
+  const ownerRules: (object | undefined)[] = [];
+  const refs = new Array<Entity>(count);
+  const kinds = new Array<string>(count);
+  const owners = new Array<number>(count);
+  const convertedRules = new Array<object | undefined>(count);
+  const completed = new Uint8Array(count);
+  const gateLocked = new Uint8Array(count);
+  const gateStates = new Array<string | undefined>(count);
+  const xs = new Float64Array(count);
+  const ys = new Float64Array(count);
+  const hxs = new Float64Array(count);
+  const hys = new Float64Array(count);
+  let hasOpenableGate = false;
+  let k = 0;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
+    if (entity.dead || !isBuilding(entity.kind)) continue;
+    let pRules = ownerRules[entity.owner] as ReturnType<typeof rulesForPlayer> | undefined;
+    if (!pRules) {
+      pRules = rulesForPlayer(state, entity.owner);
+      ownerRules[entity.owner] = pRules;
+    }
+    const rule = entity.convertedBuildingRules
+      ?? pRules.buildings[entity.kind as keyof typeof state.rules.buildings];
+    refs[k] = entity;
+    kinds[k] = entity.kind;
+    owners[k] = entity.owner;
+    convertedRules[k] = entity.convertedBuildingRules;
+    completed[k] = entity.buildProgress === undefined ? 1 : 0;
+    gateLocked[k] = entity.gateLocked ? 1 : 0;
+    gateStates[k] = entity.gateState;
+    xs[k] = entity.position.x;
+    ys[k] = entity.position.y;
+    const fp = entity.footprint;
+    hxs[k] = fp ? fp.x : entity.radius;
+    hys[k] = fp ? fp.y : entity.radius;
+    if (rule?.passableForOwner) hasOpenableGate = true;
+    k++;
+  }
+  return {
+    rulesRef: state.rules,
+    armiesRef: state.armies,
+    ownerRules,
+    count,
+    refs,
+    kinds,
+    owners,
+    convertedRules,
+    completed,
+    gateLocked,
+    gateStates,
+    xs,
+    ys,
+    hxs,
+    hys,
+    hasOpenableGate,
+  };
+}
+
+function ensureSyncedObstacleCache(state: GameState): CachedResourceGrid {
+  const entities = state.entities;
+  const width = state.width;
+  const height = state.height;
+  const solidVersion = state.solidResourceVersion ?? 0;
+  if (
+    navStepState === state
+    && navStepCached !== undefined
+    && navStepEntitiesRef === entities
+    && navStepEntitiesLen === entities.length
+    && navStepSolidVersion === solidVersion
+    && navStepCached.width === width
+    && navStepCached.height === height
+  ) {
+    return navStepCached;
+  }
+  let cached = resourceGridCache.get(entities);
+  if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion)) {
+    cached = buildResourceGridCache(entities, width, height, solidVersion);
+    resourceGridCache.set(entities, cached);
+  }
+  if (!cached.buildingSnap || !validBuildingSnapshot(state, cached.nonResRefs, cached.buildingSnap)) {
+    cached.buildingSnap = buildBuildingSnapshot(state, cached.nonResRefs);
+    cached.obstacleEpoch = nextObstacleEpoch++;
+    cached.layerGrids.clear();
+    cached.routedGrids.clear();
+  }
+  if (navStepState === state) {
+    navStepCached = cached;
+    navStepEntitiesRef = entities;
+    navStepEntitiesLen = entities.length;
+    navStepSolidVersion = solidVersion;
+  }
+  return cached;
+}
+
+/** Monotonic obstacle signature combining resources and buildings; bumps
+ * whenever any resource or building obstruction state changes. */
+export function navObstacleEpoch(state: GameState): number {
+  return ensureSyncedObstacleCache(state).obstacleEpoch;
+}
 
 function isSolidCandidateResource(entity: Entity, solidVersion: number): boolean {
   if (!solidVersion) return false;
@@ -527,6 +752,9 @@ function buildResourceGridCache(
     nonResRefs,
     resourceBlocked,
     resourceSolidMask,
+    obstacleEpoch: nextObstacleEpoch++,
+    layerGrids: new Map(),
+    routedGrids: new Map(),
   };
 }
 
@@ -565,6 +793,103 @@ function stampBuildingOntoGrid(
   }
 }
 
+function buildStampedLayerGrid(
+  state: GameState, cached: CachedResourceGrid, forOwner: PlayerId | undefined,
+  base: Uint8Array | undefined, planGateApproach: boolean,
+): NavGrid {
+  const width = cached.width;
+  const height = cached.height;
+  const size = width * height;
+  const blocked = new Uint8Array(cached.resourceBlocked);
+  let solidOnly: Uint8Array | undefined;
+  if (cached.solidVersion) solidOnly = new Uint8Array(cached.resourceSolidMask!);
+  if (base) {
+    if ((base.byteOffset & 3) === 0) {
+      const words = size >> 2;
+      const dst32 = new Uint32Array(blocked.buffer, 0, words);
+      const src32 = new Uint32Array(base.buffer, base.byteOffset, words);
+      if (solidOnly) {
+        const sol32 = new Uint32Array(solidOnly.buffer, 0, words);
+        for (let i = 0; i < words; i++) {
+          const b = src32[i];
+          dst32[i] |= b;
+          sol32[i] &= ~b;
+        }
+        for (let i = words << 2; i < size; i++) {
+          if (base[i]) { blocked[i] = 1; solidOnly[i] = 0; }
+        }
+      } else {
+        for (let i = 0; i < words; i++) dst32[i] |= src32[i];
+        for (let i = words << 2; i < size; i++) blocked[i] |= base[i];
+      }
+    } else if (solidOnly) {
+      for (let i = 0; i < size; i++) {
+        if (base[i]) { blocked[i] = 1; solidOnly[i] = 0; }
+      }
+    } else {
+      for (let i = 0; i < size; i++) blocked[i] |= base[i];
+    }
+  }
+  const snap = cached.buildingSnap;
+  if (snap) {
+    const refs = snap.refs;
+    for (let i = 0, bLen = snap.count; i < bLen; i++) {
+      stampBuildingOntoGrid(state, refs[i], width, height, forOwner, planGateApproach, blocked, solidOnly);
+    }
+  } else {
+    const nonRes = cached.nonResRefs;
+    for (let i = 0, nLen = nonRes.length; i < nLen; i++) {
+      const entity = nonRes[i];
+      if (entity.dead || !isBuilding(entity.kind)) continue;
+      stampBuildingOntoGrid(state, entity, width, height, forOwner, planGateApproach, blocked, solidOnly);
+    }
+  }
+  return solidOnly ? { width, height, blocked, solidOnly } : { width, height, blocked };
+}
+
+function getCachedLayerGrid(
+  state: GameState, cached: CachedResourceGrid, forOwner: PlayerId | undefined,
+  base: Uint8Array | undefined, baseId: number, planGateApproach: boolean,
+): NavGrid {
+  const gateRelevant = planGateApproach && !!cached.buildingSnap?.hasOpenableGate && forOwner !== undefined;
+  const key = gateRelevant ? `${baseId}:1:${forOwner}` : `${baseId}:0:0`;
+  let grid = cached.layerGrids.get(key);
+  if (!grid) {
+    grid = buildStampedLayerGrid(state, cached, gateRelevant ? forOwner : undefined, base, gateRelevant);
+    cached.layerGrids.set(key, grid);
+  }
+  return grid;
+}
+
+/** Read-only cached static+building `NavGrid` for `stepGameBody` (#438).
+ * Callers must NEVER mutate `.blocked`, `.solidOnly`, or `.routing` on the
+ * returned grid; reusing the same object across unchanged ticks avoids
+ * re-stamping 392x392 grids AND preserves `pathCache` hits across ticks. */
+export function sharedEntityGrid(
+  state: GameState, forOwner: PlayerId | undefined, base: Uint8Array | undefined,
+  withOwnerRouting: boolean,
+): NavGrid {
+  const cached = ensureSyncedObstacleCache(state);
+  const baseId = base ? (terrainLayerIds.get(base) ?? -1) : 0;
+  if (baseId < 0) {
+    const built = buildStampedLayerGrid(state, cached, forOwner, base, false);
+    if (withOwnerRouting && forOwner) built.routing = buildStampedLayerGrid(state, cached, forOwner, base, true);
+    return built;
+  }
+  const collision = getCachedLayerGrid(state, cached, forOwner, base, baseId, false);
+  if (!withOwnerRouting || !forOwner) return collision;
+  const routedKey = `${baseId}:${forOwner}`;
+  let pair = cached.routedGrids.get(routedKey);
+  if (!pair) {
+    const routing = getCachedLayerGrid(state, cached, forOwner, base, baseId, true);
+    pair = collision.solidOnly
+      ? { width: collision.width, height: collision.height, blocked: collision.blocked, solidOnly: collision.solidOnly, routing }
+      : { width: collision.width, height: collision.height, blocked: collision.blocked, routing };
+    cached.routedGrids.set(routedKey, pair);
+  }
+  return pair;
+}
+
 /**
  * The obstructions entities make, for one walker, scanned onto `base` -- a
  * terrain layer, or nothing for a board that is all land. Starting from a
@@ -582,48 +907,21 @@ export function entityGrid(
   const entities = state.entities;
 
   if (ignoreEntityId === undefined && (!base || base.length === size)) {
+    const baseId = base ? (terrainLayerIds.get(base) ?? -1) : 0;
+    if (baseId >= 0) {
+      const cached = ensureSyncedObstacleCache(state);
+      const grid = getCachedLayerGrid(state, cached, forOwner, base, baseId, planGateApproach);
+      const blocked = new Uint8Array(grid.blocked);
+      return grid.solidOnly
+        ? { width, height, blocked, solidOnly: new Uint8Array(grid.solidOnly) }
+        : { width, height, blocked };
+    }
     let cached = resourceGridCache.get(entities);
     if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion)) {
       cached = buildResourceGridCache(entities, width, height, solidVersion);
       resourceGridCache.set(entities, cached);
     }
-    const blocked = new Uint8Array(cached.resourceBlocked);
-    let solidOnly: Uint8Array | undefined;
-    if (solidVersion) solidOnly = new Uint8Array(cached.resourceSolidMask!);
-    if (base) {
-      if ((base.byteOffset & 3) === 0) {
-        const words = size >> 2;
-        const dst32 = new Uint32Array(blocked.buffer, 0, words);
-        const src32 = new Uint32Array(base.buffer, base.byteOffset, words);
-        if (solidOnly) {
-          const sol32 = new Uint32Array(solidOnly.buffer, 0, words);
-          for (let i = 0; i < words; i++) {
-            const b = src32[i];
-            dst32[i] |= b;
-            sol32[i] &= ~b;
-          }
-          for (let i = words << 2; i < size; i++) {
-            if (base[i]) { blocked[i] = 1; solidOnly[i] = 0; }
-          }
-        } else {
-          for (let i = 0; i < words; i++) dst32[i] |= src32[i];
-          for (let i = words << 2; i < size; i++) blocked[i] |= base[i];
-        }
-      } else if (solidOnly) {
-        for (let i = 0; i < size; i++) {
-          if (base[i]) { blocked[i] = 1; solidOnly[i] = 0; }
-        }
-      } else {
-        for (let i = 0; i < size; i++) blocked[i] |= base[i];
-      }
-    }
-    const nonRes = cached.nonResRefs;
-    for (let i = 0, nLen = nonRes.length; i < nLen; i++) {
-      const entity = nonRes[i];
-      if (entity.dead || !isBuilding(entity.kind)) continue;
-      stampBuildingOntoGrid(state, entity, width, height, forOwner, planGateApproach, blocked, solidOnly);
-    }
-    return solidOnly ? { width, height, blocked, solidOnly } : { width, height, blocked };
+    return buildStampedLayerGrid(state, cached, forOwner, base, planGateApproach);
   }
 
   const blocked = base ? new Uint8Array(base) : new Uint8Array(size);
@@ -890,6 +1188,7 @@ export function findPath(grid: NavGrid, from: Point, to: Point): Point[] | undef
   const key = (startTile.y * width + startTile.x) * size + (goalTile.y * width + goalTile.x);
   if (cache.has(key)) return copyPath(cache.get(key));
   const path = searchPath(grid, startTile, goalTile);
+  if (cache.size >= 4096) cache.clear();
   cache.set(key, path);
   return copyPath(path);
 }
@@ -996,6 +1295,7 @@ export function findPathWithinRange(
     }));
     if (path.length > 1) path.shift();
   }
+  if (cache.size >= 2048) cache.clear();
   cache.set(key, path);
   return copyPath(path);
 }
