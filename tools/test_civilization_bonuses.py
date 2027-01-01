@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 
 from datq import DAT_RELATIVE
-from test_import_aoe2 import _dat
+from _import_test_helpers import _dat
 from depot import depot_root
 from import_content import civilization_bonuses, technologies_from_tree, player_attribute_ids
 

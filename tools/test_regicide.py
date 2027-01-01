@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from test_import_aoe2 import ROOT, extracted_content, sld, _dat
+from _import_test_helpers import ROOT, extracted_content, sld, _dat
 
 
 class RegicideSourceTest(unittest.TestCase):

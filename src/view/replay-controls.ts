@@ -13,7 +13,6 @@ import { TICK_SECONDS } from '../sim/data';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 
 export const REPLAY_SPEEDS = [0.5, 1, 1.7, 2, 4, 8] as const;
-export type ReplaySpeed = (typeof REPLAY_SPEEDS)[number];
 
 export const REPLAY_STEP_SECONDS = 10;
 export const REPLAY_STEP_TICKS = Math.round(REPLAY_STEP_SECONDS / TICK_SECONDS);

@@ -10,6 +10,7 @@
 import { isBuilding, isUnit, type GameRules, type UnitRules } from '../sim/data';
 import { isCarcass } from '../sim/game';
 import type { DeepReadonly, Entity, PlayerId, Point, UnitKind } from '../sim/types';
+import { collectGarrisonedIds } from './building-cycle';
 
 export const MAX_UNIT_SELECTION = 60;
 export const DOUBLE_CLICK_MS = 350;
@@ -99,19 +100,6 @@ export function unitSelectionClass(
   return entity.kind;
 }
 
-export function collectGarrisonedEntityIds(
-  entities: readonly DeepReadonly<Pick<Entity, 'garrison'>>[],
-): Set<number> {
-  const ids = new Set<number>();
-  for (const entity of entities) {
-    if (!entity.garrison) continue;
-    for (const passenger of entity.garrison) {
-      ids.add(passenger.id);
-    }
-  }
-  return ids;
-}
-
 function filterOwnedLivingUnitIds(
   entitiesById: ReadonlyMap<number, DeepReadonly<Entity>>,
   candidateIds: readonly number[],
@@ -179,7 +167,7 @@ export interface DoubleClickSelectOptions {
 export function doubleClickSelectIds(options: DoubleClickSelectOptions): number[] {
   const max = Math.max(1, Math.floor(options.maxSelection ?? MAX_UNIT_SELECTION));
   const posOf = options.positionOf ?? (entity => entity.position);
-  const garrisoned = collectGarrisonedEntityIds(options.entities);
+  const garrisoned = collectGarrisonedIds(options.entities);
   const byId = new Map<number, DeepReadonly<Entity>>();
   for (const entity of options.entities) byId.set(entity.id, entity);
 
@@ -277,7 +265,7 @@ export function singleClickSelectIds(options: SingleClickSelectOptions): number[
   if (!target) {
     return options.shiftKey ? undefined : [];
   }
-  const garrisoned = collectGarrisonedEntityIds(options.entities);
+  const garrisoned = collectGarrisonedIds(options.entities);
   if (garrisoned.has(target.id) || (target.dead && !isCarcass(target as Entity))) {
     return options.shiftKey ? undefined : [];
   }

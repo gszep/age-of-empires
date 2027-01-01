@@ -15,40 +15,22 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import puppeteer, { type Browser } from 'puppeteer';
-import { createServer } from 'vite';
+import type { ViteDevServer } from 'vite';
+import { root, startServer, withSmokeSession } from './smoke-harness.mjs';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS } from '../src/sim/data.ts';
 import { CHECKSUM_INTERVAL_TICKS, runMatch } from '../src/headless/runner.ts';
 import { sharedMatchPlugin } from '../src/shared/server.ts';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
 const publicDir = existsSync(`${root}public/imported/aoe2/manifest.json`) ? 'public' : false;
 const port = 5251;
-const server = await createServer({ root, configFile: `${root}vite.config.ts`, publicDir, logLevel: 'error',
-  server: { host: '127.0.0.1', port, strictPort: true } });
-const errors: string[] = [];
 const fixtures = mkdtempSync(`${root}.local/start-files-`);
-let browser: Browser | undefined;
-let sharedServer: Awaited<ReturnType<typeof createServer>> | undefined;
+let sharedServer: ViteDevServer | undefined;
 try {
-  await server.listen();
-  const libs = `${homedir()}/.cache/puppeteer/extra-libs/usr/lib/x86_64-linux-gnu`;
-  browser = await puppeteer.launch({ headless: true,
-    env: existsSync(libs) ? { ...process.env, LD_LIBRARY_PATH: libs } : process.env,
-    args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-features=WebGPU'] });
-  const page = await browser.newPage();
-  await page.evaluateOnNewDocument('globalThis.__name = f => f');
-  await page.setViewport({ width: 1280, height: 800 });
-  page.on('pageerror', error => { errors.push(String(error)); console.error(error); });
-  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=1`, { waitUntil: 'domcontentloaded', timeout: 120_000 });
-  await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000 });
-  const query = (request: object): Promise<any> => page.evaluate(value => (window as any).__empiresDebug(value), request);
-  const until = (expression: string) => page.waitForFunction(async text => {
-    const state = await (window as any).__empiresDebug({ type: 'sim' });
-    return new Function('s', `return ${text}`)(state);
-  }, { timeout: 30_000 }, expression);
+  await withSmokeSession({
+    path: '/?solo=1&menu=1',
+    initScript: 'globalThis.__name = f => f',
+    server: { port, publicDir },
+  }, async ({ browser, page, errors, debug: query, until }) => {
   const startShown = () => page.$eval('#start-screen', e => !e.classList.contains('hidden'));
   const entries = async () => page.$$eval('#start-screen .start-stack button', bs => bs.map(b => ({
     start: b.dataset.start ?? '', label: (b.textContent ?? '').trim(), disabled: b.disabled,
@@ -524,10 +506,8 @@ try {
 
   // Real shared transport, not just the boot predicate: menu=1 must neither
   // obscure shared notices nor expose a solo Quit destination to either seat.
-  sharedServer = await createServer({ root, configFile: `${root}vite.config.ts`, publicDir, logLevel: 'error',
-    plugins: [sharedMatchPlugin(root, `${fixtures}/shared.json`)],
-    server: { host: '127.0.0.1', port: 5252, strictPort: true } });
-  await sharedServer.listen();
+  sharedServer = await startServer({ port: 5252, publicDir,
+    plugins: [sharedMatchPlugin(root, `${fixtures}/shared.json`)] });
   for (const player of [1, 2]) {
     const sharedPage = await browser.newPage();
     await sharedPage.evaluateOnNewDocument('globalThis.__name = f => f');
@@ -548,7 +528,7 @@ try {
 
   assert.deepEqual(errors, []);
   console.log(`START MENU SMOKE GREEN (${native ? 'owned materials' : 'open fallback'})`);
+  });
 } finally {
-  try { await browser?.close(); }
-  finally { await sharedServer?.close(); await server.close(); rmSync(fixtures, { recursive: true, force: true }); }
+  try { await sharedServer?.close(); } finally { rmSync(fixtures, { recursive: true, force: true }); }
 }

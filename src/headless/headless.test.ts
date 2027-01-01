@@ -59,23 +59,29 @@ describe('headless matches', () => {
     expect(result.rejectedCommands[0].reason).toContain('not owned');
   });
 
-  it('runs the example AI as a JSONL subprocess to victory', async () => {
-    // The clock is the fixture's, not the invariant's: the invariant is that
-    // the AI beats an opponent who does nothing. It won at 1460s in the
-    // Feudal Age until villagers stopped going idle when a pile ran out
-    // (issue #19); with that economy it can now afford the Castle Age, buys
-    // it, and razes the same town center at 1957s instead. That trade is the
-    // subject of overnight.md's Q1 and is not this fixture's to resolve --
-    // what it must keep catching is an AI that cannot finish at all.
-    const { result } = await runMatch(
-      { version: 1, seed: 7, maxTimeSeconds: 2400, decideIntervalSeconds: 5 },
+  it('runs the example AI as a JSONL subprocess that plays a real opening', async () => {
+    // The full 40-sim-minute seed-7 victory is asserted once, in-process, by
+    // headless-victory.test.ts (#378). What only this test can catch is the
+    // CLI wire: the builtin strategy subprocess speaking JSONL over stdio,
+    // issuing commands the match runner accepts with no rejections or crash.
+    const { result, record } = await runMatch(
+      { version: 1, seed: 7, maxTimeSeconds: 30, decideIntervalSeconds: 5 },
       {
         1: { decide: () => [] },
         2: subprocessStrategy('node --import tsx src/headless/builtin-strategy-cli.ts', 30_000),
       },
     );
-    expect(result.winner).toBe(2);
-  }, 120_000);
+    expect(result.winner).toBeUndefined();
+    expect(result.rejectedCommands).toEqual([]);
+    const played = record.commands.filter(({ command }) => command.player === 2);
+    expect(played.length).toBeGreaterThan(0);
+    const kinds = new Set(played.map(({ command }) => command.kind));
+    // Villagers trained and houses queued: the opening the full-length gate
+    // then carries to a victory.
+    expect(kinds.has('train')).toBe(true);
+    expect(kinds.has('build')).toBe(true);
+    expect(validateMatchRecord(record), explain(validateMatchRecord)).toBe(true);
+  }, 45_000);
 
   it('replays a command stream with matching checksums and detects tampering', async () => {
     const { record } = await runMatch(

@@ -2,7 +2,7 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from test_import_aoe2 import extracted_content, WIDGETUI, SPEC
+from _import_test_helpers import extracted_content, WIDGETUI, SPEC
 from convert_sld import atlas_jobs
 from import_audio import consumed_cues
 from import_ui import load_material_index

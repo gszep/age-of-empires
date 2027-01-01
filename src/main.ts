@@ -33,8 +33,10 @@ import {
 import {
   cycleIdleMilitary,
   cycleOwnedBuilding,
+  matchBuildingHotkey,
   matchGotoTownCenterHotkey,
   matchIdleMilitaryHotkey,
+  selectAllOwnedBuildings,
 } from './view/building-cycle';
 import { clearSession, loadSession, loadSessionSetup, saveSession } from './dev-session';
 import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
@@ -155,7 +157,6 @@ import { clampSpeedIndex, parseSpeedDelta, stepGameSpeed } from './view/speed-co
 import { hotkeyLabel, matchesHotkey } from './view/hotkeys';
 import { FallowFarmTracker, fallowFarmEntity, isDepletedFarm } from './view/fallow-farms';
 import { BATCH_TRAIN_COUNT, planTrainBatch } from './view/shift-train';
-import { matchBuildingHotkey, selectAllOwnedBuildings } from './view/select-all-buildings';
 import { resolveGlobalQueueCancel } from './view/global-queue';
 import { WaypointOverlay } from './view/waypoint-flags';
 import { StatusBarOverlay } from './view/hpbar-garrison';
@@ -1245,7 +1246,7 @@ async function installDevelopmentDebug(): Promise<void> {
     selectedIds: () => selectedIds,
     flashTarget: () => targetFlashes.latestEntityId(),
     apply: command => applyCommand(game, command),
-    select: ids => { selectEntities(ids); },
+    select: ids => { selectEntities(ids); hud.setSelection(selectionInfo()); hud.setCommands(currentCommands()); },
     lookAt: point => {
       cameraCenter = elevatedWorldToIso(game, point.x, point.y);
       camera.position.set(cameraCenter.x, cameraCenter.y, 10);
@@ -1908,6 +1909,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
         buildPage = cancelled.page;
         buildChainCount = cancelled.chainCount;
         wallStart = undefined;
+        hud.setCommands(currentCommands());
       },
       issueQueuedContextOrder: () => contextOrder(point, { queue: true, boardRam: event.altKey }),
     })) return;

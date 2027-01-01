@@ -1,5 +1,5 @@
 import unittest
-from test_import_aoe2 import extracted_content, assert_roster_gaps
+from _import_test_helpers import extracted_content, assert_roster_gaps
 
 
 class TeutonImportTest(unittest.TestCase):

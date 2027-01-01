@@ -101,3 +101,82 @@ export async function blockImported(page) {
   await page.setRequestInterception(true);
   page.on('request', request => { void (request.url().includes('/imported/') ? request.respond({ status: 404, body: '' }) : request.continue()); });
 }
+
+/** Default readiness: the page's debug bridge has attached. */
+async function defaultReady(page, timeout) {
+  await page.waitForFunction(() => typeof window.__empiresDebug === 'function', { timeout, polling: 100 });
+}
+
+/**
+ * The standard smoke session (#354/#378): a private Vite server, headless
+ * Chrome and one page with error collection, the `__empiresDebug` query
+ * wrapper and the sim-expression `until` poller -- with the browser and
+ * server guaranteed to close however the body ends.
+ *
+ * `options.path` is appended to `http://127.0.0.1:<port>` (default
+ * `/?solo=1&menu=0`); `navigate: false` leaves navigation to the body.
+ * Readiness defaults to waiting for `window.__empiresDebug`; override with
+ * `ready`, or disable it with `ready: null`. `options.server` and
+ * `options.browser` pass through to `startServer`/`launchBrowser` (so
+ * `publicDir`, `plugins`, `port` and launch flags all work), `initScript`
+ * runs before navigation, and `deps` is injectable for unit tests.
+ *
+ * @template T
+ * @param {{ path?: string, navigate?: boolean,
+ *          ready?: ((page: import('puppeteer').Page, timeout: number) => Promise<void>) | null,
+ *          initScript?: string | string[], viewport?: import('puppeteer').Viewport,
+ *          timeout?: number, server?: object, browser?: object,
+ *          deps?: { startServer?: typeof startServer, launchBrowser?: typeof launchBrowser, newPage?: typeof newPage } }} [options]
+ * @param {(session: { server: import('vite').ViteDevServer, browser: import('puppeteer').Browser,
+ *          page: import('puppeteer').Page, errors: string[], baseUrl: string,
+ *          debug: (query: object) => Promise<any>,
+ *          until: (expression: string) => Promise<void> }) => Promise<T>} body
+ * @returns {Promise<T>} the body's result
+ */
+export async function withSmokeSession(options, body) {
+  const {
+    path: pagePath = '/?solo=1&menu=0', navigate = true, ready = defaultReady,
+    initScript, viewport, timeout = 120_000, server: serverOptions = {},
+    browser: browserOptions = {}, deps = {},
+  } = options ?? {};
+  const start = deps.startServer ?? startServer;
+  const launch = deps.launchBrowser ?? launchBrowser;
+  const open = deps.newPage ?? newPage;
+  const server = await start(serverOptions);
+  const baseUrl = `http://127.0.0.1:${portOf(server)}`;
+  let browser;
+  let result;
+  let bodyError;
+  try {
+    browser = await launch(browserOptions);
+    const { page, errors } = await open(browser, viewport ? { viewport } : {});
+    if (initScript) {
+      for (const script of typeof initScript === 'string' ? [initScript] : initScript) {
+        await page.evaluateOnNewDocument(script);
+      }
+    }
+    /** Query the page's debug bridge. */
+    const debug = query => page.evaluate(value => window.__empiresDebug(value), query);
+    /** Poll a `sim` state expression until it holds (30 s default). */
+    const until = (expression, untilOptions = {}) => page.waitForFunction(
+      `(async () => { if (typeof window.__empiresDebug !== 'function') return false; const s = await window.__empiresDebug({ type: 'sim' }); return Boolean(${expression}); })()`,
+      { timeout: 30_000, polling: 100, ...untilOptions },
+    );
+    if (navigate) await page.goto(`${baseUrl}${pagePath}`, { waitUntil: 'domcontentloaded', timeout });
+    if (ready) await ready(page, timeout);
+    result = await body({ server, browser, page, errors, baseUrl, debug, until });
+  } catch (error) {
+    bodyError = error;
+  }
+  // Guaranteed cleanup: both close attempts always run, whatever happened.
+  // The body's error is the primary diagnosis and is rethrown unchanged;
+  // without one, cleanup failures surface, so a browser or server left
+  // running can never report a successful smoke (#378 review).
+  const cleanupErrors = [];
+  try { await browser?.close(); } catch (error) { cleanupErrors.push(error); }
+  try { await server.close(); } catch (error) { cleanupErrors.push(error); }
+  if (bodyError) throw bodyError;
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'smoke session cleanup failed');
+  return result;
+}

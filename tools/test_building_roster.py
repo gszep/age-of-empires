@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import unittest
-from test_import_aoe2 import DAT, PALETTES, SPEC, SOURCE, STRINGS, UHD, GRAPHICS, _dat
+from _import_test_helpers import DAT, PALETTES, SPEC, SOURCE, STRINGS, UHD, GRAPHICS, _dat
 from import_content import age_variants, extract
 
 

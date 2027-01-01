@@ -8,7 +8,7 @@ from civilization_profiles import shared_combat_specs
 from import_content import (age_variants, civilization_bonuses, civilization_entry,
                             extract_entity, import_drop_sites, player_attribute_ids,
                             read_strings, technologies_from_tree)
-from test_import_aoe2 import DAT, SPEC, SOURCES, STRINGS, _dat, extracted_content
+from _import_test_helpers import DAT, SPEC, SOURCES, STRINGS, _dat, extracted_content
 
 
 @unittest.skipUnless(DAT.exists(), 'owned DAT unavailable')

@@ -17,6 +17,7 @@ import {
   evaluateArabiaOpeningBounds,
   evaluateEarnedFeudalAudit,
   expectedRingRatio,
+  expectedRingPixelWidth,
   findFloatTailLiterals,
   firstFailure,
   formatReport,
@@ -29,6 +30,8 @@ import {
   overlapDepth,
   penetratesSolidResource,
   readCliArg,
+  ringDeltaMeasured,
+  ringDeltaStats,
   ringMeasured,
   scaleShadowFan,
   selectionRingExtent,
@@ -164,6 +167,59 @@ describe('the invariant helpers', () => {
 
     expect(selectionRingExtent(undefined, 0.25)).toBe(0.25);
     expect(expectedRingRatio(undefined, undefined, 0.2, 0.25)).toBeCloseTo(1.25, 6);
+  });
+
+  it('verifies a selection ring from the selected-vs-unselected delta (#132)', () => {
+    // Expected rendered widths at the sweep zoom: villager 0.2 outline and
+    // scout 0.4 outline render 23.0 and 46.1 px wide.
+    expect(expectedRingPixelWidth(0.2, 0.8)).toBeCloseTo(23.04, 2);
+    expect(expectedRingPixelWidth(0.4, 0.8)).toBeCloseTo(46.08, 2);
+    expect(expectedRingPixelWidth(0.2, 1.0)).toBeCloseTo(28.8, 2);
+
+    const width = 128;
+    const height = 72;
+    const maskOf = (paint: (x: number, y: number) => boolean) => {
+      let mask = '';
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) mask += paint(x, y) ? '1' : '0';
+      }
+      return mask;
+    };
+    // An elliptical ring rim at the scout's expected size, centred on the window.
+    const scoutRim = (x: number, y: number) => {
+      const rx = 46.08 / 2;
+      const dx = (x + 0.5 - width / 2) / rx;
+      const dy = (y + 0.5 - height / 2) / (rx / 2);
+      return Math.abs(Math.sqrt(dx * dx + dy * dy) - 1) <= 4 / rx;
+    };
+    // Cream scatter speckles present in BOTH readbacks must cancel out.
+    const speckles = (x: number, y: number) => (x * 7 + y * 13) % 61 === 0;
+    const before = maskOf(speckles);
+    const after = maskOf((x, y) => speckles(x, y) || scoutRim(x, y));
+    const stats = ringDeltaStats(before, after, width, height, 0.4, 0.8);
+    expect(stats.deltaCount).toBeGreaterThanOrEqual(stats.inAnnulus);
+    expect(stats.inAnnulus).toBeGreaterThanOrEqual(25);
+    expect(stats.annulusFraction).toBeGreaterThanOrEqual(0.6);
+    expect(Math.abs(stats.width - stats.expectedWidth)).toBeLessThanOrEqual(4);
+    expect(ringDeltaMeasured(stats)).toBe(true);
+
+    // A ring rendered at the wrong size (half the outline) leaves the annulus
+    // nearly empty and must fail the contract.
+    const halfRim = (x: number, y: number) => {
+      const rx = 46.08 / 4;
+      const dx = (x + 0.5 - width / 2) / rx;
+      const dy = (y + 0.5 - height / 2) / (rx / 2);
+      return Math.abs(Math.sqrt(dx * dx + dy * dy) - 1) <= 4 / rx;
+    };
+    const wrong = ringDeltaStats(before, maskOf((x, y) => speckles(x, y) || halfRim(x, y)),
+      width, height, 0.4, 0.8);
+    expect(ringDeltaMeasured(wrong)).toBe(false);
+
+    // No delta at all (selection produced nothing visible) measures empty.
+    const none = ringDeltaStats(before, before, width, height, 0.4, 0.8);
+    expect(none.deltaCount).toBe(0);
+    expect(none.width).toBe(0);
+    expect(ringDeltaMeasured(none)).toBe(false);
   });
 
   it('Evaluates Arabia DE opening straggler count & Euclidean resource distance bands (#398/#399)', () => {

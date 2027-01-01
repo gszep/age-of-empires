@@ -50,8 +50,10 @@ class RunImportTestsUnitTest(unittest.TestCase):
         self.assertEqual(len(planned_ids), len(standard_ids))
         self.assertEqual(set(planned_ids), set(standard_ids))
 
-        aoe2_shards = [shard for shard in shards if shard.label.startswith("test_import_aoe2.")]
-        self.assertGreaterEqual(len(aoe2_shards), 9)
+        import_shards = [shard for shard in shards if shard.label.startswith((
+            "test_import_content.", "test_import_ui.", "test_import_audio.",
+            "test_import_sld.", "test_import_blends."))]
+        self.assertGreaterEqual(len(import_shards), 10)
         self.assertEqual(shards[0].label, "test_arabia_biomes.ArabiaBiomeTest")
 
     def test_jobs_resolution_respects_env_and_cpu_ram_bounds(self):

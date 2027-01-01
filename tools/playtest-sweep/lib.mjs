@@ -152,6 +152,66 @@ export const expectedRingRatio = (
 /** A ring measurement is only meaningful when it found the ring at all. */
 export const ringMeasured = measurement => measurement.width >= 8 && measurement.count >= 20;
 
+/** Horizontal pixels one tile of selection-outline extent renders wide: the
+ * ring's rx is `extent * TILE_W * SELECTION_RING_SCALE` in scene units
+ * (`src/view/world.ts` `updateSelectionRing`, TILE_W 96 from `src/view/iso.ts`,
+ * scale 0.75), then the sweep's camera zoom shrinks it on screen; the full
+ * width is twice that. */
+export const RING_TILE_PIXELS = 96;
+export const RING_SCENE_SCALE = 0.75;
+
+export const expectedRingPixelWidth = (extentTiles, zoom) =>
+  extentTiles * RING_TILE_PIXELS * RING_SCENE_SCALE * 2 * zoom;
+
+/**
+ * Ring verification from a selected-vs-unselected pixel-mask pair (#132
+ * follow-up): the readbacks share one paused, static scene, so every matched
+ * cream pixel that appears on selection IS the ring — terrain scatter, plaster
+ * walls and furrows cancel out. `expectedExtentTiles` is the unit's selection
+ * outline in tiles; a pixel counts as on-ring when its normalised ellipse
+ * radius sits within `bandPixels` of the expected rim.
+ *
+ * Masks are row-major `0`/`1` strings, `width` x `height` long.
+ */
+export function ringDeltaStats(beforeMask, afterMask, width, height, expectedExtentTiles, zoom, bandPixels = 4) {
+  const rx = expectedRingPixelWidth(expectedExtentTiles, zoom) / 2;
+  const ry = rx / 2;
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const band = bandPixels / (rx || 1);
+  let deltaCount = 0;
+  let inAnnulus = 0;
+  let radialSum = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (afterMask[i] !== '1' || beforeMask[i] === '1') continue;
+      deltaCount++;
+      const dx = (x + 0.5 - centerX) / rx;
+      const dy = (y + 0.5 - centerY) / ry;
+      const radial = Math.sqrt(dx * dx + dy * dy);
+      if (Math.abs(radial - 1) > band) continue;
+      inAnnulus++;
+      radialSum += radial;
+    }
+  }
+  // The rendered rim's diameter, fitted as the mean normalised radial distance
+  // of the ring's own pixels times the expected diameter. A span of banded
+  // pixels would include the band's own thickness, and the rim's extreme
+  // columns drop out at subpixel offsets; the mean radial is robust to both.
+  const meanRadial = inAnnulus ? radialSum / inAnnulus : 1;
+  return {
+    deltaCount,
+    inAnnulus,
+    annulusFraction: deltaCount ? inAnnulus / deltaCount : 0,
+    width: inAnnulus ? expectedRingPixelWidth(expectedExtentTiles, zoom) * meanRadial : 0,
+    expectedWidth: expectedRingPixelWidth(expectedExtentTiles, zoom),
+  };
+}
+
+/** A delta measurement is only meaningful when the ring actually appeared. */
+export const ringDeltaMeasured = stats => stats.inAnnulus >= 25 && stats.annulusFraction >= 0.6;
+
 /**
  * Deterministic skin roll in `[0, 1)` mirroring `src/view/skins.ts` (`skinRoll`)
  * so browser-sweep can verify female vs male villager HUD portraits (#407)

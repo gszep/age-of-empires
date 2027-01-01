@@ -695,7 +695,7 @@ research ordering, #178 conversion, #260/#272 projectile timing.
 The selectable spec is enabled only after the implemented supported gameplay
 passed metadata-driven outcomes. This is a worker receipt, not a claim that
 Vikings has passed the final browser/checkpoint gate. Reproduce with
-`tools/test_vikings.py`, the Vikings art test in `tools/test_import_aoe2.py`, and
+`tools/test_vikings.py`, the Vikings art test in `tools/test_import_content.py`, and
 `CIV_PROFILE_CONTENT=.local/vikings-content.json npx vitest run src/sim/vikings.test.ts src/sim/saracens.test.ts`.
 Local source/audit evidence is `.local/vikings-source.log`,
 `.local/vikings-scripts.log`, `.local/vikings-audio.log`; the earlier
@@ -788,7 +788,7 @@ Worker checks: `CIV_PROFILE_CONTENT=.local/mongols-content.json npx vitest run
 src/sim/mongols.test.ts src/sim/turks.test.ts src/sim/vikings.test.ts` passes
 42 cases (17 Mongols); `test_mongols.py` passes 8, `test_audio.py` passes 13,
 and `npx tsc --noEmit` passes. The candidate JSON is a local extraction using
-`tools/test_import_aoe2.py`'s `extracted_content`, not a published manifest.
+`tools/_import_test_helpers.py`'s `extracted_content`, not a published manifest.
 An explicitly requested fixture without Mongols fails rather than skipping.
 Evidence: durable issue-190 worktree `.local/astra-{source,python,audio}.log`,
 `.local/astra-vitest-final.log`, `.local/astra-tsc-final.log`.

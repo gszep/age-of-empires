@@ -7,7 +7,6 @@
 import { PLAYER_IDS, type ArmyMatch, type GameState, type PlayerId, type ReadonlyGameState, type SeatMap } from './types';
 
 /** Seat range of the widened `PlayerId` union; 0 is gaia, never a seat. */
-export const SEAT_MIN = PLAYER_IDS[0];
 export const SEAT_MAX = PLAYER_IDS[PLAYER_IDS.length - 1];
 export const ARMY_TEAM_MAX = 5;
 

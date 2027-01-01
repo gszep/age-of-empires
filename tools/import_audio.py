@@ -568,14 +568,18 @@ def reviewed_unavailable_cue(cue: dict[str, Any], banks: Sequence[Bank]) -> dict
 
 def import_audio(
     pack: Path | Sequence[Path], ui_manifest: Path, out: Path, decoder: str = "vgmstream-cli",
-    content: Path | None = None, music: bool = False,
+    content: Path | None = None, music: bool = False, banks: Sequence[Bank] | None = None,
 ) -> dict[str, Any]:
     executable = shutil.which(decoder)
     if not executable:
         raise FileNotFoundError(f"{decoder} is required (macOS: brew install vgmstream)")
     cues = consumed_cues(ui_manifest, content)
     packs = [pack] if isinstance(pack, Path) else list(pack)
-    banks = read_audio_packs(packs)
+    # Callers that already parsed the packs (e.g. the test suite's setUpClass)
+    # may pass the read-only banks so every call does not re-read the same
+    # multi-gigabyte packs. Order-sensitive callers leave `banks` unset so
+    # read_audio_packs still exercises their pack order (#378).
+    banks = read_audio_packs(packs) if banks is None else list(banks)
     catalogue = music_catalogue(banks) if music else None
     if catalogue:
         for track in catalogue['tracks']:

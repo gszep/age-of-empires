@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from test_import_aoe2 import extracted_content, _dat, AUDIO_PACK, SOURCES, DAT, assert_roster_gaps
+from _import_test_helpers import extracted_content, _dat, AUDIO_PACK, SOURCES, DAT, assert_roster_gaps
 from scripted_effects import stronghold_aura
 from import_audio import consumed_cues, read_audio_packs, resolve_event_id, reviewed_unavailable_cue
 

@@ -1,7 +1,7 @@
 """Owned specialist contracts; extraction only, no asset publication."""
 from dataclasses import asdict
 import unittest
-from test_import_aoe2 import extracted_content, _dat, sld
+from _import_test_helpers import extracted_content, _dat, sld
 
 
 class SpecialistImportTest(unittest.TestCase):

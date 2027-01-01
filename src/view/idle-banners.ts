@@ -5,9 +5,8 @@
  * Pure presentation helpers with zero simulation/replay impact and zero
  * changes to owned `resourcepanel.json` `#resource-panel` geometry.
  */
-import { rulesForPlayer } from '../sim/civilizations';
-import { isAnimal, isBuilding, isUnit, type UnitRules } from '../sim/data';
-import type { DeepReadonly, Entity, PlayerId, ReadonlyGameState, UnitKind } from '../sim/types';
+import type { PlayerId, ReadonlyGameState } from '../sim/types';
+import { collectGarrisonedIds, listIdleMilitary } from './building-cycle';
 
 export interface IdleBannerDescriptor {
   count: number;
@@ -77,24 +76,6 @@ export function describeIdleMilitaryBanner(count: number): IdleBannerDescriptor 
   };
 }
 
-const NON_MILITARY_KINDS = new Set<string>([
-  'villager',
-  'trade-cart',
-  'trade-cog',
-  'fishing-ship',
-  'transport-ship',
-  'king',
-  'dat-unit-83',
-  'dat-unit-293',
-]);
-
-function hasCombatCapability(unitRules: DeepReadonly<UnitRules> | undefined): boolean {
-  if (!unitRules) return false;
-  if (unitRules.attacks.some(a => a.amount > 0)) return true;
-  if (unitRules.unpacked?.attacks.some(a => a.amount > 0)) return true;
-  return Boolean(unitRules.convert || unitRules.heal);
-}
-
 /**
  * Count living, non-garrisoned idle villagers owned by `owner` (strictly own
  * seat only — zero enemy fog leakage).
@@ -103,11 +84,7 @@ export function countIdleVillagers(
   state: Pick<ReadonlyGameState, 'entities'>,
   owner: PlayerId,
 ): number {
-  const garrisoned = new Set<number>();
-  for (const entity of state.entities) {
-    if (!entity.garrison) continue;
-    for (const passenger of entity.garrison) garrisoned.add(passenger.id);
-  }
+  const garrisoned = collectGarrisonedIds(state.entities);
   let total = 0;
   for (const entity of state.entities) {
     if (entity.dead || entity.owner !== owner || garrisoned.has(entity.id)) continue;
@@ -122,47 +99,16 @@ export function countIdleVillagers(
 /**
  * Count living, non-garrisoned idle military units owned by `owner` (strictly
  * own seat only — zero enemy fog leakage), excluding villagers, trade, fishing,
- * transports, kings, animals, mid-pack engines, buildings, and relic-carrying monks.
+ * transports, kings, animals, mid-pack engines, buildings, and relic-carrying
+ * monks. Delegates to the same classifier as `,` (cycle) and `Shift+,`
+ * (select all) so the HUD banner count and the cycling selection can never
+ * disagree (#378).
  */
 export function countIdleMilitaryUnits(
   state: Pick<ReadonlyGameState, 'entities' | 'rules' | 'players'>,
   owner: PlayerId,
 ): number {
-  const garrisoned = new Set<number>();
-  for (const entity of state.entities) {
-    if (!entity.garrison) continue;
-    for (const passenger of entity.garrison) garrisoned.add(passenger.id);
-  }
-
-  const ownerRules = rulesForPlayer(state as ReadonlyGameState, owner);
-  let total = 0;
-  for (const entity of state.entities) {
-    if (entity.dead || entity.owner !== owner || garrisoned.has(entity.id)) continue;
-    if (entity.order.kind !== 'idle' || (entity.packingTicks ?? 0) > 0) continue;
-    const kind: string = entity.kind;
-    if (kind === 'resource' || kind === 'relic' || isBuilding(entity.kind)) continue;
-    if (!isUnit(entity.kind) || NON_MILITARY_KINDS.has(kind) || kind.startsWith('villager-')) continue;
-    if ((entity.relics?.length ?? 0) > 0) continue;
-    if (isAnimal(entity.kind, ownerRules)) continue;
-
-    const unitRules = entity.convertedRules ?? ownerRules.units[entity.kind as UnitKind];
-    if (!unitRules) continue;
-    if (
-      unitRules.datClass === 4
-      || Boolean(unitRules.gather)
-      || (unitRules.foodAmount ?? 0) > 0
-      || (unitRules.tradeRatePerSecond ?? 0) > 0
-    ) {
-      continue;
-    }
-    if ((unitRules.transportCapacity ?? 0) > 0 && !unitRules.attacks.some(a => a.amount > 0)) {
-      continue;
-    }
-    if (hasCombatCapability(unitRules)) {
-      total++;
-    }
-  }
-  return total;
+  return listIdleMilitary(state, owner).length;
 }
 
 /**

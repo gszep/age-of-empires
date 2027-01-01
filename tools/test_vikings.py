@@ -1,5 +1,5 @@
 import unittest
-from test_import_aoe2 import extracted_content, assert_roster_gaps, DAT, _dat
+from _import_test_helpers import extracted_content, assert_roster_gaps, DAT, _dat
 
 
 class VikingsImportTest(unittest.TestCase):

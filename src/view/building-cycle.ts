@@ -1,6 +1,6 @@
 /**
- * AoE2:DE deterministic building-type cycling & idle military classifier /
- * cycling helpers.
+ * AoE2:DE deterministic building-type cycling, select-all building hotkeys &
+ * idle military classifier / cycling helpers.
  *
  * Pure presentation helpers with zero simulation or replay state mutations.
  */
@@ -85,7 +85,7 @@ export function cycleOwnedBuilding(
   };
 }
 
-function collectGarrisonedIds(
+export function collectGarrisonedIds(
   entities: readonly DeepReadonly<Pick<Entity, 'garrison'>>[],
 ): Set<number> {
   const ids = new Set<number>();
@@ -299,4 +299,62 @@ export function matchGotoTownCenterHotkey(
 ): boolean {
   const binding = resolveNamedBinding(profile, ['GOTO_TOWN_CENTER'], { key: 'H' });
   return matchesHotkey(event, binding);
+}
+
+/** AoE2:DE Definitive building hotkeys matching `docs/play.md` and imported `hotkeys.json`. */
+export const DEFAULT_BUILDING_KEYS: Readonly<Partial<Record<BuildingKind, string>>> = {
+  'barracks': 'b',
+  'archery-range': 'a',
+  'stable': 'l',
+  'blacksmith': 's',
+  'market': 'm',
+  'mill': 'i',
+  'university': 'u',
+  'castle': 'v',
+  'monastery': 'y',
+  'siege-workshop': 'k',
+  'mining-camp': 'g',
+  'lumber-camp': 'z',
+  'town-center': 'h',
+  'wonder': 'w',
+  'dock': 'd',
+};
+
+export interface BuildingHotkeyBindings {
+  goto?: Record<string, ImportedHotkey>;
+  selectAll?: Record<string, ImportedHotkey>;
+}
+
+/**
+ * Resolve which building kind a keydown event targets for `goto` (cycle +
+ * center) or `selectAll` (select all without moving the camera). Imported
+ * profile bindings take precedence; the Definitive fallback table applies
+ * when no profile is loaded (merged from select-all-buildings.ts, #378).
+ */
+export function matchBuildingHotkey(
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
+  bindings?: BuildingHotkeyBindings,
+): { kind: BuildingKind; selectAll: boolean } | undefined {
+  const table = event.shiftKey ? bindings?.selectAll : bindings?.goto;
+  if (table && Object.keys(table).length > 0) {
+    const found = Object.entries(table).find(([, binding]) => matchesHotkey(event, binding))?.[0];
+    return found ? { kind: found as BuildingKind, selectAll: event.shiftKey } : undefined;
+  }
+  // Open-content / profile-less fallback: Ctrl+<letter> cycles, Ctrl+Shift+<letter> selects all.
+  for (const [kind, key] of Object.entries(DEFAULT_BUILDING_KEYS)) {
+    if (!key) continue;
+    if (matchesHotkey(event, { key, control: true, shift: event.shiftKey })) {
+      return { kind: kind as BuildingKind, selectAll: event.shiftKey };
+    }
+  }
+  return undefined;
+}
+
+/** All completed, alive owned buildings of `kind`, ascending by entity ID. */
+export function selectAllOwnedBuildings(
+  state: Pick<ReadonlyGameState, 'entities'>,
+  owner: PlayerId,
+  kind: BuildingKind,
+): number[] {
+  return listOwnedCompletedBuildings(state, owner, kind).map(e => e.id);
 }

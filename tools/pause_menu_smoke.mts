@@ -5,39 +5,19 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import puppeteer, { type Browser } from 'puppeteer';
-import { createServer } from 'vite';
-import { freePort } from './smoke-harness.mjs';
+import { freePort, root, withSmokeSession } from './smoke-harness.mjs';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { runMatch } from '../src/headless/runner.ts';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
 const publicDir = existsSync(`${root}public/imported/aoe2/manifest.json`) ? 'public' : false;
 const port = await freePort();
-const server = await createServer({ root, configFile: `${root}vite.config.ts`, publicDir, logLevel: 'error',
-  server: { host: '127.0.0.1', port, strictPort: true } });
-const errors: string[] = [];
 const fixtures = mkdtempSync(`${root}.local/pause-files-`);
-let browser: Browser | undefined;
 try {
-  await server.listen();
-  const libs = `${homedir()}/.cache/puppeteer/extra-libs/usr/lib/x86_64-linux-gnu`;
-  browser = await puppeteer.launch({ headless: true,
-    env: existsSync(libs) ? { ...process.env, LD_LIBRARY_PATH: libs } : process.env,
-    args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-features=WebGPU'] });
-  const page = await browser.newPage();
-  await page.evaluateOnNewDocument('globalThis.__name = f => f');
-  await page.setViewport({ width: 1280, height: 800 });
-  page.on('pageerror', error => { errors.push(String(error)); console.error(error); });
-  await page.goto(`http://127.0.0.1:${port}/?solo=1&map=arabia&seed=349`, { waitUntil: 'domcontentloaded', timeout: 120_000 });
-  await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000 });
-  const query = (request: object): Promise<any> => page.evaluate(value => (window as any).__empiresDebug(value), request);
-  const until = (expression: string) => page.waitForFunction(async text => {
-    const state = await (window as any).__empiresDebug({ type: 'sim' });
-    return new Function('s', `return ${text}`)(state);
-  }, { timeout: 30_000 }, expression);
+  await withSmokeSession({
+    path: `/?solo=1&map=arabia&seed=349`,
+    initScript: 'globalThis.__name = f => f',
+    server: { port, publicDir },
+  }, async ({ page, errors, debug: query, until }) => {
   const menuShown = () => page.$eval('#menu-dialog', e => !e.classList.contains('hidden'));
   const native = await page.$eval('#menu-dialog', e => e.classList.contains('native-pause'));
   const stack = () => page.$$eval('#menu-dialog .menu-stack button', bs => bs.map(b => ({
@@ -399,7 +379,7 @@ try {
 
   assert.deepEqual(errors, []);
   console.log(`PAUSE MENU SMOKE GREEN (${native ? 'owned materials' : 'open fallback'})`);
+  });
 } finally {
-  try { await browser?.close(); }
-  finally { await server.close(); rmSync(fixtures, { recursive: true, force: true }); }
+  rmSync(fixtures, { recursive: true, force: true });
 }

@@ -1,6 +1,6 @@
 import unittest
 
-from test_import_aoe2 import extracted_content, sld
+from _import_test_helpers import extracted_content, sld
 
 
 class BritonMonasteryImportTest(unittest.TestCase):

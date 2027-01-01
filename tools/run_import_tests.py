@@ -31,18 +31,23 @@ import unittest
 
 # Multi-asset integration suites that do heavy work beyond the shared DAT/content
 # cache (e.g. ArabiaBiomeTest has only 2 methods yet converts 17 2x DDS terrain
-# sheets; UiImportIntegrationTest runs extract_ui twice; AudioImportIntegrationTest
-# decodes full music streams twice). Launching them in wave 1 prevents tail
+# sheets; UiImportIntegrationTest re-runs the UI stage for its reorder-determinism
+# gate; AudioImportIntegrationTest decodes full music streams for its
+# byte-identity gate). Launching them in wave 1 prevents tail
 # stragglers while preserving TestCase-class sharding.
 HEAVY_SHARD_PRIORITY: dict[str, int] = {
     "test_arabia_biomes.ArabiaBiomeTest": 1000,
-    "test_import_aoe2.UiImportIntegrationTest": 900,
-    "test_import_aoe2.ContentImportIntegrationTest": 800,
-    "test_import_aoe2.AudioImportIntegrationTest": 700,
+    "test_import_ui.UiImportIntegrationTest": 900,
+    "test_import_content.ContentImportIntegrationTest": 800,
+    "test_import_audio.AudioImportIntegrationTest": 700,
     "test_building_roster.BuildingRosterTest": 600,
     "test_inca.IncaImportTest": 500,
     "test_sdf_font.OwnedSdfFontTest": 400,
 }
+
+# Split stage modules whose shards read the shared DAT/content cache warmed
+# before forking (#378). The synthetic sld/blends modules never touch it.
+SHARED_CACHE_MODULES = {"test_import_content", "test_import_ui", "test_import_audio"}
 
 
 class DiscoveryError(RuntimeError):
@@ -350,9 +355,9 @@ def _warm_shared_caches_for_fork(shards: list[Shard], out) -> None:
     ignore it here so the individual shards execute and report exact tracebacks.
     """
     modules = {module for shard in shards for module, _, _ in shard.targets}
-    if "test_import_aoe2" not in modules:
+    if not modules & SHARED_CACHE_MODULES:
         return
-    mod = sys.modules.get("test_import_aoe2")
+    mod = sys.modules.get("_import_test_helpers")
     dat_path = getattr(mod, "DAT", None)
     if mod is None or not isinstance(dat_path, Path) or not dat_path.is_file():
         return

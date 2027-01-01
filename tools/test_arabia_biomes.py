@@ -7,7 +7,7 @@ import unittest
 
 from convert_sld import convert_terrain
 from depot import depot_root
-from test_import_aoe2 import DAT, TERRAIN, _dat, extracted_content
+from _import_test_helpers import DAT, TERRAIN, _dat, extracted_content
 
 REPO = Path(__file__).parents[1]
 RMS = depot_root() / 'depot_813784/resources/_common/drs/gamedata_x2/Arabia.rms'

@@ -1,6 +1,6 @@
 """Source-to-consumer contracts for the Briton research closure."""
 import unittest
-from test_import_aoe2 import extracted_content, _dat
+from _import_test_helpers import extracted_content, _dat
 
 
 class BritonResearchTest(unittest.TestCase):

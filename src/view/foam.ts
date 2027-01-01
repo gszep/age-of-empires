@@ -33,6 +33,7 @@ import { isOpenWater } from '../sim/mapgen';
 import type { ReadonlyGameState } from '../sim/types';
 import type { ContentAssets } from './assets';
 import { TILE_H, TILE_W, worldToIso } from './iso';
+import { cornerElevation, ELEVATION_PIXELS } from './terrain-elevation';
 
 /** Frames a second through the roll: the human times DE's at about four seconds a wave. */
 const FRAME_RATE = 28;
@@ -59,7 +60,6 @@ const STRENGTH = 0.4;
  * Forest 48-49, Islands 4-tile puddles) while keeping coastal surf on seas.
  */
 export const MIN_SURF_TILES = 64;
-const ELEVATION_PIXELS = TILE_H / 2;
 
 type Side = '+x' | '-x' | '+y' | '-y';
 
@@ -73,17 +73,6 @@ interface Quad {
   uvs: [number, number][];
   phase: number;
   variant: number;
-}
-
-function cornerElevation(state: ReadonlyGameState, x: number, y: number): number {
-  let total = 0;
-  let count = 0;
-  for (const ty of [y - 1, y]) for (const tx of [x - 1, x]) {
-    if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) continue;
-    total += state.elevation?.[ty * state.width + tx] ?? 0;
-    count++;
-  }
-  return count ? total / count : 0;
 }
 
 function surfWaterMask(state: ReadonlyGameState): Uint8Array {

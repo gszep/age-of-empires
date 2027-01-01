@@ -26,19 +26,21 @@ import {
   UNIT_FAN,
   buildCaptureIndex,
   check,
-  expectedRingRatio,
+  expectedRingPixelWidth,
   findFloatTailLiterals,
   formatReport,
   isFailure,
   isFemaleVillagerId,
   isPureBlackShroud,
   minimapFractionToWorld,
-  ringMeasured,
+  ringDeltaMeasured,
+  ringDeltaStats,
   selectionRingExtent,
   shadowDip,
   summarize,
   worldToMinimapFraction,
   readCliArg,
+  DEFAULT_SWEEP_ZOOM,
 } from './lib.mjs';
 
 /** A free high port chosen here: Vite maps an explicit 0 to its 5173 default,
@@ -126,6 +128,27 @@ const main = async () => {
     }, { id, offsets });
     const waitFrames = ms => new Promise(resume => setTimeout(resume, ms));
     const waitHudSync = () => waitFrames(320);
+    /** A HUD button click that survives the panel rebuilding between finding
+     * the element and pressing it: selection and command re-renders replace
+     * the button node mid-click, which used to abort the whole sweep with
+     * "Node is detached from document". Every attempt is still a real click
+     * on the live button through Puppeteer's trusted input path; only the
+     * transient detachment is retried, and real failures still throw. */
+    const clickHud = async (selector, attempts = 3) => {
+      let lastError;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+          const handle = await page.waitForSelector(selector, { visible: true, timeout: 6000 });
+          await handle.click();
+          return;
+        } catch (error) {
+          lastError = error;
+          if (!/detached|not found|Cannot find/i.test(String(error))) throw error;
+          await waitFrames(200);
+        }
+      }
+      throw lastError;
+    };
 
     /** Composite the WebGPU battlefield readback with the live `#hud` DOM onto
      * one PNG (Playwright/Puppeteer `page.screenshot()` can read blank on raw
@@ -380,7 +403,7 @@ const main = async () => {
       await q({ type: 'command', command: { kind: 'stop', player: 1, entityIds: allVillagers.map(v => v.id) } });
       await q({ type: 'select', ids: [vBuild.id] });
       await until(async () => !!(await page.$('[data-command="page-economic"]')), 6000);
-      await page.click('[data-command="page-economic"]');
+      await clickHud('[data-command="page-economic"]');
       await until(async () => !!(await page.$('[data-command="build-house"]')), 6000);
 
       // #409 check 1: re-selecting another villager resets buildPage back to root (`page-economic` visible).
@@ -395,15 +418,17 @@ const main = async () => {
       // #406 check 1: right-click while `buildMode` is active exits `buildMode` cleanly (`[data-command="cancel"]` gone).
       await q({ type: 'select', ids: [vBuild.id] });
       await until(async () => !!(await page.$('[data-command="page-economic"]')), 6000);
-      await page.click('[data-command="page-economic"]');
+      await clickHud('[data-command="page-economic"]');
       await until(async () => !!(await page.$('[data-command="build-house"]')), 6000);
-      await page.click('[data-command="build-house"]');
+      await clickHud('[data-command="build-house"]');
       await until(async () => !!(await page.$('[data-command="cancel"]')), 6000);
       await q({ type: 'look', rect: [tc.position.x, tc.position.y] });
       await waitFrames(300);
       await page.mouse.click(Math.round(viewport.width / 2 + 120), Math.round(viewport.height / 2 + 40), { button: 'right' });
-      await waitHudSync();
-      const rightClickExitedBuildMode = !(await page.$('[data-command="cancel"]'));
+      // The exit clears the cancel button on the next HUD tick; wait for the
+      // final state instead of racing a single 320 ms read.
+      const rightClickExitedBuildMode = await until(async () =>
+        !(await page.$('[data-command="cancel"]')), 4000);
       add(buildFlow, 'right-click exits active buildMode cleanly (#406)',
         rightClickExitedBuildMode,
         `cancel button still present: ${!rightClickExitedBuildMode}`);
@@ -427,9 +452,9 @@ const main = async () => {
         await page.evaluate(() => document.querySelector('[data-command="build-house"]')?.click());
         await until(async () => !!(await page.$('[data-command="cancel"]')), 6000);
         await page.mouse.click(spotA.sx, spotA.sy);
-        await waitHudSync();
-        const resetAfterPlace = !!(await page.$('[data-command="page-economic"]'))
-          && !(await page.$('[data-command="cancel"]'));
+        const resetAfterPlace = await until(async () =>
+          !!(await page.$('[data-command="page-economic"]'))
+          && !(await page.$('[data-command="cancel"]')), 4000);
         add(buildFlow, 'non-Shift building placement resets build menu to root (#409)',
           resetAfterPlace,
           `page-economic=${!!(await page.$('[data-command="page-economic"]'))}, cancel=${!!(await page.$('[data-command="cancel"]'))}`);
@@ -459,7 +484,9 @@ const main = async () => {
         // Shift+right-click a ground waypoint after Shift-placing:
         await page.mouse.click(Math.round(viewport.width / 2 + 110), Math.round(viewport.height / 2 - 40), { button: 'right' });
         await page.keyboard.up('Shift');
-        await waitHudSync();
+        // The queued orders are visible immediately; buildMode's clear lands
+        // on the next HUD tick, so wait for the cancel button to go.
+        await until(async () => !(await page.$('[data-command="cancel"]')), 4000);
         const builderSnap = await page.evaluate(async id => {
           const s = await window.__empiresDebug({ type: 'snapshot' });
           const u = s.entities.find(e => e.id === id);
@@ -489,8 +516,8 @@ const main = async () => {
         };
       });
       const armed = () => page.$eval('[data-map="flare"]', e => e.classList.contains('active'));
-      const ensureArmed = async () => { if (!(await armed())) await page.click('[data-map="flare"]'); };
-      const disarm = async () => { if (await armed()) await page.click('[data-map="flare"]'); };
+      const ensureArmed = async () => { if (!(await armed())) await clickHud('[data-map="flare"]'); };
+      const disarm = async () => { if (await armed()) await clickHud('[data-map="flare"]'); };
       const ringsNear = async world => {
         const shape = await q({ type: 'snapshot' });
         const aim = worldToMinimapFraction(world.x, world.y, shape.width, shape.height,
@@ -530,12 +557,10 @@ const main = async () => {
         JSON.stringify((await q({ type: 'sim' })).selected) === JSON.stringify(selectedBefore),
         `selection ${JSON.stringify(selectedBefore)} -> ${JSON.stringify((await q({ type: 'sim' })).selected)}`);
       await q({ type: 'select', ids: [villager.id] });
-      if (await page.$('[data-command="page-back"]')) await page.click('[data-command="page-back"]');
-      await page.waitForSelector('[data-command="page-economic"]', { visible: true, timeout: 8000 });
-      await page.click('[data-command="page-economic"]');
-      await page.waitForSelector('[data-command="build-house"]', { visible: true, timeout: 8000 });
-      await page.click('[data-command="build-house"]');
-      await page.waitForSelector('[data-command="cancel"]', { visible: true, timeout: 8000 });
+      if (await page.$('[data-command="page-back"]')) await clickHud('[data-command="page-back"]');
+      await clickHud('[data-command="page-economic"]');
+      await clickHud('[data-command="build-house"]');
+      await until(async () => !!(await page.$('[data-command="cancel"]')), 6000);
       await ensureArmed();
       await page.keyboard.press('Escape');
       await waitFrames(300);
@@ -691,20 +716,31 @@ const main = async () => {
           const el = document.querySelector('#selection-content .portrait, #selection-content [style*="textures/ingame/units/"]');
           return el ? (el.getAttribute('style') ?? '') : document.querySelector('#selection-content')?.innerHTML ?? '';
         });
+        /** The panel rebuild is signature-gated and lands on a HUD tick, so a
+         * fresh data URI can still be the PREVIOUS selection's portrait. Wait
+         * for a portrait that DIFFERS from whatever was shown before the
+         * selection — that is the newly selected villager's own icon. */
+        const portraitAfterReselect = async previous => {
+          const settled = await until(async () => {
+            const style = await readPortraitBg();
+            return style.includes('data:image/png;base64,') && style !== previous ? style : false;
+          }, 4000);
+          return settled ?? (await readPortraitBg());
+        };
+        const styleBefore = await readPortraitBg();
         await q({ type: 'select', ids: [femaleEnt.id] });
-        await waitHudSync();
-        const femaleBg = await readPortraitBg();
+        const femaleBg = await portraitAfterReselect(styleBefore);
         let maleBg = '';
         if (maleEnt) {
           await q({ type: 'select', ids: [maleEnt.id] });
-          await waitHudSync();
-          maleBg = await readPortraitBg();
+          maleBg = await portraitAfterReselect(femaleBg);
         }
         const usesFemaleIcon = (femaleBg.includes(`/${femalePad}_`) && !femaleBg.includes(`/${malePad}_`))
           || (femaleBg.includes('data:image/png;base64,') && maleBg.includes('data:image/png;base64,') && femaleBg !== maleBg);
         add(portraitsGroup, 'idle female villager displays female HUD portrait (#407)',
           usesFemaleIcon,
-          `villager #${femaleEnt.id} (seed ${matchSeed}) female!=male: ${femaleBg !== maleBg}, style: ${femaleBg.slice(0, 90)}`);
+          `villager #${femaleEnt.id} (seed ${matchSeed}) female!=male: ${femaleBg !== maleBg},`
+            + ` male portrait rendered: ${maleBg.includes('data:image/png;base64,')}, style: ${femaleBg.slice(0, 90)}`);
       } else {
         add(portraitsGroup, 'idle female villager displays female HUD portrait (#407)',
           false,
@@ -715,77 +751,92 @@ const main = async () => {
       await waitHudSync();
       await recordCapture('07-multi-select-villagers', { lookAt: tc.position });
 
-      // ---- Captures 02 (sloped farms) & 03 (gold camp) for the 8-view Visual Oracle ----
-      if (captureDir) {
-        const farmFocus = await page.evaluate(async () => {
-          const s = await window.__empiresDebug({ type: 'snapshot' });
-          const home = s.entities.find(e => e.kind === 'town-center' && e.owner === 1).position;
-          const farm = s.entities.find(e => !e.dead && e.kind === 'farm');
-          return farm ? farm.position : { x: home.x + 3, y: home.y + 3 };
-        });
-        await q({ type: 'look', rect: [farmFocus.x, farmFocus.y] });
-        await waitFrames(350);
-        await recordCapture('02-sloped-farms', { lookAt: farmFocus });
-
-        await page.keyboard.press('F4');
-        await waitFrames(250);
-        const goldFocus = await page.evaluate(async () => {
-          const s = await window.__empiresDebug({ type: 'snapshot' });
-          const home = s.entities.find(e => e.kind === 'town-center' && e.owner === 1).position;
-          const gold = s.entities
-            .filter(e => !e.dead && e.kind === 'resource' && e.node === 'gold')
-            .sort((a, b) => Math.hypot(a.position.x - home.x, a.position.y - home.y)
-              - Math.hypot(b.position.x - home.x, b.position.y - home.y))[0];
-          return gold ? gold.position : home;
-        });
-        await q({ type: 'look', rect: [goldFocus.x, goldFocus.y] });
-        await waitFrames(350);
-        await recordCapture('03-gold-camp', { lookAt: goldFocus });
-        await page.keyboard.press('F4');
-        await waitFrames(250);
-      }
-
       // ---- selection ring size ratio ----
       const rings = 'selection ring size';
-      const ringWidth = async id => {
+      /** Matched cream-pixel mask of the readback window, as a row-major
+       * 0/1 string the lib helpers can diff. */
+      const ringMask = async id => page.evaluate(async id => {
+        const info = (await window.__empiresDebug({ type: 'entities', id })).entities[0];
+        const shot = await window.__empiresDebug({
+          type: 'pixels',
+          rect: [Math.round(info.screen.x - 64), Math.round(info.screen.y - 36), 128, 72],
+          png: true,
+        });
+        const image = new Image();
+        image.src = `data:image/png;base64,${shot.png}`;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = shot.width;
+        canvas.height = shot.height;
+        const context = canvas.getContext('2d');
+        context.drawImage(image, 0, 0);
+        const data = context.getImageData(0, 0, shot.width, shot.height).data;
+        let mask = '';
+        for (let i = 0; i < data.length; i += 4) {
+          mask += data[i + 3] > 0 && Math.abs(data[i] - 245) <= 24
+            && Math.abs(data[i + 1] - 240) <= 24 && Math.abs(data[i + 2] - 220) <= 24 ? '1' : '0';
+        }
+        return { mask, width: shot.width, height: shot.height };
+      }, id);
+      /** Measure one unit's ring as the selected-vs-unselected delta: the
+       * paused scene is static, so terrain scatter, house plaster and farm
+       * furrows cancel out and only the ring appears. */
+      const ringDelta = async id => {
+        await q({ type: 'select', ids: [] });
         const entity = (await q({ type: 'entities', id })).entities[0];
         await q({ type: 'look', rect: [entity.position.x, entity.position.y] });
         await waitFrames(700);
-        return page.evaluate(async id => {
-          const info = (await window.__empiresDebug({ type: 'entities', id })).entities[0];
-          const shot = await window.__empiresDebug({
-            type: 'pixels',
-            rect: [Math.round(info.screen.x - 64), Math.round(info.screen.y - 36), 128, 72],
-            png: true,
-          });
-          const image = new Image();
-          image.src = `data:image/png;base64,${shot.png}`;
-          await image.decode();
-          const canvas = document.createElement('canvas');
-          canvas.width = shot.width;
-          canvas.height = shot.height;
-          const context = canvas.getContext('2d');
-          context.drawImage(image, 0, 0);
-          const data = context.getImageData(0, 0, shot.width, shot.height).data;
-          let minX = 1e9;
-          let maxX = -1;
-          let count = 0;
-          for (let i = 0; i < data.length; i += 4) {
-            if (data[i + 3] > 0 && Math.abs(data[i] - 245) <= 24
-              && Math.abs(data[i + 1] - 240) <= 24 && Math.abs(data[i + 2] - 220) <= 24) {
-              const x = (i / 4) % shot.width;
-              minX = Math.min(minX, x);
-              maxX = Math.max(maxX, x);
-              count++;
-            }
-          }
-          return { width: maxX >= 0 ? maxX - minX + 1 : 0, count };
-        }, id);
+        const before = await ringMask(id);
+        await q({ type: 'select', ids: [id] });
+        await waitFrames(700);
+        const after = await ringMask(id);
+        const extent = id === villager.id ? villagerExtent : scoutExtent;
+        return ringDeltaStats(before.mask, after.mask, before.width, before.height,
+          extent, DEFAULT_SWEEP_ZOOM);
       };
-      await q({ type: 'select', ids: [villager.id] });
-      const villagerRing = await ringWidth(villager.id);
-      await q({ type: 'select', ids: [scout.id] });
-      const scoutRing = await ringWidth(scout.id);
+      // Measure on controlled bare ground. The opening houses, and later the
+      // staged mill and farms, put cream plaster and tan furrows inside the
+      // wide readback window, where they masquerade as ring pixels and wreck
+      // the ratio. Park both units on a verified empty grass spot first, via
+      // real move orders, and measure only once both stand idle there.
+      const ringStage = await page.evaluate(home => window.__empiresDebug({ type: 'snapshot' }).then(s => {
+        const water = [1, 4, 15, 22, 23, 28, 57, 58, 95, 96];
+        for (let ring = 5; ring <= 9; ring += 0.5) {
+          for (let a = 0; a < 16; a++) {
+            const wx = Math.round(home.x + Math.cos(a * Math.PI / 8) * ring);
+            const wy = Math.round(home.y + Math.sin(a * Math.PI / 8) * ring);
+            if (wx < 4 || wy < 4 || wx > s.width - 4 || wy > s.height - 4) continue;
+            let wet = false;
+            for (let ty = wy - 2; ty <= wy + 2; ty++)
+              for (let tx = wx - 2; tx <= wx + 2; tx++)
+                if (water.includes(s.terrain[ty * s.width + tx])) wet = true;
+            if (wet) continue;
+            if (s.entities.some(e => !e.dead
+              && Math.hypot(e.position.x - wx, e.position.y - wy) < 2.5)) continue;
+            return { x: wx + 0.5, y: wy + 0.5 };
+          }
+        }
+        return null;
+      }), tc.position);
+      let ringsStaged = false;
+      if (ringStage) {
+        await q({ type: 'command', command:
+          { kind: 'stop', player: 1, entityIds: [villager.id, scout.id] } });
+        const staged = await q({ type: 'command', command:
+          { kind: 'order', player: 1, entityIds: [villager.id, scout.id], target: ringStage } });
+        if (staged?.ok) {
+          if ((await q({ type: 'sim' })).connection.paused) await page.keyboard.press('F3');
+          ringsStaged = await until(async () => {
+            const pair = (await q({ type: 'entities', owner: 1 })).entities
+              .filter(e => [villager.id, scout.id].includes(e.id));
+            return pair.length === 2 && pair.every(e => e.order === 'idle'
+              && Math.hypot(e.position.x - ringStage.x, e.position.y - ringStage.y) <= 1.2);
+          }, 60000);
+          if (!(await q({ type: 'sim' })).connection.paused) await page.keyboard.press('F3');
+        }
+      }
+      // Extents first: the delta measurement verifies each ring against its
+      // own outline extent.
       const unitRules = await q({ type: 'snapshot' });
       const [villagerRadius, scoutRadius] = ['villager', 'scout-cavalry']
         .map(kind => unitRules.rules.units[kind].radius);
@@ -793,16 +844,19 @@ const main = async () => {
       const scoutSelection = manifestEntities['scout-cavalry']?.selection;
       const villagerExtent = selectionRingExtent(villagerSelection, villagerRadius);
       const scoutExtent = selectionRingExtent(scoutSelection, scoutRadius);
-      const expectedRatio = expectedRingRatio(
-        villagerSelection, scoutSelection, villagerRadius, scoutRadius);
-      const measured = scoutRing.width / villagerRing.width;
-      add(rings, 'rings measured on both units', ringMeasured(villagerRing) && ringMeasured(scoutRing),
-        `villager ${villagerRing.width}px over ${villagerRing.count} px, scout ${scoutRing.width}px over ${scoutRing.count} px`);
-      add(rings, 'ring scales with the unit selection outline',
-        ringMeasured(villagerRing) && ringMeasured(scoutRing)
-        && Math.abs(measured - expectedRatio) <= 0.25,
-        `scout/villager ring width ${measured.toFixed(3)}, expected ≈ ${expectedRatio.toFixed(3)}`
-        + ` (outlines ${villagerExtent} villager, ${scoutExtent} scout)`);
+      const villagerRing = await ringDelta(villager.id);
+      const scoutRing = await ringDelta(scout.id);
+      add(rings, 'rings measured on both units', ringDeltaMeasured(villagerRing) && ringDeltaMeasured(scoutRing),
+        `staged on bare ground: ${ringsStaged ? `yes at ${JSON.stringify(ringStage)}` : 'no (measured in place)'};`
+        + ` villager delta ${villagerRing.inAnnulus}/${villagerRing.deltaCount} px in annulus,`
+        + ` scout delta ${scoutRing.inAnnulus}/${scoutRing.deltaCount} px`);
+      add(rings, 'each selection ring renders at its selection outline extent',
+        ringDeltaMeasured(villagerRing) && ringDeltaMeasured(scoutRing)
+        && Math.abs(villagerRing.width - villagerRing.expectedWidth) <= 4
+        && Math.abs(scoutRing.width - scoutRing.expectedWidth) <= 4,
+        `villager ring ${villagerRing.width}px (expected ${villagerRing.expectedWidth.toFixed(1)}),`
+        + ` scout ring ${scoutRing.width}px (expected ${scoutRing.expectedWidth.toFixed(1)}),`
+        + ` outlines ${villagerExtent} villager, ${scoutExtent} scout`);
 
       // ---- standing tree and unit shadows ----
       const shadows = 'shadows';
@@ -841,6 +895,378 @@ const main = async () => {
       add(shadows, 'villager casts a shadow', villagerDip.dip >= 15,
         `fan dip ${villagerDip.dip} (median ${villagerDip.median}, min ${villagerDip.min})`);
       await page.keyboard.press('F4');
+      // ---- Captures 02 (sloped farms) & 03 (gold camp) for the 8-view Visual Oracle ----
+      // Batch 16A found both focuses degraded: 02 framed bare ground because no
+      // farm entity exists at tick 26, and 03 centred on pond/forest instead of
+      // the gold pile. Both are fixed by playing the game through its public
+      // command surface first — a real Mill (the farm's #405 prerequisite)
+      // built beside the Town Center, real farms raised around it, and
+      // villagers genuinely tasked to the nearest player-1 gold pile — so each
+      // capture frames the scene it is named for. Wood is topped up with the
+      // sim's own testing resource cheat (the Ctrl+Alt+R command) because the
+      // sections above spend the opening 200; the scene itself is built by
+      // real builders at legal sites.
+      if (captureDir) {
+        const farmGroup = 'visual oracle farm capture (02)';
+        const workers = await units('villager');
+        await q({ type: 'command', command: { kind: 'stop', player: 1, entityIds: workers.map(v => v.id) } });
+        await q({ type: 'command', command: { kind: 'cheat-resources', player: 1 } });
+        /** Candidate .5-grid sites: the sweep only pre-filters water and
+         * standing blockers; the sim's own `placementLegal` stays the single
+         * judge through the real build command. */
+        const siteCandidates = (centerX, centerY, minRing, maxRing) => page.evaluate(
+          ({ home, minRing, maxRing }) => window.__empiresDebug({ type: 'snapshot' }).then(s => {
+            const water = [1, 4, 15, 22, 23, 28, 57, 58, 95, 96];
+            const blockers = s.entities.filter(e => !e.dead && e.kind !== 'villager'
+              && e.kind !== 'scout-cavalry' && e.kind !== 'sheep')
+              .map(e => ({ x: e.position.x, y: e.position.y, r: Math.max(e.radius ?? 0.5, 0.5) }));
+            const spots = [];
+            for (let ring = minRing; ring <= maxRing; ring += 0.5) {
+              for (let a = 0; a < 16; a++) {
+                const wx = Math.round(home.x + Math.cos(a * Math.PI / 8) * ring) + 0.5;
+                const wy = Math.round(home.y + Math.sin(a * Math.PI / 8) * ring) + 0.5;
+                if (wx < 3 || wy < 3 || wx > s.width - 3 || wy > s.height - 3) continue;
+                let wet = false;
+                for (let ty = Math.floor(wy - 1.6); ty <= Math.ceil(wy + 1.6); ty++) {
+                  for (let tx = Math.floor(wx - 1.6); tx <= Math.ceil(wx + 1.6); tx++) {
+                    if (water.includes(s.terrain[ty * s.width + tx])) wet = true;
+                  }
+                }
+                if (wet) continue;
+                // Footprint-overlap box test (candidate half-extent 1.5), the
+                // same shape `placementLegal` judges with, so mill-adjacent
+                // farm clusters stay in the candidate list.
+                if (blockers.some(b => Math.abs(b.x - wx) < b.r + 1.5
+                  && Math.abs(b.y - wy) < b.r + 1.5)) continue;
+                spots.push({ x: wx, y: wy });
+              }
+            }
+            return spots;
+          }), { home: { x: centerX, y: centerY }, minRing, maxRing });
+        /** Try candidates in order until the sim accepts one; the first
+         * accepted build wins and later candidates stay untouched. The
+         * pre-filter mirrors the sim's own footprint-overlap box test
+         * (farm half-extent 1.5) instead of a loose Euclidean ring, so
+         * classic mill-adjacent farm clusters stay candidates while true
+         * overlaps are skipped; `placementLegal` still judges for real. */
+        const stageBuilding = async (building, builderIds, minRing, maxRing, around) => {
+          for (const spot of await siteCandidates(around.x, around.y, minRing, maxRing)) {
+            const result = await q({ type: 'command', command:
+              { kind: 'build', player: 1, builderIds, building, target: spot } });
+            if (result?.ok) return spot;
+          }
+          return null;
+        };
+        /** Completed means `buildProgress === undefined` again; construction
+         * advances only on ticks, so wait in real time at the match's speed. */
+        const constructionsSettled = async (kind, spots) => spots.length ? until(async () => {
+          const built = (await q({ type: 'entities', kind, owner: 1 })).entities
+            .filter(f => !f.dead);
+          return built.length >= spots.length
+            && built.every(f => f.buildProgress === undefined) ? built : false;
+        }, 120000) : null;
+        if ((await q({ type: 'sim' })).connection.paused) await page.keyboard.press('F3');
+        // The mill first, and COMPLETED before any farm: a farm's build
+        // command is refused while its mill prerequisite is still a
+        // foundation (#405 — unfinished foundations do not satisfy it).
+        const millBuilders = workers.slice(0, 2).map(v => v.id);
+        const millSpot = millBuilders.length
+          ? await stageBuilding('mill', millBuilders, 4, 8, tc.position) : null;
+        const millSettled = millSpot ? await constructionsSettled('mill', [millSpot]) : null;
+        // Farms cluster round the mill like a real camp, TC in frame.
+        const farmAround = millSpot ?? { x: tc.position.x + 3, y: tc.position.y + 3 };
+        const farmSpots = [];
+        const spotA = millSpot && millSettled && millBuilders.length
+          ? await stageBuilding('farm', millBuilders, 2, 4.5, farmAround) : null;
+        if (spotA) farmSpots.push(spotA);
+        const rearBuilders = workers.slice(2).map(v => v.id);
+        const spotB = millSpot && millSettled && rearBuilders.length
+          ? await stageBuilding('farm', rearBuilders, 2, 5, farmAround) : null;
+        if (spotB) farmSpots.push(spotB);
+        const farmsSettled = await constructionsSettled('farm', farmSpots);
+        // A farmer working the nearest finished farm makes the scene live.
+        if (farmSpots.length) {
+          const [farmer] = await units('villager');
+          if (farmer) {
+            await q({ type: 'command', command: { kind: 'order', player: 1, entityIds: [farmer.id],
+              target: farmSpots[0], targetId: (await q({ type: 'entities', kind: 'farm', owner: 1 })).entities
+                .filter(f => !f.dead && f.buildProgress === undefined)[0]?.id } });
+            await waitFrames(1500);
+          }
+        }
+        const sceneCenter = farmSpots.length && millSpot
+          ? {
+            x: (tc.position.x + millSpot.x + farmSpots.reduce((sum, p) => sum + p.x, 0) / farmSpots.length) / 3,
+            y: (tc.position.y + millSpot.y + farmSpots.reduce((sum, p) => sum + p.y, 0) / farmSpots.length) / 3,
+          }
+          : { x: tc.position.x + 3, y: tc.position.y + 3 };
+        await q({ type: 'look', rect: [sceneCenter.x, sceneCenter.y] });
+        await waitFrames(400);
+        const farmsInView = (await q({ type: 'entities', kind: 'farm', owner: 1 })).entities
+          .filter(f => !f.dead);
+        await recordCapture('02-sloped-farms', { lookAt: sceneCenter });
+        add(farmGroup, '02-sloped-farms shows a real completed mill and farms beside the town center',
+          !!millSpot && !!millSettled && farmSpots.length > 0 && !!farmsSettled,
+          millSpot
+            ? `mill at ${JSON.stringify(millSpot)} ${millSettled ? 'complete' : 'UNFINISHED'};`
+              + ` farms ${JSON.stringify(farmSpots)} ${farmsSettled ? 'complete' : farmSpots.length ? 'UNFINISHED' : 'none accepted'}`
+            : 'no legal mill site accepted by the sim near the town center'
+              + ' (farms are refused without a completed mill, #405)');
+        add(farmGroup, '02-sloped-farms frames the farm terrain on screen at the look center',
+          farmsInView.some(f => f.onScreen && (f.patchVisible || f.bodyVisible)),
+          `${farmsInView.filter(f => f.onScreen).length}/${farmsInView.length} farm(s) on screen;`
+            + ` patches ${JSON.stringify(farmsInView.map(f => [f.patchSlot ?? null, f.patchVisible ?? null]))}`);
+
+        // ---- capture 03: villagers genuinely mining the nearest player gold ----
+        const goldGroup = 'visual oracle gold capture (03)';
+        await page.keyboard.press('F4');
+        await waitFrames(250);
+        const goldPile = await page.evaluate(async () => {
+          const s = await window.__empiresDebug({ type: 'snapshot' });
+          const home = s.entities.find(e => e.kind === 'town-center' && e.owner === 1).position;
+          return s.entities
+            .filter(e => !e.dead && e.kind === 'resource' && e.node === 'gold' && (e.amount ?? 0) > 0)
+            .map(g => ({ id: g.id, position: g.position, radius: g.radius ?? 1.5,
+              d: Math.hypot(g.position.x - home.x, g.position.y - home.y) }))
+            .sort((a, b) => a.d - b.d)[0] ?? null;
+        });
+        const minerIds = workers.slice(0, 2).map(v => v.id);
+        let goldOrder = null;
+        if (goldPile && minerIds.length) {
+          await q({ type: 'command', command: { kind: 'stop', player: 1, entityIds: minerIds } });
+          goldOrder = await q({ type: 'command', command: {
+            kind: 'order', player: 1, entityIds: minerIds,
+            target: goldPile.position, targetId: goldPile.id } });
+        }
+        // On the pile means at it AND mid-gather. `entities[].order` is the
+        // order kind as a string; the stand-off is measured from the pile's
+        // centre plus its own radius, since miners stand at its edge.
+        const minersMining = goldOrder?.ok ? await until(async () => {
+          const atPile = (await q({ type: 'entities', kind: 'villager', owner: 1 })).entities
+            .filter(m => minerIds.includes(m.id) && m.order === 'gather'
+              && Math.hypot(m.position.x - goldPile.position.x,
+                m.position.y - goldPile.position.y) <= goldPile.radius + 1.2);
+          return atPile.length >= minerIds.length ? atPile : false;
+        }, 30000) : null;
+        const goldFocus = goldPile ? goldPile.position
+          : (await page.evaluate(async () => {
+            const s = await window.__empiresDebug({ type: 'snapshot' });
+            return s.entities.find(e => e.kind === 'town-center' && e.owner === 1).position;
+          }));
+        await q({ type: 'look', rect: [goldFocus.x, goldFocus.y] });
+        await waitFrames(450);
+        const goldEntity = goldPile
+          ? (await q({ type: 'entities', id: goldPile.id })).entities[0] : null;
+        const minersInView = (await q({ type: 'entities', kind: 'villager', owner: 1 })).entities
+          .filter(m => minerIds.includes(m.id));
+        await recordCapture('03-gold-camp', { lookAt: goldFocus });
+        add(goldGroup, '03-gold-camp has villagers tasked to the nearest player gold pile',
+          !!goldPile && goldOrder?.ok === true,
+          goldPile ? `gold #${goldPile.id} at ${goldPile.position.x.toFixed(1)},${goldPile.position.y.toFixed(1)}`
+            + ` (${goldPile.d.toFixed(1)} tiles from TC); order ${JSON.stringify(goldOrder)}`
+            : 'no gold pile found near the town center');
+        add(goldGroup, '03-gold-camp frames villagers mining at the gold pile',
+          !!minersMining && minersInView.filter(m => m.onScreen && (m.bodyVisible || m.rendered)).length > 0
+          && goldEntity?.onScreen === true,
+          minersMining
+            ? `${minersMining.length} villager(s) gathering within ${(goldPile.radius + 1.2).toFixed(1)} tiles of gold #${goldPile.id};`
+              + ` ${minersInView.filter(m => m.onScreen).length} on screen`
+            : 'miners never settled on the pile in time');
+        await page.keyboard.press('F4');
+        await waitFrames(250);
+        if (!(await q({ type: 'sim' })).connection.paused) await page.keyboard.press('F3');
+      }
+
+      // ---- Batch 16B flagship UX keys, driven by real keyboard & mouse only ----
+      // F1 hotkey guide, F2 tech tree, F11 match clock, and Ctrl+1/1 control
+      // groups are the wave's headline features; every action here is the
+      // player's own input (key presses and clicks), with the debug protocol
+      // used only to read state back and select nothing for the user (#328).
+      const ux = 'Batch 16B UX keyboard features';
+      const errorsBeforeUx = errors.length;
+      /** Split "the key never reached the page" from "the handler ignored it":
+       * a raw document-level listener records every keydown, independent of
+       * the game's own handler, and `elementFromPoint` names whatever actually
+       * sits under a battlefield click. */
+      await page.evaluate(() => {
+        window.__sweepKeys = [];
+        document.addEventListener('keydown', event => window.__sweepKeys.push(event.key), true);
+      });
+      /** Everything that can swallow a keypress: an open `<dialog>` modal or
+       * the pause menu. Found open means a finding in its own right, and the
+       * recovery below uses the player's own keys (F10, Escape) — never a
+       * DOM hack. */
+      const inputBlockers = () => page.evaluate(() => ({
+        dialogs: [...document.querySelectorAll('dialog')].filter(d => d.open).map(d => d.id),
+        menu: !document.getElementById('menu-dialog')?.classList.contains('hidden'),
+      }));
+      const stuck = await inputBlockers();
+      add(ux, 'no modal is stuck open entering the keyboard checks',
+        !stuck.menu && stuck.dialogs.length === 0,
+        stuck.menu || stuck.dialogs.length
+          ? `menu=${stuck.menu}, dialogs=${JSON.stringify(stuck.dialogs)}`
+          : 'clean');
+      if (stuck.menu) { await page.keyboard.press('F10'); await waitFrames(350); }
+      for (let i = 0; i < stuck.dialogs.length; i++) {
+        await page.keyboard.press('Escape');
+        await waitFrames(280);
+      }
+      const dialogState = id => page.evaluate(dialogId => {
+        const dialog = document.getElementById(dialogId);
+        if (!(dialog instanceof HTMLDialogElement)) return null;
+        return { open: dialog.open, height: dialog.getBoundingClientRect().height,
+          text: (dialog.textContent ?? '').replace(/\s+/g, ' ').trim(),
+          rows: dialog.querySelectorAll('.hotkey-guide-row, .techtree-node').length };
+      }, id);
+
+      // F1: Quick Controls & Hotkeys reference modal.
+      await page.keyboard.press('F1');
+      const guideOpen = await until(async () =>
+        !!(await dialogState('hotkey-guide-dialog'))?.open, 5000);
+      const keysSeen = await page.evaluate(() => window.__sweepKeys);
+      const guideBody = (await dialogState('hotkey-guide-dialog'));
+      add(ux, 'F1 opens the Quick Controls & Hotkeys modal (visible, non-empty)',
+        !!guideOpen && !!guideBody && guideBody.height > 0 && guideBody.rows >= 20
+        && guideBody.text.length > 100,
+        guideBody ? `${guideBody.rows} hotkey rows, ${guideBody.text.length} chars,`
+          + ` "${guideBody.text.slice(0, 60)}…"` : `the dialog never opened; keys seen at document:`
+            + ` ${JSON.stringify(keysSeen)}`);
+      if (guideOpen) {
+        await page.keyboard.press('Escape');
+        const guideClosed = await until(async () =>
+          !(await dialogState('hotkey-guide-dialog'))?.open, 5000);
+        add(ux, 'Escape closes the Quick Controls & Hotkeys modal', !!guideClosed,
+          `still open after Escape: ${(await dialogState('hotkey-guide-dialog'))?.open ?? 'no dialog'}`);
+      }
+
+      // F2: Technology Tree modal (owned publication ships per-civ trees).
+      await page.keyboard.press('F2');
+      const treeOpen = await until(async () =>
+        !!(await dialogState('techtree-dialog'))?.open, 6000);
+      const treeBody = (await dialogState('techtree-dialog'));
+      add(ux, 'F2 opens the Tech Tree modal (visible, non-empty)',
+        !!treeOpen && !!treeBody && treeBody.height > 0 && treeBody.rows >= 10
+        && treeBody.text.length > 100,
+        treeBody ? `${treeBody.rows} tech-tree nodes, ${treeBody.text.length} chars,`
+          + ` "${treeBody.text.slice(0, 60)}…"` : 'the dialog never opened'
+            + ' (missing owned tech-tree data or civ key)');
+      if (treeOpen) {
+        await page.keyboard.press('Escape');
+        const treeClosed = await until(async () =>
+          !(await dialogState('techtree-dialog'))?.open, 5000);
+        add(ux, 'Escape closes the Tech Tree modal', !!treeClosed,
+          `still open after Escape: ${(await dialogState('techtree-dialog'))?.open ?? 'no dialog'}`);
+      }
+      add(ux, 'F1/F2 modal round-trips add zero page errors',
+        errors.length === errorsBeforeUx, errors.length
+          ? errors.slice(errorsBeforeUx, errorsBeforeUx + 3).join(' | ') : 'none');
+
+      // F11: Match Clock & Speed HUD readout, on then off again.
+      await page.keyboard.press('F11');
+      await waitHudSync();
+      const clockShown = await page.evaluate(() => {
+        const panel = document.getElementById('match-clock');
+        if (!panel) return null;
+        return { hidden: panel.hidden,
+          time: panel.querySelector('[data-clock-time]')?.textContent ?? '',
+          speed: panel.querySelector('[data-clock-speed]')?.textContent ?? '' };
+      });
+      add(ux, 'F11 shows the Match Clock & Speed HUD readout',
+        !!clockShown && clockShown.hidden === false && clockShown.time.length > 0
+        && /\dx/.test(clockShown.speed),
+        clockShown ? `hidden=${clockShown.hidden}, "${clockShown.time} ${clockShown.speed}"`
+          : 'no #match-clock element');
+      await page.keyboard.press('F11');
+      await waitHudSync();
+      const clockHidden = await page.evaluate(() =>
+        document.getElementById('match-clock')?.hidden ?? null);
+      add(ux, 'F11 hides the Match Clock & Speed HUD readout again', clockHidden === true,
+        `hidden after second F11: ${String(clockHidden)}`);
+
+      // Control groups: a real click selects the Town Center, Ctrl+1 assigns
+      // group 1, a click on open ground deselects, and 1 recalls the group.
+      await q({ type: 'look', rect: [tc.position.x, tc.position.y] });
+      await waitFrames(400);
+      const tcScreen = (await q({ type: 'entities', id: tc.id })).entities[0]?.screen;
+      if (tcScreen && tcScreen.x > 0 && tcScreen.x < viewport.width
+        && tcScreen.y > 0 && tcScreen.y < viewport.height) {
+        const topAtTc = await page.evaluate(({ x, y }) => {
+          const element = document.elementFromPoint(x, y);
+          return element ? `${element.tagName}${element.id ? `#${element.id}` : ''}`
+            + `${element.className && typeof element.className === 'string' ? `.${element.className.split(' ')[0]}` : ''}` : 'none';
+        }, tcScreen);
+        await page.mouse.click(tcScreen.x, tcScreen.y);
+        const picked = await until(async () =>
+          (await q({ type: 'sim' })).selected.includes(tc.id), 5000);
+        add(ux, 'clicking the Town Center selects it', !!picked,
+          `selected ${JSON.stringify((await q({ type: 'sim' })).selected)};`
+            + ` element at the TC point: ${topAtTc}`);
+        await page.keyboard.down('Control');
+        await page.keyboard.press('1');
+        await page.keyboard.up('Control');
+        await waitHudSync();
+        const assignToast = await page.evaluate(() =>
+          [...document.querySelectorAll('#game-message .message-lines div')]
+            .map(line => line.textContent ?? '').join(' | '));
+        add(ux, 'Ctrl+1 creates control group 1 from the Town Center selection',
+          /Control group 1 assigned/.test(assignToast), `toast "${assignToast.slice(0, 90)}"`);
+        // Deselect on genuinely empty ground: candidate points are screened
+        // against every entity's position in tile space, then projected with
+        // the sweep zoom, and a wrong guess simply retries elsewhere.
+        const groundClick = async () => {
+          const spots = await page.evaluate((home, zoom) =>
+            window.__empiresDebug({ type: 'snapshot' }).then(s => {
+              const taken = s.entities.filter(e => !e.dead)
+                .map(e => ({ x: e.position.x, y: e.position.y }));
+              const out = [];
+              for (let ring = 2; ring <= 7; ring += 1) {
+                for (let a = 0; a < 12; a++) {
+                  const wx = Math.round(home.x + Math.cos(a * Math.PI / 6) * ring) + 0.5;
+                  const wy = Math.round(home.y + Math.sin(a * Math.PI / 6) * ring) + 0.5;
+                  if (wx < 2 || wy < 2 || wx > s.width - 2 || wy > s.height - 2) continue;
+                  if (taken.some(t => Math.hypot(t.x - wx, t.y - wy) < 1.4)) continue;
+                  const sx = Math.round(window.innerWidth / 2
+                    + ((wy - home.y) - (wx - home.x)) * 48 * zoom);
+                  const sy = Math.round(window.innerHeight / 2
+                    + ((wx - home.x) + (wy - home.y)) * 24 * zoom);
+                  if (sx > 60 && sx < window.innerWidth - 60
+                    && sy > 140 && sy < window.innerHeight - 260) out.push({ x: sx, y: sy });
+                }
+              }
+              return out;
+            }), tc.position, DEFAULT_SWEEP_ZOOM);
+          for (const spot of spots) {
+            await page.mouse.click(spot.x, spot.y);
+            await waitFrames(150);
+            if ((await q({ type: 'sim' })).selected.length === 0) return spot;
+          }
+          return null;
+        };
+        const clearedAt = await groundClick();
+        add(ux, 'clicking open ground deselects the Town Center', !!clearedAt,
+          clearedAt ? `cleared by a click at ${JSON.stringify(clearedAt)}`
+            : `selection stuck at ${JSON.stringify((await q({ type: 'sim' })).selected)}`);
+        await page.keyboard.press('1');
+        const recalled = await until(async () =>
+          (await q({ type: 'sim' })).selected.includes(tc.id), 5000);
+        add(ux, 'pressing 1 re-selects the Town Center from control group 1', !!recalled,
+          `selected after 1: ${JSON.stringify((await q({ type: 'sim' })).selected)}`);
+        if (recalled) {
+          const badge = await until(async () =>
+            (await page.evaluate(() =>
+              document.querySelector('#selection-panel .control-group-badge, #selection-content .control-group-badge')?.textContent ?? null))
+            || false, 4000);
+          add(ux, 'the recalled Town Center wears its control-group-1 portrait badge', badge === '1',
+            `selection-panel badge ${JSON.stringify(badge)}`);
+        }
+      } else {
+        add(ux, 'control groups: Town Center selectable on screen', false,
+          `town center screen ${JSON.stringify(tcScreen)} is outside the viewport`);
+      }
+      add(ux, 'keyboard UX session adds zero page errors',
+        errors.length === errorsBeforeUx, errors.length
+          ? errors.slice(errorsBeforeUx, errorsBeforeUx + 3).join(' | ') : 'none');
+
     }
 
     if (captureDir) {

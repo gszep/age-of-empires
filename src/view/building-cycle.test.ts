@@ -5,11 +5,14 @@ import type { HotkeyProfile } from './assets';
 import {
   cycleIdleMilitary,
   cycleOwnedBuilding,
+  DEFAULT_BUILDING_KEYS,
   isIdleMilitaryUnit,
   listIdleMilitary,
   listOwnedCompletedBuildings,
+  matchBuildingHotkey,
   matchGotoTownCenterHotkey,
   matchIdleMilitaryHotkey,
+  selectAllOwnedBuildings,
 } from './building-cycle';
 
 function spawnEntity(
@@ -230,5 +233,49 @@ describe('AoE2:DE idle military classifier & cycling consistency', () => {
     expect(matchIdleMilitaryHotkey(key('<', { code: 'Comma', shiftKey: true }), leftHanded)).toEqual({ selectAll: true });
     expect(matchGotoTownCenterHotkey(key('g'), leftHanded)).toBe(true);
     expect(matchGotoTownCenterHotkey(key('h'), leftHanded)).toBe(false);
+  });
+});
+
+describe('AoE2:DE select-all and building macro hotkeys (merged from select-all-buildings.test.ts, #378)', () => {
+  it('selects all completed owned buildings of a kind and excludes foundations, dead, and enemy buildings', () => {
+    const state = createGame(91);
+    const b1 = spawnEntity(state, 'barracks', 1, 30, 30);
+    const b2 = spawnEntity(state, 'barracks', 1, 35, 30);
+    spawnEntity(state, 'barracks', 1, 40, 30, { buildProgress: 0.5 }); // incomplete foundation
+    spawnEntity(state, 'barracks', 1, 45, 30, { dead: true }); // destroyed
+    spawnEntity(state, 'barracks', 2, 50, 30); // enemy
+
+    expect(selectAllOwnedBuildings(state, 1, 'barracks')).toEqual([b1.id, b2.id]);
+    expect(selectAllOwnedBuildings(state, 1, 'castle')).toEqual([]);
+  });
+
+  it('matches all DE fallback Ctrl+<letter> (cycle) and Ctrl+Shift+<letter> (select-all) without owned profile', () => {
+    const keyEvent = (key: string, shiftKey: boolean) => ({
+      key: shiftKey ? key.toUpperCase() : key,
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey,
+    });
+
+    for (const [kind, letter] of Object.entries(DEFAULT_BUILDING_KEYS)) {
+      expect(matchBuildingHotkey(keyEvent(letter!, false))).toEqual({ kind, selectAll: false });
+      expect(matchBuildingHotkey(keyEvent(letter!, true))).toEqual({ kind, selectAll: true });
+    }
+
+    // Without Ctrl, plain letters must NOT trigger building macro hotkeys
+    expect(matchBuildingHotkey({ key: 'b', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }))
+      .toBeUndefined();
+  });
+
+  it('prefers imported profile bindings over fallback defaults when present', () => {
+    const custom = {
+      goto: { barracks: { key: 'x', control: true } },
+      selectAll: { barracks: { key: 'x', control: true, shift: true } },
+    };
+    expect(matchBuildingHotkey({ key: 'X', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, custom))
+      .toEqual({ kind: 'barracks', selectAll: true });
+    expect(matchBuildingHotkey({ key: 'B', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, custom))
+      .toBeUndefined();
   });
 });

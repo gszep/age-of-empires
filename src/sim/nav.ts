@@ -151,9 +151,6 @@ function indexForPiles(piles: SolidPile[]): PileIndex {
 export const solidPileById = (piles: SolidPile[], id: number): SolidPile | undefined =>
   piles.length === 0 ? undefined : indexForPiles(piles).byId.get(id);
 
-export const hasSolidPile = (piles: SolidPile[], id: number): boolean =>
-  piles.length > 0 && indexForPiles(piles).byId.has(id);
-
 /** Visit every pile whose center can lie within `pile.radius + extraRadius` of
  * `[minX, maxX] x [minY, maxY]`. Stops early and returns true when `test`
  * returns true. */

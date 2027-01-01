@@ -156,7 +156,7 @@ limitations. Audio-only diagnostics must use a private `--out`; they are not a
 replacement for the coordinated full import entrypoint.
 
 `npm run test:import` runs the Python test suites (`tools/test_*.py`, including
-the `test_import_aoe2.py` integration suite against the owned fixture, with
+the `test_import_*.py` integration suites against the owned fixture, with
 determinism checks).
 
 ## Recorded approximations and source gaps
@@ -222,7 +222,7 @@ failed run each time. The ones this importer consumes (`unit` is an entry of
 | scripted passive healing | DAT tech28/effect 28 writes resource 33 (`cAttributeEffectFunctionNumber`) to7. `xs/Effects.xs` EffectFunction7 creates aura 155 tasks for monk classes; XS class constants are DAT class+900. Work75/1, range 5, search-wait 109 (`cRegenerationRate`), gather-type 21, combat-level flag 2 and owner 4 are reviewed by `scripted_effects.py`. Runtime scheduling/stacking/geometry remains#285. `unit.combat_level` is distinct from the task's repurposed aura flag: farm 50=2, villager 83=3, Mameluke282/relic-monk 286=4, monk 125=5. |
 | projectile arc | `unit.projectile.projectile_arc` (fraction of shot distance, sign varies) |
 | how far a miss lands from the aim | `unit.type_50.accuracy_dispersion`, in tiles — 0.33 for the archer line, 0.2 for the set-up trebuchet (unit 42; the packed 331 reads accuracy 92 and no dispersion, and never shoots) |
-| a second look for the same unit (the female villager) | `resources/_common/dat/objreplacement.json`: `object_id` 83 → `replacement_object` 293 at `chance` 50, and the reverse. The task counterparts (212, 354, 218, 581, 220, 216, 590) are found by matching `bird.tasks`; the spec names them as `skinOf` entries and `test_import_aoe2.py` checks the match (issue #50) |
+| a second look for the same unit (the female villager) | `resources/_common/dat/objreplacement.json`: `object_id` 83 → `replacement_object` 293 at `chance` 50, and the reverse. The task counterparts (212, 354, 218, 581, 220, 216, 590) are found by matching `bird.tasks`; the spec names them as `skinOf` entries and `test_import_content.py` checks the match (issue #50) |
 | what the reference calls it, and its tooltip | not in the DAT: `resources/en/strings/key-value/key-value-strings-utf8.txt`, indexed by `unit.language_dll_name`, `.language_dll_creation` and `.language_dll_help − 79000`; a technology's `.language_dll_description` is its button text. A projectile's ids are junk (issue #48) |
 | native command hotkeys | unit `.language_dll_hotkey_text − 139000`; technology `.language_dll_description + 10000` bridge to `hotkeys.json` `string_index_list`. Both `shared_hotkey_group_list` and `hotkey_group_list` matter (idle-worker navigation is in the shared list). Action bindings use `button_action_list`; missing entries in a profile mean unbound, not another profile's default. Published UI `hotkeyProfiles` is presentation-only (#141) |
 | whether Delete asks first, and what a monk may not take | `unit.creatable.hero_mode`, a flag field: 1 full heal, **2 cannot be converted**, 4 regenerates, 8 defensive stance, 16 protected formation, **32 asks before Delete**, 64 hero glow. Reads 0, 32 or 34 across this roster: the town center, watch tower, monastery, castle and wonder ask; the town center, monastery, castle and wonder cannot be converted (issue #47) |

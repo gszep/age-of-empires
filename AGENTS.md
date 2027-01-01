@@ -54,7 +54,7 @@ npm install
 npm run dev
 npx vitest run src/sim/naval.test.ts
 npx vitest run src/sim/naval.test.ts -t "works a fish"
-uv run --locked python -m unittest discover -s tools -p 'test_import_aoe2.py' -k test_a_sheet_that_fits_keeps_the_one_page_shape -v
+uv run --locked python -m unittest discover -s tools -p 'test_import_sld.py' -k test_a_sheet_that_fits_keeps_the_one_page_shape -v
 npm run verify:owned > .local/verify-owned.log 2>&1
 ```
 
