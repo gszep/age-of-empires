@@ -14,7 +14,7 @@ import type { HistoricalScenarioId } from './sim/historical-scenarios';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { MAPS } from './sim/mapgen';
-import { isTileVisible } from './sim/visibility';
+import { getSpatialEntities, isTileVisible } from './sim/visibility';
 import { checksumState } from './sim/checksum';
 import { createReplayGame, validRecordedMapgen } from './sim/replay';
 import type { MatchRecord } from './protocol/types';
@@ -322,6 +322,7 @@ const applyCommand: typeof applyLocalCommand = (state, command) => {
   }
   if (result.ok && !shared) {
     effectCache.invalidate();
+    lastVisResTick = -1;
     if (!replay) recordedCommands.push({ tick: state.tick, command });
   }
   cursorStamp = ''; // commands may change hover meaning even while paused
@@ -1390,8 +1391,16 @@ function resetMatchView(): void {
   syncReplayControls();
 }
 
-const ownSelected = (): Entity[] =>
-  game.entities.filter(e => selectedIds.includes(e.id) && e.owner === localPlayer && !e.dead);
+const ownSelected = (): Entity[] => {
+  if (selectedIds.length === 0) return [];
+  const nonRes = getSpatialEntities(game).nonResRefs;
+  const out: Entity[] = [];
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const e = nonRes[i];
+    if (e.owner === localPlayer && !e.dead && selectedIds.includes(e.id)) out.push(e);
+  }
+  return out;
+};
 
 const loadedTransport = (e: Entity): boolean =>
   !!e.garrison?.length && isUnit(e.kind) && !!unitRulesForEntity(game, e).transportCapacity;
@@ -2139,9 +2148,10 @@ let worldSounds = new WorldSounds();
 let knownOwnUnits = new Set<number>();
 let lastAnnouncedNextId = game.nextId;
 let herdableCues = new HerdableCues();
-function announceTrained(): void {
+function announceTrained(nonResRefs: readonly Entity[] = getSpatialEntities(game).nonResRefs): void {
   const current = new Set<number>();
-  for (const entity of game.entities) {
+  for (let i = 0, len = nonResRefs.length; i < len; i++) {
+    const entity = nonResRefs[i];
     if (entity.dead || entity.owner !== localPlayer || !isUnit(entity.kind)) continue;
     current.add(entity.id);
     if (knownOwnUnits.size && !knownOwnUnits.has(entity.id)) playUnitSound(entity, 'train');
@@ -2921,7 +2931,9 @@ function resourceStatus(): ResourceStatus {
   const shield = (imported?.shield ?? `Shield${['Dark', 'Feudal', 'Castle', 'Imperial'][age] ?? 'Dark'}Age`)
     .replace(/^Shield(.*)Age$/, 'ButtonsShield$1-AgeNormal');
   let ageProgress = 0;
-  for (const entity of game.entities) {
+  const nonRes = getSpatialEntities(game).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (entity.owner !== localPlayer || !entity.researching) continue;
     const tech = rules.technologies[entity.researching.tech as TechKey];
     if (tech?.grantsAge === undefined) continue;
@@ -2985,7 +2997,9 @@ function seatNames(rows: ScoreRow[]) {
 function productionItems(): ProductionItem[] {
   const items: ProductionItem[] = [];
   const self = playerFor(game, localPlayer);
-  for (const entity of game.entities) {
+  const nonRes = getSpatialEntities(game).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (entity.owner !== localPlayer || entity.dead) continue;
     if (entity.researching) {
       const tech = playerRules(localPlayer).technologies[entity.researching.tech as TechKey];
@@ -3203,6 +3217,21 @@ let lastScatterPlayer: PlayerId | undefined;
 let lastScatterReveal = false;
 let lastScatterFallowCount = -1;
 let scatterPendingTextures = true;
+let lastVisResTick = -1;
+let lastVisResGame: GameState | undefined;
+let lastVisResPlayer: PlayerId | undefined;
+let lastVisResReveal = false;
+let lastVisResLen = -1;
+let cachedNonResRefs: Entity[] = [];
+let cachedVisibleResources: Entity[] = [];
+const wantedViews = new Set<string>();
+const visibleLiveEntities: Entity[] = [];
+const liveEntityKeyCache: (string | undefined)[] = new Array(65536);
+const memEntityKeyCache: (string | undefined)[] = new Array(65536);
+const liveKeyFor = (id: number): string =>
+  id >= 0 && id < 65536 && (id | 0) === id ? (liveEntityKeyCache[id] ??= `e${id}`) : `e${id}`;
+const memKeyFor = (id: number): string =>
+  id >= 0 && id < 65536 && (id | 0) === id ? (memEntityKeyCache[id] ??= `m${id}`) : `m${id}`;
 
 function invalidateFrameCaches(): void {
   effectCache.invalidate();
@@ -3211,6 +3240,8 @@ function invalidateFrameCaches(): void {
   lastScatterTick = -1;
   lastScatterGame = undefined;
   scatterPendingTextures = true;
+  lastVisResTick = -1;
+  lastVisResGame = undefined;
 }
 
 function syncScene(time: number): void {
@@ -3245,14 +3276,32 @@ function syncScene(time: number): void {
     }
   }
 
-  const wanted = new Set<string>();
+  wantedViews.clear();
+  const wanted = wantedViews;
+  visibleLiveEntities.length = 0;
   const soundPoses = new Map<number, SoundPose>();
-  const entities = game.entities;
-  for (let i = 0, len = entities.length; i < len; i++) {
-    const entity = entities[i];
-    if (!entityVisibleFast(entity)) continue;
-    if (isDepletedFarm(entity)) continue;
-    const key = `e${entity.id}`;
+  if (lastVisResGame !== game || lastVisResTick !== game.tick
+    || lastVisResPlayer !== localPlayer || lastVisResReveal !== revealMap
+    || lastVisResLen !== game.entities.length) {
+    lastVisResGame = game;
+    lastVisResTick = game.tick;
+    lastVisResPlayer = localPlayer;
+    lastVisResReveal = revealMap;
+    lastVisResLen = game.entities.length;
+    const spatial = getSpatialEntities(game);
+    cachedNonResRefs = spatial.nonResRefs;
+    cachedVisibleResources = [];
+    const resRefs = spatial.resRefs;
+    for (let i = 0, len = resRefs.length; i < len; i++) {
+      const entity = resRefs[i];
+      if (revealMap || tileSeenFast(entity.position.x, entity.position.y)) {
+        cachedVisibleResources.push(entity);
+      }
+    }
+  }
+  const syncLiveEntity = (entity: Entity): void => {
+    visibleLiveEntities.push(entity);
+    const key = liveKeyFor(entity.id);
     wanted.add(key);
     let entityView = views.get(key);
     // A herdable changes hands, and its player colour is bound into the view's
@@ -3273,6 +3322,16 @@ function syncScene(time: number): void {
       && isEntityAudible(game, localPlayer, entity)) {
       soundPoses.set(entity.id, entityView.soundPose);
     }
+  };
+  const nonResRefs = cachedNonResRefs;
+  for (let i = 0, len = nonResRefs.length; i < len; i++) {
+    const entity = nonResRefs[i];
+    if (!entityVisibleFast(entity)) continue;
+    if (isDepletedFarm(entity)) continue;
+    syncLiveEntity(entity);
+  }
+  for (let i = 0, len = cachedVisibleResources.length; i < len; i++) {
+    syncLiveEntity(cachedVisibleResources[i]);
   }
   for (const cue of worldSounds.poll(soundPoses)) {
     const pose = soundPoses.get(cue.id)!;
@@ -3294,7 +3353,7 @@ function syncScene(time: number): void {
       if (!Object.hasOwn(memory, memKey)) continue;
       const remembered = memory[memKey as unknown as number];
       if (!remembered || tileSeenFast(remembered.x, remembered.y)) continue;
-      const key = `m${remembered.id}`;
+      const key = memKeyFor(remembered.id);
       wanted.add(key);
       let entityView = views.get(key);
       if (!entityView) {
@@ -3317,24 +3376,27 @@ function syncScene(time: number): void {
   }
   // Gather-point flags: AoE2 shows one where a selected building sends what it
   // trains, and only while that building is selected.
-  for (const entity of game.entities) {
-    if (entity.dead || !entity.rally || entity.owner !== localPlayer) continue;
-    if (!selectedIds.includes(entity.id)) continue;
-    const flagPoint = rallyFlagPosition(game, localPlayer, entity, revealMap,
-      target => renderPosition(target as Entity));
-    if (!flagPoint) continue;
-    const key = `f${entity.id}`;
-    wanted.add(key);
-    let flagView = views.get(key);
-    if (!flagView) {
-      flagView = view.createFlagView(assets, entity.owner);
-      views.set(key, flagView);
-      scene.add(flagView.group);
+  if (selectedIds.length > 0) {
+    for (let i = 0, len = nonResRefs.length; i < len; i++) {
+      const entity = nonResRefs[i];
+      if (entity.dead || !entity.rally || entity.owner !== localPlayer) continue;
+      if (!selectedIds.includes(entity.id)) continue;
+      const flagPoint = rallyFlagPosition(game, localPlayer, entity, revealMap,
+        target => renderPosition(target as Entity));
+      if (!flagPoint) continue;
+      const key = `f${entity.id}`;
+      wanted.add(key);
+      let flagView = views.get(key);
+      if (!flagView) {
+        flagView = view.createFlagView(assets, entity.owner);
+        views.set(key, flagView);
+        scene.add(flagView.group);
+      }
+      view.updateFlagView(flagView, assets, entity.owner, flagPoint, time, interpolatedElevationAt(
+        game, flagPoint.x, flagPoint.y,
+      ) * ELEVATION_PIXELS);
+      buildingShadows?.include(flagView);
     }
-    view.updateFlagView(flagView, assets, entity.owner, flagPoint, time, interpolatedElevationAt(
-      game, flagPoint.x, flagPoint.y,
-    ) * ELEVATION_PIXELS);
-    buildingShadows?.include(flagView);
   }
   waypointOverlay.update(game, localPlayer, selectedIds, renderPosition, revealMap);
   rallyOverlay.update(game, localPlayer, selectedIds, {
@@ -3360,11 +3422,11 @@ function syncScene(time: number): void {
       views.set(key, entityView);
       scene.add(entityView.group);
     }
-    const shooter = game.entities.find(e => e.id === projectile.shooterId);
+    const shooter = nonResRefs.find(e => e.id === projectile.shooterId);
     const position = renderShotPosition(entityView, projectile, sample,
       shooter && game.attackMotionVersion && entityVisible(shooter) ? renderPosition(shooter) : undefined,
       launchFraction);
-    const target = game.entities.find(e => e.id === projectile.targetId);
+    const target = nonResRefs.find(e => e.id === projectile.targetId);
     const targetPosition = target ? renderPosition(target) : undefined;
     const heading = targetPosition
       ? Math.atan2(targetPosition.y - position.y, targetPosition.x - position.x)
@@ -3419,9 +3481,9 @@ function syncScene(time: number): void {
     }
   }
 
-  announceTrained();
+  announceTrained(nonResRefs);
   for (const id of constructionCues.poll(game, localPlayer)) {
-    const building = game.entities.find(entity => entity.id === id);
+    const building = nonResRefs.find(entity => entity.id === id);
     if (building) playUnitSound(building, 'construction');
   }
   const herdableCue = resolveHerdableCollectionCue(herdableCues.poll(game, localPlayer, time), game, assets, audioAssets);
@@ -3457,7 +3519,7 @@ function syncScene(time: number): void {
 
   // Contours for units something else is drawing in front of, once every
   // piece this frame has been placed.
-  view.updateOcclusion(views, game);
+  view.updateOcclusion(views, game, visibleLiveEntities, nonResRefs);
   if (scatterPendingTextures || lastScatterGame !== game || lastScatterTick !== game.tick
     || lastScatterPlayer !== localPlayer || lastScatterReveal !== revealMap
     || lastScatterFallowCount !== activeFallow.length) {
@@ -3466,7 +3528,7 @@ function syncScene(time: number): void {
     lastScatterPlayer = localPlayer;
     lastScatterReveal = revealMap;
     lastScatterFallowCount = activeFallow.length;
-    scatterPendingTextures = fillScatter(scatter, assets, game, localPlayer, revealMap, activeFallow);
+    scatterPendingTextures = fillScatter(scatter, assets, game, localPlayer, revealMap, activeFallow, nonResRefs);
   }
 
   // Selection markers from reusable pools: rings under units, footprint

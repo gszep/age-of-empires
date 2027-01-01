@@ -21,8 +21,9 @@ import { ARABIA_BIOMES_LEGACY, selectArabiaBiome, TERRAIN_BEACH, isOpenWater, ty
 import { random01, seedFrom } from '../sim/random';
 import { isBuilding } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
-import type { GameState, ReadonlyGameState, PlayerId } from '../sim/types';
+import type { Entity, GameState, ReadonlyGameState, PlayerId } from '../sim/types';
 import { visibilityFor } from '../sim/army-teams';
+import { getSpatialEntities } from '../sim/visibility';
 import { atlasPage, spriteTexture, type Atlas, type ContentAssets, type ImportedTerrain } from './assets';
 import { isoDepth, worldToIso } from './iso';
 import { interpolatedElevationAt, ELEVATION_PIXELS, FOG_EXPLORED } from './world';
@@ -204,10 +205,12 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
     const iso = worldToIso(x, y);
     iso.y += interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS;
     mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y - h / 2 + frame.cy / scale, 0);
-    // Scatter sprites never move; freeze local matrices so Three.js skips
-    // 11,000+ per-frame matrix recomputations on large maps (#423).
+    // Scatter sprites never move; freeze local and world matrices so Three.js
+    // skips 11,000+ per-frame matrix updates across shadow and main passes.
     mesh.updateMatrix();
+    mesh.matrixWorld.copy(mesh.matrix);
     mesh.matrixAutoUpdate = false;
+    mesh.matrixWorldAutoUpdate = false;
     // Among the entity bodies, at its own depth, so a villager walks in
     // front of a bush and behind the next one.
     mesh.renderOrder = shadow ? groundLayerOrder(500, isoDepth(x, y)) : spriteLayerOrder(isoDepth(x, y));
@@ -215,7 +218,9 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
     group.add(mesh);
   }
   group.updateMatrix();
+  group.matrixWorld.copy(group.matrix);
   group.matrixAutoUpdate = false;
+  group.matrixWorldAutoUpdate = false;
   return group;
 }
 
@@ -226,6 +231,7 @@ export function fillScatter(
   group: THREE.Group, assets: ContentAssets | undefined, state: ReadonlyGameState,
   player: PlayerId = 1, reveal = false,
   extraCovered?: readonly { x: number; y: number; radius: number }[],
+  nonResourceEntities?: readonly { kind: Entity['kind']; dead?: boolean; owner: Entity['owner']; position: { x: number; y: number }; radius: number; footprint?: { x: number; y: number } }[],
 ): boolean {
   if (!assets) return false;
   const visibility = visibilityFor(state, player);
@@ -237,8 +243,9 @@ export function fillScatter(
       for (let tx = Math.max(0, Math.floor(x - rx)); tx < Math.min(state.width, Math.ceil(x + rx)); tx++) covered.add(ty * state.width + tx);
     }
   };
-  for (let i = 0, len = state.entities.length; i < len; i++) {
-    const entity = state.entities[i];
+  const nonRes = nonResourceEntities ?? getSpatialEntities(state).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (!isBuilding(entity.kind) || entity.dead) continue;
     const { x, y } = entity.position;
     if (!reveal && entity.owner !== player && !visibility.visible[Math.floor(y) * state.width + Math.floor(x)]) continue;
@@ -256,22 +263,42 @@ export function fillScatter(
   }
   for (const plot of extraCovered ?? []) cover(plot.x, plot.y, plot.radius, plot.radius);
   let pendingTextures = false;
+  const shadowStrength = assets.shadows?.strength ?? 1;
+  const shadowColor = assets.shadows?.color ?? [0, 0, 0];
+  const shadowR = shadowColor[0], shadowG = shadowColor[1], shadowB = shadowColor[2];
+  const explored = visibility.explored;
+  const visible = visibility.visible;
+  const terrain = state.terrain;
   for (let i = 0, len = group.children.length; i < len; i++) {
     const child = group.children[i];
-    const tile = child.userData.tile as number;
-    if (!reveal && !visibility.explored[tile]) { child.visible = false; continue; }
-    if (child.userData.terrainId !== undefined && (covered.has(tile)
-      || child.userData.terrainId !== state.terrain[tile])) { child.visible = false; continue; }
-    const texture = spriteTexture(assets, child.userData.page as string);
+    const ud = child.userData;
+    const tile = ud.tile as number;
+    if (!reveal && !explored[tile]) { child.visible = false; continue; }
+    if (ud.terrainId !== undefined && (covered.has(tile)
+      || ud.terrainId !== terrain[tile])) { child.visible = false; continue; }
+    const texture = spriteTexture(assets, ud.page as string);
     if (!texture) { child.visible = false; pendingTextures = true; continue; }
     const material = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
     if (material.map !== texture) { material.map = texture; material.needsUpdate = true; }
-    if (child.userData.shadow) {
+    if (ud.shadow) {
       // Like entity shadows, these already receive ground fog. The owned mask
       // contains its soft coverage; do not attenuate or dim it a second time.
-      material.opacity = assets.shadows?.strength ?? 1;
-      material.color.setRGB(...(assets.shadows?.color ?? [0, 0, 0]));
-    } else material.color.setScalar(reveal || visibility.visible[tile] ? 1 : 1 - FOG_EXPLORED);
+      if (ud.lastShadowStrength !== shadowStrength || ud.lastShadowR !== shadowR
+        || ud.lastShadowG !== shadowG || ud.lastShadowB !== shadowB) {
+        material.opacity = shadowStrength;
+        material.color.setRGB(shadowR, shadowG, shadowB);
+        ud.lastShadowStrength = shadowStrength;
+        ud.lastShadowR = shadowR;
+        ud.lastShadowG = shadowG;
+        ud.lastShadowB = shadowB;
+      }
+    } else {
+      const lit = (reveal || visible[tile]) ? 1 : 2;
+      if (ud.lastLit !== lit) {
+        material.color.setScalar(lit === 1 ? 1 : 1 - FOG_EXPLORED);
+        ud.lastLit = lit;
+      }
+    }
     child.visible = true;
   }
   return pendingTextures;

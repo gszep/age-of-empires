@@ -1062,6 +1062,13 @@ export const SHROUD_COLOR_HEX = '#000000';
 export function createBattlefieldScene(): THREE.Scene {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(SHROUD_COLOR);
+  // The root scene stays at identity; disabling matrixAutoUpdate prevents
+  // updateMatrixWorld() from propagating `force = true` across 20,000+ frozen
+  // scatter and sprite meshes on both shadow and main render passes.
+  scene.updateMatrix();
+  scene.matrixWorld.copy(scene.matrix);
+  scene.matrixAutoUpdate = false;
+  scene.matrixWorldNeedsUpdate = false;
   return scene;
 }
 /**

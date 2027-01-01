@@ -58,9 +58,15 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
   }
 
   function include(view: EntityView) {
-    view.patch?.layers.set(GROUND_SHADOW_LAYER);
-    for (const piece of [view.shadow, ...(view.annexShadows ?? []), ...(view.layerShadows ?? [])]) {
-      includeMesh(piece.mesh);
+    if (view.patch && view.patch.layers.mask !== layers.mask) view.patch.layers.set(GROUND_SHADOW_LAYER);
+    includeMesh(view.shadow.mesh);
+    const annexShadows = view.annexShadows;
+    if (annexShadows) {
+      for (let i = 0; i < annexShadows.length; i++) includeMesh(annexShadows[i].mesh);
+    }
+    const layerShadows = view.layerShadows;
+    if (layerShadows) {
+      for (let i = 0; i < layerShadows.length; i++) includeMesh(layerShadows[i].mesh);
     }
   }
 

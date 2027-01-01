@@ -30,7 +30,7 @@ import {
   type EntityView,
 } from './sprites';
 import { addTextures, annexedAssets, atlas, fakeAssets } from './test-helpers/sprite-assets';
-import { createFog, ELEVATION_PIXELS, interpolatedElevationAt } from './world';
+import { createBattlefieldScene, createFog, ELEVATION_PIXELS, interpolatedElevationAt } from './world';
 
 const REFERENCE_IN_SIGHT = [0x6f, 0x8f, 0x4a] as const;
 const REFERENCE_WATER = [0x38, 0x78, 0xa8] as const;
@@ -611,5 +611,65 @@ describe('view hot-loop byte-for-byte equivalence', () => {
       return ent?.kind === 'resource';
     }));
     updateOcclusion(treesOnly, state);
+
+    // Explicit visibleLiveEntities + nonResourceEntities fast path matches full scan bit-identically
+    const visibleLive = [...views.keys()].map(k => state.entities.find(e => e.id === Number(k.slice(1)))!).filter(Boolean);
+    const nonRes = state.entities.filter(e => e.kind !== 'resource' || e.owner !== 0);
+    updateOcclusion(views, state, visibleLive, nonRes);
+    for (const [id, exp] of expected) {
+      const view = views.get(`e${id}`)!;
+      expect(view.outline.mesh.visible).toBe(exp.main);
+      expect((view.layerOutlines ?? []).map(p => p.mesh.visible)).toEqual(exp.layers);
+    }
+  });
+
+  it('freezes root scene, static resources, and fog snapshots while keeping dynamic units/buildings auto-updated', () => {
+    const assets = makeRichTerrainAssets();
+    const state = createGame(42);
+    const scene = createBattlefieldScene();
+    expect(scene.matrixAutoUpdate).toBe(false);
+    expect(scene.matrixWorldNeedsUpdate).toBe(false);
+
+    const expectSynced = (mesh: { position: { x: number; y: number }; scale: { x: number; y: number }; matrixWorld: { elements: number[] } }) => {
+      expect(mesh.matrixWorld.elements[0]).toBeCloseTo(mesh.scale.x, 6);
+      expect(mesh.matrixWorld.elements[5]).toBeCloseTo(mesh.scale.y, 6);
+      expect(mesh.matrixWorld.elements[12]).toBeCloseTo(mesh.position.x, 6);
+      expect(mesh.matrixWorld.elements[13]).toBeCloseTo(mesh.position.y, 6);
+    };
+
+    // Settled static resources freeze their world matrices and unfreeze cleanly if elevated/repositioned.
+    const tree = state.entities.find(e => e.kind === 'resource' && e.resourceKind === 'wood')!;
+    const treeView = createEntityView(assets, tree);
+    scene.add(treeView.group);
+    updateEntityView(treeView, assets, state, tree, 0);
+    expect(treeView.group.matrixAutoUpdate).toBe(false);
+    expect(treeView.group.matrixWorldAutoUpdate).toBe(false);
+    expect(treeView.body.mesh.matrixWorldAutoUpdate).toBe(false);
+    expectSynced(treeView.body.mesh);
+
+    // Moving or elevating a cached resource unfreezes, updates, and re-freezes with exact matrixWorld.
+    tree.position.x += 4;
+    updateEntityView(treeView, assets, state, tree, 1.0);
+    expect(treeView.group.matrixWorldAutoUpdate).toBe(false);
+    expectSynced(treeView.body.mesh);
+
+    // Fog snapshots freeze their matrices too.
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const fogView = createEntityView(assets, tc);
+    updateEntityView(fogView, assets, state, tc, 0);
+    expect(fogView.group.matrixWorldAutoUpdate).toBe(true);
+    dimFogSnapshot(fogView);
+    expect(fogView.group.matrixAutoUpdate).toBe(false);
+    expect(fogView.group.matrixWorldAutoUpdate).toBe(false);
+    expectSynced(fogView.body.mesh);
+
+    // Live buildings and units stay auto-updated so direct mesh transforms (e.g. shadow probes) work normally.
+    const liveTcView = createEntityView(assets, tc);
+    scene.add(liveTcView.group);
+    updateEntityView(liveTcView, assets, state, tc, 0);
+    expect(liveTcView.group.matrixWorldAutoUpdate).toBe(true);
+    liveTcView.shadow.mesh.position.x += 24;
+    scene.updateMatrixWorld();
+    expectSynced(liveTcView.shadow.mesh);
   });
 });

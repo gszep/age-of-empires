@@ -10,6 +10,7 @@ import { rulesForPlayer } from '../sim/civilizations';
 import { unitRulesForEntity } from '../sim/rules';
 import { hasGarrisonFlag } from '../sim/garrison';
 import { corpseAgeSeconds, swingSeconds } from '../sim/game';
+import { getSpatialEntities } from '../sim/visibility';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
 import { isDepletedFarm } from './fallow-farms';
 import {
@@ -142,6 +143,25 @@ const material = () => {
   scopePageBindings(result, () => result.map);
   return result;
 };
+
+function syncMeshMatrix(object: THREE.Object3D): void {
+  object.updateMatrix();
+  object.matrixWorld.copy(object.matrix);
+}
+
+function setViewMatricesFrozen(view: EntityView, frozen: boolean): void {
+  const auto = !frozen;
+  if (frozen) syncMeshMatrix(view.group);
+  view.group.matrixAutoUpdate = auto;
+  view.group.matrixWorldAutoUpdate = auto;
+  const children = view.group.children;
+  for (let i = 0, len = children.length; i < len; i++) {
+    const child = children[i];
+    if (frozen) syncMeshMatrix(child);
+    child.matrixAutoUpdate = auto;
+    child.matrixWorldAutoUpdate = auto;
+  }
+}
 
 export function makePiece(): Piece {
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material());
@@ -692,7 +712,7 @@ function refreshPieceTexture(piece: Piece | undefined, assets: ContentAssets, co
 }
 
 function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentAssets, contour = false): void {
-  if (!pieces) return;
+  if (!pieces || pieces.length === 0) return;
   for (let i = 0; i < pieces.length; i++) refreshPieceTexture(pieces[i], assets, contour);
 }
 
@@ -785,6 +805,9 @@ export function dimFogSnapshot(view: EntityView): void {
     ...(view.garrisonFlags ?? []), ...(view.garrisonColors ?? []), ...view.flames]) {
     if (piece) (piece.mesh.material as THREE.MeshBasicMaterial).color.multiplyScalar(1 - FOG_EXPLORED);
   }
+  // Remembered fog snapshots are static until retired; freeze their matrices so
+  // Three.js skips per-frame matrix traversal on hundreds of explored objects.
+  setViewMatricesFrozen(view, true);
 }
 
 export function applyFrame(
@@ -1193,7 +1216,14 @@ interface OcclusionUnitCandidate {
   minOverlapArea: number;
 }
 
-export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyGameState): void {
+let occlusionCellMinDepth = new Float64Array(1024);
+
+export function updateOcclusion(
+  views: Map<string, EntityView>,
+  state: ReadonlyGameState,
+  visibleLiveEntities?: readonly Entity[],
+  nonResourceEntities?: readonly Entity[],
+): void {
   const candidates: OcclusionUnitCandidate[] = [];
   let minUnitX = Infinity;
   let maxUnitX = -Infinity;
@@ -1201,10 +1231,9 @@ export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyG
   let maxUnitY = -Infinity;
   let minUnitDepth = Infinity;
 
-  const entities = state.entities;
-  const entityCount = entities.length;
-  for (let i = 0; i < entityCount; i++) {
-    const entity = entities[i];
+  const nonRes = nonResourceEntities ?? getSpatialEntities(state).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (entity.dead || !isUnit(entity.kind)) continue;
     const view = views.get(entityViewKey(entity.id));
     const mesh = view?.outline.mesh;
@@ -1257,7 +1286,9 @@ export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyG
   const cols = Math.max(1, Math.floor((maxUnitX - minUnitX) / OCCLUSION_BUCKET_PX) + 1);
   const rows = Math.max(1, Math.floor((maxUnitY - minUnitY) / OCCLUSION_BUCKET_PX) + 1);
   const cellCount = cols * rows;
-  const cellMinDepth = new Float64Array(cellCount).fill(Infinity);
+  if (occlusionCellMinDepth.length < cellCount) occlusionCellMinDepth = new Float64Array(cellCount);
+  const cellMinDepth = occlusionCellMinDepth;
+  cellMinDepth.fill(Infinity, 0, cellCount);
   for (let i = 0; i < candidates.length; i++) {
     const u = candidates[i];
     const c0 = Math.max(0, Math.floor((u.left - minUnitX) / OCCLUSION_BUCKET_PX));
@@ -1308,8 +1339,9 @@ export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyG
     }
   };
 
-  for (let i = 0; i < entityCount; i++) {
-    const entity = entities[i];
+  const occluderSource = visibleLiveEntities ?? state.entities;
+  for (let i = 0, occluderCount = occluderSource.length; i < occluderCount; i++) {
+    const entity = occluderSource[i];
     if (entity.dead) continue;
     const tall = entity.kind === 'resource' ? entity.resourceKind === 'wood' : isBuilding(entity.kind);
     if (!tall) continue;
@@ -1636,7 +1668,9 @@ export function updateEntityView(
   if (entity.kind === 'resource' && assets && !hasGarrison && !view.garrisonFlags?.length) {
     if (tryUpdateStaticResourceFast(view, assets, state, entity, raise, sample)) return;
   }
-  staticResourcePoseCache.delete(view);
+  if (staticResourcePoseCache.delete(view) || !view.group.matrixWorldAutoUpdate) {
+    setViewMatricesFrozen(view, false);
+  }
   view.soundPose = undefined;
   // A new animation may have no contour. Do not leave the previous animation
   // eligible for updateOcclusion to revive after its texture expires.
@@ -2083,6 +2117,7 @@ export function updateEntityView(
       shadowFcy: shadowFrame?.cy ?? 0,
       soundPose: view.soundPose,
     });
+    setViewMatricesFrozen(view, true);
   }
   if (imported?.animationLayers) {
     view.layerShadows ??= []; view.layerOutlines ??= [];
