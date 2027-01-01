@@ -268,7 +268,7 @@ export interface ObjectGroupSpec {
   count: number;
   /** How many groups of this line (`number_of_groups`). */
   groups?: number;
-  /** The band, per axis: outside the `near` square, inside the `far` box. */
+  /** The band: per-axis square by default, or Euclidean radius when `circular` is set. */
   near: number;
   far: number;
   /** `set_tight_grouping` flood-fills a contiguous lump; `loose` scans a
@@ -277,6 +277,18 @@ export interface ObjectGroupSpec {
   spread?: number;
   /** `min_distance_group_placement`: candidates cleared around a placed group. */
   groupSpacing?: number;
+  /** `set_circular_placement`: measure `near`/`far` and `groupSpacing` by Euclidean distance. */
+  circular?: boolean;
+  /** `find_closest`: visit candidates in ascending Euclidean distance from the player start, preserving shuffled ties. */
+  findClosest?: boolean;
+  /** `RESOURCE_SPACING_DEFAULT` (`actor_area_radius 12`): Euclidean clearance among primary deposits. */
+  primarySpacing?: number;
+  /** Secondary/tertiary mine spacer (`actor_area_radius 8`): Euclidean clearance from prior mineral/forage deposits. */
+  depositSpacing?: number;
+  /** Per-member floor: every staged object (not just the seed tile) stays at
+   * least this far by Euclidean distance from every player start, so a flock
+   * or mine cannot spill inward off its seed tile onto a Town Center. */
+  memberNear?: number;
 }
 
 export interface ForestSpec {
@@ -287,6 +299,10 @@ export interface ForestSpec {
   far: number;
   /** `min_distance_group_placement` between woods of this line. */
   groupSpacing: number;
+  /** Euclidean distance envelope and optional seed ring (`[seedNear, seedFar]`) for v5. */
+  circular?: boolean;
+  seedNear?: number;
+  seedFar?: number;
 }
 
 /**
@@ -300,6 +316,8 @@ export interface ForestSpec {
 export interface PondSpec {
   /** `percent_chance` per level, in order; a level is tiles and clumps. */
   levels: { chance: number; tiles: number; clumps: number }[];
+  /** Chebyshev wood margin around each pond tile before `beachify()` (`1` in v1, `2` in v5 so a 1-tile beach leaves a tree ring). */
+  woodDepth?: number;
 }
 
 export interface NeutralSpec {
@@ -449,6 +467,33 @@ export const ARABIA: MapDescriptor = {
   ],
 };
 
+/** #398/#399/#401 v5: DE-calibrated Arabia.rms (185872, v3.3) woodlines,
+ * five spawn stragglers (`includes/stragglers.inc`), circular `find_closest`
+ * starting resources (`includes/{starting_resources,herdable_starting,herdable,lureable,huntable}.inc`),
+ * 2-tile pond wood depth so `beachify` leaves a tree ring, and level pond skirts.
+ * Keep `ARABIA` above frozen for recordings through `mapgenVersion: 1`. */
+export const ARABIA_V5: MapDescriptor = {
+  ...ARABIA,
+  playerForest: { tiles: 70, groups: 3, near: 12, far: 24, groupSpacing: 8, circular: true, seedNear: 14, seedFar: 20 },
+  ponds: { ...ARABIA.ponds!, woodDepth: 2 },
+  opening: [
+    // memberNear: the seed-tile band alone let loose flocks spill their first
+    // members onto the TC (5.7 tiles on 25/150 seeds) and tight mines lean in
+    // to 7.9 (seeds 87/98). Hold every member off the TC: sheep >= 6.5,
+    // primary gold >= 9.5, still inside the DE `min_distance` rings.
+    { kind: 'berries', count: 6, near: 12, far: 18, grouping: 'tight', groupSpacing: 6, circular: true, findClosest: true, primarySpacing: 12 },
+    { kind: 'gold', count: 7, near: 12, far: 20, grouping: 'tight', groupSpacing: 7, circular: true, findClosest: true, primarySpacing: 12, memberNear: 9.5 },
+    { kind: 'stone', count: 5, near: 16, far: 24, grouping: 'tight', groupSpacing: 7, circular: true, findClosest: true, primarySpacing: 12 },
+    { kind: 'gold', count: 4, near: 22, far: 32, grouping: 'tight', groupSpacing: 7, circular: true, findClosest: true, depositSpacing: 8 },
+    { kind: 'stone', count: 4, near: 22, far: 32, grouping: 'tight', groupSpacing: 7, circular: true, findClosest: true, depositSpacing: 8 },
+    { kind: 'gold', count: 4, near: 28, far: 38, grouping: 'tight', groupSpacing: 7, circular: true, findClosest: true, depositSpacing: 8 },
+    { kind: 'sheep', count: 4, near: 8, far: 14, grouping: 'loose', spread: 2, circular: true, findClosest: true, memberNear: 6.5 },
+    { kind: 'sheep', count: 2, groups: 2, near: 22, far: 34, grouping: 'loose', spread: 2, groupSpacing: 20, circular: true, findClosest: true },
+    { kind: 'boar', count: 1, groups: 2, near: 18, far: 26, grouping: 'loose', spread: 1, groupSpacing: 16, circular: true, findClosest: true },
+    { kind: 'deer', count: 4, near: 20, far: 24, grouping: 'loose', spread: 2, circular: true, findClosest: true },
+  ],
+};
+
 /**
  * Black Forest is not a different algorithm: it is Arabia with the base
  * terrain set to forest, a grass clearing carved out per player (the 1999
@@ -562,8 +607,8 @@ export interface MapgenContext {
   rng: { seed: number };
   width: number;
   height: number;
-  /** 1 selects Arabia's eleven biomes; 2 corrects Islands fish zone clearance. */
-  mapgenVersion?: 1 | 2 | 3 | 4;
+  /** 1 selects Arabia's eleven biomes; 2 corrects Islands fish zone clearance; 5 calibrates Arabia opening/woods/ponds. */
+  mapgenVersion?: 1 | 2 | 3 | 4 | 5;
   /** Tile centre free of the edge and of every footprint already placed.
    * The board has no terrain yet when this is asked, so a water node is the
    * generator's own business: it reads its terrain before asking. */
@@ -867,10 +912,37 @@ function paintBiome(
   }
 }
 
+function excludeCircular(
+  excluded: Uint8Array, width: number, x: number, y: number, radius: number,
+): void {
+  if (radius <= 0) return;
+  const height = excluded.length / width;
+  const r2 = radius * radius;
+  const left = Math.max(0, Math.floor(x - radius));
+  const right = Math.min(width - 1, Math.ceil(x + radius));
+  const top = Math.max(0, Math.floor(y - radius));
+  const bottom = Math.min(height - 1, Math.ceil(y + radius));
+  for (let row = top; row <= bottom; row++) {
+    for (let col = left; col <= right; col++) {
+      if ((col - x) ** 2 + (row - y) ** 2 < r2) excluded[row * width + col] = 1;
+    }
+  }
+}
+
+function candidateOrderForSpec(ctx: MapgenContext, centre: Point, spec: Pick<ObjectGroupSpec, 'far' | 'findClosest'>): number[] {
+  const order = candidateOrder(ctx, centre, spec.far);
+  if (!spec.findClosest) return order;
+  const rank = new Map<number, number>();
+  order.forEach((tile, index) => rank.set(tile, index));
+  const dist = (tile: number) => Math.hypot(tile % ctx.width + 0.5 - centre.x, Math.floor(tile / ctx.width) + 0.5 - centre.y);
+  return [...order].sort((a, b) => dist(a) - dist(b) || rank.get(a)! - rank.get(b)!);
+}
+
 /** Map-specific compatibility selection, before any growth/RNG consumption.
  * The current Black Forest descriptor uses the185872 RMS contract; marker-less
  * states keep the complete48987 land parameters, not a mutable current copy. */
 export function descriptorForMapgen(descriptor: MapDescriptor, version?: MapgenContext['mapgenVersion']): MapDescriptor {
+  if (descriptor === ARABIA && version === 5) return ARABIA_V5;
   if (descriptor === BLACK_FOREST && version === 4) return BLACK_FOREST_V4;
   return descriptor === BLACK_FOREST && version !== 3
     ? { ...descriptor, land: legacyBlackForestReference.land }
@@ -883,6 +955,7 @@ export function generateMap(
 ): { terrain: number[]; elevation: number[]; landIds: number[] } {
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
   const forestV4 = descriptor === BLACK_FOREST_V4;
+  const arabiaV5 = descriptor === ARABIA_V5;
   // Black_Forest.rms rolls POND_GENERATION before land generation. Keep that
   // decision independent of the number of RNG draws made growing the lands.
   const forestPonds = forestV4 && randInt({ seed: ctx.rng.seed }, 100) < 50;
@@ -897,7 +970,7 @@ export function generateMap(
   // the match seed, so it is still the same dressing every time.
   const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };
   const relief = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xe1e_4) } };
-  const biome = descriptor === ARABIA && ctx.mapgenVersion === 1
+  const biome = (descriptor === ARABIA && ctx.mapgenVersion === 1) || arabiaV5
     ? selectArabiaBiome(dressing)
     : descriptor.biomes?.length ? descriptor.biomes[randInt(dressing, descriptor.biomes.length)] : undefined;
   const terrain = new Array<number>(ctx.width * ctx.height).fill(
@@ -1138,16 +1211,36 @@ export function generateMap(
   // seeded over the scanning half and faded off the starts.
   const forest = descriptor.playerForest;
   if (forest) {
-    const playerSeeds = pickSeeds(
-      candidateOrder(ctx, start, forest.far), forest.groups, forest.groupSpacing,
-      (x, y) => !tooClose(starts, x, y, forest.near) && freeBoth(x, y) && onDryLand(x, y));
-    growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
-      (x, y) => freeBoth(x, y) && onDryLand(x, y) && !tooClose(starts, x, y, forest.near));
+    if (forest.circular) {
+      const seedNear = forest.seedNear ?? forest.near;
+      const seedFar = forest.seedFar ?? forest.far;
+      const clearOfStarts = (x: number, y: number) =>
+        starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= forest.near);
+      const inSeedRing = (x: number, y: number) => {
+        const d = Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y);
+        return x < halfWidth - 1 && d >= seedNear && d <= seedFar && clearOfStarts(x, y);
+      };
+      const inWoodBand = (x: number, y: number) =>
+        x < halfWidth - 1 && Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) <= forest.far && clearOfStarts(x, y);
+      const playerSeeds = pickSeeds(
+        candidateOrder(ctx, start, seedFar), forest.groups, forest.groupSpacing,
+        (x, y) => inSeedRing(x, y) && freeBoth(x, y) && onDryLand(x, y));
+      growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
+        (x, y) => freeBoth(x, y) && onDryLand(x, y) && inWoodBand(x, y));
+    } else {
+      const playerSeeds = pickSeeds(
+        candidateOrder(ctx, start, forest.far), forest.groups, forest.groupSpacing,
+        (x, y) => !tooClose(starts, x, y, forest.near) && freeBoth(x, y) && onDryLand(x, y));
+      growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
+        (x, y) => freeBoth(x, y) && onDryLand(x, y) && !tooClose(starts, x, y, forest.near));
+    }
   }
 
   const neutral = descriptor.neutral;
+  const outsidePlayerClearing = (x: number, y: number): boolean =>
+    !arabiaV5 || starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= 12);
   const inHalf = (x: number, y: number): boolean =>
-    x < halfWidth && freeBoth(x, y) && onDryLand(x, y)
+    x < halfWidth && freeBoth(x, y) && onDryLand(x, y) && outsidePlayerClearing(x, y)
     && startField[y * ctx.width + x] <= randInt(ctx.rng, 100);
   if (neutral) {
     const separation = Math.floor(2 * Math.sqrt(neutral.forest.tiles / neutral.forest.clumps));
@@ -1158,7 +1251,7 @@ export function generateMap(
     growClumps(ctx, mask, neutralSeeds, neutral.forest.tiles, inHalf);
   }
 
-  cleanMask(mask, ctx.width, ctx.height, (x, y) => freeBoth(x, y) && onDryLand(x, y));
+  cleanMask(mask, ctx.width, ctx.height, (x, y) => freeBoth(x, y) && onDryLand(x, y) && outsidePlayerClearing(x, y));
 
   if (forestV4) detailBlackForest(ctx, mask, terrain, reserved, starts, mirror, forestPonds);
 
@@ -1185,10 +1278,11 @@ export function generateMap(
     // `spacing_to_other_terrain_types 1`: a pond tile is a wood tile whose
     // every neighbour is wood, so the water never touches open ground and
     // the trees ring it.
+    const woodDepth = descriptor.ponds.woodDepth ?? 1;
     const deepInWood = (x: number, y: number): boolean => {
       if (x >= halfWidth || !mask[y * ctx.width + x]) return false;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -woodDepth; dy <= woodDepth; dy++) {
+        for (let dx = -woodDepth; dx <= woodDepth; dx++) {
           const nx = x + dx;
           const ny = y + dy;
           if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) return false;
@@ -1200,9 +1294,24 @@ export function generateMap(
     const pondCtx: MapgenContext = { ...ctx, rng: pondStream };
     const water = new Uint8Array(ctx.width * ctx.height);
     if (tiles > 0) {
+      const minPocket = woodDepth > 1 ? Math.ceil(tiles / clumps) : 1;
+      const fitsQuota = (sx: number, sy: number): boolean => {
+        if (!deepInWood(sx, sy)) return false;
+        if (minPocket <= 1) return true;
+        const queue = [sy * ctx.width + sx];
+        const visited = new Set<number>(queue);
+        for (let i = 0; i < queue.length && visited.size < minPocket; i++) {
+          const cx = queue[i] % ctx.width, cy = Math.floor(queue[i] / ctx.width);
+          for (const [dx, dy] of STEPS) {
+            const nx = cx + dx, ny = cy + dy, next = ny * ctx.width + nx;
+            if (!visited.has(next) && deepInWood(nx, ny)) { visited.add(next); queue.push(next); }
+          }
+        }
+        return visited.size >= minPocket;
+      };
       const seeds = pickSeeds(
         candidateOrderBox(pondCtx, 0, 0, halfWidth - 1, ctx.height - 1), clumps,
-        Math.floor(2 * Math.sqrt(tiles / clumps)), deepInWood);
+        Math.floor(2 * Math.sqrt(tiles / clumps)), fitsQuota);
       growClumps(pondCtx, water, seeds, tiles, deepInWood);
     }
     for (let tile = 0; tile < water.length; tile++) {
@@ -1219,7 +1328,7 @@ export function generateMap(
   }
 
   if (!descriptor.baked && descriptor.hills) {
-    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, mirror);
+    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, mirror, false, arabiaV5);
   }
 
   // The script's water masking: the sea keeps its base terrain as a rim
@@ -1300,7 +1409,7 @@ export function generateMap(
     return false;
   };
   let stragglers = 0;
-  if (forestV4) {
+  if (forestV4 || arabiaV5) {
     // includes/stragglers.inc: five/player, min distance5, find_closest,
     // spacing4 and forest avoidance2. Tile shuffle ties use the board RNG.
     const order = candidateOrder(ctx, start, 12).sort((a, b) =>
@@ -1310,7 +1419,10 @@ export function generateMap(
     for (const tile of order) {
       if (chosen.length === 5) break;
       const x = tile % ctx.width, y = Math.floor(tile / ctx.width), here = tileCentre(x, y);
-      if (tooClose(starts, x, y, 5) || nearTree(x, y) || !freeBoth(x, y)
+      const minClear = arabiaV5
+        ? starts.every(s => Math.hypot(here.x - s.x, here.y - s.y) >= 5) && x < halfWidth - 1
+        : !tooClose(starts, x, y, 5);
+      if (!minClear || nearTree(x, y) || !freeBoth(x, y)
         || chosen.some(p => Math.hypot(p.x - here.x, p.y - here.y) < 4)) continue;
       chosen.push(here);
       mask[tile] = 1;
@@ -1336,8 +1448,10 @@ export function generateMap(
 
   // The opening objects, one candidate scan per line.
   ctx.beforeObjects?.({ terrain, elevation, landIds });
+  const primaryDeposits: Point[] = [];
+  const allDeposits: Point[] = [];
   for (const spec of descriptor.opening) {
-    const order = candidateOrder(ctx, start, spec.far);
+    const order = candidateOrderForSpec(ctx, start, spec);
     const excluded = new Uint8Array(ctx.width * ctx.height);
     let groupsLeft = spec.groups ?? 1;
     for (const tile of order) {
@@ -1345,14 +1459,44 @@ export function generateMap(
       if (excluded[tile]) continue;
       const x = tile % ctx.width;
       const y = Math.floor(tile / ctx.width);
-      if (tooClose(starts, x, y, spec.near)) continue;
+      const here = tileCentre(x, y);
+      if (spec.circular) {
+        const d = Math.hypot(here.x - start.x, here.y - start.y);
+        if (x >= halfWidth - 1 || d < spec.near || d > spec.far) continue;
+        if (starts.some(s => Math.hypot(here.x - s.x, here.y - s.y) < spec.near)) continue;
+      } else if (tooClose(starts, x, y, spec.near)) {
+        continue;
+      }
+      if (spec.primarySpacing && primaryDeposits.some(p => Math.hypot(here.x - p.x, here.y - p.y) < spec.primarySpacing!)) continue;
+      if (spec.depositSpacing && allDeposits.some(p => Math.hypot(here.x - p.x, here.y - p.y) < spec.depositSpacing!)) continue;
       if (!freeBoth(x, y)) continue;
-      const placed = spec.grouping === 'tight'
-        ? placeTight(ctx, spec, x, y, freeBoth, mirror)
-        : placeLoose(ctx, spec, x, y, freeBoth, mirror);
-      if (placed) {
+      if (spec.circular) {
+        const group: Point[] = [];
+        const stage = { ...ctx, place: (_: NodeKind | AnimalKind, p: Point) => group.push(p) };
+        // memberNear holds every staged member off every start, not just the
+        // scanned seed tile; the mirrored copy inherits the same clearance
+        // because the starts and the placement are mirrored together.
+        const memberClear = (gx: number, gy: number) => !spec.memberNear
+          || starts.every(s => Math.hypot(gx + 0.5 - s.x, gy + 0.5 - s.y) >= spec.memberNear!);
+        const eligible = (gx: number, gy: number) => gx < halfWidth - 1 && freeBoth(gx, gy) && memberClear(gx, gy);
+        const place = spec.grouping === 'tight' ? placeTight : placeLoose;
+        if (place(stage, spec, x, y, eligible, undefined) !== spec.count) continue;
+        for (const p of group) {
+          ctx.place(spec.kind, p);
+          ctx.place(spec.kind, mirror(p));
+        }
         groupsLeft--;
-        excludeAround(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+        if (spec.primarySpacing) { primaryDeposits.push(here); allDeposits.push(here); }
+        else if (spec.depositSpacing) allDeposits.push(here);
+        excludeCircular(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+      } else {
+        const placed = spec.grouping === 'tight'
+          ? placeTight(ctx, spec, x, y, freeBoth, mirror)
+          : placeLoose(ctx, spec, x, y, freeBoth, mirror);
+        if (placed) {
+          groupsLeft--;
+          excludeAround(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+        }
       }
     }
   }
@@ -1620,10 +1764,19 @@ function detailBlackForest(
 function generateHills(
   ctx: MapgenContext, passes: NonNullable<MapDescriptor['hills']>, elevation: number[],
   terrain: number[], forest: Uint8Array, starts: Point[], mirror: (p: Point) => Point,
-  wholeBoard = false,
+  wholeBoard = false, flatWaterSkirt = false,
 ): void {
   const half = wholeBoard ? ctx.width : Math.floor(ctx.width / 2);
   const scale = ctx.width * ctx.height / 10_000;
+  const touchesWater = (x: number, y: number): boolean => {
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < ctx.width && ny < ctx.height && OPEN_WATER.has(terrain[ny * ctx.width + nx])) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (const pass of passes) {
     const roll = randInt(ctx.rng, 100);
     let sum = 0;
@@ -1636,7 +1789,7 @@ function generateHills(
       const tile = y * ctx.width + x;
       // Keep the starting TC and immediate opening flat; cliffs are not inferred
       // from a height difference, and no arbitrary slope movement cost is added.
-      if (OPEN_WATER.has(terrain[tile]) || tooClose(starts, x, y, 4)) return false;
+      if ((flatWaterSkirt ? touchesWater(x, y) : OPEN_WATER.has(terrain[tile])) || tooClose(starts, x, y, 4)) return false;
       return pass.ground === 'land' || (pass.ground === 'forest') === Boolean(forest[tile]);
     };
     const seeds: { x: number; y: number }[] = [];
@@ -1881,10 +2034,11 @@ export function generateArmyMap(
   }
   if (starts.length < 2) throw new Error('an army board needs at least two starts');
   const forestV4 = descriptor === BLACK_FOREST_V4;
+  const arabiaV5 = descriptor === ARABIA_V5;
   const area = ctx.width * ctx.height;
   const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };
   const relief = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xe1e_4) } };
-  const biome = descriptor === ARABIA && ctx.mapgenVersion === 1
+  const biome = (descriptor === ARABIA && ctx.mapgenVersion === 1) || arabiaV5
     ? selectArabiaBiome(dressing)
     : descriptor.biomes?.length ? descriptor.biomes[randInt(dressing, descriptor.biomes.length)] : undefined;
   const terrain = new Array<number>(area).fill(biome?.base ?? TERRAIN_GRASS);
@@ -1911,8 +2065,10 @@ export function generateArmyMap(
       }
     }
   }
+  const outsidePlayerClearing = (x: number, y: number): boolean =>
+    !arabiaV5 || starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= 12);
   const fadedFromStarts = (x: number, y: number): boolean =>
-    startField[y * ctx.width + x] <= randInt(ctx.rng, 100);
+    outsidePlayerClearing(x, y) && startField[y * ctx.width + x] <= randInt(ctx.rng, 100);
 
   // Black Forest: one clearing per seat, grown from its own start and kept
   // `clearance` from every land already grown (the script's
@@ -1975,25 +2131,45 @@ export function generateArmyMap(
     for (let tile = 0; tile < area; tile++) if (!landIds[tile]) mask[tile] = 1;
   }
 
-  // Arabia's spawn woods: the two clumps per player, dealt per seat.
+  // Arabia's spawn woods: dealt per seat around its own start.
   const forest = descriptor.playerForest;
   if (forest) {
     for (const start of starts) {
-      const playerSeeds = pickSeedTiles(ctx,
-        candidateOrder(ctx, start, forest.far), forest.groups, forest.groupSpacing,
-        (x, y) => !tooClose(starts, x, y, forest.near) && free(x, y));
-      growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
-        (x, y) => free(x, y) && !tooClose(starts, x, y, forest.near));
+      if (forest.circular) {
+        const seedNear = forest.seedNear ?? forest.near;
+        const seedFar = forest.seedFar ?? forest.far;
+        const clearOfStarts = (x: number, y: number) =>
+          starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= forest.near);
+        const inSeedRing = (x: number, y: number) => {
+          const d = Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y);
+          return d >= seedNear && d <= seedFar && clearOfStarts(x, y);
+        };
+        const inWoodBand = (x: number, y: number) =>
+          Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) <= forest.far && clearOfStarts(x, y);
+        const playerSeeds = pickSeedTiles(ctx,
+          candidateOrder(ctx, start, seedFar), forest.groups, forest.groupSpacing,
+          (x, y) => inSeedRing(x, y) && free(x, y));
+        growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
+          (x, y) => free(x, y) && inWoodBand(x, y));
+      } else {
+        const playerSeeds = pickSeedTiles(ctx,
+          candidateOrder(ctx, start, forest.far), forest.groups, forest.groupSpacing,
+          (x, y) => !tooClose(starts, x, y, forest.near) && free(x, y));
+        growClumps(ctx, mask, playerSeeds, forest.tiles * forest.groups,
+          (x, y) => free(x, y) && !tooClose(starts, x, y, forest.near));
+      }
     }
   }
 
-  // NeutralSpec quotes ONE scanning half, i.e. one seat before reflection.
-  // No mirror here: budget five shares for five seats (Arabia 2300 tiles,
-  // Black Forest 640; 30 seeds either way), before cleanup, ponds and roads.
+  // NeutralSpec quotes ONE scanning half of a 120x120 board (7,200 tiles).
+  // On Arabia v5 scale global neutral forest by board area (`land_percent` in
+  // Arabia.rms) rather than seat count so 2/3-seat 200x200 boards keep full
+  // ~8% wood cover; Black Forest and legacy Arabia retain seat-share scaling.
   const neutral = descriptor.neutral;
+  const areaShares = arabiaV5 ? (2 * area) / 14_400 : starts.length;
   if (neutral) {
-    const tiles = neutral.forest.tiles * starts.length;
-    const clumps = neutral.forest.clumps * starts.length;
+    const tiles = Math.round(neutral.forest.tiles * areaShares);
+    const clumps = Math.max(1, Math.round(neutral.forest.clumps * areaShares));
     const seeds = pickSeedTiles(ctx,
       candidateOrderBox(ctx, 0, 0, ctx.width - 1, ctx.height - 1), clumps,
       Math.floor(2 * Math.sqrt(tiles / clumps)),
@@ -2001,7 +2177,7 @@ export function generateArmyMap(
     growClumps(ctx, mask, seeds, tiles, (x, y) => free(x, y) && fadedFromStarts(x, y));
   }
 
-  cleanMask(mask, ctx.width, ctx.height, (x, y) => free(x, y));
+  cleanMask(mask, ctx.width, ctx.height, (x, y) => free(x, y) && outsidePlayerClearing(x, y));
 
   if (forestV4) {
     // v4's own terrain passes over the whole board instead of the half: the
@@ -2044,10 +2220,11 @@ export function generateArmyMap(
     const scale = area / 10_000;
     const tiles = Math.round(level.tiles * scale);
     const clumps = Math.max(tiles > 0 ? 1 : 0, Math.round(level.clumps * scale));
+    const woodDepth = descriptor.ponds.woodDepth ?? 1;
     const deepInWood = (x: number, y: number): boolean => {
       if (!mask[y * ctx.width + x]) return false;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -woodDepth; dy <= woodDepth; dy++) {
+        for (let dx = -woodDepth; dx <= woodDepth; dx++) {
           const nx = x + dx, ny = y + dy;
           if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) return false;
           if (!mask[ny * ctx.width + nx]) return false;
@@ -2058,9 +2235,24 @@ export function generateArmyMap(
     const pondCtx: MapgenContext = { ...ctx, rng: pondStream };
     const water = new Uint8Array(area);
     if (tiles > 0) {
+      const minPocket = woodDepth > 1 ? Math.ceil(tiles / clumps) : 1;
+      const fitsQuota = (sx: number, sy: number): boolean => {
+        if (!deepInWood(sx, sy)) return false;
+        if (minPocket <= 1) return true;
+        const queue = [sy * ctx.width + sx];
+        const visited = new Set<number>(queue);
+        for (let i = 0; i < queue.length && visited.size < minPocket; i++) {
+          const cx = queue[i] % ctx.width, cy = Math.floor(queue[i] / ctx.width);
+          for (const [dx, dy] of STEPS) {
+            const nx = cx + dx, ny = cy + dy, next = ny * ctx.width + nx;
+            if (!visited.has(next) && deepInWood(nx, ny)) { visited.add(next); queue.push(next); }
+          }
+        }
+        return visited.size >= minPocket;
+      };
       const seeds = pickSeedTiles(pondCtx,
         candidateOrderBox(pondCtx, 0, 0, ctx.width - 1, ctx.height - 1), clumps,
-        Math.floor(2 * Math.sqrt(tiles / clumps)), deepInWood);
+        Math.floor(2 * Math.sqrt(tiles / clumps)), fitsQuota);
       growClumps(pondCtx, water, seeds, tiles, deepInWood);
     }
     for (let tile = 0; tile < area; tile++) if (water[tile]) {
@@ -2071,7 +2263,7 @@ export function generateArmyMap(
   }
 
   if (descriptor.hills) {
-    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, p => p, true);
+    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, p => p, true, arabiaV5);
   }
 
   beachify(terrain, ctx.width, ctx.height);
@@ -2113,7 +2305,7 @@ export function generateArmyMap(
     }
     return false;
   };
-  if (forestV4) {
+  if (forestV4 || arabiaV5) {
     for (const start of starts) {
       const order = candidateOrder(ctx, start, 12).sort((a, b) =>
         Math.hypot(a % ctx.width + 0.5 - start.x, Math.floor(a / ctx.width) + 0.5 - start.y)
@@ -2122,7 +2314,10 @@ export function generateArmyMap(
       for (const tile of order) {
         if (chosen.length === 5) break;
         const x = tile % ctx.width, y = Math.floor(tile / ctx.width), here = tileCentre(x, y);
-        if (tooClose(starts, x, y, 5) || nearTree(x, y) || !free(x, y)
+        const minClear = arabiaV5
+          ? starts.every(s => Math.hypot(here.x - s.x, here.y - s.y) >= 5)
+          : !tooClose(starts, x, y, 5);
+        if (!minClear || nearTree(x, y) || !free(x, y)
           || chosen.some(p => Math.hypot(p.x - here.x, p.y - here.y) < 4)) continue;
         chosen.push(here);
         mask[tile] = 1;
@@ -2131,10 +2326,12 @@ export function generateArmyMap(
       // Exhaustion on a crowded board leaves fewer stragglers; spacing and
       // board validity are never relaxed to make the count.
     }
-  } else if (neutral) {
+  }
+  if (!forestV4 && neutral) {
+    const quota = Math.round(neutral.stragglers * areaShares);
     let stragglers = 0;
     for (const tile of candidateOrderBox(ctx, 0, 0, ctx.width - 1, ctx.height - 1)) {
-      if (stragglers >= neutral.stragglers * starts.length) break;
+      if (stragglers >= quota) break;
       const x = tile % ctx.width;
       const y = Math.floor(tile / ctx.width);
       if (mask[tile] || nearTree(x, y) || !free(x, y) || !fadedFromStarts(x, y)) continue;
@@ -2159,17 +2356,26 @@ export function generateArmyMap(
     const localGrid = { ...grid, blocked };
     let steps = armyWalkSteps(localGrid, start);
     const deposits: { tile: number; limit: number }[] = [];
+    const primaryDeposits: Point[] = [];
+    const allDeposits: Point[] = [];
     for (const spec of descriptor.opening) {
       // Lab fairness constraint on top of the include's seed boxes: keep
       // the whole first flock and forage within 20; main mines and hunts
       // within 30. Secondary sheep and mines retain their farther bands.
-      const limit = spec.far <= 12 ? 20 : spec.far <= 22 || spec.kind === 'deer' ? 30 : Infinity;
+      const bandMetric = spec.circular ? spec.near : spec.far;
+      const limit = (spec.circular ? spec.kind === 'berries' || (spec.kind === 'sheep' && spec.near <= 12) : bandMetric <= 12)
+        ? 20
+        : (spec.circular ? spec.near < 22 && !(spec.kind === 'sheep' && (spec.groups ?? 1) > 1) : spec.far <= 22) || spec.kind === 'deer'
+        ? 30
+        : Infinity;
       const eligible = (x: number, y: number) => {
         const tile = y * ctx.width + x;
         return !blocked[tile] && steps[tile] >= 0 && steps[tile] <= limit
-          && Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) <= limit && free(x, y);
+          && Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) <= limit && free(x, y)
+          && (!spec.memberNear
+            || starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= spec.memberNear!));
       };
-      const order = candidateOrder(ctx, start, spec.far);
+      const order = candidateOrderForSpec(ctx, start, spec);
       const excluded = new Uint8Array(area);
       let groupsLeft = spec.groups ?? 1;
       for (const tile of order) {
@@ -2177,7 +2383,17 @@ export function generateArmyMap(
         if (excluded[tile]) continue;
         const x = tile % ctx.width;
         const y = Math.floor(tile / ctx.width);
-        if (tooClose(starts, x, y, spec.near) || !eligible(x, y)) continue;
+        const here = tileCentre(x, y);
+        if (spec.circular) {
+          const d = Math.hypot(here.x - start.x, here.y - start.y);
+          if (d < spec.near || d > spec.far) continue;
+          if (starts.some(s => Math.hypot(here.x - s.x, here.y - s.y) < spec.near)) continue;
+        } else if (tooClose(starts, x, y, spec.near)) {
+          continue;
+        }
+        if (spec.primarySpacing && primaryDeposits.some(p => Math.hypot(here.x - p.x, here.y - p.y) < spec.primarySpacing!)) continue;
+        if (spec.depositSpacing && allDeposits.some(p => Math.hypot(here.x - p.x, here.y - p.y) < spec.depositSpacing!)) continue;
+        if (!eligible(x, y)) continue;
         // Stage the group: a partial loose flock or a deposit sealing a
         // work face must not consume the line or leave orphan objects.
         const group: Point[] = [];
@@ -2199,7 +2415,10 @@ export function generateArmyMap(
         }
         for (const p of group) ctx.place(spec.kind, p);
         groupsLeft--;
-        excludeAround(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+        if (spec.primarySpacing) { primaryDeposits.push(here); allDeposits.push(here); }
+        else if (spec.depositSpacing) allDeposits.push(here);
+        if (spec.circular) excludeCircular(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
+        else excludeAround(excluded, ctx.width, x, y, spec.groupSpacing ?? 0);
       }
     }
   }

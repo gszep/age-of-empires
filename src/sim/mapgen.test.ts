@@ -97,13 +97,13 @@ describe('the grown map', () => {
     }
   });
 
-  it('reaches the corners of a band across a seed sweep', () => {
+  it('v1 reaches the corners of a box band across a seed sweep', () => {
     // A polar scatter cannot put berries further than 12 straight-line tiles
     // out; a box band's corner is ~17. Seeing one past 13.5 in a sweep is the
-    // box working. (Tight grouping can drift ~2 tiles from the seed tile.)
+    // legacy v1 box working. (Tight grouping can drift ~2 tiles from the seed tile.)
     let furthest = 0;
     for (let seed = 1; seed <= 40; seed++) {
-      const state = createGame(seed, FALLBACK_RULES);
+      const state = createGame(seed, FALLBACK_RULES, undefined, 'arabia', undefined, undefined, undefined, 1);
       for (const e of state.entities) {
         if (e.kind !== 'resource' || e.resourceKind !== 'food' || e.position.x > 60) continue;
         const start = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!.position;
@@ -262,7 +262,7 @@ describe('the grown map', () => {
     const variants = new Set<string>();
     for (const seed of [1, 2, 3, 4, 6, 7, 10, 17, 22, 23, 30, 37, 40]) {
       const state = createGame(seed, FALLBACK_RULES);
-      expect(state.mapgenVersion).toBe(1);
+      expect(state.mapgenVersion).toBe(5);
       const biome = selectArabiaBiome({ seed: seedFrom(state.matchSeed ^ 0x5ee_d1) });
       dealt.add(biome.name);
       variants.add(`${biome.name}:${biome.blendA}:${biome.blendB}:${biome.blendC}`);

@@ -34,7 +34,10 @@ it('writes the current format for a v6 launch and replays building attacks witho
   expect(validateMatchConfig({ version: MATCH_FORMAT_VERSION + 1, seed: 242 })).toBe(false);
   const prior = preSiphonsRecord as MatchRecord, rules = siphonsReplayRules();
   const { record, result } = await runMatch({ version: 6, seed: 242, maxTimeSeconds: 20, decideIntervalSeconds: .05 }, {
-    1: { decide: ({ observation: o }) => prior.commands.filter(c => c.tick === Math.round(o.time * 20)).map(c => c.command) },
+    1: { decide: ({ observation: o }) => prior.commands.filter(c => c.tick === Math.round(o.time * 20)).map(c =>
+      c.command.kind === 'order'
+        ? { ...c.command, entityIds: [o.entities.find(e => e.owner === 1 && e.kind === 'fire-galley')!.id] }
+        : c.command) },
     2: { decide: () => [] },
   }, rules);
   expect(record.version).toBe(MATCH_FORMAT_VERSION); expect(result.version).toBe(MATCH_FORMAT_VERSION);
@@ -62,7 +65,9 @@ it.each([false, true])('continues JSON snapshots without retrofitting the charge
   const record = preSiphonsRecord as MatchRecord;
   expect(applyCommand(state, record.commands[0].command).ok).toBe(true);
   for (let i = 0; i < 20; i++) stepGame(state);
-  expect(applyCommand(state, record.commands[1].command).ok).toBe(true);
+  const orderCmd = record.commands[1].command;
+  const shipId = state.entities.find(e => e.owner === 1 && e.kind === 'fire-galley')!.id;
+  expect(applyCommand(state, orderCmd.kind === 'order' ? { ...orderCmd, entityIds: [shipId] } : orderCmd).ok).toBe(true);
   let resumed: GameState = JSON.parse(JSON.stringify(state));
   for (let i = 0; i < 100; i++) {
     stepGame(state); stepGame(resumed);

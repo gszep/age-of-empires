@@ -55,7 +55,9 @@ const FROM_OTHERS = 5;
 export function biomeOf(state: ReadonlyGameState): BiomeSpec | undefined {
   // Several new biomes share base100: frequency cannot identify them. The
   // marker is Arabia-only, and matchSeed is the immutable pre-generation seed.
-  if (state.mapgenVersion === 1) return selectArabiaBiome({ seed: seedFrom(state.matchSeed ^ 0x5ee_d1) });
+  if (state.mapgenVersion === 1 || state.mapgenVersion === 5) {
+    return selectArabiaBiome({ seed: seedFrom(state.matchSeed ^ 0x5ee_d1) });
+  }
   const counts = new Map<number, number>();
   for (const id of state.terrain) counts.set(id, (counts.get(id) ?? 0) + 1);
   const ranked = [...counts].sort((a, b) => b[1] - a[1]).map(([id]) => id);

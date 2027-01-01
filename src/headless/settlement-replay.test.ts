@@ -37,13 +37,19 @@ it.each([12, 13, 14, 15, 16, 17, 18, 19] as const)('v%s replays a recorded Settl
   const reseed = record.commands.find(c => c.command.kind === 'reseed')!;
   expect(reseed).toBeDefined();
   const wire = JSON.parse(JSON.stringify({ ...record, version, result: { ...record.result, version } }));
+  // Arabia v5's marker is only recordable from format 18; a wire older than
+  // that cannot carry it, whatever the current format is.
+  if (version < 18) delete wire.mapgenVersion;
   if (version < MATCH_FORMAT_VERSION) {
     // Synthetic legacy control (not a frozen recording): select historical markers,
     // execute the build, and reject reseed only in v12. Keep every command.
     const expected = createReplayGame(wire, rules);
     wire.checksums = [];
     while (expected.tick < record.checksums.at(-1)!.tick) {
-      for (const entry of record.commands.filter(c => c.tick === expected.tick)) {
+      for (const entry of wire.commands.filter((c: { tick: number }) => c.tick === expected.tick)) {
+        if (entry.command.kind === 'reseed') {
+          entry.command.buildingId = expected.entities.find(e => e.owner === 1 && e.kind === 'settlement')!.id;
+        }
         if (version === 12 && entry.command.kind === 'reseed') {
           const before = checksumState(expected);
           expect(applyCommand(expected, entry.command).ok).toBe(false);

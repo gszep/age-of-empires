@@ -7,9 +7,14 @@ import { observe } from './observe';
 import { updateGates } from './gates';
 import type { BuildingKind, Entity, GameState, Point } from './types';
 
-/** An empty arena: the seeded map with every resource node removed. */
+/** An empty arena: the seeded map with every resource node removed.
+ * Pinned to generation 1: the arena is a historical navigation-geometry
+ * fixture, and its synthetic units take ids from the dealt board's nextId, so
+ * a differently-dealt generation would move the separation tie-break phases
+ * (unit.id drives the golden-angle bias) without changing anything this file
+ * is about. */
 function arena(seed = 1): GameState {
-  const state = createGame(seed);
+  const state = createGame(seed, undefined, undefined, undefined, undefined, undefined, undefined, 1);
   state.entities = state.entities.filter(e => e.kind !== 'resource');
   return state;
 }

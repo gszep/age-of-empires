@@ -11,7 +11,12 @@ import { chooseAnimation } from '../view/sprites';
 const west = { x: 40.5, y: 60.5 }, east = { x: 60.5, y: 60.5 };
 
 function lane(count: number, kind: 'man-at-arms' | 'villager' = 'man-at-arms') {
-  const state = createGame(42);
+  // Generation 1 board: the lane zeroes terrain and elevation and keeps only
+  // the Town Centers, but the synthetic units still take ids from the dealt
+  // board's nextId, and the legacy separation's golden-angle bias keys on
+  // unit.id -- a differently-dealt board would move the nudges this file
+  // freezes without changing the motion contract under test.
+  const state = createGame(42, undefined, undefined, undefined, undefined, undefined, undefined, 1);
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0);
   state.elevation.fill(0);

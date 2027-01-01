@@ -83,26 +83,54 @@ export interface SolidPile {
 }
 
 const NO_SOLID_PILES: SolidPile[] = [];
-const solidPileCache = new WeakMap<GameState, { tick: number; piles: SolidPile[] }>();
+const solidPileCache = new WeakMap<GameState, {
+  tick: number;
+  entitiesRef: Entity[];
+  entitiesLen: number;
+  candidates: Entity[];
+  piles: SolidPile[];
+}>();
 
-/** Every live solid pile, collected once per tick: one pass over the entity
- * list shared by all gatherers and the steering clamp, never a per-unit board
- * scan. Games without the v19 marker answer an empty list and keep the v17
- * anchored-gatherer rules (#413). */
+/** Every live solid pile, collected once per tick: caches the ~30 gold/stone/
+ * berries candidate references across ticks (re-scanning state.entities only
+ * when its reference or length changes) and filters their live dead/amount
+ * state once per tick. Games without the v19 marker answer an empty list (#413). */
 export function solidPilesFor(state: GameState): SolidPile[] {
   if (!state.solidResourceVersion) return NO_SOLID_PILES;
-  const cached = solidPileCache.get(state);
-  if (cached && cached.tick === state.tick) return cached.piles;
+  const entities = state.entities;
+  let cached = solidPileCache.get(state);
+  if (cached && cached.tick === state.tick && cached.entitiesRef === entities && cached.entitiesLen === entities.length) {
+    return cached.piles;
+  }
+  let candidates: Entity[];
+  if (cached && cached.entitiesRef === entities && cached.entitiesLen === entities.length) {
+    candidates = cached.candidates;
+  } else if (cached && cached.entitiesRef === entities && cached.entitiesLen < entities.length) {
+    candidates = cached.candidates;
+    for (let i = cached.entitiesLen, len = entities.length; i < len; i++) {
+      const entity = entities[i];
+      if (entity.kind !== 'resource') continue;
+      const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
+      if (node === 'gold' || node === 'stone' || node === 'berries') candidates.push(entity);
+    }
+  } else {
+    candidates = [];
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const entity = entities[i];
+      if (entity.kind !== 'resource') continue;
+      const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
+      if (node === 'gold' || node === 'stone' || node === 'berries') candidates.push(entity);
+    }
+  }
   const piles: SolidPile[] = [];
-  for (const entity of state.entities) {
-    if (entity.dead || entity.kind !== 'resource' || (entity.amount ?? 0) <= 0) continue;
-    const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
-    if (node !== 'gold' && node !== 'stone' && node !== 'berries') continue;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
+    if (entity.dead || (entity.amount ?? 0) <= 0) continue;
     piles.push({ id: entity.id, x: entity.position.x, y: entity.position.y, radius: entity.radius });
   }
-  const entry = { tick: state.tick, piles };
-  solidPileCache.set(state, entry);
-  return entry.piles;
+  cached = { tick: state.tick, entitiesRef: entities, entitiesLen: entities.length, candidates, piles };
+  solidPileCache.set(state, cached);
+  return piles;
 }
 
 /** Exact disc contact is legal; tolerate only numerical roundoff. */
@@ -215,15 +243,49 @@ export function entityGrid(
   state: GameState, ignoreEntityId?: number, forOwner?: PlayerId, base?: Uint8Array,
   planGateApproach = false,
 ): NavGrid {
-  const grid: NavGrid = {
-    width: state.width,
-    height: state.height,
-    blocked: base ? new Uint8Array(base) : new Uint8Array(state.width * state.height),
-    ...(state.solidResourceVersion ? { solidOnly: new Set<number>() } : {}),
-  };
-  for (const entity of state.entities) {
+  const width = state.width;
+  const height = state.height;
+  const blocked = base ? new Uint8Array(base) : new Uint8Array(width * height);
+  const solidOnly = state.solidResourceVersion ? new Set<number>() : undefined;
+  const grid: NavGrid = solidOnly ? { width, height, blocked, solidOnly } : { width, height, blocked };
+  const entities = state.entities;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const entity = entities[i];
     if (entity.dead || entity.id === ignoreEntityId) continue;
-    if (!isBuilding(entity.kind) && entity.kind !== 'resource') continue;
+    if (entity.kind === 'resource') {
+      const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
+      const solid = (entity.amount ?? 0) > 0
+        && (node === 'gold' || node === 'stone' || node === 'berries');
+      const fp = entity.footprint;
+      const hx = fp ? fp.x : entity.radius;
+      const hy = fp ? fp.y : entity.radius;
+      const minX = Math.max(0, Math.floor(entity.position.x - hx + 1e-6));
+      const maxX = Math.min(width - 1, Math.ceil(entity.position.x + hx - 1e-6) - 1);
+      const minY = Math.max(0, Math.floor(entity.position.y - hy + 1e-6));
+      const maxY = Math.min(height - 1, Math.ceil(entity.position.y + hy - 1e-6) - 1);
+      if (minX === maxX && minY === maxY) {
+        const at = minY * width + minX;
+        if (solidOnly) {
+          if (!solid) { if (solidOnly.size) solidOnly.delete(at); }
+          else if (!blocked[at] || solidOnly.has(at)) solidOnly.add(at);
+        }
+        blocked[at] = 1;
+      } else {
+        for (let y = minY; y <= maxY; y++) {
+          const row = y * width;
+          for (let x = minX; x <= maxX; x++) {
+            const at = row + x;
+            if (solidOnly) {
+              if (!solid) { if (solidOnly.size) solidOnly.delete(at); }
+              else if (!blocked[at] || solidOnly.has(at)) solidOnly.add(at);
+            }
+            blocked[at] = 1;
+          }
+        }
+      }
+      continue;
+    }
+    if (!isBuilding(entity.kind)) continue;
     const building = entity.convertedBuildingRules ?? rulesForPlayer(state, entity.owner).buildings[entity.kind as keyof typeof state.rules.buildings];
     // A farm is a building nothing walks round, for either side and whether or
     // not it is finished — the DAT gives it no collision height and no
@@ -235,24 +297,23 @@ export function entityGrid(
     if (open && building.gateOpening === undefined) {
       continue;
     }
-    const half = halfExtent(entity);
-    const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
-    const solid = entity.kind === 'resource' && (entity.amount ?? 0) > 0
-      && (node === 'gold' || node === 'stone' || node === 'berries');
-    const minX = Math.max(0, Math.floor(entity.position.x - half.x + 1e-6));
-    const maxX = Math.min(grid.width - 1, Math.ceil(entity.position.x + half.x - 1e-6) - 1);
-    const minY = Math.max(0, Math.floor(entity.position.y - half.y + 1e-6));
-    const maxY = Math.min(grid.height - 1, Math.ceil(entity.position.y + half.y - 1e-6) - 1);
+    const fp = entity.footprint;
+    const hx = fp ? fp.x : entity.radius;
+    const hy = fp ? fp.y : entity.radius;
+    const minX = Math.max(0, Math.floor(entity.position.x - hx + 1e-6));
+    const maxX = Math.min(width - 1, Math.ceil(entity.position.x + hx - 1e-6) - 1);
+    const minY = Math.max(0, Math.floor(entity.position.y - hy + 1e-6));
+    const maxY = Math.min(height - 1, Math.ceil(entity.position.y + hy - 1e-6) - 1);
     for (let y = minY; y <= maxY; y++) {
+      const row = y * width;
       for (let x = minX; x <= maxX; x++) {
-        const along = half.x > half.y ? x + 0.5 - entity.position.x : y + 0.5 - entity.position.y;
-        if (open && Math.abs(along) < building.gateOpening!) continue;
-        const at = index(grid, x, y);
-        if (grid.solidOnly) {
-          if (!solid) grid.solidOnly.delete(at);
-          else if (!grid.blocked[at] || grid.solidOnly.has(at)) grid.solidOnly.add(at);
+        if (open) {
+          const along = hx > hy ? x + 0.5 - entity.position.x : y + 0.5 - entity.position.y;
+          if (Math.abs(along) < building.gateOpening!) continue;
         }
-        grid.blocked[at] = 1;
+        const at = row + x;
+        if (solidOnly && solidOnly.size) solidOnly.delete(at);
+        blocked[at] = 1;
       }
     }
   }

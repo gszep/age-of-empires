@@ -7,8 +7,13 @@ import { assertSeatInvariant, isOccupied } from './army-teams';
 import { MATCH_FORMAT_VERSION, type MatchRecord } from '../protocol/types';
 
 export function validRecordedMapgen(record: Pick<MatchRecord, 'version' | 'map' | 'mapgenVersion'>): boolean {
-  return record.mapgenVersion === undefined || (record.mapgenVersion === 4 && record.map === 'black-forest'
-    && Number.isInteger(record.version) && record.version >= 15 && record.version <= MATCH_FORMAT_VERSION);
+  if (record.mapgenVersion === undefined) return true;
+  if (!Number.isInteger(record.version) || record.version > MATCH_FORMAT_VERSION) return false;
+  if (record.mapgenVersion === 4) return record.map === 'black-forest' && record.version >= 15;
+  // v5 lands after Batch 12's format 18, so no real format-17 record can carry
+  // the marker; anything older claiming it is not a recording that ever existed.
+  if (record.mapgenVersion === 5) return (record.map ?? 'arabia') === 'arabia' && record.version >= 18;
+  return false;
 }
 
 /** Shared browser/headless replay initialization, after boundary validation.

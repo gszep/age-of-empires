@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import frozen from './fixtures/pre-moving-separation-v15.json';
 import frozen16 from './fixtures/pre-settling-v16.json';
-import type { MatchRecord } from '../protocol/types';
+import { MATCH_FORMAT_VERSION, type MatchRecord } from '../protocol/types';
 import { validateMatchRecord, validateMatchResult } from '../protocol/validate';
 import { distance } from '../sim/nav';
 import type { Point } from '../sim/types';
@@ -17,8 +17,8 @@ it('preserves v15 and v16 and records the same walk without jumps in v19', async
     2: { decide: () => [] },
   });
   expect(record.commands).toEqual(old.commands);
-  expect(record.version).toBe(19);
-  expect(record.result.version).toBe(19);
+  expect(record.version).toBe(MATCH_FORMAT_VERSION);
+  expect(record.result.version).toBe(MATCH_FORMAT_VERSION);
   for (const wire of [old, frozen16 as MatchRecord, JSON.parse(JSON.stringify(record)) as MatchRecord]) {
     expect(validateMatchRecord(wire)).toBe(true);
     expect(validateMatchResult(wire.result)).toBe(true);

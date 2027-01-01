@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyCommand, createGame, isCarcass, stepGame } from './game';
+import { updateVisibility } from './visibility';
 import type { Entity, GameState } from './types';
 import { run, distanceBetween } from './test-helpers/economy';
 
@@ -129,6 +130,21 @@ describe('herding and hunting', () => {
     sheep.dead = true;
     sheep.amount = 0;
     const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    // The corpse is not a carcass (no food left), so no order may resolve
+    // onto it as work. While its death is still unobserved, the fog memory
+    // keeps naming a Gaia sheep, and the remembered-Gaia contract in game.ts
+    // degrades the click to a plain walk to the last-seen spot instead of
+    // exposing the corpse through a refusal.
+    const remembered = applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id],
+      target: sheep.position, targetId: sheep.id,
+    });
+    expect(remembered.ok).toBe(true);
+    if (remembered.ok) expect(villager.order.kind).toBe('move');
+    // Once visibility has looked at the tile, the empty corpse is forgotten
+    // (dead entities never refresh a memory) and the same order is refused:
+    // there is nothing there for a targetId to name.
+    updateVisibility(state);
     const result = applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id],
       target: sheep.position, targetId: sheep.id,

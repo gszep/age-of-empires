@@ -176,7 +176,7 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
   });
 
   const checkArabia = (state: GameState) => {
-    expect(state.mapgenVersion).toBe(1);
+    expect(state.mapgenVersion).toBe(5);
     const b = selectArabiaBiome({ seed: seedFrom(state.matchSeed ^ 0x5ee_d1) });
     expect(biomeOf(state)).toEqual(b);
     const allowed = new Set([1, 2, b.base, b.blendA, b.blendB, b.blendC, b.blendD,
@@ -215,6 +215,7 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
       if (map === 'arabia') {
         checkArabia(state);
         expect(trees.length, label).toBeGreaterThanOrEqual(5 * 460);
+        for (const seat of quality.seats) expect(seat.kinds.straggler.within12, label).toBeGreaterThanOrEqual(5);
       } else {
         expect(state.mapgenVersion).toBe(4);
         const inClearing = trees.filter(e =>

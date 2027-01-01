@@ -227,7 +227,7 @@ export function createArmyGame(
   });
   if (mapName) {
     // Keep the marker the view needs to reconstruct the dressing stream.
-    state.mapgenVersion = mapName === 'arabia' ? 1 : 4;
+    state.mapgenVersion = mapName === 'arabia' ? 5 : 4;
     const dealt = generateArmyMap({
       rng: state, width: state.width, height: state.height,
       mapgenVersion: state.mapgenVersion,

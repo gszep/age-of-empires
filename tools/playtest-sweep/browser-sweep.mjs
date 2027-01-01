@@ -371,9 +371,9 @@ const main = async () => {
 
       // #409 check 1: re-selecting another villager resets buildPage back to root (`page-economic` visible).
       await q({ type: 'select', ids: [vOther.id] });
-      await waitHudSync();
-      const rootOnReselect = !!(await page.$('[data-command="page-economic"]'))
-        && !(await page.$('[data-command="page-back"]'));
+      const rootOnReselect = await until(async () =>
+        !!(await page.$('[data-command="page-economic"]'))
+        && !(await page.$('[data-command="page-back"]')), 4000);
       add(buildFlow, 're-selecting a villager resets build menu to root (#409)',
         rootOnReselect,
         `page-economic=${!!(await page.$('[data-command="page-economic"]'))}, page-back=${!!(await page.$('[data-command="page-back"]'))}`);
@@ -569,11 +569,8 @@ const main = async () => {
       // ---- Town Center next-age button & selection panel (#392 / #415 / #416) ----
       const age = 'town center next age';
       await q({ type: 'select', ids: [tc.id] });
-      let list = [];
-      for (let i = 0; i < 12 && !list.length; i++) {
-        await waitFrames(300);
-        list = await buttons();
-      }
+      await until(async () => !!(await page.$('[data-command="train-villager"]')), 6000);
+      const list = await buttons();
       const ageButton = list.find(b => b.id.startsWith('research-') && /age/.test(b.id));
       const shape = await q({ type: 'snapshot' });
       const feudal = shape.rules.technologies['feudal-age'];
@@ -626,7 +623,7 @@ const main = async () => {
       // Make at least 1 villager idle so `.idle-count` renders for capture 08:
       await q({ type: 'command', command: { kind: 'stop', player: 1, entityIds: [villager.id] } });
       await until(async () => page.evaluate(() =>
-        document.querySelectorAll('#global-production .production-row').length >= 2), 3000);
+        document.querySelectorAll('#global-production .production-row:nth-child(2) .production-item').length > 0), 5000);
       await waitHudSync();
       const prodDom = await page.evaluate(() => {
         const rows = [...document.querySelectorAll('#global-production .production-row')];
@@ -741,7 +738,12 @@ const main = async () => {
         await q({ type: 'look', rect: [entity.position.x, entity.position.y] });
         await waitFrames(700);
         return page.evaluate(async id => {
-          const shot = await window.__empiresDebug({ type: 'pixels', entity: id, png: true });
+          const info = (await window.__empiresDebug({ type: 'entities', id })).entities[0];
+          const shot = await window.__empiresDebug({
+            type: 'pixels',
+            rect: [Math.round(info.screen.x - 64), Math.round(info.screen.y - 36), 128, 72],
+            png: true,
+          });
           const image = new Image();
           image.src = `data:image/png;base64,${shot.png}`;
           await image.decode();

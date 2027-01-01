@@ -26,7 +26,8 @@ const openSides = { 1: 'open', 2: 'open' };
 
 function fixture(rules = FALLBACK_RULES, legacy = false) {
   const state = legacy ? createReplayGame({ version: 10, seed: 330,
-    civilizations: { 1: rules.civilization.key, 2: rules.civilization.key } }, rules) : createGame(330, rules);
+    civilizations: { 1: rules.civilization.key, 2: rules.civilization.key } }, rules)
+    : createGame(330, rules, undefined, undefined, undefined, undefined, undefined, 1);
   const v1 = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
   const v2 = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e === v1 || e === v2);

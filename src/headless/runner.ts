@@ -35,7 +35,7 @@ export interface Strategy {
 export interface MatchStart {
   /** Absent in pre-v4 spectator recipes: those launched with generation3,
    * unlike old MatchRecord formats, which have their own historical dispatch. */
-  mapgenVersion?: 0 | 1 | 2 | 3 | 4;
+  mapgenVersion?: 0 | 1 | 2 | 3 | 4 | 5;
   seed: number;
   civilizations: { 1: string; 2: string };
   map: string;
@@ -134,7 +134,13 @@ export function prepareMatch(config: MatchConfig, rules: GameRules, randomSeed?:
   if (config.version === 1 && config.wonderVictory !== undefined) throw new Error('Wonder victory requires match format v2');
   // Config versions describe accepted launch input, not historical simulation:
   // new runs always write the current recording version (including its map).
-  const { state, setup } = launchGame({ ...config, map: config.map ?? 'arabia', randomSeed }, rules);
+  // A recorded match must never out-write its own wire format, though: Arabia
+  // v5's marker only becomes recordable at format 18 (Batch 12 lands first),
+  // so until then a recorded default-Arabia match deals generation 1, whose
+  // marker-less records stay replayable at every format. New games and human
+  // launches are unaffected, and the cap is inert once the format reaches 18.
+  const recordableGeneration = (config.map ?? 'arabia') === 'arabia' && MATCH_FORMAT_VERSION < 18 ? 1 : undefined;
+  const { state, setup } = launchGame({ ...config, map: config.map ?? 'arabia', randomSeed }, rules, recordableGeneration);
   const resolved = { ...config, seed: setup.seed };
   let started = false;
   return (strategies: SeatMap<Strategy>, hooks: MatchHooks = {}) => {
@@ -252,7 +258,7 @@ async function playMatch(config: MatchConfig, state: ReturnType<typeof createGam
   if (state.winner) result.winner = state.winner;
   if (state.draw) result.draw = true;
   const record: MatchRecord = {
-    ...(state.mapgenVersion === 4 ? { mapgenVersion: 4 as const } : {}),
+    ...(state.mapgenVersion === 4 || state.mapgenVersion === 5 ? { mapgenVersion: state.mapgenVersion } : {}),
     ...(config.wonderVictory !== undefined ? { wonderVictory: config.wonderVictory } : {}),
     ...(config.populationLimit !== undefined ? { populationLimit: config.populationLimit } : {}),
     version: MATCH_FORMAT_VERSION,

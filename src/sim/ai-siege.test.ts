@@ -12,7 +12,12 @@ const manifestPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/ma
 const owned = existsSync(manifestPath)
   ? rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8'))) : undefined;
 function fixture(rules: GameRules = FALLBACK_RULES) {
-  const state = createGame(131, structuredClone(rules));
+  // Generation 1 board: the fixture wipes entities, terrain and elevation, but
+  // the staged units and buildings still take ids from the dealt board's
+  // nextId, and the example AI's candidate tie-breaks and expected command
+  // lists key on those ids. A v5 deal would shift every id without changing
+  // the scarce-resource reservation under test.
+  const state = createGame(131, structuredClone(rules), undefined, undefined, undefined, undefined, undefined, 1);
   state.entities = []; state.terrain.fill(0); state.elevation.fill(0);
   for (const p of [1, 2] as const) {
     Object.assign(state.players[p], { age: 3, food: 0, wood: 1000, gold: 1000, stone: 640 });

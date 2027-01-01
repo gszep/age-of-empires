@@ -328,9 +328,12 @@ describe('agent match host', () => {
     const earlyCommands = early.events.flatMap(event => event.type === 'command' ? [event.command] : []);
     expect(earlyCommands).toEqual(record.commands.map(entry => entry.command));
     // Rebuild a live viewer through the JSON wire, including commands at the
-    // snapshot's current tick, then consume only subsequent deltas.
+    // snapshot's current tick, then consume only subsequent deltas. The start
+    // carries the dealt generation, so the rebuild follows it rather than
+    // assuming the format's default map policy.
     const start = lateSnapshot.snapshot.start;
-    const viewer = createGame(start.seed, undefined, start.civilizations, start.map, start.mode, start.populationLimit, start.wonderVictory);
+    const viewer = createGame(start.seed, undefined, start.civilizations, start.map, start.mode,
+      start.populationLimit, start.wonderVictory, start.mapgenVersion);
     expect(checksumState(viewer)).toBe(start.initialChecksum);
     const advance = (tick: number) => { while (viewer.tick < tick) stepGame(viewer); };
     for (const entry of lateSnapshot.snapshot.commands) { advance(entry.tick); applyCommand(viewer, entry.command); }

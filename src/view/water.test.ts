@@ -92,9 +92,9 @@ describe('the surface over a water tile', () => {
     expect(surfaceOpacity(dimmed, 'deep')).toBeCloseTo(calmOpacity, 6);
     expect(surfaceOpacity(dimmed, 'ocean')).toBeCloseTo(calmOpacity, 6);
 
-    // Arabia seed 2989336821 rolls Dimmed and carries shallow pond tiles;
-    // createGround must assign the reflective surfaceWeight rather than 7.7%.
-    const state = createGame(2989336821);
+    // Arabia v5 seed 2 and historical v1 seed 2989336821 both roll Dimmed and
+    // carry shallow pond tiles; createGround must assign the reflective
+    // surfaceWeight rather than 7.7%.
     const textures = new Map<string, THREE.Texture>();
     for (const name of [dimmed.normal, dimmed.sky, dimmed.seaFloor, 'terrain/g_wtr.png']) {
       textures.set(name, new THREE.Texture());
@@ -109,14 +109,19 @@ describe('the surface over a water tile', () => {
         },
       },
     } as unknown as ContentAssets;
-    expect(waterPresetFor(state, pondAssets)?.name).toBe('Dimmed');
-    const ground = createGround(state, pondAssets);
-    const waterMesh = ground.getObjectByName('terrain-water') as THREE.Mesh;
-    expect(waterMesh).toBeTruthy();
-    const weights = waterMesh.geometry.getAttribute('surfaceWeight');
-    expect(weights.count).toBeGreaterThan(0);
-    for (let i = 0; i < weights.count; i++) {
-      expect(weights.getX(i)).toBeCloseTo(50 / 255, 5);
+    for (const state of [
+      createGame(2),
+      createGame(2989336821, undefined, undefined, 'arabia', undefined, undefined, undefined, 1),
+    ]) {
+      expect(waterPresetFor(state, pondAssets)?.name).toBe('Dimmed');
+      const ground = createGround(state, pondAssets);
+      const waterMesh = ground.getObjectByName('terrain-water') as THREE.Mesh;
+      expect(waterMesh).toBeTruthy();
+      const weights = waterMesh.geometry.getAttribute('surfaceWeight');
+      expect(weights.count).toBeGreaterThan(0);
+      for (let i = 0; i < weights.count; i++) {
+        expect(weights.getX(i)).toBeCloseTo(50 / 255, 5);
+      }
     }
   });
 

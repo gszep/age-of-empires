@@ -2,20 +2,20 @@ import { MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import type { GameRules } from './sim/data';
 import { hasSeat } from './sim/army-teams';
 import { createGame, GameSetupError } from './sim/game';
-import type { PlayerId } from './sim/types';
+import type { GameState, PlayerId } from './sim/types';
 
 /** Safe to display on the wire. Keep the original placement error local. */
 export class LaunchError extends Error {}
 
 /** Only new, unpinned games may try another seed. Never retry any part of
  * playback, strategy execution or publishing the new game to an existing host. */
-export function launchGame(setup: MatchSetup, rules: GameRules) {
+export function launchGame(setup: MatchSetup, rules: GameRules, mapgenVersion?: GameState['mapgenVersion']) {
   let seed = setup.seed;
   const limit = setup.randomSeed ? 4 : 1;
   for (let attempt = 1; ; attempt++) {
     try {
       const state = createGame(seed, rules, setup.civilizations, setup.map, setup.mode,
-        setup.populationLimit, setup.wonderVictory);
+        setup.populationLimit, setup.wonderVictory, mapgenVersion);
       return { state, setup: { ...setup, seed } };
     } catch (cause) {
       if (cause instanceof GameSetupError) throw cause;

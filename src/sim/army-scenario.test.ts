@@ -529,14 +529,17 @@ describe('five-seat army boards on generated maps (#374 real boards)', () => {
     expect(checksumState(createArmyGame(42, FALLBACK_RULES, armySeats()))).toBe(checksumState(flat));
     // Two-player generation is untouched: the same seed deals the same
     // board twice, on both the grass and the forest map.
+    const arabiaV1 = createGame(42, FALLBACK_RULES, undefined, 'arabia', 'random-map', undefined, undefined, 1);
     const arabia = createGame(42);
     const forest = createGame(42, FALLBACK_RULES, undefined, 'black-forest');
     expect(checksumState(arabia)).toBe(checksumState(createGame(42)));
     expect(checksumState(forest))
       .toBe(checksumState(createGame(42, FALLBACK_RULES, undefined, 'black-forest')));
     // Freeze the pre-fix terrain, elevation and object placements, independent
-    // of unrelated changes to simulation version markers.
-    expect([flat, arabia, forest].map(s => checksumText(JSON.stringify(layoutSnapshot(s).cells))))
-      .toEqual(['473a5620', '35bfad37', '6ec866b6']);
+    // of unrelated changes to simulation version markers. The v5 hash covers
+    // the memberNear floors (review #398/#399: starting sheep >= 6.5 and
+    // primary gold >= 9.5 tiles from every TC).
+    expect([flat, arabiaV1, arabia, forest].map(s => checksumText(JSON.stringify(layoutSnapshot(s).cells))))
+      .toEqual(['473a5620', '35bfad37', '3106cceb', '6ec866b6']);
   });
 });

@@ -48,7 +48,10 @@ describe('runMatch live hooks', () => {
     expect(inits[0].decideIntervalSeconds).toBe(0.5);
     expect(inits[0].maxTimeSeconds).toBe(2);
     expect(inits[0].rulesOrigin).toBe('fallback');
-    expect(inits[0].initialChecksum).toBe(checksumState(createGame(31)));
+    // The start's checksum describes the board the runner dealt, including the
+    // generation it recorded (see prepareMatch), so rebuild from the start.
+    expect(inits[0].initialChecksum)
+      .toBe(checksumState(createGame(31, undefined, undefined, inits[0].map, undefined, undefined, undefined, inits[0].mapgenVersion)));
 
     // The command stream a spectator sees is exactly the recorded prefix.
     expect(commands).toEqual(record.commands);

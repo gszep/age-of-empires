@@ -184,9 +184,9 @@ export interface RememberedEntityObservation {
 
 /** Everything needed to reproduce a match tick-for-tick. */
 export interface MatchRecord {
-  /** Only new Black Forest records opt into v4. Absent preserves the
-   * generation selected by the historical format, including pre-v4 v15. */
-  mapgenVersion?: 4;
+  /** New Black Forest records opt into v4; new Arabia records opt into v5.
+   * Absent preserves the generation selected by the historical format. */
+  mapgenVersion?: 4 | 5;
   wonderVictory?: boolean;
   populationLimit?: number;
   mode?: import('../sim/types').GameMode;

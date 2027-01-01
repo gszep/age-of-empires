@@ -9,29 +9,45 @@ import { armySeat, occupiedSeats, sameSide } from './army-teams';
  * rules, and apply the strongest overlapping aura once per recipient.
  * Only deployed entities participate; cargo receives ordinary garrison healing,
  * not an additional aura. Geometry/stacking/cargo policy remains inferred. */
-export function updateHealingAuras(state: GameState): void {
+export function updateHealingAuras(state: GameState, candidates: readonly import('./types').Entity[] = state.entities): void {
   const kinds = new Map<number, Set<string>>();
+  let anyEnabled = false;
   for (const owner of occupiedSeats(state)) {
-    const rules = rulesForPlayer(state, owner), enabled = new Set<string>();
-    for (const key of state.players[owner].researched) {
+    const researched = state.players[owner].researched;
+    if (!researched.length) continue;
+    const rules = rulesForPlayer(state, owner);
+    let enabled: Set<string> | undefined;
+    for (const key of researched) {
       for (const effect of technologyFor(rules, key)?.effects ?? []) {
-        if (effect.healingAura && effect.unit) enabled.add(effect.unit);
+        if (effect.healingAura && effect.unit) {
+          if (!enabled) enabled = new Set();
+          enabled.add(effect.unit);
+          anyEnabled = true;
+        }
       }
     }
-    kinds.set(owner, enabled);
+    if (enabled) kinds.set(owner, enabled);
   }
-  const rates = new Map<number, number>();
-  for (const source of state.entities) {
-    if (source.dead || source.hp <= 0 || source.buildProgress !== undefined
-      || (!isUnit(source.kind) && !isBuilding(source.kind))) continue;
+  const sources: import('./types').Entity[] = [];
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const source = candidates[i];
+    if (source.dead || source.hp <= 0 || source.buildProgress !== undefined || source.kind === 'resource') continue;
     if (!source.convertedRules?.healingAura && !source.convertedBuildingRules?.healingAura
-      && !kinds.get(source.owner)?.has(source.kind)) continue;
+      && (!anyEnabled || !kinds.get(source.owner)?.has(source.kind))) continue;
+    if (!isUnit(source.kind) && !isBuilding(source.kind)) continue;
+    sources.push(source);
+  }
+  if (!sources.length) return;
+  const rates = new Map<number, number>();
+  for (const source of sources) {
     const aura = (isBuilding(source.kind) ? buildingRulesForEntity(state, source)
       : unitRulesForEntity(state, source)).healingAura;
     if (!aura || (source.owner && armySeat(state, source.owner)?.defeated)) continue;
-    for (const target of state.entities) {
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const target = candidates[i];
       if (target.id === source.id || target.dead || target.hp <= 0 || target.hp >= target.maxHp
-        || !sameSide(state, target.owner, source.owner) || target.buildProgress !== undefined) continue;
+        || target.kind === 'resource' || !sameSide(state, target.owner, source.owner)
+        || target.buildProgress !== undefined) continue;
       const rules = rulesForPlayer(state, target.owner);
       const targetRules = isUnit(target.kind) ? (target.convertedRules ?? rules.units[target.kind])
         : isBuilding(target.kind) ? (target.convertedBuildingRules ?? rules.buildings[target.kind]) : undefined;
@@ -42,7 +58,9 @@ export function updateHealingAuras(state: GameState): void {
       rates.set(target.id, Math.max(rates.get(target.id) ?? 0, aura.hitPointsPerSecond));
     }
   }
-  for (const target of state.entities) {
+  if (!rates.size) return;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const target = candidates[i];
     const rate = rates.get(target.id);
     if (rate) target.hp = Math.min(target.maxHp, target.hp + rate * TICK_SECONDS);
   }

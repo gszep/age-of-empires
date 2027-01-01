@@ -146,6 +146,8 @@ describe('herdable collection audio cues', () => {
       },
     });
     const state = createGame(44, rules);
+    // Isolate from Arabia v5 starting sheep that spawn near the opening scout.
+    state.entities = state.entities.filter(e => e.kind !== 'sheep');
     const watcher = new HerdableCues();
     const scout = state.entities.find(e => e.owner === 1 && e.kind === 'scout-cavalry')!;
     const llama: Entity = {

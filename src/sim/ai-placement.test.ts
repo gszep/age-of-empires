@@ -7,7 +7,10 @@ import { observedTerrain } from '../protocol/terrain';
 import type { Entity } from './types';
 
 function militaryFixture(seed = 7) {
-  const state = createGame(seed);
+  // Generation 1 board: these are the demonstrated seed5/seed7 sites, read off
+  // the historical relief and elevation. A v5 deal redraws the slopes and the
+  // candidate ids, so the fixtures pin the generation the diagnostics froze.
+  const state = createGame(seed, undefined, undefined, undefined, undefined, undefined, undefined, 1);
   // Stage Feudal infrastructure without changing seed7's problematic relief.
   state.entities = state.entities.filter(e => e.owner !== 0);
   state.visibility[2].memory = {};

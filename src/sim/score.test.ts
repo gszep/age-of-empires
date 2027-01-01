@@ -107,7 +107,8 @@ describe('manual-derived public score (#139)', () => {
     const villagers = replayed!.entities.filter(e => e.owner === 1 && e.kind === 'villager');
     expect(villagers).toHaveLength(4);
     expect(villagers.at(-1)!.scorePaidCost).toBe(resourceValue(rules.units.villager.cost));
-    expect(replayRecord({ ...record, version: 3, checksums: hashes }, rules)).toEqual({ ok: true, checked: 3 });
+    const { mapgenVersion: _mapgen, ...v3Base } = record;
+    expect(replayRecord({ ...v3Base, version: 3, checksums: hashes }, rules)).toEqual({ ok: true, checked: 3 });
   });
   it('values stockpile at 0.1, absent counters at zero, without mutating legacy JSON', () => {
     const s = fixture(); s.entities = [];

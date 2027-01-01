@@ -139,6 +139,26 @@ it('verifies format-18 and format-17 starts by peeling one marker per step (#405
   }
 });
 
+it('reconstructs both marker-less historical Arabia v1 starts and explicit mapgenVersion 5 starts', () => {
+  const v5View = new MatchView();
+  const v5Snapshot = fakeSnapshot();
+  expect(v5Snapshot.start.mapgenVersion).toBe(5);
+  v5View.apply({ type: 'snapshot', snapshot: v5Snapshot });
+  expect(v5View.summary().viewError).toBeUndefined();
+  expect(v5View.gameState?.mapgenVersion).toBe(5);
+  expect(checksumState(v5View.gameState!)).toBe(v5Snapshot.start.initialChecksum);
+
+  const v1State = createGame(seed, undefined, undefined, 'arabia', 'random-map', undefined, undefined, 1);
+  const v1Snapshot = fakeSnapshot();
+  delete v1Snapshot.start.mapgenVersion;
+  v1Snapshot.start.initialChecksum = checksumState(v1State);
+  const v1View = new MatchView();
+  v1View.apply({ type: 'snapshot', snapshot: v1Snapshot });
+  expect(v1View.summary().viewError).toBeUndefined();
+  expect(v1View.gameState?.mapgenVersion).toBe(1);
+  expect(checksumState(v1View.gameState!)).toBe(v1Snapshot.start.initialChecksum);
+});
+
 it('rebuilds a live match from a start snapshot plus deltas with verified checksums', async () => {
   const host = hostWith(mixedReply);
   const stream = collector();
@@ -423,6 +443,7 @@ function fakeSnapshot(): AgentMatchSnapshot {
       civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
       map: 'arabia',
       mode: 'random-map',
+      mapgenVersion: state.mapgenVersion,
       decideIntervalSeconds: 0.5,
       maxTimeSeconds: 4,
       rulesOrigin: 'fallback',

@@ -46,13 +46,15 @@ export interface SolidContext {
 const EMPTY_CONTEXT: SolidContext = { piles: [], units: [] };
 const contextCache = new WeakMap<GameState, { tick: number; context: SolidContext }>();
 
-export function solidContext(state: GameState): SolidContext {
+export function solidContext(state: GameState, candidates?: readonly Entity[]): SolidContext {
   if (!state.solidResourceVersion) return EMPTY_CONTEXT;
   let cached = contextCache.get(state);
   if (!cached || cached.tick !== state.tick) {
     const units: Entity[] = [];
-    for (const entity of state.entities) {
-      if (!entity.dead && isUnit(entity.kind)) units.push(entity);
+    const src = candidates ?? state.entities;
+    for (let i = 0, len = src.length; i < len; i++) {
+      const entity = src[i];
+      if (!entity.dead && entity.kind !== 'resource' && isUnit(entity.kind)) units.push(entity);
     }
     cached = { tick: state.tick, context: { piles: solidPilesFor(state), units } };
     contextCache.set(state, cached);

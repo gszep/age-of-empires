@@ -3,13 +3,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "MatchRecord",
   "allOf": [{
-    "if": { "required": ["mapgenVersion"] },
+    "if": { "required": ["mapgenVersion"], "properties": { "mapgenVersion": { "const": 4 } } },
     "then": { "required": ["map"], "properties": { "map": { "const": "black-forest" }, "version": { "type": "integer", "minimum": 15 } } }
+  }, {
+    "if": { "required": ["mapgenVersion"], "properties": { "mapgenVersion": { "const": 5 } } },
+    "then": { "properties": { "map": { "const": "arabia" }, "version": { "type": "integer", "minimum": 18 } } }
   }, { "if": { "properties": { "version": { "const": 1 } } },
     "then": { "not": { "anyOf": [{ "required": ["mode"] }, { "required": ["populationLimit"] }, { "required": ["wonderVictory"] }] } }, "else": { "required": ["mode"] } }],
   "type": "object",
   "properties": {
-    "mapgenVersion": { "const": 4 },
+    "mapgenVersion": { "enum": [4, 5] },
     "wonderVictory": { "type": "boolean" },
     "populationLimit": { "enum": [25, 50, 75, 100, 125, 150, 175, 200, 225, 250, 300, 400, 500] },
     "mode": { "enum": ["random-map", "regicide"] },

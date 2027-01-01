@@ -413,10 +413,13 @@ function checkOrderQueueSupremacy(seed, map, rules) {
     }
   }
 
-  // Farm completion + autoReseed preemption: build farm with queued move, verify farmer moves instead of auto-farming.
+  // Farm completion + autoReseed preemption: build a Mill first (#405), then
+  // build a farm with a Shift-queued move and verify farmer executes the move
+  // instead of auto-farming (#406).
   stateB.players[1].wood = 500;
   stateB.players[1].autoReseedFarms = true;
-  const farmSpot = freeSpot(stateB, 'farm', tcB.position, 4, 10);
+  const millBuilt = vFarm ? buildAndComplete(stateB, 'mill', vFarm, tcB.position) : { ok: false };
+  const farmSpot = millBuilt.ok ? freeSpot(stateB, 'farm', tcB.position, 4, 10) : undefined;
   let preemptsFarmAutoGather = false;
   if (farmSpot && vFarm) {
     const marchTo = { x: Math.max(3, Math.min(stateB.width - 3, tcB.position.x + 7)), y: tcB.position.y };
@@ -830,7 +833,19 @@ function runScenario(map, seed, minutes, publication = undefined) {
   }
   for (const [label, target, resource] of rallyCases) {
     const fresh = createGame(seed, rules, undefined, map);
-    const outcome = rallyGathersAndBanks(fresh, target, resource);
+    let rallyTarget = target;
+    // For sheep rally, stage the herdable as discovered/claimed beside the TC
+    // (a fogged Gaia sheep is a walk-to-claim order, not a gather rally).
+    if (label === 'sheep (food)') {
+      const liveSheep = fresh.entities.find(e => e.id === target.e.id);
+      if (liveSheep) {
+        liveSheep.owner = 1;
+        const freshTc = tcOf(fresh);
+        liveSheep.position = { x: freshTc.position.x + 2.5, y: freshTc.position.y + 1.5 };
+        rallyTarget = { e: liveSheep, d: 2.9 };
+      }
+    }
+    const outcome = rallyGathersAndBanks(fresh, rallyTarget, resource);
     add(`rally onto ${label} gathers and banks`, outcome.ok,
       outcome.ok
         ? `banked within ${outcome.ticks} ticks (spawn order ${outcome.spawnOrder})`
@@ -870,10 +885,42 @@ function runScenario(map, seed, minutes, publication = undefined) {
     add('scout auto-scout availability', false,
       'no Auto Scout command in this build (issue #387)', 'absent');
   } else {
+    const startX = scout?.position.x ?? 0;
+    const startY = scout?.position.y ?? 0;
     step(scoutProbe, 80);
-    const moving = scout && (scout.autoScout === true || scout.order?.kind === 'move');
-    add('scout auto-scout availability', autoApplied.ok && !!moving,
-      `applyCommand ok=${autoApplied.ok}, autoScout=${scout?.autoScout}, order=${scout?.order?.kind}`);
+    const moved = scout ? Math.hypot(scout.position.x - startX, scout.position.y - startY) : 0;
+    const active = scout && (scout.autoScout === true || scout.order?.kind === 'auto-scout' || scout.order?.kind === 'move') && moved > 0.5;
+    add('scout auto-scout availability', autoApplied.ok && !!active,
+      `applyCommand ok=${autoApplied.ok}, order=${scout?.order?.kind}, moved=${moved.toFixed(2)}t`);
+  }
+
+  // ---- Real Steam AoE2:DE telemetry wood parity on Arabia (#349/#398) ----
+  // Validated against offline single-player OEL349Probe.xsdat (181/181, SHA 51fadede...):
+  // 3 Briton villagers chopping a TC straggler tree from 59s..182s (123s active)
+  // made their first deposit at 93.0s and banked +100.29 wood total.
+  if (map === 'arabia') {
+    const deProbe = createGame(seed, rules, { 1: 'britons', 2: 'britons' }, 'arabia');
+    const deTc = tcOf(deProbe);
+    const deVills = own(deProbe, 'villager').slice(0, 3);
+    const nearestStraggler = nearest(nodesOf(deProbe, 'tree'), deTc.position);
+    const startWood = deProbe.players[1].wood;
+    let firstBankSec = null;
+    if (nearestStraggler && deVills.length === 3) {
+      applyCommand(deProbe, {
+        kind: 'order', player: 1, entityIds: deVills.map(v => v.id),
+        target: { ...nearestStraggler.e.position }, targetId: nearestStraggler.e.id,
+      });
+      for (let t = 1; t <= 123 * TICKS_PER_SECOND; t++) {
+        stepGame(deProbe);
+        if (firstBankSec === null && deProbe.players[1].wood > startWood) {
+          firstBankSec = 59 + t / TICKS_PER_SECOND;
+        }
+      }
+    }
+    const banked = deProbe.players[1].wood - startWood;
+    add('DE telemetry parity: 3 Briton lumberjacks on TC straggler (#349/#398)',
+      firstBankSec !== null && firstBankSec <= 105 && banked >= 80,
+      `tree=${nearestStraggler?.d.toFixed(2) ?? '?'}t, firstBank=${firstBankSec?.toFixed(1) ?? 'never'}s (DE 93.0s), banked=+${banked} wood over 123s (DE +100.3)`);
   }
 
   // ---- the opening soak with its live invariants ----

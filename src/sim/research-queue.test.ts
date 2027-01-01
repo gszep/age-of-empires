@@ -209,8 +209,9 @@ describe('research queueing (#293)', () => {
     expect(applyCommand(legacyState, record.commands[0].command).ok).toBe(true);
     expect(applyCommand(legacyState, record.commands[1].command).ok).toBe(false);
     while (legacyState.tick < 100) stepGame(legacyState);
+    const { mapgenVersion: _mapgen, ...legacyBase } = record;
     for (const version of [1, 2] as const) {
-      const legacy = { ...record, version, mode: version === 1 ? undefined : record.mode,
+      const legacy = { ...legacyBase, version, mode: version === 1 ? undefined : record.mode,
         checksums: [{ tick: 100, hash: checksumState(legacyState) }] };
       expect(validateMatchRecord(JSON.parse(JSON.stringify(legacy)))).toBe(true);
       expect(replayRecord(legacy, rules)).toEqual({ ok: true, checked: 1 });

@@ -64,7 +64,7 @@ describe('Regicide starts and mode isolation', () => {
     }
   });
   for (const map of ['arabia', 'black-forest', 'islands']) for (let first = 1; first <= 50; first += 10) {
-    const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4] : [undefined];
+    const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4] : map === 'arabia' ? [1, 5] : [undefined];
     it.each(policies)(`${map} seeds ${first}–${first + 9}, generation %s: ten villagers, King, legal separated Castle and source bands`, generation => {
       for (let seed = first; seed < first + 10; seed++) {
         const s = game(map, seed, generation);
@@ -192,8 +192,8 @@ describe('King survival and temporary Treason', () => {
   it('refuses direct conversion, pays per use without a research journal or fog reveal, expires and continues through JSON', () => {
     const s = game(), target = king(s, 2), monk = spawn(s, 'monk', 1, target.position.x - 2, target.position.y);
     order(s, monk, target); expect(monk.order.kind).toBe('move');
-    // Remove the sight fixture before measuring what Treason alone reveals.
-    s.entities = s.entities.filter(e => e.id !== monk.id); updateVisibility(s);
+    // Remove the sight fixture and let tick-1 opening herd claims settle before measuring what Treason alone reveals.
+    s.entities = s.entities.filter(e => e.id !== monk.id); stepGame(s); updateVisibility(s);
     const visible = [...s.visibility[1].visible]; s.players[1].gold = 900;
     const command = { kind: 'treason' as const, player: 1 as const, castleId: castle(s, 1).id };
     expect(validateCommand(command)).toBe(true);
@@ -234,7 +234,7 @@ describe('King survival and temporary Treason', () => {
   });
   it('continues legacy v1 random-map recordings while v2 requires an explicit validated mode', async () => {
     const { record } = await runMatch({ version: 1, seed: 42, maxTimeSeconds: 5 }, { 1: { decide: () => [] }, 2: { decide: () => [] } });
-    const { mode, ...legacy } = record;
+    const { mode, mapgenVersion: _mapgen, ...legacy } = record;
     legacy.version = 1;
     const { mode: resultMode, ...legacyResult } = record.result;
     legacy.result = { ...legacyResult, version: 1 };

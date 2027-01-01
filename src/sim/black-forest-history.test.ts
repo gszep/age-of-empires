@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { createGame, stepGame } from './game';
 import { checksumState } from './checksum';
 import { createReplayGame } from './replay';
+import { MATCH_FORMAT_VERSION } from '../protocol/types';
 
 // Captured BEFORE production edits at b332ba362f4e5643d6b42fddf2f4c2237ad4e290.
 // Whole-state hashes include entity IDs/order, RNG, terrain, elevation and markers.
@@ -55,9 +56,23 @@ it.each(Object.keys(frozen) as (keyof typeof frozen)[])('freezes generation0–3
       expect(v14Hash(createGame(seed, undefined, undefined, map, undefined, undefined, undefined, version)))
         .toBe(frozen[map][index][version]);
     }
-    if (map !== 'black-forest') expect(v14Hash(createGame(seed, undefined, undefined, map)))
+    if (map === 'arabia') expect(v14Hash(createGame(seed, undefined, undefined, map, undefined, undefined, undefined, 4)))
+      .toBe(frozen[map][index][3]);
+    if (map === 'islands') expect(v14Hash(createGame(seed, undefined, undefined, map)))
       .toBe(frozen[map][index][3]);
   });
+});
+
+it('keeps marker-less current-format Arabia on v1, including continuation', () => {
+  // The current format, not a frozen number: Batch 12's format 18 adds state
+  // markers a format-17 replay would strip, so the record must follow the
+  // live format for the comparison to be about the map at all.
+  const direct = createGame(7, undefined, undefined, 'arabia', undefined, undefined, undefined, 1);
+  const replayed = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 7, civilizations: { 1: 'open', 2: 'open' } });
+  expect(replayed.mapgenVersion).toBe(1);
+  expect(checksumState(replayed)).toBe(checksumState(direct));
+  for (let i = 0; i < 20; i++) { stepGame(direct); stepGame(replayed); }
+  expect(checksumState(replayed)).toBe(checksumState(direct));
 });
 
 it.each([

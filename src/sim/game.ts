@@ -7,7 +7,7 @@ import type {
   AttackValue, BuildingRules, Cost, GameRules, NodeKind, TechEffect, TechKey, UnitRules, VillagerGatherTask,
 } from './data';
 import { MAPS, generateMap } from './mapgen';
-import { isWallLineKind } from './buildings';
+import { isGateKind, isWallLineKind } from './buildings';
 import { updateGates } from './gates';
 import { elevationAt, elevationAllowsPlacement, elevationDamageMultiplier, levelStartingFootprint } from './elevation';
 import {
@@ -183,13 +183,13 @@ export function createGame(
   civilizations: { 1: string; 2: string } = { 1: rules.civilization.key, 2: rules.civilization.key },
   map = 'arabia', mode: GameMode = 'random-map', populationLimit?: number, wonderVictory?: boolean,
   // Replay callers must choose before generating, not delete a marker afterwards.
-  mapgenVersion: 0 | 1 | 2 | 3 | 4 | undefined = undefined,
+  mapgenVersion: 0 | 1 | 2 | 3 | 4 | 5 | undefined = undefined,
   gridSpawnVersion: 0 | 1 = 1,
 ): GameState {
   // Preserve callers explicitly selecting pre-v10 placement while omitting
   // the map policy: their historical generation ceiling was Islands(v2).
-  // Ordinary new Black Forest games use v4; replay callers select explicitly.
-  const generation = mapgenVersion ?? (gridSpawnVersion === 0 ? 2 : 4);
+  // Ordinary new games use v5 (Arabia v5, Black Forest v4, Islands v2); replay callers select explicitly.
+  const generation = mapgenVersion ?? (gridSpawnVersion === 0 ? 2 : 5);
   if (!validWonderVictory(wonderVictory)) throw new GameSetupError(`invalid Wonder victory setting ${wonderVictory}`);
   if (!validPopulationLimit(populationLimit)) throw new GameSetupError(`invalid population limit ${populationLimit}`);
   if (mode !== 'random-map' && mode !== 'regicide') throw new GameSetupError(`unknown game mode ${mode}`);
@@ -243,7 +243,8 @@ export function createGame(
     // approaching, working and banking (#413).
     solidResourceVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
-    ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
+    ...(map === 'arabia' && generation >= 5 ? { mapgenVersion: 5 as const }
+      : map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
       : map === 'black-forest' && generation >= 4 ? { mapgenVersion: 4 as const }
       : map === 'black-forest' && generation >= 3 ? { mapgenVersion: 3 as const } : {}),
@@ -1957,6 +1958,60 @@ function workAfterBuilding(state: GameState, grid: NavGrid, builder: Entity, sit
  * buildings are what make mills and camps worth placing: they shorten the walk
  * for one resource each, while the town center still takes everything.
  */
+interface PersistentEntityCache {
+  entitiesRef: Entity[];
+  entitiesLen: number;
+  byId: Map<number, Entity>;
+  nonResources: Entity[];
+  buildings: Entity[];
+}
+const persistentEntityCache = new WeakMap<GameState, PersistentEntityCache>();
+
+function getPersistentCache(state: GameState): PersistentEntityCache {
+  const entities = state.entities;
+  let cache = persistentEntityCache.get(state);
+  if (!cache || cache.entitiesRef !== entities || entities.length < cache.entitiesLen) {
+    const byId = cache ? cache.byId : new Map<number, Entity>();
+    const nonResources = cache ? cache.nonResources : [];
+    const buildings = cache ? cache.buildings : [];
+    byId.clear();
+    nonResources.length = 0;
+    buildings.length = 0;
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const e = entities[i];
+      byId.set(e.id, e);
+      if (e.kind !== 'resource') {
+        nonResources.push(e);
+        if (isBuilding(e.kind)) buildings.push(e);
+      }
+    }
+    cache = { entitiesRef: entities, entitiesLen: entities.length, byId, nonResources, buildings };
+    persistentEntityCache.set(state, cache);
+  } else if (entities.length > cache.entitiesLen) {
+    for (let i = cache.entitiesLen, len = entities.length; i < len; i++) {
+      const e = entities[i];
+      cache.byId.set(e.id, e);
+      if (e.kind !== 'resource') {
+        cache.nonResources.push(e);
+        if (isBuilding(e.kind)) cache.buildings.push(e);
+      }
+    }
+    cache.entitiesLen = entities.length;
+  }
+  return cache;
+}
+
+let activeTickState: GameState | undefined;
+
+function findEntity(state: GameState, id: number): Entity | undefined {
+  if (activeTickState === state) return getPersistentCache(state).byId.get(id);
+  const entities = state.entities;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    if (entities[i].id === id) return entities[i];
+  }
+  return undefined;
+}
+
 function nearestDropSite(state: GameState, entity: Entity, resource?: ResourceKind): Entity | undefined {
   const wanted = resource ?? entity.carrying?.kind;
   // A fishing ship banks where the DAT's `drop_sites` say, the dock; a
@@ -1970,14 +2025,17 @@ function nearestDropSite(state: GameState, entity: Entity, resource?: ResourceKi
     : unitRulesForEntity(state, entity)?.dropSites;
   let best: Entity | undefined;
   let bestDistance = Infinity;
-  for (const candidate of state.entities) {
+  const cached = activeTickState === state ? getPersistentCache(state) : undefined;
+  const candidates = cached ? cached.buildings : state.entities;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const candidate = candidates[i];
     if (candidate.dead || candidate.owner !== entity.owner || candidate.buildProgress !== undefined) continue;
-    if (!isBuilding(candidate.kind)) continue;
+    if (!cached && !isBuilding(candidate.kind)) continue;
     if (sites && !sites.includes(candidate.kind as BuildingKind)) continue;
     // Research does not change drop-site categories; avoid resolving every
     // combat/cost effect for every carrying worker's destination search.
     const accepts = (candidate.convertedBuildingRules
-      ?? rulesForPlayer(state, candidate.owner).buildings[candidate.kind]).accepts;
+      ?? rulesForPlayer(state, candidate.owner).buildings[candidate.kind as BuildingKind]).accepts;
     if (!wanted || !accepts.includes(wanted)) continue;
     if (!sites && candidate.kind === 'dock' && !isFishKind(entity.carrying?.node)) continue;
     const d = distance(entity.position, candidate.position);
@@ -2215,7 +2273,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   const assignedId = entity.order.targetId;
   // Resolve the id once for this update. Searching for id AND farm kind scans
   // the whole array for every ordinary tree/mineral gatherer (#167).
-  let assigned = state.entities.find(e => e.id === assignedId);
+  let assigned = findEntity(state, assignedId);
   // A crop/herd may have changed hands while its worker was walking.
   if (assigned && !assigned.dead && assigned.owner !== entity.owner) {
     if (sameSide(state, assigned.owner, entity.owner)
@@ -4512,11 +4570,13 @@ function trainsAnything(state: GameState, kind: Entity['kind'], player: PlayerId
   });
 }
 
-function isDefeated(state: GameState, player: PlayerId): boolean {
+function isDefeated(state: GameState, player: PlayerId, candidates: readonly Entity[] = state.entities): boolean {
   let townCenter = false;
   let unit = false;
-  for (const entity of state.entities) {
-    if (entity.dead || entity.owner !== player || isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) continue;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
+    if (entity.dead || entity.owner !== player || entity.kind === 'resource'
+      || isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) continue;
     if (entity.kind === 'town-center') townCenter = true;
     if (isUnit(entity.kind) || entity.garrison?.length) unit = true;
     if (townCenter && unit) return false;
@@ -4524,9 +4584,10 @@ function isDefeated(state: GameState, player: PlayerId): boolean {
   // Existing Lab conquest: losing the last TC alone suffices. Only a seat
   // with a TC but no units needs the more expensive production lookup.
   if (!townCenter) return true;
-  for (const entity of state.entities) {
-    if (!entity.dead && entity.owner === player && entity.buildProgress === undefined
-      && trainsAnything(state, entity.kind, player)) return false;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
+    if (!entity.dead && entity.owner === player && entity.kind !== 'resource'
+      && entity.buildProgress === undefined && trainsAnything(state, entity.kind, player)) return false;
   }
   return true;
 }
@@ -4563,13 +4624,14 @@ function updateArmyConquest(state: GameState): void {
  */
 const ANIMAL_INTERVAL = 5; // ticks; huntable AI and legacy claim cadence
 
-function updateAnimals(state: GameState): void {
+function updateAnimals(state: GameState, candidates: readonly Entity[] = state.entities): void {
   const animalTick = state.tick % ANIMAL_INTERVAL === 0;
   if (!state.herdClaimVersion && !animalTick) return;
   const animals: Entity[] = [];
   const units: Entity[] = [];
-  for (const entity of state.entities) {
-    if (entity.dead || !isUnit(entity.kind)) continue;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
+    if (entity.dead || entity.kind === 'resource' || !isUnit(entity.kind)) continue;
     if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) animals.push(entity);
     else if (entity.owner !== 0 && !armySeat(state, entity.owner)?.defeated) units.push(entity);
   }
@@ -4634,248 +4696,312 @@ function updateAnimals(state: GameState): void {
   }
 }
 
+function applyPassiveRegeneration(state: GameState, entity: Entity): void {
+  if (!entity.dead && entity.hp > 0 && entity.hp < entity.maxHp && isUnit(entity.kind)) {
+    const rate = unitRulesForEntity(state, entity).regenerationPerMinute ?? 0;
+    if (rate > 0) entity.hp = Math.min(entity.maxHp, entity.hp + rate * TICK_SECONDS / 60);
+  }
+  if (entity.garrison?.length) {
+    for (let i = 0; i < entity.garrison.length; i++) applyPassiveRegeneration(state, entity.garrison[i]);
+  }
+}
+
 function stepGameBody(state: GameState): void {
   if (matchOver(state)) return;
   activateAutomaticTechnologies(state);
   state.tick += 1;
-  updateAnimals(state);
-  updateGates(state);
-  const land = terrainLayer(state, LAND_RESTRICTION);
-  const grid = entityGrid(state, undefined, undefined, land);
-  // Collision is shared. Teams additionally plan routes through uncontested
-  // closed gates so a distant move order can approach and open one.
-  const gateTeams = new Set<number>();
-  for (const entity of state.entities) {
-    if (entity.dead || entity.owner === 0 || entity.buildProgress !== undefined) continue;
-    if (!rulesForPlayer(state, entity.owner).buildings[entity.kind as BuildingKind]?.passableForOwner) continue;
-    gateTeams.add(armySeat(state, entity.owner)?.team ?? entity.owner);
-  }
-  const grids = new Map<Uint8Array, Map<number, NavGrid>>([[land, new Map([[0, grid]])]]);
-  const gridFor = (entity: Entity): NavGrid => {
-    const layer = terrainLayer(state, restrictionOf(rulesForPlayer(state, entity.owner), entity), entity.owner);
-    const team = gateTeams.size && entity.owner && (armySeat(state, entity.owner)?.team ?? entity.owner);
-    const key = gateTeams.has(team) ? team : 0;
-    let byOwner = grids.get(layer);
-    if (!byOwner) {
-      byOwner = new Map();
-      grids.set(layer, byOwner);
-    }
-    let built = byOwner.get(key);
-    if (!built) {
-      const owner = key ? entity.owner : 0;
-      built = entityGrid(state, undefined, owner || undefined, layer);
-      if (owner) built.routing = entityGrid(state, undefined, owner, layer, true);
-      byOwner.set(key, built);
-    }
-    return built;
-  };
-  const builderCounts = new Map<number, number>();
-  const healedTargets = new Set<number>();
-  const movable: Entity[] = [];
-  const starts: (Point & { activity: Entity['activity'] })[] = [];
-  let unitSnapshot: Entity[] | undefined;
-  let unitEntitiesRef = state.entities;
-  let unitEntitiesLen = state.entities.length;
-  const getUnits = (): readonly Entity[] => {
-    if (!unitSnapshot || state.entities !== unitEntitiesRef || state.entities.length < unitEntitiesLen) {
-      unitSnapshot = [];
-      unitEntitiesRef = state.entities;
-      for (const e of state.entities) if (!e.dead && isUnit(e.kind)) unitSnapshot.push(e);
-      unitEntitiesLen = state.entities.length;
-    } else if (state.entities.length > unitEntitiesLen) {
-      for (let i = unitEntitiesLen; i < state.entities.length; i++) {
-        const e = state.entities[i];
-        if (!e.dead && isUnit(e.kind)) unitSnapshot.push(e);
-      }
-      unitEntitiesLen = state.entities.length;
-    }
-    return unitSnapshot;
-  };
-  for (const entity of [...state.entities]) {
-    if (entity.dead) {
-      entity.decayTicks = (entity.decayTicks ?? 0) - 1;
-      if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) && (entity.amount ?? 0) > 0) {
-        const rate = rulesForPlayer(state, entity.owner).units[entity.kind].foodDecayPerSecond ?? 0;
-        const progress = (entity.foodDecayProgress ?? 0) + rate * TICK_SECONDS;
-        const spoiled = Math.floor(progress + 1e-9);
-        entity.foodDecayProgress = Math.max(0, progress - spoiled);
-        entity.amount = Math.max(0, entity.amount! - spoiled);
-      }
-      continue;
-    }
-    if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
-    if (isUnit(entity.kind)) {
-      if (state.movingSeparationVersion) starts.push({ ...entity.position, activity: entity.activity });
-      updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets, getUnits);
-      movable.push(entity);
-    } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
-      updateBuildingProduction(state, entity);
-      updateBuildingResearch(state, entity);
-      if (entity.kind === 'monastery') updateRelicIncome(state, entity);
-      updateGarrison(state, entity);
-      updateTower(state, entity);
-    }
-  }
-  // A unit that boarded during updateUnit is off the map and inside its
-  // carrier; new matches exclude it (and the carrier's overlap with it) from
-  // this tick's separation. Older markers keep the legacy boarding-tick shove.
-  if (state.boardingSeparationVersion) {
-    const present = new Set(state.entities);
-    let kept = 0;
-    for (let i = 0; i < movable.length; i++) {
-      if (!present.has(movable[i])) continue;
-      movable[kept] = movable[i];
-      if (starts.length) starts[kept] = starts[i];
-      kept++;
-    }
-    movable.length = kept;
-    if (starts.length) starts.length = kept;
-  }
-  separateUnits(state, movable, gridFor, starts);
-  // Passive regeneration also reaches transported/garrisoned units. A captured
-  // Berserk retains its source rule; the capturing player's civ is irrelevant.
-  for (const entity of entitiesWithGarrison(state.entities)) {
-    if (entity.dead || entity.hp <= 0 || entity.hp >= entity.maxHp || !isUnit(entity.kind)) continue;
-    const rate = unitRulesForEntity(state, entity).regenerationPerMinute ?? 0;
-    if (rate > 0) entity.hp = Math.min(entity.maxHp, entity.hp + rate * TICK_SECONDS / 60);
-  }
-  updateHealingAuras(state);
-  updateProjectiles(state);
-  for (const site of state.entities) {
-    if (site.buildProgress === undefined) continue;
-    const builders = builderCounts.get(site.id) ?? 0;
-    if (!builders) continue;
-    const siteRules = buildingRulesFor(state, site.owner, site.kind as BuildingKind);
-    const seconds = siteRules.buildSeconds;
-    // AoE2 rule: k builders finish in 3T/(k+2) seconds.
-    const delta = TICK_SECONDS * (builders + 2) / (3 * seconds);
-    site.buildProgress = Math.min(1, site.buildProgress + delta);
-    site.hp = Math.min(site.maxHp, site.hp + site.maxHp * delta);
-    if (site.buildProgress >= 1) {
-      site.buildProgress = undefined;
-      site.hp = Math.min(site.maxHp, Math.round(site.hp));
-      completeWonder(state, site);
-      // Only a farm stores food. How *much* is a player attribute the mill's
-      // technologies raise, but whether this building stores any at all is
-      // still the building's own rule -- asking the player attribute first
-      // turned every finished wall into a farm.
-      const farmAmount = siteRules.farmAmount === undefined
-        ? undefined
-        : farmFoodAmountFor(state, site.owner);
-      if (farmAmount !== undefined) {
-        // A finished farm becomes a food source its owner can work until spent.
-        site.resourceKind = 'food';
-        site.amount = farmAmount;
-        // Only one builder becomes its farmer (owned string 26149). Others
-        // retain build orders for the adjacent-site continuation below. A
-        // builder with a Shift-queued plan waiting is not farmed out either:
-        // the plan takes the worker back (#406).
-        for (const builder of state.entities) {
-          if (!builder.dead && builder.kind === 'villager' && builder.owner === site.owner
-            && builder.activity === 'building' && !queuedPlanWaiting(state, builder)
-            && builder.order.kind === 'build' && builder.order.targetId === site.id
-            && farmAvailable(state, site, builder)) {
-            builder.order = { kind: 'gather', targetId: site.id };
-            builder.activity = 'moving';
-          }
-        }
-      }
-      if (site.kind === 'fish-trap') {
-        site.resourceKind = 'food';
-        site.amount = siteRules.fishTrapAmount;
-        // The completing ship becomes the trap's fisher unless a Shift-queued
-        // plan is waiting behind the build (#406).
-        for (const builder of state.entities) {
-          if (!builder.dead && builder.kind === 'fishing-ship' && builder.owner === site.owner
-            && !queuedPlanWaiting(state, builder)
-            && builder.order.kind === 'build' && builder.order.targetId === site.id && farmAvailable(state, site, builder)) {
-            builder.order = { kind: 'gather', targetId: site.id };
-            builder.activity = 'moving';
-          }
-        }
-      }
-      for (const builder of state.entities) {
-        if (builder.order.kind === 'build' && builder.order.targetId === site.id) {
-          const work = workAfterBuilding(state, gridFor(builder), builder, site);
-          if (work) {
-            assignOrder(state, builder, work.position, work);
-            continue;
-          }
-          if (builder.orderQueue?.length) { becomeIdle(builder); continue; }
-          const next = adjacentSite(state, site, builder);
-          if (next) { builder.order = { kind: 'build', targetId: next.id }; builder.activity = 'moving'; }
-          else becomeIdle(builder);
-        }
-      }
-      recalculatePopulation(state);
-    }
-  }
 
-  // Finish the motion pass after construction hands workers to the next
-  // task. An in-place deposit, reseed or handoff is not a step. Select the
-  // work pose only when already within reach; don't credit any extra work.
-  if (state.movingSeparationVersion === 2) {
-    for (let i = 0; i < movable.length; i++) {
-      const unit = movable[i], from = starts[i], order = unit.order;
-      if (unit.dead || (order.kind !== 'gather' && order.kind !== 'build')
-        || (unit.activity !== 'moving' && unit.activity !== 'carrying')
-        || unit.position.x !== from.x || unit.position.y !== from.y) continue;
-      // A deposit clears the load. A carrier still holding it may be
-      // blocked en route to the drop site, even within reach of the node.
-      if (unit.activity === 'carrying' && unit.carrying) continue;
-      const target = state.entities.find(e => e.id === order.targetId);
-      // A v19 solid pose is a standable perimeter position, not mere reach
-      // (#413); everything else keeps the v17 pose rule.
-      const solidNode = order.kind === 'gather' && state.solidResourceVersion
-        && unit.kind === 'villager' ? solidNodeOf(target) : undefined;
-      if (from.activity === 'gathering' && unit.activity === 'carrying') {
-        // The last load can outlive its node. Finishing it on the spot
-        // still belongs to the work just performed.
-        if (!target || !solidNode || solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))) {
-          unit.activity = 'gathering';
+  // Reuse the persistent per-GameState entity index (zero Map.set calls when
+  // state.entities did not grow or reallocate since last tick).
+  const cache = getPersistentCache(state);
+  const nonResources = cache.nonResources;
+  const buildings = cache.buildings;
+  // Snapshot the non-resource list (typically 20-80 items, not 1,500 trees) plus
+  // any dead resources whose decay timer must tick down this frame.
+  const active: Entity[] = nonResources.slice();
+  const entitiesStart = state.entities;
+  const entitiesStartLen = entitiesStart.length;
+  for (let i = 0; i < entitiesStartLen; i++) {
+    const e = entitiesStart[i];
+    if (e.dead && e.kind === 'resource') active.push(e);
+  }
+  let hasGates = false;
+  for (let i = 0, len = buildings.length; i < len; i++) {
+    const b = buildings[i];
+    if (!b.dead && isGateKind(b.kind)) { hasGates = true; break; }
+  }
+  const previousTickState = activeTickState;
+  activeTickState = state;
+  try {
+    updateAnimals(state, active);
+    if (hasGates) updateGates(state);
+    // Warm solidContext from the ~50 non-resources instead of scanning 1,200 trees.
+    if (state.solidResourceVersion) solidContext(state, active);
+    // Collision is shared. Teams additionally plan routes through uncontested
+    // closed gates so a distant move order can approach and open one.
+    const gateTeams = new Set<number>();
+    if (hasGates) {
+      for (let i = 0, len = buildings.length; i < len; i++) {
+        const entity = buildings[i];
+        if (entity.dead || entity.owner === 0 || entity.buildProgress !== undefined) continue;
+        if (!rulesForPlayer(state, entity.owner).buildings[entity.kind as BuildingKind]?.passableForOwner) continue;
+        gateTeams.add(armySeat(state, entity.owner)?.team ?? entity.owner);
+      }
+    }
+    // Build nav grids lazily per actually-requested (terrainLayer, gateTeam):
+    // avoids computing an unused default LAND_RESTRICTION grid when all units
+    // share a different restriction row.
+    const grids = new Map<Uint8Array, Map<number, NavGrid>>();
+    const gridFor = (entity: Entity): NavGrid => {
+      const layer = terrainLayer(state, restrictionOf(rulesForPlayer(state, entity.owner), entity), entity.owner);
+      const team = gateTeams.size && entity.owner && (armySeat(state, entity.owner)?.team ?? entity.owner);
+      const key = gateTeams.has(team) ? team : 0;
+      let byOwner = grids.get(layer);
+      if (!byOwner) {
+        byOwner = new Map();
+        grids.set(layer, byOwner);
+      }
+      let built = byOwner.get(key);
+      if (!built) {
+        const owner = key ? entity.owner : 0;
+        built = entityGrid(state, undefined, owner || undefined, layer);
+        if (owner) built.routing = entityGrid(state, undefined, owner, layer, true);
+        byOwner.set(key, built);
+      }
+      return built;
+    };
+    const builderCounts = new Map<number, number>();
+    const healedTargets = new Set<number>();
+    const movable: Entity[] = [];
+    const starts: (Point & { activity: Entity['activity'] })[] = [];
+    let unitSnapshot: Entity[] | undefined;
+    let unitEntitiesRef = state.entities;
+    let unitEntitiesLen = state.entities.length;
+    const getUnits = (): readonly Entity[] => {
+      if (!unitSnapshot || state.entities !== unitEntitiesRef || state.entities.length < unitEntitiesLen) {
+        unitSnapshot = [];
+        unitEntitiesRef = state.entities;
+        const src = state.entities === entitiesStart ? active : state.entities;
+        for (let i = 0, len = src.length; i < len; i++) {
+          const e = src[i];
+          if (!e.dead && e.kind !== 'resource' && isUnit(e.kind)) unitSnapshot.push(e);
+        }
+        unitEntitiesLen = state.entities.length;
+      } else if (state.entities.length > unitEntitiesLen) {
+        for (let i = unitEntitiesLen; i < state.entities.length; i++) {
+          const e = state.entities[i];
+          if (!e.dead && e.kind !== 'resource' && isUnit(e.kind)) unitSnapshot.push(e);
+        }
+        unitEntitiesLen = state.entities.length;
+      }
+      return unitSnapshot;
+    };
+    const entitiesRefBeforeUnits = state.entities;
+    for (let i = 0; i < active.length; i++) {
+      const entity = active[i];
+      if (entity.dead) {
+        entity.decayTicks = (entity.decayTicks ?? 0) - 1;
+        if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) && (entity.amount ?? 0) > 0) {
+          const rate = rulesForPlayer(state, entity.owner).units[entity.kind].foodDecayPerSecond ?? 0;
+          const progress = (entity.foodDecayProgress ?? 0) + rate * TICK_SECONDS;
+          const spoiled = Math.floor(progress + 1e-9);
+          entity.foodDecayProgress = Math.max(0, progress - spoiled);
+          entity.amount = Math.max(0, entity.amount! - spoiled);
         }
         continue;
       }
-      if (target && (solidNode
-        ? solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))
-        : inRange(unit, target, order.kind === 'build' ? .4 : .3))) {
-        unit.activity = order.kind === 'build' ? 'building' : 'gathering';
+      if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
+      if (isUnit(entity.kind)) {
+        if (state.movingSeparationVersion) starts.push({ ...entity.position, activity: entity.activity });
+        updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets, getUnits);
+        movable.push(entity);
+      } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
+        updateBuildingProduction(state, entity);
+        updateBuildingResearch(state, entity);
+        if (entity.kind === 'monastery') updateRelicIncome(state, entity);
+        updateGarrison(state, entity);
+        updateTower(state, entity);
       }
     }
-  }
-  updateVisibility(state);
-
-  const newlyDead = state.entities.some(e => !e.dead && (e.hp <= 0 || (e.kind === 'resource' && (e.amount ?? 0) <= 0)));
-  if (newlyDead) {
-    for (const entity of state.entities) {
-      if (!entity.dead && (entity.hp <= 0 || (entity.kind === 'resource' && (entity.amount ?? 0) <= 0))) kill(state, entity);
+    // A unit that boarded during updateUnit is off the map and inside its
+    // carrier; new matches exclude it (and the carrier's overlap with it) from
+    // this tick's separation. Older markers keep the legacy boarding-tick shove.
+    if (state.boardingSeparationVersion && state.entities !== entitiesRefBeforeUnits) {
+      const present = new Set(state.entities);
+      let kept = 0;
+      for (let i = 0; i < movable.length; i++) {
+        if (!present.has(movable[i])) continue;
+        movable[kept] = movable[i];
+        if (starts.length) starts[kept] = starts[i];
+        kept++;
+      }
+      movable.length = kept;
+      if (starts.length) starts.length = kept;
     }
-  }
-  // A carcass outlasts the corpse window while it still has food on it: that is
-  // what a hunted deer is for.
-  const expired = state.entities.some(e => e.dead && (e.decayTicks ?? 0) <= 0 && (e.amount ?? 0) <= 0);
-  if (expired) {
-    state.entities = state.entities.filter(
-      e => !e.dead || (e.decayTicks ?? 0) > 0 || (e.amount ?? 0) > 0,
-    );
-  }
-  if (newlyDead || expired) recalculatePopulation(state);
+    separateUnits(state, movable, gridFor, starts);
+    let postActive: Entity[];
+    if (state.entities === entitiesRefBeforeUnits) {
+      postActive = active;
+      if (state.entities.length > entitiesStartLen) {
+        for (let i = entitiesStartLen; i < state.entities.length; i++) {
+          const e = state.entities[i];
+          if (e.dead || e.kind !== 'resource') postActive.push(e);
+        }
+      }
+    } else {
+      postActive = [];
+      for (let i = 0, len = state.entities.length; i < len; i++) {
+        const e = state.entities[i];
+        if (e.dead || e.kind !== 'resource') postActive.push(e);
+      }
+    }
+    // Passive regeneration also reaches transported/garrisoned units. A captured
+    // Berserk retains its source rule; the capturing player's civ is irrelevant.
+    for (let i = 0; i < postActive.length; i++) applyPassiveRegeneration(state, postActive[i]);
+    updateHealingAuras(state, postActive);
+    updateProjectiles(state);
+    if (builderCounts.size > 0) {
+      for (let si = 0; si < postActive.length; si++) {
+        const site = postActive[si];
+        if (site.buildProgress === undefined) continue;
+        const builders = builderCounts.get(site.id) ?? 0;
+        if (!builders) continue;
+        const siteRules = buildingRulesFor(state, site.owner, site.kind as BuildingKind);
+        const seconds = siteRules.buildSeconds;
+        // AoE2 rule: k builders finish in 3T/(k+2) seconds.
+        const delta = TICK_SECONDS * (builders + 2) / (3 * seconds);
+        site.buildProgress = Math.min(1, site.buildProgress + delta);
+        site.hp = Math.min(site.maxHp, site.hp + site.maxHp * delta);
+        if (site.buildProgress >= 1) {
+          site.buildProgress = undefined;
+          site.hp = Math.min(site.maxHp, Math.round(site.hp));
+          completeWonder(state, site);
+          const farmAmount = siteRules.farmAmount === undefined
+            ? undefined
+            : farmFoodAmountFor(state, site.owner);
+          if (farmAmount !== undefined) {
+            site.resourceKind = 'food';
+            site.amount = farmAmount;
+            for (let bi = 0; bi < postActive.length; bi++) {
+              const builder = postActive[bi];
+              if (!builder.dead && builder.kind === 'villager' && builder.owner === site.owner
+                && builder.activity === 'building' && !queuedPlanWaiting(state, builder)
+                && builder.order.kind === 'build' && builder.order.targetId === site.id
+                && farmAvailable(state, site, builder)) {
+                builder.order = { kind: 'gather', targetId: site.id };
+                builder.activity = 'moving';
+              }
+            }
+          }
+          if (site.kind === 'fish-trap') {
+            site.resourceKind = 'food';
+            site.amount = siteRules.fishTrapAmount;
+            for (let bi = 0; bi < postActive.length; bi++) {
+              const builder = postActive[bi];
+              if (!builder.dead && builder.kind === 'fishing-ship' && builder.owner === site.owner
+                && !queuedPlanWaiting(state, builder)
+                && builder.order.kind === 'build' && builder.order.targetId === site.id && farmAvailable(state, site, builder)) {
+                builder.order = { kind: 'gather', targetId: site.id };
+                builder.activity = 'moving';
+              }
+            }
+          }
+          for (let bi = 0; bi < postActive.length; bi++) {
+            const builder = postActive[bi];
+            if (builder.order.kind === 'build' && builder.order.targetId === site.id) {
+              const work = workAfterBuilding(state, gridFor(builder), builder, site);
+              if (work) {
+                assignOrder(state, builder, work.position, work);
+                continue;
+              }
+              if (builder.orderQueue?.length) { becomeIdle(builder); continue; }
+              const next = adjacentSite(state, site, builder);
+              if (next) { builder.order = { kind: 'build', targetId: next.id }; builder.activity = 'moving'; }
+              else becomeIdle(builder);
+            }
+          }
+          recalculatePopulation(state);
+        }
+      }
+    }
 
-  // Asked every tick, not only when `newlyDead` fired: an attack resolves its
-  // own kill the moment the blow lands, so a town center razed in a fight never
-  // reaches that flag. One match ran the full half hour with the loser's town
-  // center rubble and nothing left to decide it.
-  if (state.armies) return updateArmyConquest(state);
-  const kings = state.mode === 'regicide' ? livingKings(state) : undefined;
-  const p1Out = kings ? !kings.some(k => k.owner === 1) : isDefeated(state, 1);
-  const p2Out = kings ? !kings.some(k => k.owner === 2) : isDefeated(state, 2);
-  if (p1Out && !p2Out) state.winner = 2;
-  else if (p2Out && !p1Out) state.winner = 1;
-  else if (p1Out && p2Out) {
-    if (state.mode === 'regicide') state.draw = true;
-    else state.winner = 2; // legacy conquest tie policy
+    // Finish the motion pass after construction hands workers to the next
+    // task. An in-place deposit, reseed or handoff is not a step. Select the
+    // work pose only when already within reach; don't credit any extra work.
+    if (state.movingSeparationVersion === 2) {
+      for (let i = 0; i < movable.length; i++) {
+        const unit = movable[i], from = starts[i], order = unit.order;
+        if (unit.dead || (order.kind !== 'gather' && order.kind !== 'build')
+          || (unit.activity !== 'moving' && unit.activity !== 'carrying')
+          || unit.position.x !== from.x || unit.position.y !== from.y) continue;
+        // A deposit clears the load. A carrier still holding it may be
+        // blocked en route to the drop site, even within reach of the node.
+        if (unit.activity === 'carrying' && unit.carrying) continue;
+        const target = findEntity(state, order.targetId);
+        // A v19 solid pose is a standable perimeter position, not mere reach
+        // (#413); everything else keeps the v17 pose rule.
+        const solidNode = order.kind === 'gather' && state.solidResourceVersion
+          && unit.kind === 'villager' ? solidNodeOf(target) : undefined;
+        if (from.activity === 'gathering' && unit.activity === 'carrying') {
+          // The last load can outlive its node. Finishing it on the spot
+          // still belongs to the work just performed.
+          if (!target || !solidNode || solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))) {
+            unit.activity = 'gathering';
+          }
+          continue;
+        }
+        if (target && (solidNode
+          ? solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))
+          : inRange(unit, target, order.kind === 'build' ? .4 : .3))) {
+          unit.activity = order.kind === 'build' ? 'building' : 'gathering';
+        }
+      }
+    }
+    updateVisibility(state);
+
+    let newlyDead = false;
+    let expired = false;
+    const endEntities = state.entities;
+    for (let i = 0, len = endEntities.length; i < len; i++) {
+      const entity = endEntities[i];
+      if (!entity.dead) {
+        if (entity.hp <= 0 || (entity.kind === 'resource' && (entity.amount ?? 0) <= 0)) {
+          kill(state, entity);
+          newlyDead = true;
+        }
+      }
+      if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) {
+        expired = true;
+      }
+    }
+    // A carcass outlasts the corpse window while it still has food on it: that is
+    // what a hunted deer is for.
+    if (expired) {
+      state.entities = state.entities.filter(
+        e => !e.dead || (e.decayTicks ?? 0) > 0 || (e.amount ?? 0) > 0,
+      );
+    }
+    if (newlyDead || expired) recalculatePopulation(state);
+
+    // Asked every tick, not only when `newlyDead` fired: an attack resolves its
+    // own kill the moment the blow lands, so a town center razed in a fight never
+    // reaches that flag. One match ran the full half hour with the loser's town
+    // center rubble and nothing left to decide it.
+    if (state.armies) { updateArmyConquest(state); return; }
+    const kings = state.mode === 'regicide' ? livingKings(state) : undefined;
+    const finalCandidates = newlyDead || expired ? state.entities : postActive;
+    const p1Out = kings ? !kings.some(k => k.owner === 1) : isDefeated(state, 1, finalCandidates);
+    const p2Out = kings ? !kings.some(k => k.owner === 2) : isDefeated(state, 2, finalCandidates);
+    if (p1Out && !p2Out) state.winner = 2;
+    else if (p2Out && !p1Out) state.winner = 1;
+    else if (p1Out && p2Out) {
+      if (state.mode === 'regicide') state.draw = true;
+      else state.winner = 2; // legacy conquest tie policy
+    }
+    updateWonderVictory(state);
+  } finally {
+    activeTickState = previousTickState;
   }
-  updateWonderVictory(state);
 }
 
 export function stepGame(state: GameState): void {
