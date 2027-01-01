@@ -189,7 +189,7 @@ export class LiveController {
   dequeueCommands(_currentTick: number, generation: number): Command[] {
     const batch = this.buffered;
     this.buffered = undefined;
-    if (!batch || !this.active || this.stopped || batch.generation !== generation) return [];
+    if (!batch || !this.active || this.stopped || this.failed || batch.generation !== generation) return [];
     // A slow decision is valid at the next tick after receipt, not only its
     // observation tick. applyCommand rechecks current-state legality in order.
     return batch.commands;

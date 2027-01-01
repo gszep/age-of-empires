@@ -245,6 +245,6 @@ it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with 
   });
   expect(generateText).toHaveBeenCalledTimes(used);
   const after = await p1.request({ type: 'resync' }, 'snapshot');
-  await p1.wait('tick', packet => packet.tick > after.state.tick + 10);
-  expect(p1.history.filter(p => p.type === 'tick' && p.tick > after.state.tick && p.commands.length)).toEqual([]);
+  await p1.wait('tick', packet => packet.settings.generation === after.settings.generation && packet.tick > after.state.tick + 10);
+  expect(p1.history.filter(p => p.type === 'tick' && p.settings.generation === after.settings.generation && p.tick > after.state.tick && p.commands.length)).toEqual([]);
 });
