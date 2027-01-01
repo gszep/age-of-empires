@@ -3628,8 +3628,7 @@ function syncScene(time: number): void {
   // Spent/fallow farm plots: view-only ground patches kept past the 3 s dead
   // entity window and cleared immediately when replaced by a visible building.
   const activeFallow = fallowFarms.sync(game, localPlayer, revealMap, time);
-  for (let i = 0; i < activeFallow.length; i++) {
-    const plot = activeFallow[i];
+  for (const plot of activeFallow) {
     const key = `fallow-${plot.id}`;
     let entityView = views.get(key);
     const bounds = entityView ? keepBounds : viewportBounds;

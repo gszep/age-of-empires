@@ -313,7 +313,7 @@ describe('nav bit-identical parity and performance', () => {
       id, team: (id <= 2 ? 1 : 2) as 1 | 2, civ: FALLBACK_RULES.civilization.key,
     }));
     const runBf5 = (solidVersion: 1 | 2, ticks = 400): string => {
-      const bf5 = createArmyGame(18, FALLBACK_RULES, seats, { map: 'black-forest' });
+      const bf5 = createArmyGame(18, FALLBACK_RULES, seats, { map: 'black-forest', mapgenVersion: 4 });
       bf5.solidResourceVersion = solidVersion;
       for (const seat of [1, 2, 3, 4, 5] as PlayerId[]) {
         const obs = observe(bf5, seat);
