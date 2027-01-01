@@ -1,10 +1,18 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES } from '../sim/data';
 import { applyCommand, carryCapacityFor, createGame, placementLegal, stepGame } from '../sim/game';
 import { buildingRulesFor } from '../sim/rules';
-import type { Entity, GameState } from '../sim/types';
-import { ALERT_INTERVAL, RESEED_GRACE, createCueWatcher, pollCues, type Cue } from './cues';
+import { createArmyGame } from '../sim/army-scenario';
+import { getSpatialEntities, updateVisibility } from '../sim/visibility';
+import type { Entity, GameState, PlayerId } from '../sim/types';
+import { ALERT_INTERVAL, RESEED_GRACE, createCueWatcher, createWorldAlertWatcher, pollCues, pollWorldAlerts, type Cue } from './cues';
+import { FallowFarmTracker } from './fallow-farms';
+import { HerdableCues } from './herdable-cues';
+import { StatusBarOverlay } from './hpbar-garrison';
+import { detectEffectTriggers, type ViewSnapshot } from './effect-triggers';
+import { resourceSlotTooltips } from './eco-tooltips';
 import { playerFor } from '../sim/army-teams';
 
 const run = (state: GameState, ticks: number) => {
@@ -541,5 +549,95 @@ describe('feedback cues', () => {
     pollCues(other, state, 2, 41);
     state.winner = 2;
     expect(pollCues(other, state, 2, 42)).toEqual(['victory']);
+  });
+});
+
+describe('#438 view scanners stay off the entity array', () => {
+  /** The measured board: a five-seat Black Forest at 200×200 whose ~22.7k
+   * entities are 99% static Gaia trees, with a small working economy for the
+   * scanners to read. */
+  function twentyTwoThousandTreeBoard(): GameState {
+    const civ = FALLBACK_RULES.civilization.key;
+    const seats = [1, 2, 3, 4, 5].map((id, index) => ({
+      id: id as PlayerId, team: index < 2 ? 1 : 2, civ,
+    }));
+    const state = createArmyGame(5, FALLBACK_RULES, seats, { map: 'black-forest' });
+    const villagers = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const nodes = state.entities.filter(e => e.kind === 'resource' && !e.dead);
+    const pick = (matches: (e: Entity) => boolean): number => nodes.find(matches)!.id;
+    const targets = [
+      pick(e => e.resourceKind === 'gold'),
+      pick(e => e.node === 'berries'),
+      pick(e => e.resourceKind === 'wood'),
+      pick(e => e.resourceKind === 'gold'),
+    ];
+    villagers.slice(0, targets.length).forEach((villager, i) => {
+      villager.order = { kind: 'gather', targetId: targets[i] };
+    });
+    updateVisibility(state);
+    return state;
+  }
+
+  it('polls all six scanners over a 22,000-tree board in under 1 ms', () => {
+    const state = twentyTwoThousandTreeBoard();
+    const spatial = getSpatialEntities(state);
+    expect(state.width).toBe(200);
+    // The measured shape: at least 22,000 resource nodes, of which the six
+    // scanners must see none.
+    expect(spatial.resCount).toBeGreaterThanOrEqual(22000);
+    expect(state.entities.length - spatial.nonResRefs.length).toBe(spatial.resCount);
+    expect(spatial.nonResRefs.length).toBeLessThan(1000);
+
+    const cueWatcher = createCueWatcher();
+    const worldWatcher = createWorldAlertWatcher();
+    const fallow = new FallowFarmTracker();
+    const herdables = new HerdableCues();
+    const bars = new StatusBarOverlay();
+    const selected = state.entities
+      .filter(e => e.owner === 1 && e.kind === 'villager')
+      .slice(0, 2).map(e => e.id);
+    const getEntityData = (entity: Entity) => ({ imported: undefined, visible: true });
+    let snapshot: ViewSnapshot | undefined;
+
+    const pollFrame = (atSeconds: number): void => {
+      pollWorldAlerts(worldWatcher, state, 1, atSeconds);
+      pollCues(cueWatcher, state, 1, atSeconds);
+      fallow.sync(state, 1, false, atSeconds);
+      herdables.poll(state, 1, atSeconds);
+      bars.update(state, 1, selected, entity => entity.position, false, undefined, true);
+      snapshot = detectEffectTriggers(state, snapshot, getEntityData).snapshot;
+      resourceSlotTooltips(state, 1);
+    };
+
+    // The opening frame pays the once-per-roster-change costs — the spatial
+    // index build and the resource-id map — once, exactly as a match's first
+    // frame does; record it, then measure the steady per-frame cost.
+    const coldStart = performance.now();
+    pollFrame(0);
+    const coldMs = performance.now() - coldStart;
+    pollFrame(0);  // settle watchers to their silent baselines
+
+    // Best of several steady-state frames — the recurring per-frame cost the
+    // render loop pays for the whole scanner batch, 60 times a second.
+    let best = Infinity;
+    for (let i = 0; i < 7; i++) {
+      const start = performance.now();
+      pollFrame(i + 1);
+      best = Math.min(best, performance.now() - start);
+    }
+
+    // The board still scans to real answers, not a vacuous fast path.
+    expect(resourceSlotTooltips(state, 1).wood).toMatch(/lumberjack/);
+    expect(resourceSlotTooltips(state, 1).food).toMatch(/forager/);
+    expect(bars.activeCount()).toBeGreaterThan(0);
+    expect(snapshot!.visibleIds.size).toBeGreaterThan(0);
+    bars.dispose();
+
+    console.log(
+      `#438 six-scanner poll over ${spatial.resCount} resource nodes + `
+      + `${spatial.nonResRefs.length} entities: first frame ${coldMs.toFixed(3)} ms, `
+      + `steady best of 7 = ${best.toFixed(3)} ms`,
+    );
+    expect(best).toBeLessThan(1);
   });
 });

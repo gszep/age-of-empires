@@ -1,6 +1,7 @@
-/** View-only O(entities + researched technologies) feedback diff. */
+/** View-only O(non-resource entities + researched technologies) feedback diff. */
 import type { Entity, GameState, PlayerId, Point } from '../sim/types';
 import { isUnit } from '../sim/data';
+import { scannerSpatialIndex } from './cues';
 import type { ImportedEntity } from './assets';
 
 export interface EffectRequest {
@@ -40,10 +41,14 @@ export function detectEffectTriggers(
     entities: new Map(), visibleIds: new Set(),
     researchedByPlayer: new Map(Object.values(game.players).map(p => [p.id, new Set(p.researched)])),
   };
-  for (let i = 0, len = game.entities.length; i < len; i++) {
-    const entity = game.entities[i];
-    // Gaia resource nodes (thousands of trees/mines on large maps) can never
-    // trigger research, spawn, or construction effects (#423).
+  // #438: in-bounds Gaia resource nodes (thousands of trees on large maps) are
+  // already excluded by the cached spatial index (#423); the guard below still
+  // skips the stragglers it cannot exclude, so the visited set is unchanged.
+  const scanned = scannerSpatialIndex(game).nonResRefs;
+  for (let i = 0, len = scanned.length; i < len; i++) {
+    const entity = scanned[i];
+    // Out-of-bounds Gaia resource nodes the index could not exclude can never
+    // trigger research, spawn, or construction effects either (#423).
     if (entity.owner === 0 && entity.kind === 'resource') continue;
     const { imported, visible: inSight } = getEntityData(entity);
     const visible = inSight && !entity.dead;
