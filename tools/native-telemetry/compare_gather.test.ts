@@ -158,6 +158,22 @@ describe('gather canary vs OEL sim comparison', () => {
     expect(report.activities.berries.native.maxHeld).toBe(12);
     expect(report.activities.berries.oel.maxHeld).toBe(12);
     expect(report.spacing.verdict).toBe('within-tolerance');
+    // #427 subgroup breakdown aligns on matched synthetic fixtures.
+    expect(report.activities.gold.subgroups.metrics.activeClearanceMin.verdict).toBe('within-tolerance');
+    expect(report.activities.wood.subgroups.metrics.sameNodeWorkingMin.verdict).toBe('within-tolerance');
+    expect(report.pairwiseSubgroups.metrics.sameNodeWorkingMin.verdict).toBe('within-tolerance');
+    expect(report.pairwiseSubgroups.metrics.differentNodeWorkingMin.verdict).toBe('within-tolerance');
+  });
+
+  it('flags #427 active-working clearance (0.75t vs 1.00t) and same-node spacing deltas independently', () => {
+    const native = validateGatherBuffer(buildGatherStream());
+    const oel = parseOelGatherSamples(buildOelSamplesJson({ clearance: 1.0, spacing: 1.5 }));
+    expect(oel.ok).toBe(true);
+    const report = compareGather(native.summary!, oel.samples!);
+    expect(report.activities.gold.subgroups.metrics.activeClearanceMin.delta).toBeCloseTo(-0.25, 3);
+    expect(report.activities.gold.subgroups.metrics.activeClearanceMin.verdict).toBe('delta');
+    expect(report.activities.wood.subgroups.metrics.sameNodeWorkingMin.delta).toBeCloseTo(1.061 - 1.803, 2);
+    expect(report.activities.wood.subgroups.metrics.sameNodeWorkingMin.verdict).toBe('delta');
   });
 
   it('flags divergent OEL samples with delta verdicts, not failures', () => {

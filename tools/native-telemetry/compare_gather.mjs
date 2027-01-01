@@ -39,12 +39,18 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { validateGatherFile } from './validate_gather.mjs';
+import {
+  ACTIVE_DISPLACEMENT_MAX,
+  GAIN_DELTA_MIN,
+  summarizeDistribution,
+  validateGatherFile,
+} from './validate_gather.mjs';
 
 export const OEL_GATHER_FORMAT = 'oel-gather-samples/1';
 export const ACTIVITIES = ['gold', 'stone', 'berries', 'wood'];
 const BANKED_KIND_FOR_ACTIVITY = { gold: 'gold', stone: 'stone', wood: 'wood', berries: 'food' };
 const OEL_NODE_FOR_ACTIVITY = { gold: 'gold', stone: 'stone', wood: 'tree', berries: 'berries' };
+const OEL_HELD_KIND_FOR_ACTIVITY = { gold: 'gold', stone: 'stone', wood: 'wood', berries: 'food' };
 
 /** Reporting thresholds; documented above, not parity claims. */
 export const TOLERANCES = {
@@ -53,6 +59,11 @@ export const TOLERANCES = {
   maxHeld: { relative: 0.25, absolute: 2 },
   clearanceMean: { relative: 0.25, absolute: 0.5 },
   minPairwiseDistance: { relative: 0.25, absolute: 0.5 },
+  activeClearanceMin: { relative: 0.15, absolute: 0.1 },
+  activeClearanceMean: { relative: 0.2, absolute: 0.15 },
+  sameNodeWorkingMin: { relative: 0.25, absolute: 0.12 },
+  differentNodeWorkingMin: { relative: 0.25, absolute: 0.5 },
+  movingSpacingMin: { relative: 0.25, absolute: 0.1 },
 };
 
 function round3(value) {
@@ -166,10 +177,11 @@ export function nativeActivityMetrics(summary) {
     secondsSpan: summary.measuredSeconds.span,
     activities,
     minPairwiseDistance: summary.spacing.minPairwiseDistance,
+    subgroups: summary.subgroups ?? null,
   };
 }
 
-/** Compute the same per-activity metrics from OEL simulation samples. */
+/** Compute the same per-activity metrics and #427 subgroups from OEL simulation samples. */
 export function oelActivityMetrics(samples) {
   const first = samples.samples[0];
   const last = samples.samples[samples.samples.length - 1];
@@ -189,34 +201,107 @@ export function oelActivityMetrics(samples) {
     ACTIVITIES.map((a) => [OEL_NODE_FOR_ACTIVITY[a], a]),
   );
 
+  const subgroupBuckets = Object.fromEntries(
+    ACTIVITIES.map((activity) => [activity, {
+      allTargetedClearance: [],
+      activeWorkingClearance: [],
+      gainingWorkingClearance: [],
+      sameNodeWorkingSpacing: [],
+      sameNodeGainingSpacing: [],
+      differentNodeWorkingSpacing: [],
+      differentNodeGainingSpacing: [],
+    }]),
+  );
+  const pairwiseBuckets = {
+    allLive: [],
+    moving: [],
+    sameNodeWorking: [],
+    sameNodeGaining: [],
+    differentNodeWorking: [],
+    differentNodeGaining: [],
+  };
+
   for (const [sIndex, sample] of samples.samples.entries()) {
+    const prevSample = sIndex > 0 ? samples.samples[sIndex - 1] : null;
+    const dt = prevSample ? sample.second - prevSample.second : null;
+    const prevById = new Map();
+    if (prevSample) {
+      for (const candidate of prevSample.villagers) {
+        if (candidate.missing !== true) prevById.set(candidate.id, candidate);
+      }
+    }
     const live = [];
     for (const villager of sample.villagers) {
       if (villager.missing === true) continue;
-      live.push(villager);
-      if (villager.target && activityForNode[villager.target.node] !== undefined) {
-        const activity = activityForNode[villager.target.node];
+      const previous = prevById.get(villager.id) ?? null;
+      const disp = previous ? Math.hypot(villager.x - previous.x, villager.y - previous.y) : null;
+      const activity = villager.target && activityForNode[villager.target.node] !== undefined
+        ? activityForNode[villager.target.node]
+        : null;
+      const prevActivity = previous?.target && activityForNode[previous.target.node] !== undefined
+        ? activityForNode[previous.target.node]
+        : null;
+      let stationaryWorking = false;
+      let gainingWorking = false;
+      if (activity !== null) {
         villagerSeconds[activity] += 1;
         const clearanceEntry = clearance[activity];
         const distance = Math.hypot(villager.x - villager.target.x, villager.y - villager.target.y);
         clearanceEntry.count += 1;
         clearanceEntry.sum += distance;
         if (distance < clearanceEntry.min) clearanceEntry.min = distance;
+        const heldKey = OEL_HELD_KIND_FOR_ACTIVITY[activity];
+        stationaryWorking = dt === 1 && disp !== null && disp <= ACTIVE_DISPLACEMENT_MAX;
+        gainingWorking = dt === 1 && previous !== null && prevActivity === activity
+          && previous.target?.id === villager.target.id
+          && (villager.held[heldKey] - previous.held[heldKey] > GAIN_DELTA_MIN);
+        const b = subgroupBuckets[activity];
+        b.allTargetedClearance.push(distance);
+        if (stationaryWorking) b.activeWorkingClearance.push(distance);
+        if (gainingWorking) b.gainingWorkingClearance.push(distance);
       }
-      const previous = samples.samples[sIndex - 1]
-        ?.villagers.find((candidate) => candidate.id === villager.id && candidate.missing !== true);
       for (const [kind, amount] of Object.entries(villager.held)) {
-        const activity = activityForHeldKind[kind];
-        if (amount > maxHeld[activity]) maxHeld[activity] = amount;
+        const heldActivity = activityForHeldKind[kind];
+        if (amount > maxHeld[heldActivity]) maxHeld[heldActivity] = amount;
         if (previous && previous.held[kind] - amount >= 0.5) {
-          deposits[activity] += 1;
+          deposits[heldActivity] += 1;
         }
       }
+      live.push({ villager, disp, activity, stationaryWorking, gainingWorking });
     }
     for (let i = 0; i < live.length; i += 1) {
       for (let j = i + 1; j < live.length; j += 1) {
-        const distance = Math.hypot(live[i].x - live[j].x, live[i].y - live[j].y);
+        const a = live[i];
+        const b = live[j];
+        const distance = Math.hypot(a.villager.x - b.villager.x, a.villager.y - b.villager.y);
         if (distance < minPairwiseDistance) minPairwiseDistance = distance;
+        pairwiseBuckets.allLive.push(distance);
+        if ((a.disp !== null && a.disp > ACTIVE_DISPLACEMENT_MAX)
+            || (b.disp !== null && b.disp > ACTIVE_DISPLACEMENT_MAX)) {
+          pairwiseBuckets.moving.push(distance);
+        }
+        if (a.stationaryWorking && b.stationaryWorking) {
+          if (a.villager.target.id === b.villager.target.id) {
+            pairwiseBuckets.sameNodeWorking.push(distance);
+            subgroupBuckets[a.activity].sameNodeWorkingSpacing.push(distance);
+          } else {
+            pairwiseBuckets.differentNodeWorking.push(distance);
+            if (a.activity === b.activity) {
+              subgroupBuckets[a.activity].differentNodeWorkingSpacing.push(distance);
+            }
+          }
+        }
+        if (a.gainingWorking && b.gainingWorking) {
+          if (a.villager.target.id === b.villager.target.id) {
+            pairwiseBuckets.sameNodeGaining.push(distance);
+            subgroupBuckets[a.activity].sameNodeGainingSpacing.push(distance);
+          } else {
+            pairwiseBuckets.differentNodeGaining.push(distance);
+            if (a.activity === b.activity) {
+              subgroupBuckets[a.activity].differentNodeGainingSpacing.push(distance);
+            }
+          }
+        }
       }
     }
   }
@@ -236,10 +321,39 @@ export function oelActivityMetrics(samples) {
       clearanceMean: entry.count > 0 ? round3(entry.sum / entry.count) : null,
     };
   }
+
+  const subgroups = {
+    displacementThresholdTiles: ACTIVE_DISPLACEMENT_MAX,
+    gainDeltaMin: GAIN_DELTA_MIN,
+    activities: Object.fromEntries(
+      ACTIVITIES.map((activity) => {
+        const b = subgroupBuckets[activity];
+        return [activity, {
+          allTargetedClearance: summarizeDistribution(b.allTargetedClearance),
+          activeWorkingClearance: summarizeDistribution(b.activeWorkingClearance),
+          gainingWorkingClearance: summarizeDistribution(b.gainingWorkingClearance),
+          sameNodeWorkingSpacing: summarizeDistribution(b.sameNodeWorkingSpacing, { under040Count: 0.4 }),
+          sameNodeGainingSpacing: summarizeDistribution(b.sameNodeGainingSpacing, { under040Count: 0.4 }),
+          differentNodeWorkingSpacing: summarizeDistribution(b.differentNodeWorkingSpacing),
+          differentNodeGainingSpacing: summarizeDistribution(b.differentNodeGainingSpacing),
+        }];
+      }),
+    ),
+    pairwise: {
+      allLive: summarizeDistribution(pairwiseBuckets.allLive, { under028Count: 0.28 }),
+      moving: summarizeDistribution(pairwiseBuckets.moving, { under028Count: 0.28 }),
+      sameNodeWorking: summarizeDistribution(pairwiseBuckets.sameNodeWorking, { under040Count: 0.4 }),
+      sameNodeGaining: summarizeDistribution(pairwiseBuckets.sameNodeGaining, { under040Count: 0.4 }),
+      differentNodeWorking: summarizeDistribution(pairwiseBuckets.differentNodeWorking),
+      differentNodeGaining: summarizeDistribution(pairwiseBuckets.differentNodeGaining),
+    },
+  };
+
   return {
     secondsSpan: last.second - first.second,
     activities,
     minPairwiseDistance: Number.isFinite(minPairwiseDistance) ? round3(minPairwiseDistance) : null,
+    subgroups,
   };
 }
 
@@ -261,6 +375,8 @@ export function compareGather(nativeSummary, oelSamples) {
   for (const activity of ACTIVITIES) {
     const n = native.activities[activity];
     const o = oel.activities[activity];
+    const nSub = native.subgroups?.activities?.[activity] ?? null;
+    const oSub = oel.subgroups?.activities?.[activity] ?? null;
     const coverage = n.villagerSeconds > 0
       ? (o.villagerSeconds > 0 ? 'both' : 'native-only')
       : (o.villagerSeconds > 0 ? 'oel-only' : 'neither');
@@ -274,16 +390,56 @@ export function compareGather(nativeSummary, oelSamples) {
         maxHeld: verdictFor('maxHeld', n.maxHeld, o.maxHeld),
         clearanceMean: verdictFor('clearanceMean', n.clearanceMean, o.clearanceMean),
       },
+      subgroups: {
+        native: nSub,
+        oel: oSub,
+        metrics: {
+          activeClearanceMin: verdictFor('activeClearanceMin', nSub?.activeWorkingClearance?.min ?? null, oSub?.activeWorkingClearance?.min ?? null),
+          activeClearanceMean: verdictFor('activeClearanceMean', nSub?.activeWorkingClearance?.mean ?? null, oSub?.activeWorkingClearance?.mean ?? null),
+          gainingClearanceMin: verdictFor('activeClearanceMin', nSub?.gainingWorkingClearance?.min ?? null, oSub?.gainingWorkingClearance?.min ?? null),
+          sameNodeWorkingMin: verdictFor('sameNodeWorkingMin', nSub?.sameNodeWorkingSpacing?.min ?? null, oSub?.sameNodeWorkingSpacing?.min ?? null),
+          sameNodeGainingMin: verdictFor('sameNodeWorkingMin', nSub?.sameNodeGainingSpacing?.min ?? null, oSub?.sameNodeGainingSpacing?.min ?? null),
+          differentNodeWorkingMin: verdictFor('differentNodeWorkingMin', nSub?.differentNodeWorkingSpacing?.min ?? null, oSub?.differentNodeWorkingSpacing?.min ?? null),
+        },
+      },
     };
   }
+  const nPair = native.subgroups?.pairwise ?? null;
+  const oPair = oel.subgroups?.pairwise ?? null;
+  const pairwiseSubgroups = {
+    native: nPair,
+    oel: oPair,
+    metrics: {
+      movingMin: verdictFor('movingSpacingMin', nPair?.moving?.min ?? null, oPair?.moving?.min ?? null),
+      sameNodeWorkingMin: verdictFor('sameNodeWorkingMin', nPair?.sameNodeWorking?.min ?? null, oPair?.sameNodeWorking?.min ?? null),
+      sameNodeGainingMin: verdictFor('sameNodeWorkingMin', nPair?.sameNodeGaining?.min ?? null, oPair?.sameNodeGaining?.min ?? null),
+      differentNodeWorkingMin: verdictFor('differentNodeWorkingMin', nPair?.differentNodeWorking?.min ?? null, oPair?.differentNodeWorking?.min ?? null),
+    },
+  };
   return {
     ok: true,
     tolerances: TOLERANCES,
-    native: { secondsSpan: native.secondsSpan, activities: native.activities, minPairwiseDistance: native.minPairwiseDistance },
-    oel: { secondsSpan: oel.secondsSpan, activities: oel.activities, minPairwiseDistance: oel.minPairwiseDistance },
+    native: {
+      secondsSpan: native.secondsSpan,
+      activities: native.activities,
+      minPairwiseDistance: native.minPairwiseDistance,
+      subgroups: native.subgroups,
+    },
+    oel: {
+      secondsSpan: oel.secondsSpan,
+      activities: oel.activities,
+      minPairwiseDistance: oel.minPairwiseDistance,
+      subgroups: oel.subgroups,
+    },
     activities,
     spacing: verdictFor('minPairwiseDistance', native.minPairwiseDistance, oel.minPairwiseDistance),
+    pairwiseSubgroups,
   };
+}
+
+function fmtStat(dist) {
+  if (!dist || dist.count === 0) return 'n=0';
+  return `n=${dist.count} min=${dist.min} p50=${dist.p50} mean=${dist.mean}`;
 }
 
 function formatHumanReport(report) {
@@ -305,9 +461,24 @@ function formatHumanReport(report) {
       for (const [metric, result] of Object.entries(entry.metrics)) {
         lines.push(`    ${metric.padEnd(24)} delta=${result.delta} ${result.verdict}`);
       }
+      const nSub = entry.subgroups?.native;
+      const oSub = entry.subgroups?.oel;
+      if (nSub && oSub) {
+        lines.push(`    #427 active clearance  : DE(${fmtStat(nSub.activeWorkingClearance)}) vs OEL(${fmtStat(oSub.activeWorkingClearance)}) -> minDelta=${entry.subgroups.metrics.activeClearanceMin.delta} ${entry.subgroups.metrics.activeClearanceMin.verdict}`);
+        lines.push(`    #427 gaining clearance : DE(${fmtStat(nSub.gainingWorkingClearance)}) vs OEL(${fmtStat(oSub.gainingWorkingClearance)}) -> minDelta=${entry.subgroups.metrics.gainingClearanceMin.delta} ${entry.subgroups.metrics.gainingClearanceMin.verdict}`);
+        lines.push(`    #427 same-node spacing : DE(${fmtStat(nSub.sameNodeWorkingSpacing)}) vs OEL(${fmtStat(oSub.sameNodeWorkingSpacing)}) -> minDelta=${entry.subgroups.metrics.sameNodeWorkingMin.delta} ${entry.subgroups.metrics.sameNodeWorkingMin.verdict}`);
+      }
     }
   }
   lines.push(`  spacing: native min ${report.native.minPairwiseDistance}t vs oel min ${report.oel.minPairwiseDistance}t -> delta=${report.spacing.delta} ${report.spacing.verdict}`);
+  const ps = report.pairwiseSubgroups;
+  if (ps?.native && ps?.oel) {
+    lines.push('  #427 Pairwise Spacing Subgroups:');
+    lines.push(`    moving pairs          : DE(${fmtStat(ps.native.moving)}, <0.28t:${ps.native.moving.under028Count}) vs OEL(${fmtStat(ps.oel.moving)}, <0.28t:${ps.oel.moving.under028Count}) -> delta=${ps.metrics.movingMin.delta} ${ps.metrics.movingMin.verdict}`);
+    lines.push(`    same-node working     : DE(${fmtStat(ps.native.sameNodeWorking)}) vs OEL(${fmtStat(ps.oel.sameNodeWorking)}) -> delta=${ps.metrics.sameNodeWorkingMin.delta} ${ps.metrics.sameNodeWorkingMin.verdict}`);
+    lines.push(`    same-node gaining     : DE(${fmtStat(ps.native.sameNodeGaining)}) vs OEL(${fmtStat(ps.oel.sameNodeGaining)}) -> delta=${ps.metrics.sameNodeGainingMin.delta} ${ps.metrics.sameNodeGainingMin.verdict}`);
+    lines.push(`    different-node working: DE(${fmtStat(ps.native.differentNodeWorking)}) vs OEL(${fmtStat(ps.oel.differentNodeWorking)}) -> delta=${ps.metrics.differentNodeWorkingMin.delta} ${ps.metrics.differentNodeWorkingMin.verdict}`);
+  }
   return lines.join('\n');
 }
 

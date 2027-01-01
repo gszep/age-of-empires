@@ -176,6 +176,34 @@ describe('OEL349GatherProbe post-exit .xsdat binary validator', () => {
     expect(Object.keys(result.summary!.spacing.minPerPair)).toHaveLength(28);
     expect(result.summary!.actors[0].minClearance).toBeCloseTo(0.75, 3);
     expect(result.summary!.actors[0].meanClearance).toBeCloseTo(0.75, 3);
+    // #427 subgroup breakdown: stationary active clearance and same-node vs different-node spacing.
+    const sg = result.summary!.subgroups;
+    expect(sg.activities.gold.activeWorkingClearance.min).toBeCloseTo(0.75, 3);
+    expect(sg.activities.gold.gainingWorkingClearance.min).toBeCloseTo(0.75, 3);
+    expect(sg.activities.gold.sameNodeWorkingSpacing.min).toBeCloseTo(1.061, 3);
+    expect(sg.pairwise.sameNodeWorking.min).toBeCloseTo(1.061, 3);
+    expect(sg.pairwise.differentNodeWorking.min).toBeGreaterThan(8);
+    expect(sg.pairwise.moving.count).toBe(0);
+  });
+
+  it('separates moving approaches from stationary active-working clearance and excludes dt>1 gaps (#427)', () => {
+    const result = validateGatherBuffer(buildGatherStream((seq, rows, header) => {
+      // Simulate a 2-second scheduler gap at seq=50, and a walking approach on seq=0..5 for slot 0.
+      if (seq >= 50) header.stamp = 3 + seq;
+      if (seq <= 5) {
+        rows[0].x = NODES[0].x - (3.0 - seq * 0.45);
+        rows[0].heldGold = 0;
+      }
+    }));
+    expect(result.ok).toBe(true);
+    const goldSub = result.summary!.subgroups.activities.gold;
+    // All-targeted clearance includes the walking approach (up to 3.0t),
+    // while activeWorkingClearance (disp <= 0.05t) stays anchored at 0.75t.
+    expect(goldSub.allTargetedClearance.max).toBeCloseTo(3.0, 2);
+    expect(goldSub.activeWorkingClearance.min).toBeCloseTo(0.75, 3);
+    expect(goldSub.activeWorkingClearance.max).toBeCloseTo(0.75, 3);
+    // Moving pairwise captures the walking approach ticks only.
+    expect(result.summary!.subgroups.pairwise.moving.count).toBeGreaterThan(0);
   });
 
   it('accepts dead and converted pins when their rows carry only sentinels', () => {

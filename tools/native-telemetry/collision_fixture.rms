@@ -1,0 +1,114 @@
+/* Private single-player unit / builder / Gaia separation fixture (#439).
+ * Used as --host-rms with OEL439CollisionProbe.xs via run_private_probe.mjs
+ * or x11_menu_driver.mjs.
+ *
+ * Places one TC, 6 P1 Villagers close to the TC (for building the same
+ * foundation and later gathering the same resource pile), 2 P1 Militia
+ * (class 906 movers walking past stationary villagers and sheep), 4 local
+ * Gaia Sheep (class 958) near the TC, and tight Gold / Forage / Oak Tree
+ * piles 6-7 tiles out while leaving ample flat grass around the TC for
+ * placing a Barracks (3x3) or House (2x2) foundation. */
+<PLAYER_SETUP>
+random_placement
+
+<LAND_GENERATION>
+base_terrain GRASS
+
+create_player_lands
+{
+  terrain_type GRASS
+  land_percent 40
+  base_size 18
+  other_zone_avoidance_distance 12
+}
+
+<OBJECTS_GENERATION>
+#const OEL_MILITIA 74
+#const OEL_SHEEP 594
+#const OEL_GOLD 66
+#const OEL_FORAGE 59
+#const OEL_TREE 349
+
+create_object TOWN_CENTER
+{
+  set_place_for_every_player
+  max_distance_to_players 0
+}
+
+create_object VILLAGER
+{
+  number_of_objects 6
+  set_place_for_every_player
+  min_distance_to_players 2
+  max_distance_to_players 3
+  temp_min_distance_group_placement 1
+}
+
+create_object OEL_MILITIA
+{
+  number_of_objects 2
+  set_place_for_every_player
+  min_distance_to_players 4
+  max_distance_to_players 5
+  temp_min_distance_group_placement 1
+}
+
+create_object OEL_SHEEP
+{
+  number_of_objects 4
+  group_placement_radius 2
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 3
+  max_distance_to_players 5
+  min_distance_group_placement 1
+  actor_area 20
+  actor_area_radius 2
+}
+
+create_object OEL_GOLD
+{
+  number_of_objects 3
+  group_placement_radius 1
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 4
+  max_distance_to_players 5
+  min_distance_group_placement 2
+  avoid_actor_area 20
+  actor_area 21
+  actor_area_radius 3
+}
+
+create_object OEL_FORAGE
+{
+  number_of_objects 4
+  group_placement_radius 1
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 6
+  max_distance_to_players 7
+  min_distance_group_placement 2
+  avoid_actor_area 20
+  avoid_actor_area 21
+  actor_area 22
+  actor_area_radius 3
+}
+
+create_object OEL_TREE
+{
+  number_of_objects 6
+  group_placement_radius 2
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 6
+  max_distance_to_players 7
+  min_distance_group_placement 2
+  avoid_actor_area 20
+  avoid_actor_area 21
+  avoid_actor_area 22
+}

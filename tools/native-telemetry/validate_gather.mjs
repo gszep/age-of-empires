@@ -68,6 +68,40 @@ function round3(value) {
   return Math.round(value * 1000) / 1000;
 }
 
+export const ACTIVE_DISPLACEMENT_MAX = 0.05;
+export const GAIN_DELTA_MIN = 0.01;
+const TRACKED_ACTIVITIES = ['gold', 'stone', 'berries', 'wood'];
+
+function quantile(sorted, p) {
+  const index = p * (sorted.length - 1);
+  const lo = Math.floor(index);
+  const hi = Math.ceil(index);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (index - lo);
+}
+
+export function summarizeDistribution(values, extras = {}) {
+  const base = { count: values.length, min: null, p05: null, p50: null, mean: null, p90: null, max: null };
+  for (const key of Object.keys(extras)) base[key] = 0;
+  if (values.length === 0) return base;
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  base.min = round3(sorted[0]);
+  base.p05 = round3(quantile(sorted, 0.05));
+  base.p50 = round3(quantile(sorted, 0.5));
+  base.mean = round3(sum / sorted.length);
+  base.p90 = round3(quantile(sorted, 0.9));
+  base.max = round3(sorted[sorted.length - 1]);
+  for (const [key, threshold] of Object.entries(extras)) {
+    let hits = 0;
+    for (const v of sorted) {
+      if (v < threshold) hits += 1;
+    }
+    base[key] = hits;
+  }
+  return base;
+}
+
 export function validateGatherBuffer(buffer) {
   const errors = [];
   if (!Buffer.isBuffer(buffer)) {
@@ -366,6 +400,116 @@ export function summarizeGatherFrames(frames) {
       : null;
   }
 
+  // #427 subgroup breakdown: separate walking approach from active-working
+  // node clearance and separate moving pairs from same-node / different-node
+  // working pairs (adjacent dt === 1s frames only for displacement & gain).
+  const subgroupBuckets = Object.fromEntries(
+    TRACKED_ACTIVITIES.map((activity) => [activity, {
+      allTargetedClearance: [],
+      activeWorkingClearance: [],
+      gainingWorkingClearance: [],
+      sameNodeWorkingSpacing: [],
+      sameNodeGainingSpacing: [],
+      differentNodeWorkingSpacing: [],
+      differentNodeGainingSpacing: [],
+    }]),
+  );
+  const pairwiseBuckets = {
+    allLive: [],
+    moving: [],
+    sameNodeWorking: [],
+    sameNodeGaining: [],
+    differentNodeWorking: [],
+    differentNodeGaining: [],
+  };
+  for (let i = 0; i < frames.length; i += 1) {
+    const frame = frames[i];
+    const prev = i > 0 ? frames[i - 1] : null;
+    const dt = prev ? frame.measuredSeconds - prev.measuredSeconds : null;
+    const info = frame.rows.map((row, slot) => {
+      if (row.status !== 1) return { live: false };
+      const prevRow = prev && prev.rows[slot].status === 1 ? prev.rows[slot] : null;
+      const disp = prevRow ? Math.hypot(row.x - prevRow.x, row.y - prevRow.y) : null;
+      const rawAct = row.targetId >= 0 ? activityForObjectId(row.targetObjectId) : null;
+      const activity = rawAct && rawAct !== 'unknown' ? rawAct : null;
+      const prevAct = prevRow && prevRow.targetId >= 0 ? activityForObjectId(prevRow.targetObjectId) : null;
+      const clearance = activity ? Math.hypot(row.x - row.targetX, row.y - row.targetY) : null;
+      const stationaryWorking = activity !== null && dt === 1 && disp !== null && disp <= ACTIVE_DISPLACEMENT_MAX;
+      const gainingWorking = activity !== null && dt === 1 && prevRow !== null
+        && prevAct === activity && prevRow.targetId === row.targetId
+        && (row.held[activity] - prevRow.held[activity] > GAIN_DELTA_MIN);
+      if (activity) {
+        const b = subgroupBuckets[activity];
+        b.allTargetedClearance.push(clearance);
+        if (stationaryWorking) b.activeWorkingClearance.push(clearance);
+        if (gainingWorking) b.gainingWorkingClearance.push(clearance);
+      }
+      return { live: true, row, disp, activity, stationaryWorking, gainingWorking };
+    });
+
+    for (let a = 0; a < info.length; a += 1) {
+      if (!info[a].live) continue;
+      for (let b = a + 1; b < info.length; b += 1) {
+        if (!info[b].live) continue;
+        const dist = Math.hypot(info[a].row.x - info[b].row.x, info[a].row.y - info[b].row.y);
+        pairwiseBuckets.allLive.push(dist);
+        if ((info[a].disp !== null && info[a].disp > ACTIVE_DISPLACEMENT_MAX)
+            || (info[b].disp !== null && info[b].disp > ACTIVE_DISPLACEMENT_MAX)) {
+          pairwiseBuckets.moving.push(dist);
+        }
+        if (info[a].stationaryWorking && info[b].stationaryWorking) {
+          if (info[a].row.targetId === info[b].row.targetId) {
+            pairwiseBuckets.sameNodeWorking.push(dist);
+            subgroupBuckets[info[a].activity].sameNodeWorkingSpacing.push(dist);
+          } else {
+            pairwiseBuckets.differentNodeWorking.push(dist);
+            if (info[a].activity === info[b].activity) {
+              subgroupBuckets[info[a].activity].differentNodeWorkingSpacing.push(dist);
+            }
+          }
+        }
+        if (info[a].gainingWorking && info[b].gainingWorking) {
+          if (info[a].row.targetId === info[b].row.targetId) {
+            pairwiseBuckets.sameNodeGaining.push(dist);
+            subgroupBuckets[info[a].activity].sameNodeGainingSpacing.push(dist);
+          } else {
+            pairwiseBuckets.differentNodeGaining.push(dist);
+            if (info[a].activity === info[b].activity) {
+              subgroupBuckets[info[a].activity].differentNodeGainingSpacing.push(dist);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const subgroups = {
+    displacementThresholdTiles: ACTIVE_DISPLACEMENT_MAX,
+    gainDeltaMin: GAIN_DELTA_MIN,
+    activities: Object.fromEntries(
+      TRACKED_ACTIVITIES.map((activity) => {
+        const b = subgroupBuckets[activity];
+        return [activity, {
+          allTargetedClearance: summarizeDistribution(b.allTargetedClearance),
+          activeWorkingClearance: summarizeDistribution(b.activeWorkingClearance),
+          gainingWorkingClearance: summarizeDistribution(b.gainingWorkingClearance),
+          sameNodeWorkingSpacing: summarizeDistribution(b.sameNodeWorkingSpacing, { under040Count: 0.4 }),
+          sameNodeGainingSpacing: summarizeDistribution(b.sameNodeGainingSpacing, { under040Count: 0.4 }),
+          differentNodeWorkingSpacing: summarizeDistribution(b.differentNodeWorkingSpacing),
+          differentNodeGainingSpacing: summarizeDistribution(b.differentNodeGainingSpacing),
+        }];
+      }),
+    ),
+    pairwise: {
+      allLive: summarizeDistribution(pairwiseBuckets.allLive, { under028Count: 0.28 }),
+      moving: summarizeDistribution(pairwiseBuckets.moving, { under028Count: 0.28 }),
+      sameNodeWorking: summarizeDistribution(pairwiseBuckets.sameNodeWorking, { under040Count: 0.4 }),
+      sameNodeGaining: summarizeDistribution(pairwiseBuckets.sameNodeGaining, { under040Count: 0.4 }),
+      differentNodeWorking: summarizeDistribution(pairwiseBuckets.differentNodeWorking),
+      differentNodeGaining: summarizeDistribution(pairwiseBuckets.differentNodeGaining),
+    },
+  };
+
   return {
     bytes: frames.length * FRAME_BYTES,
     frames: frames.length,
@@ -389,6 +533,7 @@ export function summarizeGatherFrames(frames) {
       pairCountedFrames,
       minPerPair,
     },
+    subgroups,
     unknownTargetObjectIds: [...unknownTargetObjectIds].sort((a, b) => a - b),
   };
 }
