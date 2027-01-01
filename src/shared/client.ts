@@ -3,7 +3,7 @@ import { resolveTributeTransfers, type TributeTransfer } from '../sim/market';
 import { synchronizationHash } from './checksum';
 import { isAnimal, isUnit } from '../sim/data';
 import type { Command, Entity, GameState, PlayerId, Point, Projectile } from '../sim/types';
-import { SHARED_VERSION, type HostMessage, type MatchSettings, type SharedLiveSeatStatus } from './protocol';
+import { ACK_INTERVAL_TICKS, maxClientLeadTicks, SHARED_VERSION, type HostMessage, type MatchSettings, type SharedLiveSeatStatus } from './protocol';
 import type { ChatAudience, ChatWire } from './chat';
 import { humanSeatsForLive } from '../launch-game';
 import { TickPlayback } from './playback';
@@ -108,6 +108,9 @@ export class SharedClient {
   private scheduled = false;
   private scheduleEpoch = 0;
   private receivedTick = 0;
+  private lastAckedTick = 0;
+  private readyForInitialTicks = false;
+  private pendingReady = false;
   private previousEntities = new Map<number, Point>();
   private previousProjectiles = new Map<number, Point>();
   private renderAlpha = 1;
@@ -122,11 +125,23 @@ export class SharedClient {
     readonly spectator = false,
     canControlPlayback?: boolean,
     readonly liveSeat?: SharedLiveSeatInfo,
+    readonly flowControl = false,
   ) {
     this.canControlPlayback = canControlPlayback ?? !spectator;
     this.immediate.port1.onmessage = event => {
       if (event.data === this.scheduleEpoch) this.pump();
     };
+  }
+
+  /** Signal that initial presentation setup finished and the host may start streaming ticks (#375). */
+  markReady(): void {
+    this.readyForInitialTicks = true;
+    if (!this.pendingReady) return;
+    this.pendingReady = false;
+    if (this.connected && !this.syncing && this.socket?.readyState === WebSocket.OPEN) {
+      this.lastAckedTick = this.state.tick;
+      this.socket.send(JSON.stringify({ type: 'ready', tick: this.state.tick }));
+    }
   }
 
   get pendingTicks(): number { return this.playback.pendingTicks; }
@@ -210,6 +225,14 @@ export class SharedClient {
       this.settings = message.settings;
       this.onSettings?.(this.settings);
     });
+    if (this.flowControl && this.connected && !this.syncing && this.socket?.readyState === WebSocket.OPEN) {
+      const ackStep = Math.max(ACK_INTERVAL_TICKS, Math.floor(maxClientLeadTicks(this.settings.speed) / 4));
+      const ahead = this.state.tick - this.lastAckedTick;
+      if (ahead >= ackStep || (this.pendingTicks === 0 && ahead > 0)) {
+        this.lastAckedTick = this.state.tick;
+        this.socket.send(JSON.stringify({ type: 'ack', tick: this.state.tick }));
+      }
+    }
     if (delay !== undefined && !this.syncing) this.schedulePump(delay);
   };
 
@@ -245,7 +268,7 @@ export class SharedClient {
         socket.onopen = () => {
           const payload = this.spectator
             ? { type: 'join', version: SHARED_VERSION }
-            : { type: 'join', version: SHARED_VERSION, resume, setup };
+            : { type: 'join', version: SHARED_VERSION, ...(this.flowControl ? { flowControl: true } : {}), resume, setup };
           socket.send(JSON.stringify(payload));
           resume = undefined;
         };
@@ -271,11 +294,22 @@ export class SharedClient {
             this.state = message.state;
             this.setup = validMatchSetup(message.setup) ? message.setup : undefined;
             this.receivedTick = this.state.tick;
+            this.lastAckedTick = this.state.tick;
             this.settings = message.settings;
             this.connected = true; this.syncing = false;
             this.stats.snapshots++;
-            socket.send(JSON.stringify({ type: 'ready' }));
-            this.onSnapshot?.(this.state, changedMap);
+            if (!this.flowControl) {
+              socket.send(JSON.stringify({ type: 'ready' }));
+              this.onSnapshot?.(this.state, changedMap);
+            } else if (this.readyForInitialTicks) {
+              this.onSnapshot?.(this.state, changedMap);
+              if (this.connected && !this.syncing && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'ready', tick: this.state.tick }));
+              }
+            } else {
+              this.pendingReady = true;
+              this.onSnapshot?.(this.state, changedMap);
+            }
             this.onSettings?.(this.settings);
             const roleLabel = this.spectator ? 'spectator' : `player ${this.player}`;
             this.onNotice?.(`Connected as ${roleLabel}${this.settings.paused ? ' — match paused (F3)' : ''}`);
@@ -299,7 +333,7 @@ export class SharedClient {
           } else if (message.type === 'error') this.onNotice?.(message.reason);
         };
         socket.onclose = () => {
-          this.connected = false; this.syncing = true;
+          this.connected = false; this.syncing = true; this.pendingReady = false;
           clearTimeout(this.liveStatusTimer); this.liveStatusTimer = undefined;
           this.clearPlayback();
           if (this.closed) return;
@@ -384,7 +418,7 @@ export async function connectSharedMatch(
   }
   const requested = params.get('player');
   const player: PlayerId = requested === '2' ? 2 : requested === '1' ? 1 : config.player;
-  const client = new SharedClient(player, false, true, config.liveSeat);
+  const client = new SharedClient(player, false, true, config.liveSeat, true);
   client.liveSeats = liveSeats;
   client.onNotice = notice;
   const controlled = ([1, 2] as const).filter(seat => Boolean(liveSeats[seat]));

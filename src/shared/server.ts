@@ -19,7 +19,7 @@ import { observe, describeObservation } from '../sim/observe';
 import type { PlayerId } from '../sim/types';
 import { SharedMatch, type LiveControllerMap } from './match';
 import { CHAT_PER_SECOND, ChatRateWindow, chatAudienceOf, chatDeliveredTo, sanitizeChatText, type ChatWire } from './chat';
-import { SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage, type SharedLiveSeatStatus } from './protocol';
+import { CLIENT_READY_TIMEOUT_MS, CLIENT_STALL_TIMEOUT_MS, maxClientLeadTicks, SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage, type SharedLiveSeatStatus } from './protocol';
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
 import { LiveController, type LiveControllerOptions, type LiveControllerStatus } from './live-controller';
@@ -54,7 +54,25 @@ export interface SharedLiveOptions extends SharedLiveSeatOptions {
   seats?: Partial<Record<1 | 2, SharedLiveSeatOptions>>;
 }
 
-export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '.local/shared-match.json'), liveControllerOptions?: SharedLiveOptions): Plugin {
+export interface SharedPacingOptions {
+  /** Maximum time to hold ticks while a flow-controlled player loads a snapshot. */
+  readyTimeoutMs?: number;
+  /** Maximum continuous time a flow-controlled player may stay at max lead with zero ack progress. */
+  stallTimeoutMs?: number;
+}
+
+interface PlayerFlowState {
+  ackedTick: number;
+  awaitingReadySince: number | null;
+  blockedSince: number | null;
+}
+
+export function sharedMatchPlugin(
+  root: string,
+  checkpointPath = resolve(root, '.local/shared-match.json'),
+  liveControllerOptions?: SharedLiveOptions,
+  pacingOptions?: SharedPacingOptions,
+): Plugin {
   let cleanup: (() => void) | undefined;
   return {
     name: 'household-match',
@@ -160,12 +178,55 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
       };
       updateLiveActivity();
       const snapshotBytes = new Map<WebSocket, number>();
+      const flowStates = new Map<WebSocket, PlayerFlowState>();
+      const readyTimeoutMs = pacingOptions?.readyTimeoutMs ?? CLIENT_READY_TIMEOUT_MS;
+      const stallTimeoutMs = pacingOptions?.stallTimeoutMs ?? CLIENT_STALL_TIMEOUT_MS;
+      const clientLeadBlocked = (now: number): boolean => {
+        const maxLead = maxClientLeadTicks(match.settings.speed);
+        let blocked = false;
+        for (const [socket, flow] of flowStates) {
+          if (!players.has(socket) || socket.readyState !== WebSocket.OPEN) {
+            flowStates.delete(socket);
+            continue;
+          }
+          if (flow.awaitingReadySince !== null) {
+            if (now - flow.awaitingReadySince < readyTimeoutMs) {
+              blocked = true;
+              continue;
+            }
+            flowStates.delete(socket);
+            socket.terminate();
+            continue;
+          }
+          const lag = match.state.tick - flow.ackedTick;
+          if (lag >= maxLead) {
+            flow.blockedSince ??= now;
+            if (now - flow.blockedSince < stallTimeoutMs) {
+              blocked = true;
+            } else {
+              flowStates.delete(socket);
+              socket.terminate();
+            }
+          } else {
+            flow.blockedSince = null;
+          }
+        }
+        return blocked;
+      };
       const send = (socket: WebSocket, message: HostMessage) => {
         if (socket.readyState !== WebSocket.OPEN) return;
         const data = JSON.stringify(message);
         // A surveyed-map snapshot can exceed the ordinary tick-backlog budget.
         // Keep its allowance until the browser acknowledges receiving it.
-        if (message.type === 'snapshot') snapshotBytes.set(socket, Buffer.byteLength(data));
+        if (message.type === 'snapshot') {
+          snapshotBytes.set(socket, Buffer.byteLength(data));
+          const flow = flowStates.get(socket);
+          if (flow) {
+            flow.ackedTick = message.state.tick;
+            flow.awaitingReadySince = performance.now();
+            flow.blockedSince = null;
+          }
+        }
         socket.send(data, { compress: message.type === 'snapshot' });
       };
       const broadcast = (message: HostMessage) => {
@@ -436,6 +497,13 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 pristine = false;
                 players.set(ws, player);
                 chatWindows.set(ws, new ChatRateWindow(CHAT_PER_SECOND));
+                if (message.flowControl === true) {
+                  flowStates.set(ws, {
+                    ackedTick: match.state.tick,
+                    awaitingReadySince: performance.now(),
+                    blockedSince: null,
+                  });
+                }
                 if (player === 2) match.humanTwo = true;
                 updateLiveActivity();
                 send(ws, match.snapshot());
@@ -444,7 +512,30 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 return;
               }
               if (!players.has(ws)) return;
-              if (message.type === 'ready') { snapshotBytes.delete(ws); return; }
+              if (message.type === 'ready') {
+                snapshotBytes.delete(ws);
+                const flow = flowStates.get(ws);
+                if (flow) {
+                  flow.awaitingReadySince = null;
+                  flow.blockedSince = null;
+                  if (Number.isInteger(message.tick) && message.tick <= match.state.tick) {
+                    flow.ackedTick = Math.max(flow.ackedTick, message.tick);
+                  }
+                }
+                return;
+              }
+              if (message.type === 'ack') {
+                const flow = flowStates.get(ws);
+                if (flow && flow.awaitingReadySince === null && Number.isInteger(message.tick)
+                  && message.tick >= flow.ackedTick && message.tick <= match.state.tick) {
+                  if (message.tick > flow.ackedTick) {
+                    flow.ackedTick = message.tick;
+                    const maxLead = maxClientLeadTicks(match.settings.speed);
+                    flow.blockedSince = match.state.tick - flow.ackedTick >= maxLead ? performance.now() : null;
+                  }
+                }
+                return;
+              }
               if (message.type === 'resync') { send(ws, match.snapshot()); sendLiveFailure(ws); return; }
               if (message.type === 'command') {
                 if (!validateCommand(message.command)) { error('Invalid command'); return; }
@@ -534,6 +625,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
             players.delete(ws);
             chatWindows.delete(ws);
             snapshotBytes.delete(ws);
+            flowStates.delete(ws);
             if (![...players.values()].includes(player)) {
               match.settings.paused = true;
               updateLiveActivity();
@@ -552,7 +644,17 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         const elapsed = Math.min(0.25, (now - previous) / 1000);
         previous = now;
         updateLiveActivity();
-        if (!hasActiveViewers() || match.settings.paused || matchOver(match.state)) { accumulator = 0; return; }
+        if (!hasActiveViewers() || match.settings.paused || matchOver(match.state)) {
+          accumulator = 0;
+          for (const flow of flowStates.values()) flow.blockedSince = null;
+          return;
+        }
+        if (clientLeadBlocked(now)) {
+          // Hold ticks without stockpiling wall-clock debt while a flow-controlled
+          // human player loads a snapshot or drains an active frame (#375).
+          accumulator = Math.min(accumulator, TICK_SECONDS);
+          return;
+        }
         // Gate before observing/cloning. Model latency never blocks this timer.
         for (const seat of controlledSeats) {
           const controller = controllers[seat];
@@ -565,6 +667,10 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         }
         accumulator += elapsed * SHARED_SPEEDS[match.settings.speed];
         while (accumulator >= TICK_SECONDS && !matchOver(match.state)) {
+          if (clientLeadBlocked(now)) {
+            accumulator = Math.min(accumulator, TICK_SECONDS);
+            break;
+          }
           broadcast(match.advance());
           accumulator -= TICK_SECONDS;
         }
@@ -585,6 +691,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         spectators.clear();
         chatWindows.clear();
         snapshotBytes.clear();
+        flowStates.clear();
         sockets.close();
         server.httpServer!.off('upgrade', upgrade);
       };

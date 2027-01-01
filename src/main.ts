@@ -3709,6 +3709,11 @@ function presentMatchProgress(rows: ScoreRow[], reopen = false): void {
   ended = true;
 }
 
+if (shared) {
+  syncScene(gameTimeSeconds(game));
+  shared.markReady();
+}
+
 renderer.setAnimationLoop(now => {
   shared?.beginRender(performance.now());
   const elapsed = Math.min(0.1, (now - previous) / 1000);
