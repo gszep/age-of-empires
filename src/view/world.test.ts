@@ -1,7 +1,9 @@
 import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
 import { TILE_H, TILE_W, worldToIso } from './iso';
-import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, SELECTION_OUTLINE_WIDTH, SELECTION_RING_SCALE, SHROUD_COLOR, SHROUD_COLOR_HEX, blendInfluences, blendMasksFor, blendModeFor, createBattlefieldScene, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createSelectionRing, createTerrainPatch, insetConvex, resolveSelectionMarker, updateSelectionOutline, updateSelectionRing } from './world';
+import { FARM_TILES_PER_SPAN, FOG_EDGE_INNER, FOG_EDGE_OUTER, FOG_EXPLORED, FOG_UNSEEN, SELECTION_OUTLINE_WIDTH, SELECTION_RING_SCALE, SHALLOWS_WETNESS, SHORE_EDGE_INNER, SHORE_EDGE_OUTER, SHROUD_COLOR, SHROUD_COLOR_HEX, blendInfluences, blendMasksFor, blendModeFor, createBattlefieldScene, createFog, fogAlpha, createFootprint, createGround, createSelectionOutline, createSelectionRing, createTerrainPatch, insetConvex, landCrossingWeight, resolveSelectionMarker, shoreWaterAlpha, updateSelectionOutline, updateSelectionRing } from './world';
+import { TERRAIN_BEACH, TERRAIN_SHALLOWS, TERRAIN_WATER } from '../sim/mapgen';
+import { Minimap } from './minimap';
 import { MINIMAP_UNEXPLORED } from './minimap';
 import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
@@ -884,5 +886,148 @@ describe('meshes that lie on the ground', () => {
       (fog.mesh.material as THREE.Material).dispose();
       fog.dispose();
     }
+  });
+
+  it('smoothly fades diagonal shore water corners to 0 while keeping open-water interior opaque (#431)', () => {
+    expect(shoreWaterAlpha(0)).toBe(0);
+    expect(shoreWaterAlpha(SHORE_EDGE_INNER)).toBe(0);
+    // Protruding 1-of-4 diagonal corner (0.25 wet) is shaved almost to 0;
+    // recessed 3-of-4 beach notch (0.75 wet) is filled cleanly to 1.
+    expect(shoreWaterAlpha(0.25)).toBeLessThan(0.1);
+    expect(shoreWaterAlpha(SHALLOWS_WETNESS)).toBeGreaterThan(0.5);
+    expect(shoreWaterAlpha(SHALLOWS_WETNESS)).toBeLessThan(0.75);
+    expect(shoreWaterAlpha(0.75)).toBe(1);
+    expect(shoreWaterAlpha(SHORE_EDGE_OUTER)).toBe(1);
+    expect(shoreWaterAlpha(1)).toBe(1);
+    let prev = shoreWaterAlpha(0);
+    for (let t = 0.05; t <= 1; t += 0.05) {
+      const cur = shoreWaterAlpha(t);
+      expect(cur).toBeGreaterThanOrEqual(prev - 1e-9);
+      prev = cur;
+    }
+
+    // Build a 6x6 board with open water, a shallows ford, beach, and grass.
+    const state = createGame(431);
+    state.width = 6;
+    state.height = 6;
+    state.elevation = new Array(36).fill(0);
+    state.terrain = new Array(36).fill(0);
+    for (let y = 0; y < 6; y++) for (let x = 0; x < 6; x++) {
+      const i = y * 6 + x;
+      if (y >= 3) state.terrain[i] = TERRAIN_WATER;
+      else if (y === 2) state.terrain[i] = TERRAIN_BEACH;
+    }
+    state.terrain[3 * 6 + 3] = TERRAIN_SHALLOWS;
+
+    const assets = groundAssets();
+    const mkTex = () => {
+      const t = new THREE.DataTexture(new Uint8Array(16).fill(200), 2, 2);
+      t.needsUpdate = true;
+      return t;
+    };
+    assets.textures.set('terrain/beach.png', mkTex());
+    assets.textures.set('terrain/water.png', mkTex());
+    assets.textures.set('water/surface.png', mkTex());
+    assets.textures.set('water/sky.png', mkTex());
+    assets.textures.set('water/floor.png', mkTex());
+    assets.terrain.beach = {
+      ...assets.terrain.ground, name: 'Beach', terrainId: TERRAIN_BEACH, image: 'terrain/beach.png',
+      blendPriority: 130, blendType: 2, overlayMask: 'masks/beach_soft.png',
+    };
+    assets.terrain.water = {
+      ...assets.terrain.ground, name: 'Water, Shallow', terrainId: TERRAIN_WATER, image: 'terrain/water.png',
+      blendPriority: 166, blendType: 3, waterClass: 'shallow', overlayMask: null,
+    };
+    assets.terrain.ground.overlayMask = 'masks/grass.png';
+    assets.textures.set('masks/beach_soft.png', mkTex());
+    assets.textures.set('masks/grass.png', mkTex());
+    const preset = {
+      name: 'Default', normal: 'water/surface.png', sky: 'water/sky.png', seaFloor: 'water/floor.png',
+      mapScale: 0.0045, waveRepeatLength: 20, waveAmplitude: 0.01, waveAnimationSpeed: 2,
+      seaFloorScale: 8, seaFloorIntensity: 0.1, skyIntensity: 2, skyRotation: 178.5, skyScale: -0.35,
+      skyColor: [1, 1.5, 1.25], waterColor: [1, 1, 1], sunColor: [1, 1, 1], sunDirection: [0.7, -0.68, 0.45],
+      specularPower: 1600, specularIntensity: 0.7, normalVelocity: [0.125, 0.125],
+      types: {
+        shallow: { opacity: 32, reflectivity: 144 },
+        normal: { opacity: 32, reflectivity: 144 },
+        walkable: { opacity: 24, reflectivity: 64 },
+      },
+    };
+    assets.water = { 0: preset, 3: preset, 6: preset } as unknown as ContentAssets['water'];
+
+    const ground = createGround(state, assets);
+    // Shallows slot is synthesized cleanly when absent from manifest.
+    const shallowsMesh = ground.getObjectByName('terrain-shallows') as THREE.Mesh;
+    expect(shallowsMesh).toBeDefined();
+    expect(shallowsMesh.geometry.getAttribute('position').count).toBe(6);
+
+    // Shore overlay tapers surfaceWeight smoothly to 0 on dry outer corners
+    // (0 wet neighbours) while retaining positive weight on wet shore corners.
+    const blendWater = ground.getObjectByName('blend-water') as THREE.Mesh;
+    expect(blendWater).toBeDefined();
+    const bwWeights = blendWater.geometry.getAttribute('surfaceWeight') as THREE.BufferAttribute;
+    const vals = Array.from({ length: bwWeights.count }, (_, i) => bwWeights.getX(i));
+    expect(Math.min(...vals)).toBe(0);
+    expect(Math.max(...vals)).toBeGreaterThan(0);
+    expect(Math.max(...vals)).toBeLessThan(0.24);
+
+    // Minimap renders TERRAIN_SHALLOWS with a distinct non-grass, non-deep-water colour.
+    const ctx = {
+      fillStyle: '', fillRect() {}, clearRect() {}, save() {}, restore() {}, setTransform() {}, drawImage() {},
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData() {}, strokeStyle: '', lineWidth: 1, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, stroke() {},
+    };
+    const canvas = { width: 24, height: 24, getContext: () => ctx } as unknown as HTMLCanvasElement;
+    const prevDoc = globalThis.document;
+    (globalThis as unknown as { document: unknown }).document = { createElement: () => canvas };
+    try {
+      const minimap = new Minimap(canvas, 1);
+      minimap.draw(state, { x: 3, y: 3 }, { w: 6, h: 6 }, assets, true);
+      const lut = (minimap as unknown as { terrainWordLut: Uint32Array }).terrainWordLut;
+      expect(lut[TERRAIN_SHALLOWS * 6]).not.toBe(lut[0]);
+      expect(lut[TERRAIN_SHALLOWS * 6]).not.toBe(lut[TERRAIN_WATER * 6]);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = prevDoc;
+    }
+  });
+
+  it('keeps two-way land crossings continuous across tile edges including constant beach_soft (#431)', () => {
+    const beachSoft = 149 / 255;
+    for (const grass of [0, 0.01, 0.25, 0.5, 0.75, 0.99, 1]) {
+      const fwd = landCrossingWeight(grass, beachSoft);
+      const back = landCrossingWeight(beachSoft, grass);
+      expect(fwd + back).toBeCloseTo(1, 10);
+    }
+    for (const a of [0, 0.2, 0.5, 0.8, 1]) {
+      for (const b of [0, 0.2, 0.5, 0.8, 1]) {
+        expect(landCrossingWeight(a, b) + landCrossingWeight(b, a)).toBeCloseTo(1, 10);
+      }
+    }
+
+    // When only one of two meeting land terrains carries an overlayMask,
+    // no mismatched back-pass is emitted (avoids asymmetric tile-edge jumps).
+    const state = createGame(431);
+    state.width = 4;
+    state.height = 4;
+    state.elevation = new Array(16).fill(0);
+    state.terrain = new Array(16).fill(14);
+    state.terrain[5] = TERRAIN_BEACH;
+    const assets = groundAssets();
+    const t = new THREE.DataTexture(new Uint8Array(16).fill(200), 2, 2);
+    t.needsUpdate = true;
+    assets.textures.set('terrain/desert.png', t);
+    assets.textures.set('terrain/beach.png', t);
+    assets.textures.set('masks/beach_soft.png', t);
+    assets.terrain.desert = {
+      ...assets.terrain.ground, name: 'Desert', terrainId: 14, image: 'terrain/desert.png',
+      blendPriority: 86, blendType: 0, overlayMask: null,
+    };
+    assets.terrain.beach = {
+      ...assets.terrain.ground, name: 'Beach', terrainId: TERRAIN_BEACH, image: 'terrain/beach.png',
+      blendPriority: 130, blendType: 2, overlayMask: 'masks/beach_soft.png',
+    };
+    const ground = createGround(state, assets);
+    expect(ground.getObjectByName('blend-beach')).toBeDefined();
+    expect(ground.getObjectByName('blend-desert')).toBeUndefined();
   });
 });

@@ -44,6 +44,8 @@ export const TERRAIN_WATER = 1;
 export const TERRAIN_WATER_MEDIUM = 23;
 /** `Beach`: what the engine paints on land that touches water. */
 export const TERRAIN_BEACH = 2;
+/** `Shallows`: walkable by land units and navigable by ships (`is_water = 8`). */
+export const TERRAIN_SHALLOWS = 4;
 /** Which terrains are water for the shore sweep: only open water makes a beach. */
 const OPEN_WATER = OPEN_WATER_TERRAINS;
 /** Whether a terrain is open water: the sea, not a walkable shallow. */
@@ -2167,6 +2169,280 @@ export function beachify(terrain: number[], width: number, height: number): void
   for (const tile of shore) terrain[tile] = TERRAIN_BEACH;
 }
 
+const BAKED_ROAD_TERRAIN = 24;
+
+/**
+ * Connect fragmented river channels on surveyed baked maps (#435): converts
+ * narrow 1–2 tile non-water dividing strips / road bridges between open-water
+ * components and 2×2 diagonal pinches into `TERRAIN_SHALLOWS` (4) before
+ * `beachify` so ships sail continuously along the waterway while land armies
+ * still march across the same crossings.
+ */
+function connectBakedWaterways(terrain: number[], width: number, height: number): void {
+  const area = width * height;
+  const maxGap = 2;
+  const minWaterway = 15;
+  const queue = new Int32Array(area);
+  const labelWater = (includeShallows: boolean): { comp: Int32Array; sizes: number[] } => {
+    const comp = new Int32Array(area);
+    const sizes = [0];
+    const isWet = (id: number) => OPEN_WATER.has(id) || (includeShallows && id === TERRAIN_SHALLOWS);
+    let cid = 0;
+    for (let start = 0; start < area; start++) {
+      if (comp[start] !== 0 || !isWet(terrain[start])) continue;
+      cid++;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      comp[start] = cid;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % width;
+        const cy = (cur - cx) / width;
+        if (cx > 0 && comp[cur - 1] === 0 && isWet(terrain[cur - 1])) { comp[cur - 1] = cid; queue[tail++] = cur - 1; }
+        if (cx + 1 < width && comp[cur + 1] === 0 && isWet(terrain[cur + 1])) { comp[cur + 1] = cid; queue[tail++] = cur + 1; }
+        if (cy > 0 && comp[cur - width] === 0 && isWet(terrain[cur - width])) { comp[cur - width] = cid; queue[tail++] = cur - width; }
+        if (cy + 1 < height && comp[cur + width] === 0 && isWet(terrain[cur + width])) { comp[cur + width] = cid; queue[tail++] = cur + width; }
+      }
+      sizes.push(tail);
+    }
+    return { comp, sizes };
+  };
+
+  const { comp, sizes } = labelWater(false);
+  const bridge = new Uint8Array(area);
+  const axes: readonly [number, number][] = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const tile = row + x;
+      const id = terrain[tile];
+      if (OPEN_WATER.has(id) || id === TERRAIN_SHALLOWS) continue;
+      const isRoad = id === BAKED_ROAD_TERRAIN;
+      for (const [dx, dy] of axes) {
+        let bDist = 0, bComp = 0;
+        for (let k = 1; k <= maxGap; k++) {
+          const nx = x - dx * k, ny = y - dy * k;
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) break;
+          const nt = ny * width + nx;
+          if (OPEN_WATER.has(terrain[nt])) { bDist = k; bComp = comp[nt]; break; }
+        }
+        if (!bDist || sizes[bComp] < minWaterway) continue;
+        let fDist = 0, fComp = 0;
+        for (let k = 1; k <= maxGap; k++) {
+          const nx = x + dx * k, ny = y + dy * k;
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) break;
+          const nt = ny * width + nx;
+          if (OPEN_WATER.has(terrain[nt])) { fDist = k; fComp = comp[nt]; break; }
+        }
+        if (!fDist || sizes[fComp] < minWaterway) continue;
+        if (bDist + fDist - 1 <= maxGap && (bComp !== fComp || isRoad)) {
+          bridge[tile] = 1;
+          break;
+        }
+      }
+    }
+  }
+  for (let tile = 0; tile < area; tile++) {
+    if (bridge[tile]) terrain[tile] = TERRAIN_SHALLOWS;
+  }
+
+  // Close 2x2 diagonal corner-cutting squeezes on navigable channels so
+  // 4-connected ship pathing never snags at diagonal river bends.
+  const { comp: navComp, sizes: navSizes } = labelWater(true);
+  const isNav = (id: number) => OPEN_WATER.has(id) || id === TERRAIN_SHALLOWS;
+  const pickDryCorner = (t1: number, t2: number): number => {
+    const score = (id: number) => (id === BAKED_ROAD_TERRAIN ? 0 : id === TERRAIN_GRASS ? 1 : 2);
+    return score(terrain[t1]) <= score(terrain[t2]) ? t1 : t2;
+  };
+  for (let y = 0; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 0; x < width - 1; x++) {
+      const a = row + x, b = a + 1, c = a + width, d = c + 1;
+      const wa = isNav(terrain[a]), wb = isNav(terrain[b]);
+      const wc = isNav(terrain[c]), wd = isNav(terrain[d]);
+      if (wa && wd && !wb && !wc && (navSizes[navComp[a]] >= minWaterway || navSizes[navComp[d]] >= minWaterway)) {
+        terrain[pickDryCorner(b, c)] = TERRAIN_SHALLOWS;
+      } else if (wb && wc && !wa && !wd && (navSizes[navComp[b]] >= minWaterway || navSizes[navComp[c]] >= minWaterway)) {
+        terrain[pickDryCorner(a, d)] = TERRAIN_SHALLOWS;
+      }
+    }
+  }
+}
+
+/**
+ * Select contiguous dense forest groves on strided high-resolution surveyed
+ * maps (#435) instead of per-tile checkerboard noise (`hash % stride`),
+ * retaining ~25-30% of forest tiles in solid Lumber-Camp-friendly clumps and
+ * guaranteeing every seat's Town Center has fair nearby woodlines.
+ */
+function selectBakedForestClumps(
+  terrain: readonly number[], width: number, height: number, stride: number, starts: readonly Point[],
+): Uint8Array {
+  const area = width * height;
+  const selected = new Uint8Array(area);
+  const cell = 16;
+  const gw = Math.floor(width / cell) + 3;
+  const gh = Math.floor(height / cell) + 3;
+  const lut = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      let h = (Math.imul(gx, 374_761_393) + Math.imul(gy, 668_265_263)) >>> 0;
+      h = Math.imul(h ^ (h >>> 13), 1_274_126_177) >>> 0;
+      lut[gy * gw + gx] = ((h ^ (h >>> 16)) >>> 0) / 4_294_967_295;
+    }
+  }
+  let forestCount = 0;
+  for (let i = 0; i < area; i++) if (terrain[i] === TERRAIN_FOREST) forestCount++;
+  if (forestCount === 0) return selected;
+
+  const scores = new Float32Array(area);
+  const forestScores = new Float32Array(forestCount);
+  let fsIdx = 0;
+  for (let y = 0; y < height; y++) {
+    const gy = y / cell;
+    const iy = Math.floor(gy);
+    const fy = gy - iy;
+    const uy = fy * fy * (3 - 2 * fy);
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const tile = row + x;
+      if (terrain[tile] !== TERRAIN_FOREST) continue;
+      const gx = x / cell;
+      const ix = Math.floor(gx);
+      const fx = gx - ix;
+      const ux = fx * fx * (3 - 2 * fx);
+      const n00 = lut[iy * gw + ix], n10 = lut[iy * gw + ix + 1];
+      const n01 = lut[(iy + 1) * gw + ix], n11 = lut[(iy + 1) * gw + ix + 1];
+      const noise = (1 - uy) * ((1 - ux) * n00 + ux * n10) + uy * ((1 - ux) * n01 + ux * n11);
+      let dense = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        const nRow = ny * width;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx >= 0 && nx < width && terrain[nRow + nx] === TERRAIN_FOREST) dense++;
+        }
+      }
+      const s = 0.65 * noise + 0.35 * (dense / 9);
+      scores[tile] = s;
+      forestScores[fsIdx++] = s;
+    }
+  }
+  forestScores.sort();
+  const quantile = Math.max(0.5, 1 - 1.32 / stride);
+  const threshold = forestScores[Math.min(forestCount - 1, Math.floor(forestCount * quantile))];
+
+  const raw = new Uint8Array(area);
+  for (let i = 0; i < area; i++) {
+    if (terrain[i] === TERRAIN_FOREST && scores[i] >= threshold) raw[i] = 1;
+  }
+  // Fill single-tile pinholes inside selected forest groves.
+  const filled = raw.slice();
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const tile = row + x;
+      if (terrain[tile] !== TERRAIN_FOREST || raw[tile]) continue;
+      if (raw[tile - 1] + raw[tile + 1] + raw[tile - width] + raw[tile + width] >= 3) filled[tile] = 1;
+    }
+  }
+  // Retain only contiguous clumps of >= 8 tiles so no isolated static specks remain.
+  const seen = new Uint8Array(area);
+  const queue = new Int32Array(area);
+  const minClump = 8;
+  for (let start = 0; start < area; start++) {
+    if (!filled[start] || seen[start]) continue;
+    let head = 0, tail = 0;
+    queue[tail++] = start;
+    seen[start] = 1;
+    while (head < tail) {
+      const cur = queue[head++];
+      const cx = cur % width, cy = (cur - cx) / width;
+      if (cx > 0 && filled[cur - 1] && !seen[cur - 1]) { seen[cur - 1] = 1; queue[tail++] = cur - 1; }
+      if (cx + 1 < width && filled[cur + 1] && !seen[cur + 1]) { seen[cur + 1] = 1; queue[tail++] = cur + 1; }
+      if (cy > 0 && filled[cur - width] && !seen[cur - width]) { seen[cur - width] = 1; queue[tail++] = cur - width; }
+      if (cy + 1 < height && filled[cur + width] && !seen[cur + width]) { seen[cur + width] = 1; queue[tail++] = cur + width; }
+    }
+    if (tail >= minClump) {
+      for (let i = 0; i < tail; i++) selected[queue[i]] = 1;
+    }
+  }
+
+  // Guarantee fair Lumber-Camp-ready woodlines near every seat's TC.
+  const minSeatTrees = 55;
+  const seatRadius = 30;
+  const tcClearance = 9;
+  const countNear = (start: Point): number => {
+    const x0 = Math.max(0, Math.floor(start.x - seatRadius));
+    const x1 = Math.min(width - 1, Math.ceil(start.x + seatRadius));
+    const y0 = Math.max(0, Math.floor(start.y - seatRadius));
+    const y1 = Math.min(height - 1, Math.ceil(start.y + seatRadius));
+    let count = 0;
+    for (let y = y0; y <= y1; y++) {
+      const dy = y + 0.5 - start.y;
+      const row = y * width;
+      for (let x = x0; x <= x1; x++) {
+        if (!selected[row + x]) continue;
+        const dx = x + 0.5 - start.x;
+        if (dx * dx + dy * dy <= seatRadius * seatRadius) count++;
+      }
+    }
+    return count;
+  };
+  let rawComps: number[][] | undefined;
+  const getRawComps = (): number[][] => {
+    if (rawComps) return rawComps;
+    rawComps = [];
+    const visited = new Uint8Array(area);
+    for (let start = 0; start < area; start++) {
+      if (terrain[start] !== TERRAIN_FOREST || visited[start]) continue;
+      let head = 0, tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % width, cy = (cur - cx) / width;
+        if (cx > 0 && terrain[cur - 1] === TERRAIN_FOREST && !visited[cur - 1]) { visited[cur - 1] = 1; queue[tail++] = cur - 1; }
+        if (cx + 1 < width && terrain[cur + 1] === TERRAIN_FOREST && !visited[cur + 1]) { visited[cur + 1] = 1; queue[tail++] = cur + 1; }
+        if (cy > 0 && terrain[cur - width] === TERRAIN_FOREST && !visited[cur - width]) { visited[cur - width] = 1; queue[tail++] = cur - width; }
+        if (cy + 1 < height && terrain[cur + width] === TERRAIN_FOREST && !visited[cur + width]) { visited[cur + width] = 1; queue[tail++] = cur + width; }
+      }
+      if (tail >= 6) rawComps.push(Array.from(queue.subarray(0, tail)));
+    }
+    return rawComps;
+  };
+  const clearOfAllStarts = (x: number, y: number): boolean =>
+    starts.every(s => Math.hypot(x + 0.5 - s.x, y + 0.5 - s.y) >= tcClearance);
+  for (const start of starts) {
+    if (countNear(start) >= minSeatTrees) continue;
+    const candidates: { dist: number; tiles: number[] }[] = [];
+    for (const tiles of getRawComps()) {
+      let nearValid = 0;
+      let minDist = Infinity;
+      for (const tile of tiles) {
+        const x = tile % width, y = (tile - x) / width;
+        const d = Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y);
+        if (d <= 32 && clearOfAllStarts(x, y)) {
+          nearValid++;
+          if (d < minDist) minDist = d;
+        }
+      }
+      if (nearValid >= 6) candidates.push({ dist: minDist, tiles });
+    }
+    candidates.sort((a, b) => a.dist - b.dist);
+    for (const { tiles } of candidates) {
+      for (const tile of tiles) {
+        const x = tile % width, y = (tile - x) / width;
+        if (clearOfAllStarts(x, y)) selected[tile] = 1;
+      }
+      if (countNear(start) >= minSeatTrees) break;
+    }
+  }
+  return selected;
+}
+
 /**
  * Set every open-water tile more than `rim` tiles (Chebyshev) from any
  * terrain that is not open water to `Water, Medium`, in place: the sea's
@@ -2659,23 +2935,55 @@ export function generateArmyMap(
     const elevation = new Array<number>(area).fill(0);
     const landIds = new Array<number>(area).fill(0);
     const reserved = new Uint8Array(area);
+    let hasOpenWater = false;
     for (let y = 0; y < Math.min(ctx.height, baked.height); y++) {
       for (let x = 0; x < Math.min(ctx.width, baked.width); x++) {
         const id = baked.terrain[y * baked.width + x];
         const tile = y * ctx.width + x;
         terrain[tile] = id;
         elevation[tile] = baked.elevation?.[y * baked.width + x] ?? 0;
-        if (id !== TERRAIN_FOREST) continue;
-        const stride = descriptor.bakedTreeStride ?? 1;
-        const hash = (Math.imul(x, 73_856_093) ^ Math.imul(y, 19_349_663)) >>> 0;
-        if (hash % stride !== 0) continue;
-        const here = tileCentre(x, y);
-        if (ctx.free(here)) ctx.place('tree', here);
+        if (OPEN_WATER.has(id)) hasOpenWater = true;
       }
     }
+    const stride = descriptor.bakedTreeStride ?? 1;
+    // Multi-seat surveyed waterway post-processing (#435): convert narrow
+    // 1-2 tile road/bridge crossings and diagonal water squeezes into
+    // `TERRAIN_SHALLOWS` (4) BEFORE `beachify` so ships sail cleanly through
+    // the Thames while land armies still march across the same fords.
+    if (hasOpenWater) connectBakedWaterways(terrain, ctx.width, ctx.height);
     beachify(terrain, ctx.width, ctx.height);
+    if (stride > 1) {
+      // Replace checkerboard `hash % stride` noise with contiguous dense
+      // forest groves (~25-30% of forest area) plus fair per-seat home
+      // woodlines so Lumber Camps work naturally on giant surveyed maps (#435).
+      const treeMask = selectBakedForestClumps(terrain, ctx.width, ctx.height, stride, starts);
+      for (let y = 0; y < ctx.height; y++) {
+        const row = y * ctx.width;
+        for (let x = 0; x < ctx.width; x++) {
+          const tile = row + x;
+          if (terrain[tile] !== TERRAIN_FOREST) continue;
+          if (treeMask[tile]) {
+            const here = tileCentre(x, y);
+            if (ctx.free(here)) ctx.place('tree', here);
+          } else {
+            terrain[tile] = TERRAIN_GRASS;
+          }
+        }
+      }
+    } else {
+      for (let y = 0; y < Math.min(ctx.height, baked.height); y++) {
+        for (let x = 0; x < Math.min(ctx.width, baked.width); x++) {
+          const tile = y * ctx.width + x;
+          if (terrain[tile] !== TERRAIN_FOREST) continue;
+          const here = tileCentre(x, y);
+          if (ctx.free(here)) ctx.place('tree', here);
+        }
+      }
+    }
     for (let tile = 0; tile < area; tile++) {
-      if (terrain[tile] === TERRAIN_BEACH || isOpenWater(terrain[tile])) reserved[tile] = 1;
+      if (terrain[tile] === TERRAIN_BEACH || terrain[tile] === TERRAIN_SHALLOWS || isOpenWater(terrain[tile])) {
+        reserved[tile] = 1;
+      }
     }
     const free = (x: number, y: number): boolean =>
       !reserved[y * ctx.width + x] && ctx.free(tileCentre(x, y));

@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createArmyGame, type ArmySeatSetup } from './army-scenario';
 import { playerFor } from './army-teams';
 import { checksumState } from './checksum';
-import { FALLBACK_RULES, OPEN_WATER_TERRAINS, groundAllows, isAnimal, restrictionOf } from './data';
+import { FALLBACK_RULES, OPEN_WATER_TERRAINS, groundAllows, isAnimal, isShallows, restrictionOf, rulesFromManifest, terrainAllows } from './data';
 import { applyCommand, createGame, stepGame } from './game';
-import { ARABIA_BIOMES, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER, TERRAIN_WATER_MEDIUM, beachify, isOpenWater } from './mapgen';
+import { ARABIA_BIOMES, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_SHALLOWS, TERRAIN_WATER, TERRAIN_WATER_MEDIUM, beachify, isOpenWater } from './mapgen';
 import { random01, seedFrom } from './random';
 import { biomeOf } from '../view/scatter';
 import { interpolatedElevationAt } from '../view/world';
@@ -720,5 +720,192 @@ describe('5-player 200x200 Black Forest v5 co-op & multi-seat water fish (#432)'
     // Two-player Windsor keeps its frozen zero-fish layout untouched.
     const twoPlayer = createGame(42, FALLBACK_RULES, undefined, 'windsor');
     expect(twoPlayer.entities.some(e => e.node === 'shore-fish' || e.node === 'fish' || e.node === 'fish-salmon')).toBe(false);
+  });
+
+  it('connects Windsor Thames river crossings via walkable & ship-navigable TERRAIN_SHALLOWS (#435)', () => {
+    const seats = seatsFor([1, 1, 2, 2, 2]);
+    const state = createArmyGame(1217, FALLBACK_RULES, seats, { map: 'windsor' });
+    const { width, height, terrain } = state;
+
+    // Verify passability rules on TERRAIN_SHALLOWS (4) in both fallback and imported rules.
+    const ruleSets = [FALLBACK_RULES];
+    if (existsSync('public/imported/aoe2/manifest.json')) {
+      ruleSets.push(rulesFromManifest(JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8'))));
+    }
+    for (const rules of ruleSets) {
+      // Ships (trade-cog/galley row 30, fishing-ship 13, transport 15) sail over shallows, stay off beach.
+      for (const shipRow of [3, 13, 15, 30]) {
+        expect(groundAllows(rules, shipRow, TERRAIN_SHALLOWS), `ship row ${shipRow} shallows`).toBe(true);
+        expect(groundAllows(rules, shipRow, TERRAIN_BEACH), `ship row ${shipRow} beach`).toBe(false);
+      }
+      // Land units (villager 7, cavalry 28) walk across shallows.
+      for (const landRow of [7, 20, 28]) {
+        expect(groundAllows(rules, landRow, TERRAIN_SHALLOWS), `land row ${landRow} shallows`).toBe(true);
+      }
+      // Normal land buildings (4), walls (10), and fish (19) are forbidden on shallows; docks (6) allowed.
+      expect(terrainAllows(rules, 4, TERRAIN_SHALLOWS)).toBe(false);
+      expect(terrainAllows(rules, 10, TERRAIN_SHALLOWS)).toBe(false);
+      expect(terrainAllows(rules, 19, TERRAIN_SHALLOWS)).toBe(false);
+      expect(terrainAllows(rules, 6, TERRAIN_SHALLOWS)).toBe(true);
+    }
+
+    const shallowsCount = terrain.filter(isShallows).length;
+    expect(shallowsCount).toBeGreaterThanOrEqual(100);
+    expect(shallowsCount).toBeLessThan(600);
+
+    // 4-connected BFS over Trade Cog passability (`groundAllows(rules, 30, tile)`):
+    // all fragmented Thames river stretches unite into one navigable waterway >= 4,500 tiles.
+    const navShip = (id: number) => groundAllows(state.rules, 30, id);
+    const seen = new Int32Array(width * height);
+    const queue = new Int32Array(width * height);
+    let bestSize = 0;
+    let bestBbox: [number, number, number, number] = [width, height, -1, -1];
+    let bestCid = 0;
+    let cid = 0;
+    for (let i = 0; i < terrain.length; i++) {
+      if (seen[i] || !navShip(terrain[i])) continue;
+      cid++;
+      let h = 0, t = 0;
+      queue[t++] = i;
+      seen[i] = cid;
+      let minX = width, minY = height, maxX = -1, maxY = -1;
+      while (h < t) {
+        const cur = queue[h++];
+        const cx = cur % width, cy = (cur - cx) / width;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (cx > 0 && !seen[cur - 1] && navShip(terrain[cur - 1])) { seen[cur - 1] = cid; queue[t++] = cur - 1; }
+        if (cx + 1 < width && !seen[cur + 1] && navShip(terrain[cur + 1])) { seen[cur + 1] = cid; queue[t++] = cur + 1; }
+        if (cy > 0 && !seen[cur - width] && navShip(terrain[cur - width])) { seen[cur - width] = cid; queue[t++] = cur - width; }
+        if (cy + 1 < height && !seen[cur + width] && navShip(terrain[cur + width])) { seen[cur + width] = cid; queue[t++] = cur + width; }
+      }
+      if (t > bestSize) {
+        bestSize = t;
+        bestBbox = [minX, minY, maxX, maxY];
+        bestCid = cid;
+      }
+    }
+    expect(bestSize).toBeGreaterThanOrEqual(4500);
+    // Main Thames spans west-of-Eton (x<=50) through Castle/Victoria Bridge (204,108) to Datchet (x>=305).
+    expect(bestBbox[0]).toBeLessThanOrEqual(50);
+    expect(bestBbox[1]).toBeLessThanOrEqual(10);
+    expect(bestBbox[2]).toBeGreaterThanOrEqual(305);
+    expect(bestBbox[3]).toBeGreaterThanOrEqual(185);
+
+    // Real Trade Cog pathfinding (`buildNavGrid(state, 30)`) across the Victoria Bridge crossing (204,108):
+    // connect the closest main-Thames water tile to Seat 1 (west) with the closest to Seat 3 (northeast).
+    const tc1 = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!;
+    const tc3 = state.entities.find(e => e.kind === 'town-center' && e.owner === 3)!;
+    const nearestMainThames = (origin: { x: number; y: number }) => {
+      let best = { x: 0, y: 0, d: Infinity };
+      for (let i = 0; i < terrain.length; i++) {
+        if (seen[i] !== bestCid || !isOpenWater(terrain[i])) continue;
+        const x = i % width, y = (i - x) / width;
+        const d = Math.hypot(x + 0.5 - origin.x, y + 0.5 - origin.y);
+        if (d < best.d) best = { x: x + 0.5, y: y + 0.5, d };
+      }
+      return best;
+    };
+    const westDockWater = nearestMainThames(tc1.position);
+    const eastDockWater = nearestMainThames(tc3.position);
+    expect(westDockWater.x).toBeLessThan(190);
+    expect(eastDockWater.x).toBeGreaterThan(220);
+    const shipGrid = buildNavGrid(state, undefined, 1, 30);
+    const shipPath = findPath(shipGrid, westDockWater, eastDockWater);
+    expect(shipPath && shipPath.length > 50, 'Trade Cog sails across Thames shallows bridges').toBe(true);
+    const shipEnd = shipPath![shipPath!.length - 1];
+    expect(Math.hypot(shipEnd.x - eastDockWater.x, shipEnd.y - eastDockWater.y)).toBeLessThanOrEqual(2);
+    // Every waypoint on the ship route sits on ship-passable water/shallows,
+    // and the route genuinely crosses TERRAIN_SHALLOWS bridge tiles.
+    for (const pt of shipPath!) {
+      expect(navShip(terrain[Math.floor(pt.y) * width + Math.floor(pt.x)])).toBe(true);
+    }
+    expect(shipPath!.some(pt => terrain[Math.floor(pt.y) * width + Math.floor(pt.x)] === TERRAIN_SHALLOWS)).toBe(true);
+
+    // Land units (`buildNavGrid(..., 7)`) also walk cleanly across those same shallows fords.
+    const landGrid = buildNavGrid(state, undefined, 1, 7);
+    const bridgePt = shipPath!.find(pt => terrain[Math.floor(pt.y) * width + Math.floor(pt.x)] === TERRAIN_SHALLOWS)!;
+    const bridgeTile = Math.floor(bridgePt.y) * width + Math.floor(bridgePt.x);
+    expect(landGrid.blocked[bridgeTile]).toBe(0);
+    expect(shipGrid.blocked[bridgeTile]).toBe(0);
+
+    // 2-player frozen Windsor keeps zero shallows tiles.
+    const twoPlayer = createGame(42, FALLBACK_RULES, undefined, 'windsor');
+    expect(twoPlayer.terrain.some(isShallows)).toBe(false);
+  });
+
+  it('clumps multi-seat Windsor forests into dense Lumber-Camp groves with fair per-seat woodlines (#435)', () => {
+    const seats = seatsFor([1, 1, 2, 2, 2]);
+    const state = createArmyGame(1217, FALLBACK_RULES, seats, { map: 'windsor' });
+    const { width, height, terrain } = state;
+    const trees = state.entities.filter(e => e.kind === 'resource' && e.resourceKind === 'wood');
+    expect(trees.length).toBeGreaterThanOrEqual(4500);
+    expect(trees.length).toBeLessThanOrEqual(6500);
+
+    const hasTree = new Uint8Array(width * height);
+    for (const tree of trees) {
+      const tx = Math.floor(tree.position.x), ty = Math.floor(tree.position.y);
+      const tile = ty * width + tx;
+      hasTree[tile] = 1;
+      expect(isOpenWater(terrain[tile]), `tree on water (${tx},${ty})`).toBe(false);
+      expect(terrain[tile] === TERRAIN_BEACH || terrain[tile] === TERRAIN_SHALLOWS,
+        `tree on shore/shallows (${tx},${ty})`).toBe(false);
+    }
+
+    // Measure cardinal/8-way neighbor density and contiguous clump sizes.
+    let n4Total = 0;
+    let n8Total = 0;
+    let isolated = 0;
+    for (const tree of trees) {
+      const tx = Math.floor(tree.position.x), ty = Math.floor(tree.position.y);
+      let c4 = 0, c8 = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const nx = tx + dx, ny = ty + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        if (!hasTree[ny * width + nx]) continue;
+        c8++;
+        if (dx === 0 || dy === 0) c4++;
+      }
+      n4Total += c4;
+      n8Total += c8;
+      if (c8 === 0) isolated++;
+    }
+    expect(n4Total / trees.length).toBeGreaterThanOrEqual(2.4);
+    expect(n8Total / trees.length).toBeGreaterThanOrEqual(4.5);
+    expect(isolated).toBe(0);
+
+    // >= 75% of trees belong to contiguous groves of >= 15 trees.
+    const seen = new Uint8Array(width * height);
+    const queue = new Int32Array(width * height);
+    let inLargeClumps = 0;
+    for (let i = 0; i < hasTree.length; i++) {
+      if (!hasTree[i] || seen[i]) continue;
+      let h = 0, t = 0;
+      queue[t++] = i;
+      seen[i] = 1;
+      while (h < t) {
+        const cur = queue[h++];
+        const cx = cur % width, cy = (cur - cx) / width;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+          const next = ny * width + nx;
+          if (hasTree[next] && !seen[next]) { seen[next] = 1; queue[t++] = next; }
+        }
+      }
+      if (t >= 15) inLargeClumps += t;
+    }
+    expect(inLargeClumps / trees.length).toBeGreaterThanOrEqual(0.75);
+
+    // Every seat has a fair Lumber-Camp woodline near its Town Center.
+    for (const seat of seats) {
+      const tc = state.entities.find(e => e.kind === 'town-center' && e.owner === seat.id)!;
+      const nearby = trees.filter(t => Math.hypot(t.position.x - tc.position.x, t.position.y - tc.position.y) <= 30).length;
+      expect(nearby, `seat ${seat.id} nearby clumped woodline`).toBeGreaterThanOrEqual(45);
+    }
   });
 });

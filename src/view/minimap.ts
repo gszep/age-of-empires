@@ -39,6 +39,7 @@ export const MINIMAP_UNEXPLORED = [0x00, 0x00, 0x00] as const;
 const UNEXPLORED = MINIMAP_UNEXPLORED;
 const IN_SIGHT = [0x6f, 0x8f, 0x4a] as const;
 const WATER = [0x38, 0x78, 0xa8] as const;
+const SHALLOWS = [0x68, 0xa8, 0xc4] as const;
 const ROAD = [0xa8, 0x7d, 0x4e] as const;
 const FOREST = [0x31, 0x5f, 0x35] as const;
 const REMEMBERED_FACTOR = 0.55;
@@ -332,6 +333,8 @@ export class Minimap {
       hasShades[id] = 0;
     }
     writeFlatEntry(1, WATER);
+    writeFlatEntry(4, SHALLOWS);
+    writeFlatEntry(59, SHALLOWS);
     writeFlatEntry(10, FOREST);
     writeFlatEntry(24, ROAD);
     for (const [id, slot] of palette) {
