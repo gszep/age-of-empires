@@ -139,8 +139,9 @@ describe('player colour through the imported ramp', () => {
 
     expect(view.annexShadows).toHaveLength(1);
     expect(view.annexShadows![0].mesh.visible).toBe(true);
-    expect((view.annexShadows![0].mesh.material as THREE.MeshBasicMaterial).map)
+    expect(view.annexShadows![0].mapNode?.value)
       .toBe(shadowTexture);
+    expect(view.annexShadows![0].useRedUniform?.value).toBe(0);
     // Shadow renders below all bodies (ground layer), below annex body
     expect(view.annexShadows![0].mesh.renderOrder).toBeLessThan(view.annexes[0].mesh.renderOrder);
     // Shadow opacity matches configured shadow strength
@@ -172,7 +173,8 @@ describe('player colour through the imported ramp', () => {
     const origin = worldToIso(tc.position.x, tc.position.y);
     expect(view.animationState).toBe('town-center/idle-feudal');
     expect(view.shadow.mesh.visible).toBe(true);
-    expect((view.shadow.mesh.material as THREE.MeshBasicMaterial).map).toBe(texture);
+    expect(view.shadow.mapNode?.value).toBe(texture);
+    expect(view.shadow.useRedUniform?.value).toBe(0);
     expect(view.shadow.mesh.scale.toArray()).toEqual([4, 3, 1]);
     expect(view.shadow.mesh.position.x).toBe(origin.x - 0.5);
     expect(view.shadow.mesh.position.y).toBe(origin.y + 0.5);
@@ -185,6 +187,53 @@ describe('player colour through the imported ramp', () => {
     delete tc.buildProgress; tc.dead = true;
     updateEntityView(view, assets, state, tc, 3);
     expect(view.shadow.mesh.visible).toBe(false);
+  });
+
+  it('switches shadow/damage mask shader between BC4 red-channel and PNG alpha while preserving CustomBlending', () => {
+    const assets = annexedAssets();
+    const imported = assets.entities['town-center'];
+    const bc4Shadow = new THREE.CompressedTexture(
+      [{ data: new Uint8Array(32), width: 8, height: 8 }],
+      8, 8, THREE.RED_RGTC1_Format, THREE.UnsignedByteType,
+    );
+    bc4Shadow.colorSpace = THREE.NoColorSpace;
+    const pngShadow = new THREE.DataTexture(new Uint8Array(8 * 8 * 4).fill(128), 8, 8);
+    const bc4Damage = new THREE.CompressedTexture(
+      [{ data: new Uint8Array(32), width: 8, height: 8 }],
+      8, 8, THREE.RED_RGTC1_Format, THREE.UnsignedByteType,
+    );
+    assets.textures.set('tc/idle-shadow.png', bc4Shadow);
+    assets.textures.set('tc/idle-damage.png', bc4Damage);
+    imported.atlases['idle-shadow'] = { image: 'tc/idle-shadow.png', size: [8, 8], framesInFile: 1,
+      frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] };
+    imported.atlases['idle-damage'] = { image: 'tc/idle-damage.png', size: [8, 8], framesInFile: 1,
+      frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] };
+    const state = createGame();
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    tc.hp = tc.maxHp / 2;
+    const view = createEntityView(assets, tc);
+    const shadowMaterial = view.shadow.mesh.material as THREE.MeshBasicNodeMaterial;
+    shadowMaterial.blending = THREE.CustomBlending;
+    shadowMaterial.blendSrc = shadowMaterial.blendSrcAlpha = THREE.ZeroFactor;
+    shadowMaterial.blendDst = THREE.OneFactor;
+    shadowMaterial.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+
+    updateEntityView(view, assets, state, tc, 0);
+    expect(view.shadow.mesh.material).toBe(shadowMaterial);
+    expect(view.shadow.mapNode?.value).toBe(bc4Shadow);
+    expect(view.shadow.useRedUniform?.value).toBe(1);
+    expect(shadowMaterial.blending).toBe(THREE.CustomBlending);
+    expect(shadowMaterial.blendDstAlpha).toBe(THREE.OneMinusSrcAlphaFactor);
+    expect(view.damage?.mapNode?.value).toBe(bc4Damage);
+    expect(view.damage?.useRedUniform?.value).toBe(1);
+
+    // Switching the shadow page back to a PNG fallback flips useRed to 0 without replacing the material.
+    assets.textures.set('tc/idle-shadow.png', pngShadow);
+    updateEntityView(view, assets, state, tc, 1);
+    expect(view.shadow.mesh.material).toBe(shadowMaterial);
+    expect(view.shadow.mapNode?.value).toBe(pngShadow);
+    expect(view.shadow.useRedUniform?.value).toBe(0);
+    expect(shadowMaterial.blending).toBe(THREE.CustomBlending);
   });
 
   it('hides annex shadow when the annex has no shadow atlas', () => {

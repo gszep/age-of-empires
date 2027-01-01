@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createGame } from '../sim/game';
 import type { Entity } from '../sim/types';
 import type { Atlas } from './assets';
@@ -40,7 +40,8 @@ describe('late textures on frozen fog snapshots (#88)', () => {
     refreshEntityTextures(view, assets);
     expect(view.body.mesh.visible).toBe(true);
     expect(view.shadow.mesh.visible).toBe(true);
-    expect((view.shadow.mesh.material as THREE.MeshBasicMaterial).map).toBe(shadow);
+    expect(view.shadow.mapNode?.value).toBe(shadow);
+    expect(view.hasPendingTextures).toBe(false);
     expect((view.shadow.mesh.material as THREE.MeshBasicMaterial).color.getHex()).toBe(0);
     expect(view.shadow.mesh.position).toEqual(position);
     expect(view.shadow.mesh.scale).toEqual(size);
@@ -76,6 +77,58 @@ describe('late textures on frozen fog snapshots (#88)', () => {
     expect((view.body.mesh.material as THREE.MeshBasicMaterial).color.r).toBe(0.5);
     expect(view.animationState).toBe('tree-oak/idle');
     expect(view.shadow.mesh.position).toEqual(position);
+  });
+
+  it('skips per-piece refresh work in O(1) when settled and re-scans on pending, eviction, or touch interval', () => {
+    const state = createGame();
+    const tree = treeOf(state);
+    const assets = fakeAssets();
+    const still = { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 };
+    const atlas = (image: string): Atlas => ({ image, size: [16, 12], framesInFile: 1, scale: 2,
+      frames: [{ x: 0, y: 0, w: 16, h: 12, cx: 10, cy: 7 }] });
+    assets.entities['tree-oak'] = { category: 'resource', animations: { idle: still },
+      atlases: { idle: atlas('tree.png'), 'idle-shadow': atlas('tree-shadow.png') } };
+    let now = 0;
+    const residency = new SpriteResidency(assets.textures, () => now);
+    assets.spriteResidency = residency;
+    const body = new THREE.Texture({ width: 16, height: 12 } as HTMLImageElement);
+    const shadow = new THREE.Texture({ width: 16, height: 12 } as HTMLImageElement);
+    residency.add('tree.png', body);
+    const view = createEntityView(assets, tree);
+    updateEntityView(view, assets, state, tree, 0);
+    expect(view.hasPendingTextures).toBe(true);
+    const touchSpy = vi.spyOn(residency, 'touch');
+
+    // While pending, refresh checks pieces so arriving textures bind promptly.
+    residency.add('tree-shadow.png', shadow);
+    refreshEntityTextures(view, assets);
+    expect(view.hasPendingTextures).toBe(false);
+    expect(view.shadow.mesh.visible).toBe(true);
+    expect(touchSpy.mock.calls.length).toBeGreaterThan(0);
+
+    // Steady state within touch interval: O(1) early exit with zero residency touches.
+    touchSpy.mockClear();
+    now = 1_000;
+    for (let frame = 0; frame < 10; frame++) refreshEntityTextures(view, assets);
+    expect(touchSpy).not.toHaveBeenCalled();
+
+    // Once touchIntervalMs elapses, one pass touches active textures and re-arms O(1) fast path.
+    now = 20_000;
+    refreshEntityTextures(view, assets);
+    expect(touchSpy).toHaveBeenCalledWith('tree.png');
+    expect(touchSpy).toHaveBeenCalledWith('tree-shadow.png');
+    touchSpy.mockClear();
+    now = 21_000;
+    refreshEntityTextures(view, assets);
+    expect(touchSpy).not.toHaveBeenCalled();
+
+    // Eviction wakes refreshEntityTextures immediately and marks hasPendingTextures true.
+    now = 200_000;
+    residency.sweep();
+    expect(residency.evictionCount).toBe(2);
+    refreshEntityTextures(view, assets);
+    expect(view.hasPendingTextures).toBe(true);
+    expect(view.body.mesh.visible).toBe(false);
   });
 
   it('does not turn an intentionally empty shadow frame into a rectangle', () => {

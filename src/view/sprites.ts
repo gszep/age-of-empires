@@ -1,7 +1,8 @@
 import * as THREE from 'three/webgpu';
-import { materialColor, materialOpacity, texture as textureNode, vec2 } from 'three/tsl';
+import { materialColor, materialOpacity, mix, texture as textureNode, uniform, vec2 } from 'three/tsl';
 import { skinnedKey } from './skins';
 import { atlasPage, spriteTexture, type ContentAssets, type Atlas, type AnimationInfo, type ImportedEntity } from './assets';
+import type { SpriteResidency } from './sprite-residency';
 import { isAnimal, isBuilding, isUnit, isFishKind, TICK_SECONDS } from '../sim/data';
 import type { SoundPose } from './world-sounds';
 import { isLocomotion, UnitMotion } from './unit-motion';
@@ -50,11 +51,14 @@ interface Piece {
   /** Current nonempty frame's page; also retained by frozen fog views. */
   textureImage?: string;
   /**
-   * Set on a piece drawn through a player's palette ramp: the sheet is bound to
-   * the shader as a node rather than as `material.map`, so swapping animation
-   * atlases means swapping this node's texture.
+   * Set on a piece drawn through a node material (player-colour ramp or BC4/PNG
+   * shadow/damage mask): the sheet is bound to the shader as a node rather than
+   * as `material.map`, so swapping animation atlases means swapping this node's texture.
    */
   mapNode?: { value: THREE.Texture };
+  /** For mask pieces (`makeMaskPiece`): 1 when bound to a BC4 `RED_RGTC1_Format`
+   * texture (coverage in `.r`), 0 for an RGBA PNG/DataTexture mask (coverage in `.a`). */
+  useRedUniform?: { value: number };
 }
 
 export interface EntityView {
@@ -119,6 +123,14 @@ export interface EntityView {
   swingBroken?: boolean;
   /** Last observed authoritative attackCooldown, so 1-tick releases reset swingBroken. */
   lastAttackCooldown?: number;
+  /** Fast-path flag: true while any piece on this view awaits a cold texture page. */
+  hasPendingTextures?: boolean;
+  /** Residency/cache tracking so `refreshEntityTextures` returns in O(1) when settled. */
+  textureRefreshAssets?: ContentAssets;
+  textureRefreshResidency?: SpriteResidency;
+  textureRefreshEvictions?: number;
+  textureRefreshAt?: number;
+  textureRefreshCount?: number;
 }
 
 /**
@@ -208,12 +220,32 @@ function makeRampPiece(ramp: THREE.Texture): Piece {
   return { mesh, mapNode: sheet };
 }
 
+/**
+ * Shadow and building-damage mask piece. Reads coverage from `.r` when bound to
+ * a GPU-compressed BC4 (`RED_RGTC1_Format`) texture and from `.a` when bound to
+ * a PNG/DataTexture RGBA mask, while keeping one stable `MeshBasicNodeMaterial`
+ * so `buildingShadowPass` CustomBlending configuration is never lost on reload.
+ */
+function makeMaskPiece(): Piece {
+  const sheet = textureNode(placeholderTexture());
+  const useRed = uniform(0);
+  const nodeMaterial = new THREE.MeshBasicNodeMaterial({
+    transparent: true, depthWrite: false, depthTest: false,
+  });
+  nodeMaterial.colorNode = materialColor;
+  nodeMaterial.opacityNode = mix(sheet.a, sheet.r, useRed).mul(materialOpacity);
+  scopePageBindings(nodeMaterial, () => sheet.value);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), nodeMaterial);
+  mesh.visible = false;
+  return { mesh, mapNode: sheet, useRedUniform: useRed };
+}
+
 export function createEntityView(assets: ContentAssets | undefined, entity: Entity): EntityView {
   const group = new THREE.Group();
   // Added first so it draws under the body; renderOrder keeps it under every
   // other entity's body too, so a unit never stands inside its neighbour's
   // shadow.
-  const shadow = makePiece();
+  const shadow = makeMaskPiece();
   group.add(shadow.mesh);
   const body = makePiece();
   group.add(body.mesh);
@@ -246,7 +278,7 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
       annexColors.push(annexColor);
       group.add(annexColor.mesh);
       // Each annex may have its own shadow layer.
-      const annexShadow = makePiece();
+      const annexShadow = makeMaskPiece();
       annexShadows.push(annexShadow);
       group.add(annexShadow.mesh);
     }
@@ -260,7 +292,7 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
     outlineColor: outlineColorOf(assets, entity.owner),
   };
   if (imported && isBuilding(entity.kind)) {
-    view.damage = makePiece();
+    view.damage = makeMaskPiece();
     group.add(view.damage.mesh);
   }
   if (entity.kind === 'farm') {
@@ -675,8 +707,10 @@ export function gatherTargetResource(state: ReadonlyGameState, entity: Entity) {
 function bindTexture(piece: Piece, texture: THREE.Texture): void {
   const material = piece.mesh.material as THREE.MeshBasicMaterial;
   if (piece.mapNode) {
-    if (piece.mapNode.value !== texture) {
+    const nextRed = texture.format === THREE.RED_RGTC1_Format ? 1 : 0;
+    if (piece.mapNode.value !== texture || (piece.useRedUniform && piece.useRedUniform.value !== nextRed)) {
       piece.mapNode.value = texture;
+      if (piece.useRedUniform) piece.useRedUniform.value = nextRed;
       material.needsUpdate = true;
     }
   } else if (material.map !== texture) {
@@ -693,27 +727,70 @@ function configureShadow(piece: Piece, assets: ContentAssets): void {
   material.color.setRGB(...(assets.shadows?.color ?? [0, 0, 0]));
 }
 
-function refreshPieceTexture(piece: Piece | undefined, assets: ContentAssets, contour: boolean): void {
-  if (!piece) return;
-  if (!piece.mesh.visible && !piece.pendingTexture && !contour) return;
+function refreshPieceTexture(piece: Piece | undefined, assets: ContentAssets, contour: boolean): boolean {
+  if (!piece) return false;
+  if (!piece.mesh.visible && !piece.pendingTexture && !contour) return false;
   const image = piece.textureImage ?? piece.pendingTexture;
-  if (!image) return;
+  if (!image) return false;
   const texture = spriteTexture(assets, image);
   if (!texture) {
     piece.pendingTexture = image;
     piece.mesh.visible = false;
-    return;
+    return true;
   }
   const pending = !!piece.pendingTexture;
   bindTexture(piece, texture);
   piece.pendingTexture = undefined;
   // Contour visibility belongs to updateOcclusion, not to a texture load.
   if (pending && !contour) piece.mesh.visible = true;
+  return false;
 }
 
-function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentAssets, contour = false): void {
-  if (!pieces || pieces.length === 0) return;
-  for (let i = 0; i < pieces.length; i++) refreshPieceTexture(pieces[i], assets, contour);
+function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentAssets, contour = false): boolean {
+  if (!pieces || pieces.length === 0) return false;
+  let hasPending = false;
+  for (let i = 0; i < pieces.length; i++) {
+    if (refreshPieceTexture(pieces[i], assets, contour)) hasPending = true;
+  }
+  return hasPending;
+}
+
+function listHasPending(pieces: readonly Piece[] | undefined): boolean {
+  if (!pieces || pieces.length === 0) return false;
+  for (let i = 0; i < pieces.length; i++) {
+    if (pieces[i].pendingTexture) return true;
+  }
+  return false;
+}
+
+function hasAnyPendingTexture(view: EntityView): boolean {
+  return !!(
+    view.body.pendingTexture
+    || view.shadow.pendingTexture
+    || view.color.pendingTexture
+    || view.outline.pendingTexture
+    || view.damage?.pendingTexture
+    || view.leap?.pendingTexture
+    || listHasPending(view.annexes)
+    || listHasPending(view.annexColors)
+    || listHasPending(view.annexShadows)
+    || listHasPending(view.layerShadows)
+    || listHasPending(view.layerOutlines)
+    || listHasPending(view.layerDamage)
+    || listHasPending(view.garrisonFlags)
+    || listHasPending(view.garrisonColors)
+    || listHasPending(view.flames)
+  );
+}
+
+function recordTextureRefresh(view: EntityView, assets: ContentAssets, hasPending: boolean): void {
+  view.hasPendingTextures = hasPending;
+  view.textureRefreshAssets = assets;
+  const residency = assets.spriteResidency;
+  view.textureRefreshResidency = residency;
+  view.textureRefreshEvictions = residency ? residency.evictionCount : 0;
+  view.textureRefreshAt = residency ? residency.currentTime() : 0;
+  view.textureRefreshCount = assets.textures.size;
 }
 
 /** Finish loading a fog snapshot without re-reading live state, choosing a
@@ -721,21 +798,36 @@ function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentA
  * snapshot was made; only its texture binding is allowed to change here. */
 export function refreshEntityTextures(view: EntityView, assets: ContentAssets | undefined): void {
   if (!assets) return;
-  refreshPieceTexture(view.body, assets, false);
-  refreshPieceTexture(view.shadow, assets, false);
-  refreshPieceTexture(view.color, assets, false);
-  refreshPieceTexture(view.damage, assets, false);
-  refreshPieceTexture(view.leap, assets, false);
-  refreshPieceList(view.annexes, assets);
-  refreshPieceList(view.annexColors, assets);
-  refreshPieceList(view.annexShadows, assets);
-  refreshPieceList(view.layerShadows, assets);
-  refreshPieceList(view.layerOutlines, assets, true);
-  refreshPieceList(view.layerDamage, assets);
-  refreshPieceList(view.garrisonFlags, assets);
-  refreshPieceList(view.garrisonColors, assets);
-  refreshPieceList(view.flames, assets);
-  refreshPieceTexture(view.outline, assets, true);
+  const residency = assets.spriteResidency;
+  if (view.hasPendingTextures === false && view.textureRefreshAssets === assets) {
+    if (residency) {
+      if (view.textureRefreshResidency === residency
+        && view.textureRefreshEvictions === residency.evictionCount) {
+        const elapsed = residency.currentTime() - (view.textureRefreshAt ?? -Infinity);
+        if (elapsed >= 0 && elapsed < residency.touchIntervalMs) return;
+      }
+    } else if (view.textureRefreshResidency === undefined
+      && view.textureRefreshCount === assets.textures.size) {
+      return;
+    }
+  }
+  let hasPending = false;
+  if (refreshPieceTexture(view.body, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.shadow, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.color, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.damage, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.leap, assets, false)) hasPending = true;
+  if (refreshPieceList(view.annexes, assets)) hasPending = true;
+  if (refreshPieceList(view.annexColors, assets)) hasPending = true;
+  if (refreshPieceList(view.annexShadows, assets)) hasPending = true;
+  if (refreshPieceList(view.layerShadows, assets)) hasPending = true;
+  if (refreshPieceList(view.layerOutlines, assets, true)) hasPending = true;
+  if (refreshPieceList(view.layerDamage, assets)) hasPending = true;
+  if (refreshPieceList(view.garrisonFlags, assets)) hasPending = true;
+  if (refreshPieceList(view.garrisonColors, assets)) hasPending = true;
+  if (refreshPieceList(view.flames, assets)) hasPending = true;
+  if (refreshPieceTexture(view.outline, assets, true)) hasPending = true;
+  recordTextureRefresh(view, assets, hasPending);
 }
 
 const DEFAULT_SHADOW_COLOR = [0, 0, 0] as const;
@@ -1001,7 +1093,7 @@ export function sceneryVariantIndex(
  */
 export function createFlagView(assets: ContentAssets | undefined, owner: number): EntityView {
   const group = new THREE.Group();
-  const shadow = makePiece();
+  const shadow = makeMaskPiece();
   group.add(shadow.mesh);
   const body = makePiece();
   group.add(body.mesh);
@@ -1053,6 +1145,7 @@ export function updateFlagView(
   } else {
     view.color.mesh.visible = false;
   }
+  recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
 }
 
 /**
@@ -1130,6 +1223,7 @@ export function updateProjectileView(
     view.body.mesh.renderOrder = projectileLayerOrder(isoDepth(position.x, position.y));
     view.animationState = `${projectileKey}/${impactEffect ? 'impact' : 'flight'}/${impactEffect ?? arrow?.particleEffect}`;
     view.frameIndex = frame;
+    recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
     return;
   }
   const atlas = arrow?.atlases['idle'];
@@ -1185,6 +1279,7 @@ export function updateProjectileView(
     (piece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
     if (index === 0) view.frameIndex = frameIndex;
   }
+  recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
 }
 
 /**
@@ -1638,9 +1733,11 @@ function tryUpdateStaticResourceFast(
       || shadowFrame.cx !== cached.shadowFcx || shadowFrame.cy !== cached.shadowFcy) return false;
   }
   if (cached.shadowImage) {
-    const shadowMat = view.shadow.mesh.material as THREE.MeshBasicMaterial;
+    const boundShadow = view.shadow.mapNode
+      ? view.shadow.mapNode.value
+      : (view.shadow.mesh.material as THREE.MeshBasicMaterial).map;
     const shadowTex = spriteTexture(assets, cached.shadowImage);
-    if (!shadowTex || shadowMat.map !== shadowTex || !view.shadow.mesh.visible) return false;
+    if (!shadowTex || boundShadow !== shadowTex || !view.shadow.mesh.visible) return false;
   } else if (view.shadow.mesh.visible) {
     return false;
   }
@@ -1782,6 +1879,7 @@ export function updateEntityView(
       piece.pendingTexture = undefined;
       piece.textureImage = undefined;
     }
+    recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
     return;
   }
   // An attack plays once per swing, on the simulation's own clock: the frame
@@ -1844,6 +1942,7 @@ export function updateEntityView(
         piece.pendingTexture = undefined;
         piece.textureImage = undefined;
       }
+      recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
       return;
     }
     if (locomotion && motion) {
@@ -1863,7 +1962,7 @@ export function updateEntityView(
     animation = imported?.animations['idle'];
     atlas = imported?.atlases['idle'];
   }
-  if (!animation || !atlas) { clearOutlines(); view.body.mesh.visible = false; return; }
+  if (!animation || !atlas) { clearOutlines(); view.body.mesh.visible = false; recordTextureRefresh(view, assets, hasAnyPendingTexture(view)); return; }
 
   const stateKey = `${choice.key}/${choice.name}`;
   if (view.animationState !== stateKey) {
@@ -2122,14 +2221,14 @@ export function updateEntityView(
   if (imported?.animationLayers) {
     view.layerShadows ??= []; view.layerOutlines ??= [];
     while (view.layerShadows.length < view.annexes.length) {
-      const shadow = makePiece(), outline = makePiece();
+      const shadow = makeMaskPiece(), outline = makePiece();
       view.layerShadows.push(shadow); view.layerOutlines.push(outline);
       view.group.add(shadow.mesh, outline.mesh);
     }
     if (isBuilding(entity.kind)) {
       view.layerDamage ??= [];
       while (view.layerDamage.length < view.annexes.length) {
-        const damage = makePiece();
+        const damage = makeMaskPiece();
         view.layerDamage.push(damage); view.group.add(damage.mesh);
       }
     }
@@ -2228,4 +2327,5 @@ export function updateEntityView(
       shadowPiece.mesh.visible = false;
     }
   }
+  recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
 }

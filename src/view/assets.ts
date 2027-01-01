@@ -1,9 +1,9 @@
 import * as THREE from 'three/webgpu';
 import { skinFamilies, type SkinFamily } from './skins';
-import { SpriteResidency } from './sprite-residency';
+import { SpriteResidency, spriteCachePolicy } from './sprite-residency';
 import { expandAtlasFrames } from './atlas-metadata';
 import { composeNativeWindows, type NativeWindowAtlas } from './blend-windows';
-import { bcSupported, forcePng, loadBcTexture, uploadBcTexture, type BcRenderer } from './bc-pages';
+import { bcCapabilities, forcePng, hasGpuUploadBackend, loadBcTexture, uploadBcTexture, type BcRenderer } from './bc-pages';
 
 /** A frame's box on its page, in the page's pixels; `page` indexes `Atlas.pages` and is absent on a one-page atlas. */
 export type Frame = { x: number; y: number; w: number; h: number; cx: number; cy: number; page?: number };
@@ -584,22 +584,58 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
     }
   }
   const textures = new Map<string, THREE.Texture>();
+  // Collect scatter image URLs:
+  // - `scatterShadowImages` stay PNG because `scatter.ts` draws them with plain `MeshBasicMaterial`.
+  // - `pinnedScatterImages` (static map-lifetime decoration bodies + shadows, ~2–5 MiB/biome)
+  //   stay pinned in `textures` like terrain/water so paused ticks that skip `fillScatter()`
+  //   never evict a still-visible scatter mesh's backing texture.
+  const scatterShadowImages = new Set<string>();
+  const pinnedScatterImages = new Set<string>();
+  const scatterKeys = new Set<string>();
+  for (const slot of Object.values(manifest.terrain ?? {})) {
+    for (const row of slot.scatter ?? []) {
+      if (row.key) scatterKeys.add(row.key);
+    }
+  }
+  for (const [key, entity] of Object.entries(manifest.entities)) {
+    if (entity.category !== 'decoration' && !scatterKeys.has(key)) continue;
+    const body = entity.atlases?.['idle'];
+    if (body) {
+      for (const page of [body, ...(body.pages ?? [])]) pinnedScatterImages.add(page.image);
+    }
+    const shadow = entity.atlases?.['idle-shadow'];
+    if (shadow) {
+      for (const page of [shadow, ...(shadow.pages ?? [])]) {
+        scatterShadowImages.add(page.image);
+        pinnedScatterImages.add(page.image);
+      }
+    }
+  }
+
+  const caps = renderer && !forcePng(search) ? bcCapabilities(renderer) : { bc1: false, bc4: false };
   // Index after profile expansion; annexes and particle flipbooks are sprite
-  // pages too. BC4 masks retain their PNG white-RGB/alpha coverage semantics.
-  const bcPages = new Map<string, { image: string; format: 'bc1'; size: [number, number] }>();
-  const indexAtlas = (atlas: Atlas) => {
+  // pages too. Shadow and damage layers use GPU-compressed BC4 through
+  // `makeMaskPiece`'s red-channel node shader when RGTC/BC is supported.
+  const bcPages = new Map<string, { image: string; format: 'bc1' | 'bc4'; size: [number, number] }>();
+  const indexAtlas = (atlas: Atlas, atlasKey?: string) => {
+    const isBc4Mask = atlasKey !== undefined && (atlasKey.endsWith('-shadow') || atlasKey.endsWith('-damage'));
     for (const page of [atlas, ...(atlas.pages ?? [])]) {
-      if (page.bc?.format === 'bc1') bcPages.set(page.image, { ...page.bc, format: 'bc1', size: page.size });
+      if (page.bc?.format === 'bc1' && caps.bc1) {
+        bcPages.set(page.image, { ...page.bc, format: 'bc1', size: page.size });
+      } else if (page.bc?.format === 'bc4' && caps.bc4 && isBc4Mask && !scatterShadowImages.has(page.image)) {
+        bcPages.set(page.image, { ...page.bc, format: 'bc4', size: page.size });
+      }
     }
   };
   for (const entity of Object.values(manifest.entities)) {
     for (const part of [entity, ...(entity.annexes ?? [])]) {
-      Object.values(part.atlases ?? {}).forEach(indexAtlas);
+      for (const [atlasKey, atlas] of Object.entries(part.atlases ?? {})) indexAtlas(atlas, atlasKey);
     }
   }
   for (const particle of Object.values(manifest.particles ?? {})) indexAtlas(particle.atlas);
-  const useBc = renderer && bcSupported(renderer) && !forcePng(search);
-  const spriteResidency = new SpriteResidency(textures);
+  const spriteResidency = new SpriteResidency(textures, undefined, spriteCachePolicy(renderer));
+  const uploadPacer = new TextureUploadPacer();
+  const canPreuploadPng = hasGpuUploadBackend(renderer);
   const loader = new THREE.TextureLoader();
   const jobs: Promise<void>[] = [];
   // Sprite pages load on demand (`spriteTexture`); this is what a miss starts.
@@ -624,12 +660,16 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
   };
   const startTexture = (image: string) => {
     const loadPage = async () => {
-      const bc = useBc && bcPages.get(image);
+      const bc = bcPages.get(image);
       let texture: THREE.Texture | undefined = bc ? await loadBcTexture(
-        CONTENT_BASE + bc.image, bc.format, bc.size, texture => uploadBcTexture(renderer!, texture),
+        CONTENT_BASE + bc.image, bc.format, bc.size,
+        compressed => uploadPacer.enqueue(
+          bc.size[0] * bc.size[1] / 2,
+          () => uploadBcTexture(renderer!, compressed),
+        ),
       ) : undefined;
       if (!texture) {
-        texture = await loader.loadAsync(CONTENT_BASE + image);
+        texture = await loadPngTexture(CONTENT_BASE + image, loader);
         texture.colorSpace = THREE.SRGBColorSpace;
         // Half-texel UV insets prevent neighbouring frame bleed. Mipmaps
         // would mix atlas frames; x2 art at half size uses a 2x2 box filter.
@@ -638,8 +678,23 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
         texture.generateMipmaps = false;
         // Player-colour RGB is lookup data, not an sRGB picture.
         if (/-playercolor(-p\d+)?\.png$/.test(image)) texture.colorSpace = THREE.NoColorSpace;
+        // Pre-upload PNG textures in the paced per-frame queue before publishing
+        // so `_renderTransparents -> _init -> texSubImage2D` never stalls a frame.
+        if (canPreuploadPng) {
+          const img = texture.image as { width?: number; height?: number; close?: () => void } | null | undefined;
+          const pngBytes = (img?.width ?? 0) * (img?.height ?? 0) * 4;
+          try {
+            await uploadPacer.enqueue(pngBytes, () => { renderer!.initTexture(texture!); });
+          } catch (error) {
+            texture.dispose();
+            if (typeof img?.close === 'function') img.close();
+            texture.source.data = null;
+            throw error;
+          }
+        }
       }
-      spriteResidency.add(image, texture);
+      if (pinnedScatterImages.has(image)) textures.set(image, texture);
+      else spriteResidency.add(image, texture);
       failedAt.delete(image);
     };
     void loadPage().catch(error => {
@@ -797,6 +852,120 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
     foam: manifest.foam?.diag?.length ? manifest.foam : undefined,
     textures, loadTexture, spriteResidency, playerColors, playerRamps, blends, particles: manifest.particles,
   };
+}
+
+async function loadPngTexture(url: string, loader: THREE.TextureLoader): Promise<THREE.Texture> {
+  if (typeof createImageBitmap !== 'function' || typeof fetch !== 'function') {
+    return loader.loadAsync(url);
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  const blob = await response.blob();
+  // Decode and flip rows off the main thread without premultiplying alpha or
+  // altering data channels (playercolor RGB is greyscale LUT data). With rows
+  // already bottom-up, `flipY = false` matches HTMLImageElement's uploaded row
+  // order on both WebGL2 and WebGPU without triggering a shader UV flip variant.
+  const bitmap = await createImageBitmap(blob, {
+    imageOrientation: 'flipY',
+    premultiplyAlpha: 'none',
+    colorSpaceConversion: 'none',
+  });
+  const texture = new THREE.Texture(bitmap);
+  texture.flipY = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export interface UploadPacerOptions {
+  /** Stop starting more GPU uploads in a frame once this CPU time elapses. */
+  maxMsPerFrame?: number;
+  /** Stop starting more GPU uploads in a frame once this byte volume is queued. */
+  maxBytesPerFrame?: number;
+  now?: () => number;
+  schedule?: (cb: () => void) => void;
+}
+
+interface UploadTask {
+  bytes: number;
+  run: () => void | Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
+function defaultFrameScheduler(cb: () => void): void {
+  if (typeof requestAnimationFrame !== 'function') {
+    cb();
+    return;
+  }
+  let fired = false;
+  const once = () => {
+    if (fired) return;
+    fired = true;
+    clearTimeout(timer);
+    cancelAnimationFrame(raf);
+    cb();
+  };
+  const raf = requestAnimationFrame(once);
+  // Safety fallback if the browser throttles/suspends rAF in a hidden tab.
+  const timer = setTimeout(once, 50);
+}
+
+/** Per-frame GPU texture upload pacer. Guarantees at least one upload per frame
+ * so huge atlases never starve, then defers remaining work to the next frame
+ * once either the CPU-time (4 ms) or byte-volume (16 MiB) budget is reached. */
+export class TextureUploadPacer {
+  private queue: UploadTask[] = [];
+  private scheduled = false;
+  private maxMsPerFrame: number;
+  private maxBytesPerFrame: number;
+  private now: () => number;
+  private schedule: (cb: () => void) => void;
+
+  constructor(options: UploadPacerOptions = {}) {
+    this.maxMsPerFrame = options.maxMsPerFrame ?? 4;
+    this.maxBytesPerFrame = options.maxBytesPerFrame ?? 16 * 1024 * 1024;
+    this.now = options.now ?? (() => performance.now());
+    this.schedule = options.schedule ?? defaultFrameScheduler;
+  }
+
+  enqueue(bytes: number, run: () => void | Promise<void>): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.queue.push({ bytes: Math.max(0, bytes), run, resolve, reject });
+      if (!this.scheduled) {
+        this.scheduled = true;
+        this.schedule(() => this.drain());
+      }
+    });
+  }
+
+  private drain(): void {
+    this.scheduled = false;
+    const start = this.now();
+    let uploadedBytes = 0;
+    let count = 0;
+    while (this.queue.length > 0) {
+      if (count > 0 && (this.now() - start >= this.maxMsPerFrame || uploadedBytes >= this.maxBytesPerFrame)) {
+        break;
+      }
+      const task = this.queue.shift()!;
+      count++;
+      uploadedBytes += task.bytes;
+      try {
+        const result = task.run();
+        if (result && typeof (result as Promise<void>).then === 'function') {
+          (result as Promise<void>).then(task.resolve, task.reject);
+        } else {
+          task.resolve();
+        }
+      } catch (error) {
+        task.reject(error);
+      }
+    }
+    if (this.queue.length > 0 && !this.scheduled) {
+      this.scheduled = true;
+      this.schedule(() => this.drain());
+    }
+  }
 }
 
 export async function loadUiAssets(): Promise<UiAssets | undefined> {
