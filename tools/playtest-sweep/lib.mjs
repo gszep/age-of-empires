@@ -181,7 +181,7 @@ export function findFloatTailLiterals(texts) {
   const hits = [];
   for (const text of texts) {
     if (typeof text !== 'string') continue;
-    const match = FLOAT_TAIL_RE.exec(text);
+    const match = text.match(FLOAT_TAIL_RE);
     if (match) hits.push(match[0]);
   }
   return hits;
@@ -415,4 +415,231 @@ export function shadowDip(values) {
   const median = sorted[Math.floor(sorted.length / 2)];
   const min = sorted[0];
   return { median, min, dip: median - min };
+}
+
+/**
+ * Single-tick displacement ceiling in tiles (#371). At 20 ticks/s, a Dark Age
+ * villager walks `0.8 / 20 = 0.04` tiles/tick and a scout cavalry `1.55 / 20 =
+ * 0.0775` tiles/tick; single-tick displacements above `0.20` tiles catch camp
+ * crowd shoves (like #371's 0.24-tile jump beside a busy lumber camp) and
+ * pathing teleports that 50-tick coarse soak snapshots would smooth over.
+ */
+export const SINGLE_TICK_JUMP_THRESHOLD = 0.20;
+
+/** Dark Age buildings that count toward AoE2's 2-building Feudal prerequisite. */
+export const QUALIFYING_DARK_AGE_BUILDINGS = [
+  'barracks',
+  'mill',
+  'lumber-camp',
+  'mining-camp',
+  'dock',
+  'settlement',
+];
+
+const DEFAULT_MOBILE_KINDS = new Set([
+  'villager',
+  'scout-cavalry',
+  'militia',
+  'man-at-arms',
+  'long-swordsman',
+  'two-handed-swordsman',
+  'champion',
+  'spearman',
+  'pikeman',
+  'archer',
+  'crossbowman',
+  'arbalester',
+  'skirmisher',
+  'elite-skirmisher',
+  'cavalry-archer',
+  'knight',
+  'cavalier',
+  'light-cavalry',
+  'battering-ram',
+  'capped-ram',
+  'siege-ram',
+  'mangonel',
+  'onager',
+  'scorpion',
+  'trebuchet',
+  'fishing-ship',
+  'galley',
+  'war-galley',
+  'galleon',
+  'fire-ship',
+  'transport-ship',
+  'trade-cart',
+  'trade-cog',
+  'monk',
+  'king',
+  'sheep',
+  'dat-unit-2550',
+  'dat-unit-2588',
+  'dat-unit-2552',
+  'dat-unit-2554',
+]);
+
+/**
+ * Per-tick motion-jump tracker (#371). Call `.step(state.tick, state.entities)`
+ * after every single `stepGame(state)` tick.
+ *
+ * Excludes newly spawned units on their birth tick and garrisoned units while
+ * inside a carrier/building (plus their ungarrison exit tick, since they were
+ * not on-map on `tick - 1`), while catching any continuous on-map unit that
+ * jumps more than `threshold` tiles in one simulation tick.
+ */
+export function createMotionJumpTracker({
+  threshold = SINGLE_TICK_JUMP_THRESHOLD,
+  isMobileUnit = entity => !entity.dead && entity.owner !== 0 && DEFAULT_MOBILE_KINDS.has(entity.kind),
+} = {}) {
+  let lastTick = null;
+  let sampledTicks = 0;
+  let missedTicks = 0;
+  let maxDisplacement = 0;
+  let maxSample = null;
+  let prevOnMap = new Map();
+  const violations = [];
+
+  return {
+    step(tick, entities) {
+      const garrisonedIds = new Set();
+      for (const entity of entities) {
+        if (Array.isArray(entity.garrison)) {
+          for (const passenger of entity.garrison) {
+            if (passenger && typeof passenger.id === 'number') garrisonedIds.add(passenger.id);
+          }
+        }
+      }
+      const isConsecutive = lastTick !== null && tick === lastTick + 1;
+      if (lastTick !== null && tick > lastTick + 1) {
+        missedTicks += tick - lastTick - 1;
+      }
+
+      const nextOnMap = new Map();
+      for (const entity of entities) {
+        if (!entity || entity.dead || garrisonedIds.has(entity.id) || !entity.position) continue;
+        if (!isMobileUnit(entity)) continue;
+        const pos = { x: entity.position.x, y: entity.position.y };
+        if (isConsecutive && prevOnMap.has(entity.id)) {
+          const prev = prevOnMap.get(entity.id);
+          const displacement = Math.hypot(pos.x - prev.x, pos.y - prev.y);
+          const rounded = Math.round(displacement * 10000) / 10000;
+          if (displacement > maxDisplacement) {
+            maxDisplacement = displacement;
+            maxSample = {
+              tick,
+              id: entity.id,
+              kind: entity.kind,
+              owner: entity.owner,
+              displacement: rounded,
+            };
+          }
+          if (displacement > threshold) {
+            violations.push({
+              tick,
+              id: entity.id,
+              kind: entity.kind,
+              owner: entity.owner,
+              displacement: rounded,
+              activity: entity.activity ?? 'unknown',
+              order: typeof entity.order === 'string' ? entity.order : (entity.order?.kind ?? 'idle'),
+              from: { x: Math.round(prev.x * 1000) / 1000, y: Math.round(prev.y * 1000) / 1000 },
+              to: { x: Math.round(pos.x * 1000) / 1000, y: Math.round(pos.y * 1000) / 1000 },
+            });
+          }
+        }
+        nextOnMap.set(entity.id, pos);
+      }
+
+      prevOnMap = nextOnMap;
+      lastTick = tick;
+      sampledTicks++;
+    },
+
+    summary() {
+      return {
+        threshold,
+        sampledTicks,
+        missedTicks,
+        maxDisplacement: Math.round(maxDisplacement * 10000) / 10000,
+        maxSample,
+        violations,
+      };
+    },
+  };
+}
+
+/**
+ * Pure evaluator for an earned Dark -> Feudal progression + per-tick #371
+ * motion-jump audit trace. Fails closed if resources were injected out-of-band,
+ * fewer than 2 qualifying Dark Age buildings completed, Feudal research never
+ * started/finished, any tick was skipped, or any single-tick jump exceeded the
+ * threshold.
+ */
+export function evaluateEarnedFeudalAudit(trace) {
+  const qualifying = trace.qualifyingBuildings ?? [];
+  const distinctQualifying = [...new Set(qualifying)];
+  const jumps = trace.jumpSummary?.violations ?? [];
+  const missedTicks = trace.jumpSummary?.missedTicks ?? 0;
+  const maxStep = trace.jumpSummary?.maxDisplacement ?? 0;
+  const threshold = trace.jumpSummary?.threshold ?? SINGLE_TICK_JUMP_THRESHOLD;
+
+  const startedInDarkAge = trace.startAge === 0;
+  const noResourceInjection = (trace.injectedResources ?? 0) === 0
+    && (trace.startingFood ?? 200) < 500;
+  const enoughQualifyingBuildings = distinctQualifying.length >= 2 || qualifying.length >= 2;
+  const feudalStarted = trace.feudalCommandAccepted === true
+    && Number.isFinite(trace.feudalStartedTick);
+  const reachedFeudal = (trace.finalAge ?? 0) >= 1
+    && Number.isFinite(trace.feudalCompletedTick);
+  const progressionOk = startedInDarkAge
+    && noResourceInjection
+    && enoughQualifyingBuildings
+    && feudalStarted
+    && reachedFeudal;
+
+  const noMotionJumps = jumps.length === 0 && missedTicks === 0 && (trace.jumpSummary?.sampledTicks ?? 0) > 0;
+  const ok = progressionOk && noMotionJumps;
+
+  const reasons = [];
+  if (!startedInDarkAge) reasons.push(`startAge=${trace.startAge} (expected 0)`);
+  if (!noResourceInjection) {
+    reasons.push(`injectedResources=${trace.injectedResources ?? 0}, startingFood=${trace.startingFood}`);
+  }
+  if (!enoughQualifyingBuildings) {
+    reasons.push(`qualifying Dark Age buildings=[${qualifying.join(', ') || 'none'}] (need >= 2)`);
+  }
+  if (!feudalStarted) reasons.push('feudal-age research never started via public command');
+  if (!reachedFeudal) {
+    reasons.push(`finalAge=${trace.finalAge} after ${trace.ticksElapsed} ticks (feudalCompletedTick=${trace.feudalCompletedTick ?? 'never'})`);
+  }
+
+  const progressionDetail = progressionOk
+    ? `Feudal started tick ${trace.feudalStartedTick}, reached age ${trace.finalAge} at tick ${trace.feudalCompletedTick} `
+      + `(${((trace.feudalCompletedTick ?? 0) / 20).toFixed(1)}s), villagers=${trace.finalVillagers ?? '?'}, `
+      + `qualifying=[${distinctQualifying.join(', ')}], busyCampTicks=${trace.woodCampBusyTicks ?? 0}, injected=0`
+    : `earned Feudal failed: ${reasons.join('; ')}`;
+
+  const jumpDetail = noMotionJumps
+    ? `0 jumps > ${threshold.toFixed(2)} tiles across ${trace.jumpSummary?.sampledTicks ?? 0} consecutive ticks `
+      + `(max step ${maxStep.toFixed(4)} tiles${trace.jumpSummary?.maxSample ? ` by ${trace.jumpSummary.maxSample.kind}#${trace.jumpSummary.maxSample.id} at tick ${trace.jumpSummary.maxSample.tick}` : ''})`
+    : missedTicks > 0
+      ? `motion tracker missed ${missedTicks} ticks (must inspect every single tick)`
+      : jumps.length > 0
+        ? `${jumps.length} single-tick jumps > ${threshold.toFixed(2)} tiles; first at tick ${jumps[0].tick}: `
+          + `${jumps[0].kind}#${jumps[0].id} moved ${jumps[0].displacement} tiles `
+          + `(${jumps[0].from.x},${jumps[0].from.y} -> ${jumps[0].to.x},${jumps[0].to.y}, activity=${jumps[0].activity}, order=${jumps[0].order})`
+        : 'no ticks sampled';
+
+  return {
+    ok,
+    progressionOk,
+    noMotionJumps,
+    noResourceInjection,
+    enoughQualifyingBuildings,
+    feudalStarted,
+    reachedFeudal,
+    progressionDetail,
+    jumpDetail,
+  };
 }

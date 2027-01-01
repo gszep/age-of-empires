@@ -643,92 +643,176 @@ function candidateOrder(
     Math.min(ctx.height - 1, Math.floor(centre.y) + far));
 }
 
+let candidateSeenMarks = new Int32Array(16_384);
+let candidateSeenEpoch = 0;
+let candidatePickBuf = new Int32Array(4_096);
+
 function candidateOrderBox(
   ctx: MapgenContext, minX: number, minY: number, maxX: number, maxY: number,
+  matchTerrain?: { readonly grid: readonly number[]; readonly over: number },
 ): number[] {
   const spanX = maxX - minX + 1;
   const spanY = maxY - minY + 1;
-  const count = spanX * spanY;
-  if (count <= 0) return [];
-  const extra = Math.floor(count / 4);
-  const stamp = new Int32Array(count);
-  const bySeq = new Int32Array(count + extra);
-  let sequence = 0;
-  for (let dy = 0; dy < spanY; dy++) {
-    const row = (minY + dy) * ctx.width + minX;
-    for (let dx = 0; dx < spanX; dx++) {
-      const idx = dy * spanX + dx;
-      stamp[idx] = sequence;
-      bySeq[sequence++] = row + dx;
+  if (spanX <= 0 || spanY <= 0) return [];
+  const width = ctx.width;
+  const total = spanX * spanY;
+  const picksCount = Math.floor(total / 4);
+  const maxIndex = Math.max(width * ctx.height, maxY * width + maxX + 1);
+  if (candidateSeenMarks.length < maxIndex) {
+    candidateSeenMarks = new Int32Array(maxIndex);
+    candidateSeenEpoch = 0;
+  }
+  if (++candidateSeenEpoch >= 0x7ffffff0) {
+    candidateSeenMarks.fill(0);
+    candidateSeenEpoch = 1;
+  }
+  const epoch = candidateSeenEpoch;
+  if (candidatePickBuf.length < picksCount) {
+    candidatePickBuf = new Int32Array(picksCount);
+  }
+  for (let i = 0; i < picksCount; i++) {
+    const x = minX + randInt(ctx.rng, spanX);
+    const y = minY + randInt(ctx.rng, spanY);
+    candidatePickBuf[i] = y * width + x;
+  }
+  if (matchTerrain) {
+    const { grid, over } = matchTerrain;
+    const filtered: number[] = [];
+    for (let i = picksCount - 1; i >= 0; i--) {
+      const tile = candidatePickBuf[i];
+      if (candidateSeenMarks[tile] !== epoch) {
+        candidateSeenMarks[tile] = epoch;
+        if (grid[tile] === over) filtered.push(tile);
+      }
+    }
+    for (let y = maxY; y >= minY; y--) {
+      const row = y * width;
+      for (let x = maxX; x >= minX; x--) {
+        const tile = row + x;
+        if (candidateSeenMarks[tile] !== epoch && grid[tile] === over) {
+          filtered.push(tile);
+        }
+      }
+    }
+    return filtered;
+  }
+  const out = new Array<number>(total);
+  let outIdx = 0;
+  for (let i = picksCount - 1; i >= 0; i--) {
+    const tile = candidatePickBuf[i];
+    if (candidateSeenMarks[tile] !== epoch) {
+      candidateSeenMarks[tile] = epoch;
+      out[outIdx++] = tile;
     }
   }
-  for (let i = extra; i > 0; i--) {
-    const dx = randInt(ctx.rng, spanX);
-    const dy = randInt(ctx.rng, spanY);
-    const idx = dy * spanX + dx;
-    stamp[idx] = sequence;
-    bySeq[sequence++] = (minY + dy) * ctx.width + (minX + dx);
-  }
-  const out = new Array<number>(count);
-  let k = 0;
-  for (let s = sequence - 1; s >= 0; s--) {
-    const tile = bySeq[s];
-    const tx = tile % ctx.width;
-    const ty = (tile - tx) / ctx.width;
-    if (stamp[(ty - minY) * spanX + (tx - minX)] === s) out[k++] = tile;
+  for (let y = maxY; y >= minY; y--) {
+    const row = y * width;
+    for (let x = maxX; x >= minX; x--) {
+      const tile = row + x;
+      if (candidateSeenMarks[tile] !== epoch) {
+        out[outIdx++] = tile;
+      }
+    }
   }
   return out;
 }
 
 /** Inside the per-axis exclusion square of any start -- the original tests
  * each axis alone, so the shape really is a square, not a disc. */
-const tooClose = (starts: Point[], x: number, y: number, near: number): boolean =>
-  starts.some(s => Math.abs(s.x - (x + 0.5)) < near && Math.abs(s.y - (y + 0.5)) < near);
+function tooClose(starts: readonly Point[], x: number, y: number, near: number): boolean {
+  const px = x + 0.5, py = y + 0.5;
+  for (let i = 0; i < starts.length; i++) {
+    const s = starts[i];
+    if (Math.abs(s.x - px) < near && Math.abs(s.y - py) < near) return true;
+  }
+  return false;
+}
 
-interface FrontierNode { cost: number; sequence: number; x: number; y: number }
+interface PoppedFrontier { cost: number; x: number; y: number }
 
 /** Pop the cheapest frontier tile; the sequence makes the order total. */
 class Frontier {
-  private heap: FrontierNode[] = [];
+  private costs = new Float64Array(128);
+  private seqs = new Int32Array(128);
+  private xs = new Int32Array(128);
+  private ys = new Int32Array(128);
+  private length = 0;
   private sequence = 0;
-  get size(): number { return this.heap.length; }
+  private readonly popped: PoppedFrontier = { cost: 0, x: 0, y: 0 };
+
+  get size(): number { return this.length; }
+
   push(x: number, y: number, cost: number): void {
-    const node = { cost, sequence: this.sequence++, x, y };
-    const heap = this.heap;
-    heap.push(node);
-    let i = heap.length - 1;
+    const seq = this.sequence++;
+    let i = this.length;
+    if (i === this.costs.length) {
+      const nextCap = i * 2;
+      const nc = new Float64Array(nextCap); nc.set(this.costs); this.costs = nc;
+      const ns = new Int32Array(nextCap); ns.set(this.seqs); this.seqs = ns;
+      const nx = new Int32Array(nextCap); nx.set(this.xs); this.xs = nx;
+      const ny = new Int32Array(nextCap); ny.set(this.ys); this.ys = ny;
+    }
+    const { costs, seqs, xs, ys } = this;
+    this.length = i + 1;
     while (i > 0) {
       const parent = (i - 1) >> 1;
-      if (!lessThan(heap[i], heap[parent])) break;
-      [heap[i], heap[parent]] = [heap[parent], heap[i]];
+      const pCost = costs[parent], pSeq = seqs[parent];
+      if (cost !== pCost ? cost >= pCost : seq >= pSeq) break;
+      costs[i] = pCost;
+      seqs[i] = pSeq;
+      xs[i] = xs[parent];
+      ys[i] = ys[parent];
       i = parent;
     }
+    costs[i] = cost;
+    seqs[i] = seq;
+    xs[i] = x;
+    ys[i] = y;
   }
-  pop(): FrontierNode | undefined {
-    const heap = this.heap;
-    if (!heap.length) return undefined;
-    const top = heap[0];
-    const last = heap.pop()!;
-    if (heap.length) {
-      heap[0] = last;
+
+  pop(): PoppedFrontier | undefined {
+    const len = this.length;
+    if (!len) return undefined;
+    const { costs, seqs, xs, ys, popped } = this;
+    popped.cost = costs[0];
+    popped.x = xs[0];
+    popped.y = ys[0];
+    const newLen = len - 1;
+    this.length = newLen;
+    if (newLen > 0) {
+      const lastCost = costs[newLen];
+      const lastSeq = seqs[newLen];
+      const lastX = xs[newLen];
+      const lastY = ys[newLen];
       let i = 0;
-      for (;;) {
-        const left = 2 * i + 1;
-        const right = left + 1;
-        let smallest = i;
-        if (left < heap.length && lessThan(heap[left], heap[smallest])) smallest = left;
-        if (right < heap.length && lessThan(heap[right], heap[smallest])) smallest = right;
-        if (smallest === i) break;
-        [heap[i], heap[smallest]] = [heap[smallest], heap[i]];
-        i = smallest;
+      const half = newLen >> 1;
+      while (i < half) {
+        let best = (i << 1) + 1;
+        const right = best + 1;
+        let bCost = costs[best], bSeq = seqs[best];
+        if (right < newLen) {
+          const rCost = costs[right], rSeq = seqs[right];
+          if (rCost !== bCost ? rCost < bCost : rSeq < bSeq) {
+            best = right;
+            bCost = rCost;
+            bSeq = rSeq;
+          }
+        }
+        if (lastCost !== bCost ? lastCost < bCost : lastSeq < bSeq) break;
+        costs[i] = bCost;
+        seqs[i] = bSeq;
+        xs[i] = xs[best];
+        ys[i] = ys[best];
+        i = best;
       }
+      costs[i] = lastCost;
+      seqs[i] = lastSeq;
+      xs[i] = lastX;
+      ys[i] = lastY;
     }
-    return top;
+    return popped;
   }
 }
-
-const lessThan = (a: FrontierNode, b: FrontierNode): boolean =>
-  a.cost !== b.cost ? a.cost < b.cost : a.sequence < b.sequence;
 
 const STEPS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 
@@ -752,6 +836,7 @@ function growClumps(
   ctx: MapgenContext, mask: Uint8Array, seeds: { x: number; y: number }[],
   tiles: number, accept: (x: number, y: number) => boolean, clumping = TERRAIN_CLUMPING,
 ): number {
+  const width = ctx.width, height = ctx.height;
   const frontiers = seeds.map(seed => {
     const frontier = new Frontier();
     frontier.push(seed.x, seed.y, 0);
@@ -761,32 +846,40 @@ function growClumps(
   let grew = true;
   while (placed < tiles && grew) {
     grew = false;
-    for (const frontier of frontiers) {
+    for (let f = 0; f < frontiers.length; f++) {
       if (placed >= tiles) break;
+      const frontier = frontiers[f];
       const next = frontier.pop();
       if (!next) continue;
       grew = true;
-      const tile = next.y * ctx.width + next.x;
+      const x = next.x, y = next.y;
+      const tile = y * width + x;
       if (mask[tile]) continue;
-      if (!accept(next.x, next.y)) continue;
+      if (!accept(x, y)) continue;
       mask[tile] = 1;
       placed++;
       let neighbours = 1;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
-          const nx = next.x + dx;
-          const ny = next.y + dy;
-          if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) continue;
-          if (mask[ny * ctx.width + nx]) neighbours++;
+      if (x >= 2 && x < width - 2 && y >= 2 && y < height - 2) {
+        for (let dy = -2; dy <= 2; dy++) {
+          const row = (y + dy) * width + x;
+          neighbours += mask[row - 2] + mask[row - 1] + mask[row] + mask[row + 1] + mask[row + 2];
+        }
+      } else {
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          const row = ny * width;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx;
+            if (nx >= 0 && nx < width && mask[row + nx]) neighbours++;
+          }
         }
       }
       const cost = 250 - clumping * neighbours;
-      for (const [dx, dy] of STEPS) {
-        const nx = next.x + dx;
-        const ny = next.y + dy;
-        if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height) continue;
-        if (!mask[ny * ctx.width + nx]) frontier.push(nx, ny, cost + randInt(ctx.rng, 100));
-      }
+      if (x + 1 < width && !mask[tile + 1]) frontier.push(x + 1, y, cost + randInt(ctx.rng, 100));
+      if (x - 1 >= 0 && !mask[tile - 1]) frontier.push(x - 1, y, cost + randInt(ctx.rng, 100));
+      if (y + 1 < height && !mask[tile + width]) frontier.push(x, y + 1, cost + randInt(ctx.rng, 100));
+      if (y - 1 >= 0 && !mask[tile - width]) frontier.push(x, y - 1, cost + randInt(ctx.rng, 100));
     }
   }
   return placed;
@@ -810,29 +903,53 @@ export function cleanMask(
     changed = false;
     for (let pass = 0; pass < 2; pass++) {
       for (let y = 0; y < height; y++) {
+        const row = y * width;
+        const innerY = y > 0 && y < height - 1;
         for (let x = 0; x < width; x++) {
-          if (mask[y * width + x]) continue;
-          const n = at(x, y - 1);
-          const s = at(x, y + 1);
-          const w = at(x - 1, y);
-          const e = at(x + 1, y);
+          const idx = row + x;
+          if (mask[idx]) continue;
           let fill = false;
-          if (pass === 0) {
-            fill = (n && s) || (w && e);
+          if (innerY && x > 0 && x < width - 1) {
+            const n = mask[idx - width] === 1;
+            const s = mask[idx + width] === 1;
+            const w = mask[idx - 1] === 1;
+            const e = mask[idx + 1] === 1;
+            if (pass === 0) {
+              fill = (n && s) || (w && e);
+            } else {
+              const nw = mask[idx - width - 1] === 1;
+              const ne = mask[idx - width + 1] === 1;
+              const sw = mask[idx + width - 1] === 1;
+              const se = mask[idx + width + 1] === 1;
+              // Each case is two set tiles joined only around this corner.
+              fill =
+                (nw && ((ne && !n) || (e && !ne) || (sw && !w) || (s && !sw) || (se && !s && !e)))
+                || (ne && ((nw && !n) || (w && !nw) || (se && !e) || (s && !se) || (sw && !w && !s)))
+                || (se && ((ne && !e) || (n && !ne) || (sw && !s) || (w && !sw) || (nw && !w && !n)))
+                || (sw && ((nw && !w) || (n && !nw) || (se && !s) || (e && !se) || (ne && !e && !n)));
+            }
           } else {
-            const nw = at(x - 1, y - 1);
-            const ne = at(x + 1, y - 1);
-            const sw = at(x - 1, y + 1);
-            const se = at(x + 1, y + 1);
-            // Each case is two set tiles joined only around this corner.
-            fill =
-              (nw && ((ne && !n) || (e && !ne) || (sw && !w) || (s && !sw) || (se && !s && !e)))
-              || (ne && ((nw && !n) || (w && !nw) || (se && !e) || (s && !se) || (sw && !w && !s)))
-              || (se && ((ne && !e) || (n && !ne) || (sw && !s) || (w && !sw) || (nw && !w && !n)))
-              || (sw && ((nw && !w) || (n && !nw) || (se && !s) || (e && !se) || (ne && !e && !n)));
+            const n = at(x, y - 1);
+            const s = at(x, y + 1);
+            const w = at(x - 1, y);
+            const e = at(x + 1, y);
+            if (pass === 0) {
+              fill = (n && s) || (w && e);
+            } else {
+              const nw = at(x - 1, y - 1);
+              const ne = at(x + 1, y - 1);
+              const sw = at(x - 1, y + 1);
+              const se = at(x + 1, y + 1);
+              // Each case is two set tiles joined only around this corner.
+              fill =
+                (nw && ((ne && !n) || (e && !ne) || (sw && !w) || (s && !sw) || (se && !s && !e)))
+                || (ne && ((nw && !n) || (w && !nw) || (se && !e) || (s && !se) || (sw && !w && !s)))
+                || (se && ((ne && !e) || (n && !ne) || (sw && !s) || (w && !sw) || (nw && !w && !n)))
+                || (sw && ((nw && !w) || (n && !nw) || (se && !s) || (e && !se) || (ne && !e && !n)));
+            }
           }
           if (fill && fillable(x, y)) {
-            mask[y * width + x] = 1;
+            mask[idx] = 1;
             changed = true;
           }
         }
@@ -910,8 +1027,7 @@ function paintBiome(
     // script has several (a biome may set BLEND_C to its own base).
     if (paint === over) continue;
     const on = (x: number, y: number): boolean => terrain[y * ctx.width + x] === over;
-    const order = candidateOrderBox(dressed, 0, 0, ctx.width - 1, ctx.height - 1)
-      .filter(tile => on(tile % ctx.width, Math.floor(tile / ctx.width)));
+    const order = candidateOrderBox(dressed, 0, 0, ctx.width - 1, ctx.height - 1, { grid: terrain, over });
     // `land_percent` is a share of the ground the pass is painting over, not
     // of the whole board. The two readings barely differ for a pass over the
     // base terrain, which is most of the map, and differ enormously for one
@@ -975,10 +1091,107 @@ export function descriptorForMapgen(descriptor: MapDescriptor, version?: MapgenC
     : descriptor;
 }
 
+/** Per-tile spatial memoization around `ctx.free`/`ctx.place` so placing
+ * thousands of forest/baked trees never triggers O(N²) linear entity scans on
+ * open ground while delegating every invalidated cell to the caller's exact
+ * `ctx.free` predicate. */
+function withSpatialFreeCache(rawCtx: MapgenContext): {
+  ctx: MapgenContext;
+  warmAll(): void;
+  warmOpen(mask: Uint8Array): void;
+} {
+  const { width, height } = rawCtx;
+  const cache = new Int8Array(width * height);
+  const nodes = rawCtx.nodes ?? FALLBACK_RULES.nodes;
+  const freeTile = (tx: number, ty: number): boolean => {
+    const idx = ty * width + tx;
+    let v = cache[idx];
+    if (v === 0) {
+      v = rawCtx.free(tileCentre(tx, ty)) ? 1 : -1;
+      cache[idx] = v;
+    }
+    return v === 1;
+  };
+  const wrapped: MapgenContext = {
+    ...rawCtx,
+    free(at: Point): boolean {
+      const tx = Math.floor(at.x), ty = Math.floor(at.y);
+      if (tx >= 0 && ty >= 0 && tx < width && ty < height && at.x === tx + 0.5 && at.y === ty + 0.5) {
+        return freeTile(tx, ty);
+      }
+      return rawCtx.free(at);
+    },
+    place(kind: NodeKind | AnimalKind, at: Point): void {
+      rawCtx.place(kind, at);
+      // Kinds missing from `nodes` (the gaia animals) carry no radius this
+      // wrapper can read, and an owned ruleset may deal one wider than the
+      // half-tile centre fast path assumes -- so drop every cached verdict
+      // rather than risk a stale `free` (audit note: animal-radius assumption).
+      if (!Object.hasOwn(nodes, kind)) { cache.fill(0); return; }
+      const r = nodes[kind as NodeKind].radius;
+      const px = Math.floor(at.x), py = Math.floor(at.y);
+      if (r <= 0.5 && at.x === px + 0.5 && at.y === py + 0.5) {
+        if (px >= 0 && py >= 0 && px < width && py < height) cache[py * width + px] = 0;
+      } else {
+        const reach = Math.ceil(0.5 + r);
+        const x0 = Math.max(0, px - reach), x1 = Math.min(width - 1, px + reach);
+        const y0 = Math.max(0, py - reach), y1 = Math.min(height - 1, py + reach);
+        for (let ny = y0; ny <= y1; ny++) {
+          const row = ny * width;
+          for (let nx = x0; nx <= x1; nx++) cache[row + nx] = 0;
+        }
+      }
+    },
+    ...(rawCtx.beforeObjects ? {
+      beforeObjects(layers) {
+        rawCtx.beforeObjects!(layers);
+        cache.fill(0);
+      },
+    } : {}),
+  };
+  return {
+    ctx: wrapped,
+    warmAll() {
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) freeTile(x, y);
+      }
+    },
+    warmOpen(mask: Uint8Array) {
+      let trees = 0;
+      for (let i = 0; i < mask.length; i++) trees += mask[i];
+      if (trees <= 256) return;
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          if (!mask[row + x]) freeTile(x, y);
+        }
+      }
+    },
+  };
+}
+
+function sortByStartDistance(order: number[], width: number, start: Point): number[] {
+  const sx = start.x, sy = start.y;
+  const n = order.length;
+  const dist = new Float64Array(n);
+  const indices = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const tile = order[i];
+    dist[i] = Math.hypot((tile % width) + 0.5 - sx, Math.floor(tile / width) + 0.5 - sy);
+    indices[i] = i;
+  }
+  indices.sort((a, b) => dist[a] - dist[b]);
+  const sorted = new Array<number>(n);
+  for (let i = 0; i < n; i++) sorted[i] = order[indices[i]];
+  return sorted;
+}
+
 export function generateMap(
-  ctx: MapgenContext, descriptor: MapDescriptor, starts: Point[],
+  rawCtx: MapgenContext, descriptor: MapDescriptor, starts: Point[],
   mirror: (p: Point) => Point,
 ): { terrain: number[]; elevation: number[]; landIds: number[] } {
+  const spatial = withSpatialFreeCache(rawCtx);
+  const ctx = spatial.ctx;
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
   const forestV5 = descriptor === BLACK_FOREST_V5;
   const forestV4 = descriptor === BLACK_FOREST_V4 || forestV5;
@@ -1023,6 +1236,7 @@ export function generateMap(
   // objects. The random object pass below still mirrors, which is what keeps
   // the paired evaluation fair on ground that is not.
   if (descriptor.baked) {
+    spatial.warmAll();
     const baked = descriptor.baked;
     for (let y = 0; y < Math.min(ctx.height, baked.height); y++) {
       for (let x = 0; x < Math.min(ctx.width, baked.width); x++) {
@@ -1054,15 +1268,30 @@ export function generateMap(
   // RMS's seven-tile other-zone avoidance. No placement distance is weakened.
   const isletCtx = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0x151e7) } };
   const isletAvoid = new Uint8Array(ctx.width * ctx.height);
+  let isletSeparation: Float64Array | undefined;
+  if (descriptor.resourceIslets?.length) {
+    isletSeparation = new Float64Array(ctx.width * ctx.height);
+    for (let y = 0; y < ctx.height; y++) {
+      const cy = y + 0.5, row = y * ctx.width;
+      for (let x = 0; x < ctx.width; x++) {
+        const cx = x + 0.5;
+        let minD = Infinity;
+        for (let s = 0; s < starts.length; s++) {
+          const d = Math.hypot(cx - starts[s].x, cy - starts[s].y);
+          if (d < minD) minD = d;
+        }
+        isletSeparation[row + x] = minD;
+      }
+    }
+  }
   for (const spec of descriptor.resourceIslets ?? []) {
     const border = Math.ceil(Math.min(ctx.width, ctx.height) * spec.border / 100);
     const room = (x: number, y: number) => Math.min(x - border + 1, y - border + 1,
       ctx.width - border - x, ctx.height - border - y);
     const order = candidateOrderBox(isletCtx, border, border, ctx.width - border - 1, ctx.height - border - 1);
     const candidates = order.filter(i => !isletAvoid[i]);
-    const separation = (i: number) => Math.min(...starts.map(p =>
-      Math.hypot(i % ctx.width + 0.5 - p.x, Math.floor(i / ctx.width) + 0.5 - p.y)));
-    candidates.sort((a, b) => separation(b) - separation(a));
+    const sep = isletSeparation!;
+    candidates.sort((a, b) => sep[b] - sep[a]);
     const seed = candidates.find(i => room(i % ctx.width, Math.floor(i / ctx.width)) >= 4
       && [-3, 0, 3].every(dy => [-3, 0, 3].every(dx => !isletAvoid[i + dy * ctx.width + dx])));
     if (seed === undefined) throw new Error(`no room for resource land ${spec.landId}`);
@@ -1397,6 +1626,7 @@ export function generateMap(
   // which is how a tile on the far side of the centre line got into the mask
   // at all; rather than constrain the mend and leave a pinhole at the seam,
   // the planting refuses to fill a square twice.
+  if (!ctx.beforeObjects) spatial.warmOpen(mask);
   const planted = new Set<number>();
   const plant = (at: Point): void => {
     const tile = Math.floor(at.y) * ctx.width + Math.floor(at.x);
@@ -1439,9 +1669,7 @@ export function generateMap(
   if (forestV4 || arabiaV5) {
     // includes/stragglers.inc: five/player, min distance5, find_closest,
     // spacing4 and forest avoidance2. Tile shuffle ties use the board RNG.
-    const order = candidateOrder(ctx, start, 12).sort((a, b) =>
-      Math.hypot(a % ctx.width + 0.5 - start.x, Math.floor(a / ctx.width) + 0.5 - start.y)
-      - Math.hypot(b % ctx.width + 0.5 - start.x, Math.floor(b / ctx.width) + 0.5 - start.y));
+    const order = sortByStartDistance(candidateOrder(ctx, start, 12), ctx.width, start);
     const chosen: Point[] = [];
     for (const tile of order) {
       if (chosen.length === 5) break;
@@ -1569,14 +1797,12 @@ export function generateMap(
         [-1, 0, 1].some(dx => (dx !== 0 || dy !== 0)
           && x + dx >= 0 && x + dx < ctx.width && y + dy >= 0 && y + dy < ctx.height
           && sides.includes(terrain[(y + dy) * ctx.width + x + dx])));
-      const order = candidateOrderBox(fishCtx, 0, 0, ctx.width - 1, ctx.height - 1);
+      let order = candidateOrderBox(fishCtx, 0, 0, ctx.width - 1, ctx.height - 1);
       if (forestV4) {
         // Select the home-facing bank first. This is a supported-placement
         // constraint, not a new fishing rule: the source's arbitrary shore
         // scan can put the first fish on the far bank of an irregular pond.
-        const fromHome = (tile: number) => Math.hypot(
-          tile % ctx.width + 0.5 - start.x, Math.floor(tile / ctx.width) + 0.5 - start.y);
-        order.sort((a, b) => fromHome(a) - fromHome(b));
+        order = sortByStartDistance(order, ctx.width, start);
       }
       // The spacing is kept as a mask of tiles too close to one already
       // placed: filtering the candidate list under a `for...of` would leave
@@ -1708,8 +1934,7 @@ function detailBlackForest(
     [19, 10, 10, 48, 20], [89, 10, 4, 64, 20], [19, 10, 2, 256, 20],
     [5, 0, 8, 32, -10], [100, 0, 4, 24, 20], [3, 0, 4, 24, 20],
   ]) {
-    const order = candidateOrderBox(local, 0, 0, half - 1, ctx.height - 1)
-      .filter(tile => terrain[tile] === over);
+    const order = candidateOrderBox(local, 0, 0, half - 1, ctx.height - 1, { grid: terrain, over });
     const seeds = order.slice(0, Math.max(1, Math.round(clumps * area / 10_000 / 2)))
       .map(tile => ({ x: tile % ctx.width, y: Math.floor(tile / ctx.width) }));
     const paintMask = new Uint8Array(area);
@@ -1744,10 +1969,8 @@ function detailBlackForest(
   };
   // Prefer the inner part of the source14–26 band, retaining shuffled ties:
   // a useful pond should not require a walk around its far bank to get food.
-  const pondOrder = candidateOrderBox(local, 2, 2, half - 3, ctx.height - 3);
-  const fromHome = (tile: number) => Math.hypot(
-    tile % ctx.width + 0.5 - starts[0].x, Math.floor(tile / ctx.width) + 0.5 - starts[0].y);
-  pondOrder.sort((a, b) => fromHome(a) - fromHome(b));
+  const pondOrder = sortByStartDistance(
+    candidateOrderBox(local, 2, 2, half - 3, ctx.height - 3), ctx.width, starts[0]);
   // The crossing and the start exclusion can split the band into pockets
   // (seed 46). A clump grows cardinally; skip entire undersized components
   // before spending any growth draws, not the pond or its tile quota.
@@ -1821,10 +2044,13 @@ function generateHills(
     };
     const seeds: { x: number; y: number }[] = [];
     const separation = Math.floor(2 * Math.sqrt(tiles / count));
+    const excluded = new Uint8Array(elevation.length);
     for (const tile of candidateOrderBox(ctx, 0, 0, half - 1, ctx.height - 1)) {
+      if (excluded[tile]) continue;
       const x = tile % ctx.width, y = Math.floor(tile / ctx.width);
-      if (!ok(x, y) || seeds.some(s => Math.abs(s.x - x) < separation && Math.abs(s.y - y) < separation)) continue;
+      if (!ok(x, y)) continue;
       seeds.push({ x, y });
+      excludeAround(excluded, ctx.width, x, y, separation);
       if (seeds.length === count) break;
     }
     let layer = new Uint8Array(elevation.length);
@@ -1835,18 +2061,23 @@ function generateHills(
       const other = mirror(tileCentre(x, y));
       layer[Math.floor(other.y) * ctx.width + Math.floor(other.x)] = 1;
     }
+    const width = ctx.width, height = ctx.height;
     for (let rise = 1; rise <= level.rise; rise++) {
       const inner = new Uint8Array(layer.length);
-      for (let y = 0; y < ctx.height; y++) for (let x = 0; x < ctx.width; x++) {
-        const tile = y * ctx.width + x;
-        if (!layer[tile]) continue;
-        elevation[tile] = Math.max(elevation[tile], rise);
-        let surrounded = true;
-        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx, ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= ctx.width || ny >= ctx.height || !layer[ny * ctx.width + nx]) surrounded = false;
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        const innerY = y > 0 && y < height - 1;
+        for (let x = 0; x < width; x++) {
+          const tile = row + x;
+          if (!layer[tile]) continue;
+          if (rise > elevation[tile]) elevation[tile] = rise;
+          if (innerY && x > 0 && x < width - 1
+            && layer[tile - width - 1] && layer[tile - width] && layer[tile - width + 1]
+            && layer[tile - 1] && layer[tile + 1]
+            && layer[tile + width - 1] && layer[tile + width] && layer[tile + width + 1]) {
+            inner[tile] = 1;
+          }
         }
-        if (surrounded) inner[tile] = 1;
       }
       layer = inner;
     }
@@ -1893,26 +2124,33 @@ export function maskWater(terrain: number[], width: number, height: number, rim:
 
 /** 1 on every tile within `reach` (Chebyshev) of a tile that is not open water, itself included. */
 function nearNonWater(terrain: number[], width: number, height: number, reach: number): Uint8Array {
-  // Grow the non-water set outward `reach` times over the eight neighbours;
-  // what it never reaches is the open sea.
-  let near = new Uint8Array(width * height);
-  for (let tile = 0; tile < terrain.length; tile++) near[tile] = OPEN_WATER.has(terrain[tile]) ? 0 : 1;
-  for (let step = 0; step < reach; step++) {
-    const grown = new Uint8Array(near);
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        if (!near[y * width + x]) continue;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const nx = x + dx;
-            const ny = y + dy;
-            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-            grown[ny * width + nx] = 1;
-          }
-        }
-      }
+  const area = width * height;
+  const near = new Uint8Array(area);
+  if (width <= 0 || height <= 0) return near;
+  const r = Math.max(0, reach);
+  const stride = width + 1;
+  const ps = new Int32Array(stride * (height + 1));
+  const tLen = terrain.length;
+  for (let y = 0; y < height; y++) {
+    let rowSum = 0;
+    const tRow = y * width;
+    const psPrev = y * stride;
+    const psCur = psPrev + stride;
+    for (let x = 0; x < width; x++) {
+      const idx = tRow + x;
+      if (idx < tLen && !OPEN_WATER.has(terrain[idx])) rowSum++;
+      ps[psCur + x + 1] = ps[psPrev + x + 1] + rowSum;
     }
-    near = grown;
+  }
+  for (let y = 0; y < height; y++) {
+    const y0 = y > r ? y - r : 0;
+    const y1 = (y + r < height - 1 ? y + r : height - 1) + 1;
+    const r0 = y0 * stride, r1 = y1 * stride, outRow = y * width;
+    for (let x = 0; x < width; x++) {
+      const x0 = x > r ? x - r : 0;
+      const x1 = (x + r < width - 1 ? x + r : width - 1) + 1;
+      near[outRow + x] = (ps[r1 + x1] - ps[r0 + x1] - ps[r1 + x0] + ps[r0 + x0]) > 0 ? 1 : 0;
+    }
   }
   return near;
 }
@@ -2053,8 +2291,10 @@ function armyRouteTree(starts: Point[]): [number, number][] {
  * modes never share a draw.
  */
 export function generateArmyMap(
-  ctx: MapgenContext & { openingGrid(terrain: number[]): NavGrid }, descriptor: MapDescriptor, starts: Point[],
+  rawCtx: MapgenContext & { openingGrid(terrain: number[]): NavGrid }, descriptor: MapDescriptor, starts: Point[],
 ): { terrain: number[]; elevation: number[]; landIds: number[]; biome?: BiomeSpec } {
+  const spatial = withSpatialFreeCache(rawCtx);
+  const ctx = Object.assign(spatial.ctx, { openingGrid: rawCtx.openingGrid });
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
   if (descriptor.baked || descriptor.base === 'water') {
     throw new Error('army matches are dealt on grown grass and forest boards only');
@@ -2216,8 +2456,7 @@ export function generateArmyMap(
       [19, 10, 10, 48, 20], [89, 10, 4, 64, 20], [19, 10, 2, 256, 20],
       [5, 0, 8, 32, -10], [100, 0, 4, 24, 20], [3, 0, 4, 24, 20],
     ]) {
-      const order = candidateOrderBox(local, 0, 0, ctx.width - 1, ctx.height - 1)
-        .filter(tile => terrain[tile] === over);
+      const order = candidateOrderBox(local, 0, 0, ctx.width - 1, ctx.height - 1, { grid: terrain, over });
       const seeds = order.slice(0, Math.max(1, Math.round(clumps * scale)))
         .map(tile => ({ x: tile % ctx.width, y: Math.floor(tile / ctx.width) }));
       const paintMask = new Uint8Array(area);
@@ -2311,6 +2550,7 @@ export function generateArmyMap(
     }
   }
 
+  if (!ctx.beforeObjects) spatial.warmOpen(mask);
   for (let tile = 0; tile < area; tile++) if (mask[tile]) {
     ctx.place('tree', tileCentre(tile % ctx.width, Math.floor(tile / ctx.width)));
     const forestTerrain = forestV4 && [10, 19, 89].includes(terrain[tile])
@@ -2334,9 +2574,7 @@ export function generateArmyMap(
   };
   if (forestV4 || arabiaV5) {
     for (const start of starts) {
-      const order = candidateOrder(ctx, start, 12).sort((a, b) =>
-        Math.hypot(a % ctx.width + 0.5 - start.x, Math.floor(a / ctx.width) + 0.5 - start.y)
-        - Math.hypot(b % ctx.width + 0.5 - start.x, Math.floor(b / ctx.width) + 0.5 - start.y));
+      const order = sortByStartDistance(candidateOrder(ctx, start, 12), ctx.width, start);
       const chosen: Point[] = [];
       for (const tile of order) {
         if (chosen.length === 5) break;
@@ -2375,10 +2613,21 @@ export function generateArmyMap(
     // Deal inside the seat's own nearest-TC region, including the walk to
     // each group. Exact ties are left neutral.
     const blocked = grid.blocked.slice();
-    for (let tile = 0; tile < area; tile++) {
-      const x = tile % ctx.width + 0.5, y = Math.floor(tile / ctx.width) + 0.5;
-      const d = (start.x - x) ** 2 + (start.y - y) ** 2;
-      if (starts.some(p => p !== start && (p.x - x) ** 2 + (p.y - y) ** 2 <= d)) blocked[tile] = 1;
+    const sx0 = start.x, sy0 = start.y;
+    for (let y = 0; y < ctx.height; y++) {
+      const cy = y + 0.5, row = y * ctx.width;
+      const dy0 = (sy0 - cy) * (sy0 - cy);
+      for (let x = 0; x < ctx.width; x++) {
+        const cx = x + 0.5;
+        const d = (sx0 - cx) * (sx0 - cx) + dy0;
+        for (let si = 0; si < starts.length; si++) {
+          const p = starts[si];
+          if (p !== start && (p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy) <= d) {
+            blocked[row + x] = 1;
+            break;
+          }
+        }
+      }
     }
     const localGrid = { ...grid, blocked };
     let steps = armyWalkSteps(localGrid, start);
@@ -2457,22 +2706,46 @@ export function generateArmyMap(
  * Walk only free tiles, with nav's no-corner-cutting rule. A blocked node
  * can be worked from a cardinal neighbour: charge that final step but never
  * enqueue it. -1 means no approach, including an obstructed starting tile. */
+let walkQueueX = new Int32Array(16_384);
+let walkQueueY = new Int32Array(16_384);
+
 export function armyWalkSteps(grid: NavGrid, home: Point): Int32Array {
   const { width, height, blocked } = grid;
-  const steps = new Int32Array(width * height).fill(-1);
+  const area = width * height;
+  const steps = new Int32Array(area).fill(-1);
   const sx = Math.floor(home.x) + 2, sy = Math.floor(home.y);
+  if (sx < 0 || sx >= width || sy < 0 || sy >= height) return steps;
   const seed = sy * width + sx;
-  if (sx < 0 || sx >= width || sy < 0 || sy >= height || blocked[seed]) return steps;
-  const queue = [seed];
+  if (blocked[seed]) return steps;
+  if (walkQueueX.length < area) {
+    walkQueueX = new Int32Array(area);
+    walkQueueY = new Int32Array(area);
+  }
+  walkQueueX[0] = sx;
+  walkQueueY[0] = sy;
   steps[seed] = 0;
-  for (let q = 0; q < queue.length; q++) {
-    const tile = queue[q], x = tile % width, y = Math.floor(tile / width);
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx, ny = y + dy, next = ny * width + nx;
-      if (nx < 0 || nx >= width || ny < 0 || ny >= height || steps[next] !== -1) continue;
-      if (dx && dy && (blocked[next] || blocked[tile + dx] || blocked[tile + dy * width])) continue;
-      steps[next] = steps[tile] + 1;
-      if (!blocked[next]) queue.push(next);
+  let tail = 1;
+  for (let q = 0; q < tail; q++) {
+    const x = walkQueueX[q], y = walkQueueY[q];
+    const tile = y * width + x;
+    const nextStep = steps[tile] + 1;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= height) continue;
+      const nRow = ny * width;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= width) continue;
+        const next = nRow + nx;
+        if (steps[next] !== -1) continue;
+        if (dx && dy && (blocked[next] || blocked[tile + dx] || blocked[nRow + x])) continue;
+        steps[next] = nextStep;
+        if (!blocked[next]) {
+          walkQueueX[tail] = nx;
+          walkQueueY[tail] = ny;
+          tail++;
+        }
+      }
     }
   }
   return steps;

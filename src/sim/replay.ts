@@ -50,6 +50,8 @@ export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 
     delete state.buildingPrereqVersion;
     delete state.controlFeelVersion;
     delete state.solidResourceVersion;
+  } else if (record.version === 19) {
+    state.solidResourceVersion = 1;
   }
   assertSeatInvariant(state, true);
   for (const entry of record.commands ?? []) {

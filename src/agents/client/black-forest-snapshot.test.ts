@@ -107,7 +107,7 @@ it('records v4 in live starts, reconnects mid-stream and exports the identical f
       },
     });
   expect(start.mapgenVersion).toBe(5);
-  expect(record.version).toBe(19);
+  expect(record.version).toBe(20);
   expect(live.gameState?.attackMotionVersion).toBe(1);
   expect(live.gameState?.movingSeparationVersion).toBe(2);
   expect(live.gameState?.boardingSeparationVersion).toBe(1);

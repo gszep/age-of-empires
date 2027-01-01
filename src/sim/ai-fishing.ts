@@ -42,15 +42,33 @@ function tile(grid: TerrainGrid, point: Point): number {
 }
 
 export function fishingWater(observation: PlayerObservation): FishingWater | undefined {
-  const known = [...observation.entities, ...observation.memory];
-  const fish = known.filter(fishNode);
-  const mine = observation.entities.filter(e => e.owner === observation.player);
-  const ships = mine.filter(e => e.kind === 'fishing-ship');
-  const docks = mine.filter(e => e.kind === 'dock');
-  const queued = docks.filter(e => e.training?.kind === 'fishing-ship').length;
-  if ((!fish.length || ships.length + queued >= FISHING_LIMIT) && !ships.some(e => e.order === 'idle')) return;
+  const player = observation.player;
+  const fish: Known[] = [];
+  const ships: ObservedEntity[] = [];
+  const docks: ObservedEntity[] = [];
+  let queued = 0;
+  let anyIdleShip = false;
+  for (let i = 0, len = observation.entities.length; i < len; i++) {
+    const e = observation.entities[i];
+    if (fishNode(e)) fish.push(e);
+    if (e.owner === player) {
+      if (e.kind === 'fishing-ship') {
+        ships.push(e);
+        if (e.order === 'idle') anyIdleShip = true;
+      } else if (e.kind === 'dock') {
+        docks.push(e);
+        if (e.training?.kind === 'fishing-ship') queued++;
+      }
+    }
+  }
+  for (let i = 0, len = observation.memory.length; i < len; i++) {
+    const m = observation.memory[i];
+    if (fishNode(m)) fish.push(m);
+  }
+  if ((!fish.length || ships.length + queued >= FISHING_LIMIT) && !anyIdleShip) return;
   const grid = decodeObservedTerrain(observation);
   if (!grid) return;
+  const known: Known[] = [...observation.entities, ...observation.memory];
   const labels = new Int32Array(grid.tiles.length).fill(-1);
   const queue = new Int32Array(grid.tiles.length);
   let label = 0;

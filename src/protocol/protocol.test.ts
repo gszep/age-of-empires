@@ -79,4 +79,16 @@ describe('the observation contract', () => {
     expect(validateCommand({ ...base, queue: 'yes' })).toBe(false);
     expect(validateCommandForState(state, { ...base, queue: true })).toBe(true);
   });
+
+  it('validates queue-reseed and cancel-reseed commands (#345)', () => {
+    const state = createGame(7);
+    expect(validateCommand({ kind: 'queue-reseed', player: 1, buildingId: 12 })).toBe(true);
+    expect(validateCommand({ kind: 'queue-reseed', player: 1, buildingId: 12, count: 5 })).toBe(true);
+    expect(validateCommand({ kind: 'queue-reseed', player: 1, buildingId: 12, count: 0 })).toBe(false);
+    expect(validateCommand({ kind: 'queue-reseed', player: 1, buildingId: 12, count: 41 })).toBe(false);
+    expect(validateCommand({ kind: 'cancel-reseed', player: 2, buildingId: 12 })).toBe(true);
+    expect(validateCommand({ kind: 'cancel-reseed', player: 2, buildingId: 12, count: 5 })).toBe(true);
+    expect(validateCommand({ kind: 'cancel-reseed', player: 2, buildingId: 12, count: -1 })).toBe(false);
+    expect(validateCommandForState(state, { kind: 'queue-reseed', player: 1, buildingId: 12, count: 5 })).toBe(true);
+  });
 });

@@ -1,5 +1,5 @@
-import { TICK_SECONDS } from './data';
-import { isAnimal, isUnit } from './data';
+import { TICK_SECONDS, isAnimal, isUnit } from './data';
+import { getSpatialEntities } from './visibility';
 import type { Entity, GameState, PlayerId, TeamVictory } from './types';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, populationLimitFor } from './rules';
 import { wonderCountdowns } from './wonder';
@@ -61,6 +61,8 @@ function encodeExploredRows(exploredGrid: readonly number[], width: number, heig
   }
   return rows;
 }
+
+let obsHitIndices = new Int32Array(1024);
 
 function observeEntity(state: GameState, entity: Entity, player: PlayerId): ObservedEntity {
   const observed: ObservedEntity = {
@@ -143,32 +145,50 @@ export function observe(state: GameState, player: PlayerId): SimulationObservati
   const visibleGrid = visibility.visible;
   const width = state.width;
   const height = state.height;
-  const gaiaRules = state.rules;
   const visibleIds = new Set<number>();
   const ownedCompletedBuildings = new Set<Entity['kind']>();
-  const entities: ObservedEntity[] = [];
+  let entities: ObservedEntity[] = [];
+  const spatial = getSpatialEntities(state);
+  const { nonResIndices, nonResRefs, tileHead, resNext, resIndices, resRefs } = spatial;
+  for (let m = 0, mLen = nonResRefs.length; m < mLen; m++) {
+    const entity = nonResRefs[m];
+    if (entity.owner === player && !entity.dead && entity.buildProgress === undefined) {
+      ownedCompletedBuildings.add(entity.kind);
+    }
+  }
   if (occupied) {
-    for (let i = 0, n = state.entities.length; i < n; i++) {
-      const entity = state.entities[i];
+    const allEntities = state.entities;
+    if (obsHitIndices.length < allEntities.length) {
+      let cap = obsHitIndices.length * 2;
+      while (cap < allEntities.length) cap *= 2;
+      obsHitIndices = new Int32Array(cap);
+    }
+    let hitCount = 0;
+    for (let m = 0, mLen = nonResRefs.length; m < mLen; m++) {
+      const entity = nonResRefs[m];
       const owner = entity.owner;
-      if (owner === 0) {
+      if (owner === 0 || !sameSide(state, player, owner)) {
         const px = entity.position.x, py = entity.position.y;
         if (px < 0 || py < 0 || px >= width || py >= height) continue;
         if (visibleGrid[Math.floor(py) * width + Math.floor(px)] !== 1) continue;
-        if (entity.dead && !(isAnimal(entity.kind, gaiaRules) && (entity.amount ?? 0) > 0)) continue;
-      } else {
-        if (owner === player && !entity.dead && entity.buildProgress === undefined) {
-          ownedCompletedBuildings.add(entity.kind);
-        }
-        if (!sameSide(state, player, owner)) {
-          const px = entity.position.x, py = entity.position.y;
-          if (px < 0 || py < 0 || px >= width || py >= height) continue;
-          if (visibleGrid[Math.floor(py) * width + Math.floor(px)] !== 1) continue;
-        }
-        if (entity.dead && !(isAnimal(entity.kind, rulesForPlayer(state, owner)) && (entity.amount ?? 0) > 0)) continue;
       }
+      if (entity.dead && !(isAnimal(entity.kind, rulesForPlayer(state, owner)) && (entity.amount ?? 0) > 0)) continue;
+      obsHitIndices[hitCount++] = nonResIndices[m];
+    }
+    const area = Math.min(width * height, visibleGrid.length);
+    for (let t = 0; t < area; t++) {
+      if (visibleGrid[t] !== 1) continue;
+      for (let k = tileHead[t]; k !== -1; k = resNext[k]) {
+        if (!resRefs[k].dead) obsHitIndices[hitCount++] = resIndices[k];
+      }
+    }
+    const sorted = obsHitIndices.subarray(0, hitCount);
+    sorted.sort();
+    entities = new Array<ObservedEntity>(hitCount);
+    for (let h = 0; h < hitCount; h++) {
+      const entity = allEntities[sorted[h]];
       visibleIds.add(entity.id);
-      entities.push(observeEntity(state, entity, player));
+      entities[h] = observeEntity(state, entity, player);
     }
   }
   const memory: RememberedEntityObservation[] = Object.values(visibility.memory)
@@ -211,7 +231,7 @@ export function observe(state: GameState, player: PlayerId): SimulationObservati
   };
   if (state.armies) {
     observation.allies = alliedSeats(state, player);
-    observation.enemies = occupiedSeats(state).filter(id => id !== player && !observation.allies!.includes(id));
+    observation.enemies = seats.filter(id => id !== player && !observation.allies!.includes(id));
     observation.defeated = state.armies.seats.filter(s => s.defeated).map(s => s.id);
     if (state.teamVictory) observation.teamVictory = { team: state.teamVictory.team, seats: [...state.teamVictory.seats] };
   }

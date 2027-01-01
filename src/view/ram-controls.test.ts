@@ -132,11 +132,19 @@ describe('ram controls in the production command grid and cursor', () => {
     expect(ground.result.ok && ground.groundMove).toBe(true);
     expect(ground.command).not.toHaveProperty('boardRam');
     expect(ground.command).toMatchObject({ entityIds: [worker.id, archer.id], targetId: undefined });
-    expect(worker.order).toEqual({ kind: 'move', target: ram.position });
-    expect(archer.order).toEqual(worker.order);
+    expect(worker.order.kind).toBe('move');
+    expect(archer.order.kind).toBe('move');
+    if (worker.order.kind === 'move' && archer.order.kind === 'move') {
+      expect((worker.order.target.x + archer.order.target.x) / 2).toBeCloseTo(ram.position.x, 4);
+      expect((worker.order.target.y + archer.order.target.y) / 2).toBeCloseTo(ram.position.y, 4);
+    }
     const point = { x: 38, y: 52 };
     dispatchPointerOrders(state, 1, selection, point, ram, { ...groundOnly, queue: true }, applyCommand);
-    expect(archer.orderQueue).toEqual([{ target: point }]);
+    expect(archer.orderQueue).toHaveLength(1);
+    expect(worker.orderQueue).toHaveLength(1);
+    expect(archer.orderQueue![0].targetId).toBeUndefined();
+    expect((worker.orderQueue![0].target.x + archer.orderQueue![0].target.x) / 2).toBeCloseTo(point.x, 4);
+    expect((worker.orderQueue![0].target.y + archer.orderQueue![0].target.y) / 2).toBeCloseTo(point.y, 4);
     expect(dispatchPointerOrders(state, 1, [tc], point, ram, groundOnly, applyCommand)).toEqual([]);
     expect(tc.rally).toBeUndefined();
     const before = structuredClone(archer);

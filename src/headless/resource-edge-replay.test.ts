@@ -115,11 +115,11 @@ function recordedMatch(version: 17 | typeof MATCH_FORMAT_VERSION) {
   return { record, finalHash: checksumState(state) };
 }
 
-it('a v19 mining record replays with the stand-off marker intact', () => {
+it('a current-format mining record replays with the stand-off marker intact', () => {
   const { record, finalHash } = recordedMatch(MATCH_FORMAT_VERSION);
   expect(record.version).toBe(MATCH_FORMAT_VERSION);
   const state = createReplayGame(record);
-  expect(state.solidResourceVersion).toBe(1);
+  expect(state.solidResourceVersion).toBe(2);
   for (const entry of record.commands) {
     while (state.tick < entry.tick) stepGame(state);
     expect(applyCommand(state, entry.command as never).ok).toBe(true);
@@ -169,10 +169,10 @@ it.each([17, 18] as const)('replays the independently frozen v%i mining checksum
   expect(state.players[1].gold).toBe(130);
 });
 
-it('MatchView restores the published v18 start and keeps the new markers for v19', () => {
+it('MatchView restores published v18/v19 starts and keeps the new marker for v20', () => {
   const modern = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: SEED,
     mode: 'random-map', civilizations: { 1: 'open', 2: 'open' } });
-  expect(modern.solidResourceVersion).toBe(1);
+  expect(modern.solidResourceVersion).toBe(2);
   const snapshot = (initialChecksum: string, tick: number): AgentMatchSnapshot => ({
     matchId: 'match-413',
     status: 'running',
@@ -200,9 +200,16 @@ it('MatchView restores the published v18 start and keeps the new markers for v19
   expect(earlierView.summary().verified).toBe(true);
   expect(earlierView.gameState?.meleeSpacingVersion).toBe(1);
   expect(earlierView.gameState?.solidResourceVersion).toBeUndefined();
+  const v19 = createReplayGame({ version: 19, seed: SEED,
+    mode: 'random-map', civilizations: { 1: 'open', 2: 'open' } });
+  const v19View = new MatchView();
+  v19View.apply({ type: 'snapshot', snapshot: snapshot(checksumState(v19), 0) });
+  expect(v19View.summary().viewError).toBeUndefined();
+  expect(v19View.summary().verified).toBe(true);
+  expect(v19View.gameState?.solidResourceVersion).toBe(1);
   const modernView = new MatchView();
   modernView.apply({ type: 'snapshot', snapshot: snapshot(checksumState(modern), 0) });
   expect(modernView.summary().viewError).toBeUndefined();
   expect(modernView.summary().verified).toBe(true);
-  expect(modernView.gameState?.solidResourceVersion).toBe(1);
+  expect(modernView.gameState?.solidResourceVersion).toBe(2);
 });

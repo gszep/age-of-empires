@@ -29,12 +29,21 @@ export function elevatedWorldToIso(state: ReadonlyGameState, x: number, y: numbe
 }
 
 function cornerElevation(state: ReadonlyGameState, x: number, y: number): number {
+  const { width, height, elevation } = state;
+  if (!elevation || elevation.length === 0) return 0;
   let total = 0;
   let count = 0;
-  for (const ty of [y - 1, y]) for (const tx of [x - 1, x]) {
-    if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) continue;
-    total += state.elevation?.[ty * state.width + tx] ?? 0;
-    count++;
+  const y0 = y - 1;
+  const x0 = x - 1;
+  if (y0 >= 0 && y0 < height) {
+    const row0 = y0 * width;
+    if (x0 >= 0 && x0 < width) { total += elevation[row0 + x0] ?? 0; count++; }
+    if (x >= 0 && x < width) { total += elevation[row0 + x] ?? 0; count++; }
+  }
+  if (y >= 0 && y < height) {
+    const row1 = y * width;
+    if (x0 >= 0 && x0 < width) { total += elevation[row1 + x0] ?? 0; count++; }
+    if (x >= 0 && x < width) { total += elevation[row1 + x] ?? 0; count++; }
   }
   return count ? total / count : 0;
 }
@@ -50,7 +59,7 @@ function cornerElevation(state: ReadonlyGameState, x: number, y: number): number
 export function interpolatedElevationAt(
   state: ReadonlyGameState, px: number, py: number,
 ): number {
-  if (state.width <= 0 || state.height <= 0) return 0;
+  if (state.width <= 0 || state.height <= 0 || !state.elevation || state.elevation.length === 0) return 0;
   // Keep the last tile at the exact right/bottom edge, with fraction 1.
   // Outside the board extend its rim height, never a tile-centre step.
   const x = Math.max(0, Math.min(state.width, px));
@@ -891,6 +900,34 @@ export function createSelectionRing(color: number): THREE.Mesh {
   }));
 }
 
+/** Distinct red-tinted ground ring colours for Attack-Move and Patrol click cues. */
+export const ATTACK_MOVE_RING_COLOR = 0xee3b2b;
+export const PATROL_RING_COLOR = 0xff5a36;
+export const GROUND_RING_PULSE_DURATION = 0.65;
+
+/**
+ * Pure pulsing ring envelope for Attack-Move / Patrol ground click feedback:
+ * expands from 0.32 -> 0.95 tiles over `GROUND_RING_PULSE_DURATION` with a
+ * double-pulse fadeout.
+ */
+export function groundRingPulseSample(elapsedSeconds: number): {
+  radiusTiles: number;
+  opacity: number;
+  done: boolean;
+} {
+  if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 0) {
+    return { radiusTiles: 0.32, opacity: 0, done: false };
+  }
+  if (elapsedSeconds >= GROUND_RING_PULSE_DURATION) {
+    return { radiusTiles: 0.95, opacity: 0, done: true };
+  }
+  const t = elapsedSeconds / GROUND_RING_PULSE_DURATION;
+  const radiusTiles = 0.32 + (0.95 - 0.32) * (1 - (1 - t) * (1 - t));
+  const pulse = 0.72 + 0.28 * Math.sin(t * Math.PI * 3);
+  const opacity = Math.max(0, Math.min(1, (1 - t) * pulse));
+  return { radiusTiles, opacity, done: false };
+}
+
 /**
  * Reshape a pooled round selection ring to `radiusTiles` (half-radius in
  * tiles, projected onto the 2:1 iso ground plane at `TILE_W * 0.75`); a no-op
@@ -1084,13 +1121,26 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   // anchor's authoritative visibility; a ground contour must not slice a crown.
   mesh.renderOrder = GROUND_FOG_ORDER;
 
+  let initialized = false;
   const update = (current: ReadonlyGameState) => {
-    const visibility = visibilityFor(current, player);
+    const { visible, explored } = visibilityFor(current, player);
+    let changed = false;
     for (let index = 0, out = 0; index < size; index++, out += 2) {
-      flags[out] = visibility.visible[index] ? 255 : 0;
-      flags[out + 1] = visibility.explored[index] ? 255 : 0;
+      const r = visible[index] ? 255 : 0;
+      if (flags[out] !== r) {
+        flags[out] = r;
+        changed = true;
+      }
+      const g = explored[index] ? 255 : 0;
+      if (flags[out + 1] !== g) {
+        flags[out + 1] = g;
+        changed = true;
+      }
     }
-    visibilityTexture.needsUpdate = true;
+    if (changed || !initialized) {
+      visibilityTexture.needsUpdate = true;
+      initialized = true;
+    }
   };
   update(state);
   return { mesh, texture: visibilityTexture, update, dispose: () => visibilityTexture.dispose() };

@@ -10,34 +10,39 @@ import { armySeat, occupiedSeats, sameSide } from './army-teams';
  * Only deployed entities participate; cargo receives ordinary garrison healing,
  * not an additional aura. Geometry/stacking/cargo policy remains inferred. */
 export function updateHealingAuras(state: GameState, candidates: readonly import('./types').Entity[] = state.entities): void {
-  const kinds = new Map<number, Set<string>>();
-  let anyEnabled = false;
+  let kinds: Map<number, Set<string>> | undefined;
   for (const owner of occupiedSeats(state)) {
     const researched = state.players[owner].researched;
     if (!researched.length) continue;
     const rules = rulesForPlayer(state, owner);
     let enabled: Set<string> | undefined;
-    for (const key of researched) {
-      for (const effect of technologyFor(rules, key)?.effects ?? []) {
+    for (let r = 0, rLen = researched.length; r < rLen; r++) {
+      const effects = technologyFor(rules, researched[r])?.effects;
+      if (!effects) continue;
+      for (let e = 0, eLen = effects.length; e < eLen; e++) {
+        const effect = effects[e];
         if (effect.healingAura && effect.unit) {
           if (!enabled) enabled = new Set();
           enabled.add(effect.unit);
-          anyEnabled = true;
         }
       }
     }
-    if (enabled) kinds.set(owner, enabled);
+    if (enabled) {
+      if (!kinds) kinds = new Map();
+      kinds.set(owner, enabled);
+    }
   }
-  const sources: import('./types').Entity[] = [];
+  let sources: import('./types').Entity[] | undefined;
   for (let i = 0, len = candidates.length; i < len; i++) {
     const source = candidates[i];
     if (source.dead || source.hp <= 0 || source.buildProgress !== undefined || source.kind === 'resource') continue;
     if (!source.convertedRules?.healingAura && !source.convertedBuildingRules?.healingAura
-      && (!anyEnabled || !kinds.get(source.owner)?.has(source.kind))) continue;
+      && (!kinds || !kinds.get(source.owner)?.has(source.kind))) continue;
     if (!isUnit(source.kind) && !isBuilding(source.kind)) continue;
+    if (!sources) sources = [];
     sources.push(source);
   }
-  if (!sources.length) return;
+  if (!sources) return;
   const rates = new Map<number, number>();
   for (const source of sources) {
     const aura = (isBuilding(source.kind) ? buildingRulesForEntity(state, source)

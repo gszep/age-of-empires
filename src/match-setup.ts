@@ -7,7 +7,7 @@ import { validWonderVictory } from './sim/wonder';
 export interface MatchSetup { map: string; seed: number; randomSeed?: true; mode?: GameMode; populationLimit?: number; wonderVictory?: boolean; civilizations?: { 1: string; 2: string } }
 export const validGameMode = (mode: unknown): mode is GameMode | undefined => mode === undefined || mode === 'random-map' || mode === 'regicide';
 export const validRecordedMode = (version: unknown, mode: unknown): boolean => version === 1 ? mode === undefined
-  : (version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8 || version === 9 || version === 10 || version === 11 || version === 12 || version === 13 || version === 14 || version === 15 || version === 16 || version === 17 || version === 18 || version === 19) && (mode === 'random-map' || mode === 'regicide');
+  : (version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8 || version === 9 || version === 10 || version === 11 || version === 12 || version === 13 || version === 14 || version === 15 || version === 16 || version === 17 || version === 18 || version === 19 || version === 20) && (mode === 'random-map' || mode === 'regicide');
 export const MAX_MAP_SEED = 0xffffffff;
 
 /** Draw once at launch, never in simulation, replay, join or resume. Store the

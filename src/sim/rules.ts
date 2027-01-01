@@ -11,17 +11,50 @@ import { technologyFor } from './technologies';
 import { sameSide, seatValue } from './army-teams';
 import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, UnitKind } from './types';
 
+interface CachedUnitRulesEntry {
+  age: number;
+  len: number;
+  last: string;
+  researched: readonly string[];
+  source: object;
+  rules: UnitRules;
+}
+
+interface CachedBuildingRulesEntry {
+  age: number;
+  len: number;
+  last: string;
+  researched: readonly string[];
+  source: object;
+  rules: BuildingRules;
+}
+
+interface CachedPlayerAttrEntry {
+  len: number;
+  last: string;
+  researched: readonly string[];
+  source: object;
+  value: number | undefined;
+}
+
 /** Rules cache state: active only during stepGame execution. Cleared after each step. */
-let stepCache: Map<string, { researched: readonly string[]; source: object; rules: UnitRules | BuildingRules }> | undefined;
+let cacheDepth = 0;
+const unitCacheByOwner: (Map<string, CachedUnitRulesEntry> | undefined)[] = [];
+const buildingCacheByOwner: (Map<string, CachedBuildingRulesEntry> | undefined)[] = [];
+const attrCacheByOwner: (Map<string, CachedPlayerAttrEntry> | undefined)[] = [];
 
 /** Wraps function execution with an active rules cache for the duration. Nesting-safe. */
 export function withRulesCache<T>(fn: () => T): T {
-  if (stepCache) return fn();
-  stepCache = new Map();
+  cacheDepth++;
   try {
     return fn();
   } finally {
-    stepCache = undefined;
+    cacheDepth--;
+    if (cacheDepth === 0) {
+      for (let i = 0; i < unitCacheByOwner.length; i++) unitCacheByOwner[i]?.clear();
+      for (let i = 0; i < buildingCacheByOwner.length; i++) buildingCacheByOwner[i]?.clear();
+      for (let i = 0; i < attrCacheByOwner.length; i++) attrCacheByOwner[i]?.clear();
+    }
   }
 }
 
@@ -40,6 +73,7 @@ export function hitPointsAfterEffect(current: number, effect: TechEffect): numbe
 }
 
 export function combine(operation: TechEffect['operation'], current: number, amount: number): number {
+  if (!Number.isFinite(amount)) return current;
   if (operation === 'set') return amount;
   if (operation === 'multiply') return current * amount;
   return current + amount;
@@ -60,18 +94,43 @@ export function playerAttributeFor(
   const attributes = rules.playerAttributes;
   let value = (attributes && Object.hasOwn(attributes, name) ? attributes[name] : undefined) ?? legacy;
   if (value === undefined || owner === 0) return value;
+  const researched = state.players[owner as PlayerId].researched;
+  if (!researched.length) return value;
+  const lastTech = researched[researched.length - 1] ?? '';
+  if (cacheDepth > 0) {
+    const slot = attrCacheByOwner[owner];
+    const hit = slot?.get(name);
+    if (hit && hit.len === researched.length && hit.last === lastTech && hit.researched === researched && hit.source === rules) {
+      return hit.value;
+    }
+  }
   let reapplied = 1;
-  const multiplierResources = new Set<string>();
-  for (const key of state.players[owner as PlayerId].researched) {
-    for (const effect of technologyFor(rules, key)?.effects ?? []) {
+  let multiplierResources: Set<string> | undefined;
+  for (let i = 0, rLen = researched.length; i < rLen; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
+    const effects = technologyFor(rules, key)?.effects;
+    if (!effects) continue;
+    for (let j = 0, eLen = effects.length; j < eLen; j++) {
+      const effect = effects[j];
       if (effect.resource !== name) continue;
-      if (effect.reapplyMultiplierFrom) multiplierResources.add(effect.reapplyMultiplierFrom);
-      else if (effect.reapplyMultiplier) reapplied *= effect.amount;
+      if (effect.reapplyMultiplierFrom) {
+        if (!multiplierResources) multiplierResources = new Set();
+        multiplierResources.add(effect.reapplyMultiplierFrom);
+      } else if (effect.reapplyMultiplier) reapplied *= effect.amount;
       else value = combine(effect.operation, value, effect.amount);
     }
   }
-  for (const resource of multiplierResources) reapplied *= playerAttributeFor(state, owner, resource) ?? 1;
-  return value * reapplied;
+  if (multiplierResources) {
+    for (const resource of multiplierResources) reapplied *= playerAttributeFor(state, owner, resource) ?? 1;
+  }
+  const result = value * reapplied;
+  if (cacheDepth > 0) {
+    let slot = attrCacheByOwner[owner];
+    if (!slot) { slot = new Map(); attrCacheByOwner[owner] = slot; }
+    slot.set(name, { len: researched.length, last: lastTech, researched, source: rules, value: result });
+  }
+  return result;
 }
 
 export function populationLimitFor(state: GameState, owner: PlayerId): number {
@@ -139,19 +198,22 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
   const researched = state.players[owner as PlayerId].researched;
   if (!researched.length) return base;
 
-  // Check cache if active.
-  if (stepCache) {
+  const lastTech = researched[researched.length - 1] ?? '';
+  // Check cache if active (per-owner Map keyed by unit kind, zero string allocation).
+  if (cacheDepth > 0) {
     const age = state.players[owner as PlayerId].age;
-    const cacheKey = `u|${owner}|${kind}|${age}|${researched.length}`;
-    const entry = stepCache.get(cacheKey);
-    if (entry && entry.researched === researched && entry.source === source) {
-      return entry.rules as UnitRules;
+    const slot = unitCacheByOwner[owner];
+    const entry = slot?.get(kind);
+    if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
+      return entry.rules;
     }
   }
 
   let rules = base;
   let replacesPrimaryProjectile = false;
-  for (const key of researched) {
+  for (let i = 0; i < researched.length; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
     for (const effect of technologyFor(source, key)?.effects ?? []) {
       if (effect.projectileFrom && effect.projectileFrom === base.projectileArt) replacesPrimaryProjectile = true;
       if (rules.unpacked?.unit && effect.unit === rules.unpacked.unit) {
@@ -213,10 +275,11 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
     heal: { ...rules.heal, hitPointsPerSecond: rules.heal.hitPointsPerSecond * healRate } };
 
   // Store in cache if active.
-  if (stepCache) {
+  if (cacheDepth > 0) {
     const age = state.players[owner as PlayerId].age;
-    const cacheKey = `u|${owner}|${kind}|${age}|${researched.length}`;
-    stepCache.set(cacheKey, { researched, source, rules });
+    let slot = unitCacheByOwner[owner];
+    if (!slot) { slot = new Map(); unitCacheByOwner[owner] = slot; }
+    slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
   }
 
   return rules;
@@ -226,19 +289,27 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
 function projectileRulesFor(source: GameRules, researched: string[], original: ProjectileRules): ProjectileRules {
   let base = original;
   const replacements = new Map<string, string>();
-  for (const key of researched) for (const e of technologyFor(source, key)?.effects ?? []) {
-    if (e.projectileFrom && e.projectileTo && source.projectiles?.[e.projectileTo]) replacements.set(e.projectileFrom, e.projectileTo);
+  for (let i = 0; i < researched.length; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
+    for (const e of technologyFor(source, key)?.effects ?? []) {
+      if (e.projectileFrom && e.projectileTo && source.projectiles?.[e.projectileTo]) replacements.set(e.projectileFrom, e.projectileTo);
+    }
   }
   const seen = new Set<string>();
   while (replacements.has(base.key) && !seen.has(base.key)) {
     seen.add(base.key); base = source.projectiles![replacements.get(base.key)!];
   }
   const attacks = base.attacks.map(a => ({ ...a }));
-  for (const key of researched) for (const e of technologyFor(source, key)?.effects ?? []) {
-    if (e.unit !== base.key || e.attribute !== 'attack') continue;
-    const entry = attacks.find(a => a.class === e.armorClass);
-    if (entry) entry.amount = combine(e.operation, entry.amount, e.amount);
-    else attacks.push({ class: e.armorClass ?? 0, amount: combine(e.operation, 0, e.amount) });
+  for (let i = 0; i < researched.length; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
+    for (const e of technologyFor(source, key)?.effects ?? []) {
+      if (e.unit !== base.key || e.attribute !== 'attack') continue;
+      const entry = attacks.find(a => a.class === e.armorClass);
+      if (entry) entry.amount = combine(e.operation, entry.amount, e.amount);
+      else attacks.push({ class: e.armorClass ?? 0, amount: combine(e.operation, 0, e.amount) });
+    }
   }
   return { ...base, attacks, ...(base.piercing ? { piercing: { ...base.piercing, attacks } } : {}) };
 }
@@ -351,18 +422,21 @@ export function buildingRulesFor(
   const researched = state.players[owner as PlayerId].researched;
   if (!researched.length) return base;
 
-  // Check cache if active.
-  if (stepCache) {
-    const cacheKey = `b|${owner}|${kind}|${age}|${researched.length}`;
-    const entry = stepCache.get(cacheKey);
-    if (entry && entry.researched === researched && entry.source === source) {
-      return entry.rules as BuildingRules;
+  const lastTech = researched[researched.length - 1] ?? '';
+  // Check cache if active (per-owner Map keyed by building kind, zero string allocation).
+  if (cacheDepth > 0) {
+    const slot = buildingCacheByOwner[owner];
+    const entry = slot?.get(kind);
+    if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
+      return entry.rules;
     }
   }
 
   let rules = base;
   let replacesProjectile = false;
-  for (const key of researched) {
+  for (let i = 0; i < researched.length; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
     const techId = source.technologies[key]?.techId ?? (key.startsWith('automatic-') ? Number(key.slice(10)) : undefined);
     if (variant && techId !== undefined && original.ageStats![variant].includedTechs?.includes(techId)) continue;
     for (const effect of technologyFor(source, key)?.effects ?? []) {
@@ -397,9 +471,10 @@ export function buildingRulesFor(
   }
 
   // Store in cache if active.
-  if (stepCache) {
-    const cacheKey = `b|${owner}|${kind}|${age}|${researched.length}`;
-    stepCache.set(cacheKey, { researched, source, rules });
+  if (cacheDepth > 0) {
+    let slot = buildingCacheByOwner[owner];
+    if (!slot) { slot = new Map(); buildingCacheByOwner[owner] = slot; }
+    slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
   }
 
   return rules;

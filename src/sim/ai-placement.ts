@@ -16,30 +16,54 @@ const onHalfGrid = (p: Point): boolean => Number.isInteger(p.x * 2) && Number.is
 
 export function observedBuildingSites(observation: PlayerObservation) {
   const grid = decodeObservedTerrain(observation);
-  const obstacles = [...observation.entities, ...observation.memory]
-    .filter(e => isBuilding(e.kind) || e.kind === 'resource');
+  const maxObs = observation.entities.length + observation.memory.length;
+  const obsX = new Float64Array(maxObs);
+  const obsY = new Float64Array(maxObs);
+  const obsHX = new Float64Array(maxObs);
+  const obsHY = new Float64Array(maxObs);
+  let obsCount = 0;
+  const pushObstacle = (e: { kind: PlayerObservation['entities'][number]['kind']; x: number; y: number; node?: PlayerObservation['entities'][number]['node'] }) => {
+    const building = isBuilding(e.kind) ? FALLBACK_RULES.buildings[e.kind] : undefined;
+    if (!building && e.kind !== 'resource') return;
+    const radius = building?.radius ?? (e.node ? FALLBACK_RULES.nodes[e.node]?.radius : undefined) ?? .5;
+    const fp = building?.footprint;
+    const margin = onHalfGrid(e) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+    obsX[obsCount] = e.x;
+    obsY[obsCount] = e.y;
+    obsHX[obsCount] = (fp ? fp.x : radius) + margin;
+    obsHY[obsCount] = (fp ? fp.y : radius) + margin;
+    obsCount++;
+  };
+  for (let i = 0, len = observation.entities.length; i < len; i++) pushObstacle(observation.entities[i]);
+  for (let i = 0, len = observation.memory.length; i < len; i++) pushObstacle(observation.memory[i]);
+
   return (kind: BuildingKind, at: Point): boolean => {
     if (!grid) return false;
     const rule = FALLBACK_RULES.buildings[kind];
-    const half = rule.footprint ?? { x: rule.radius, y: rule.radius };
-    if (at.x - half.x < 0 || at.y - half.y < 0
-      || at.x + half.x > grid.width || at.y + half.y > grid.height) return false;
-    const minX = Math.floor(at.x - half.x + 1e-6), maxX = Math.ceil(at.x + half.x - 1e-6) - 1;
-    const minY = Math.floor(at.y - half.y + 1e-6), maxY = Math.ceil(at.y + half.y - 1e-6) - 1;
-    for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
-      const tile = grid.tiles[y * grid.width + x];
-      // Unknown terrain/elevation is not flat, empty ground.
-      if (tile < 0 || !terrainAllows(FALLBACK_RULES, rule.terrainRestriction ?? BUILDING_RESTRICTION, tile)) return false;
+    const fp = rule.footprint;
+    const hx = fp ? fp.x : rule.radius;
+    const hy = fp ? fp.y : rule.radius;
+    if (at.x - hx < 0 || at.y - hy < 0
+      || at.x + hx > grid.width || at.y + hy > grid.height) return false;
+    const minX = Math.floor(at.x - hx + 1e-6), maxX = Math.ceil(at.x + hx - 1e-6) - 1;
+    const minY = Math.floor(at.y - hy + 1e-6), maxY = Math.ceil(at.y + hy - 1e-6) - 1;
+    const restriction = rule.terrainRestriction ?? BUILDING_RESTRICTION;
+    for (let y = minY; y <= maxY; y++) {
+      const rowOffset = y * grid.width;
+      for (let x = minX; x <= maxX; x++) {
+        const tile = grid.tiles[rowOffset + x];
+        // Unknown terrain/elevation is not flat, empty ground.
+        if (tile < 0 || !terrainAllows(FALLBACK_RULES, restriction, tile)) return false;
+      }
     }
+    const half = fp ?? { x: hx, y: hy };
     if (!elevationAllowsPlacement(grid, at, half, rule.hillMode ?? 0)) return false;
-    return obstacles.every(e => {
-      const building = isBuilding(e.kind) ? FALLBACK_RULES.buildings[e.kind] : undefined;
-      const radius = building?.radius ?? (e.node ? FALLBACK_RULES.nodes[e.node]?.radius : undefined) ?? .5;
-      // Unknown node identity reserves a whole tile, as the existing AI does.
-      const size = building?.footprint ?? { x: radius, y: radius };
-      const margin = onHalfGrid(e) ? 0 : OBSERVATION_ROUNDING_MARGIN;
-      return Math.abs(at.x - e.x) >= half.x + size.x + margin
-        || Math.abs(at.y - e.y) >= half.y + size.y + margin;
-    });
+    const ax = at.x, ay = at.y;
+    for (let i = 0; i < obsCount; i++) {
+      if (Math.abs(ax - obsX[i]) < hx + obsHX[i] && Math.abs(ay - obsY[i]) < hy + obsHY[i]) {
+        return false;
+      }
+    }
+    return true;
   };
 }

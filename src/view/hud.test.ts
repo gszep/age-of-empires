@@ -80,6 +80,18 @@ class DomNode extends EventTarget {
     if (name === 'title') this.title = value;
   }
 
+  removeAttribute(name: string): void {
+    delete this.attributes[name];
+    if (name === 'title') this.title = '';
+  }
+
+  remove(): void {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+      this.parentElement = null;
+    }
+  }
+
   getAttribute(name: string): string | null {
     return Object.hasOwn(this.attributes, name) ? this.attributes[name] : null;
   }
@@ -360,5 +372,94 @@ describe('idle villager badge placement (#412)', () => {
       width: 'calc(24px * var(--ui-scale))',
       height: 'calc(24px * var(--ui-scale))',
     });
+  });
+});
+
+describe('Mill farm reseed queue command badge and selection queue portrait (#345)', () => {
+  it('renders and clears the .command-count badge on [data-command="reseed-farm"] and renders the refundable queue portrait', () => {
+    vi.stubGlobal('document', { createElement: (tag: string) => new DomNode(tag) });
+    const root = new DomNode('div');
+    root.id = 'hud';
+    const commandGrid = new DomNode('div');
+    commandGrid.id = 'command-grid';
+    const selectionPanel = new DomNode('div');
+    selectionPanel.id = 'selection-panel';
+    const selectionContent = new DomNode('div');
+    selectionContent.id = 'selection-content';
+    selectionPanel.append(selectionContent);
+    const trainingActive = new DomNode('div');
+    trainingActive.id = 'training-active';
+    trainingActive.hidden = true;
+    const trainingQueue = new DomNode('div');
+    trainingQueue.id = 'training-queue';
+    trainingQueue.hidden = true;
+    root.append(commandGrid, selectionPanel, trainingActive, trainingQueue);
+
+    const cancelledReseeds: Array<{ buildingId: number; shift: boolean }> = [];
+    const fakeHud = Object.create(Hud.prototype) as Hud;
+    Object.assign(fakeHud as unknown as Record<string, unknown>, {
+      root,
+      commandGrid,
+      selectionPanel: selectionContent,
+      buttons: new Map(),
+      commandTooltip: { showFor: () => {}, hide: () => {}, sync: () => {}, activeCommandId: undefined },
+      lastCommandSignature: '',
+      lastCommandLayout: '',
+      lastSelectionIdentity: '',
+      lastQueueSignature: '',
+      texture: () => 'none',
+      callbacks: {
+        onSound: () => {},
+        onCancelTraining: () => {},
+        onCancelReseed: (buildingId: number, shift = false) => cancelledReseeds.push({ buildingId, shift }),
+      },
+    });
+
+    // 1. Command grid shows .command-count = "5" alongside active auto-reseed toggle, then clears badge when count drops to 0.
+    fakeHud.setCommands([
+      { id: 'reseed-farm', label: 'Reseed Farm (60 wood)', slot: 4, count: 5, hotkey: 'r', enabled: true },
+      { id: 'reseed', label: 'Auto-reseed farms: on', slot: 5, hotkey: 't', enabled: true, active: true },
+    ]);
+    const addBtn = commandGrid.querySelector('[data-command="reseed-farm"]')!;
+    const toggleBtn = commandGrid.querySelector('[data-command="reseed"]')!;
+    expect(addBtn.querySelector('.command-count')?.textContent).toBe('5');
+    expect(addBtn.querySelector('.hotkey')?.textContent).toBe('R');
+    expect(toggleBtn.classList.contains('active')).toBe(true);
+
+    fakeHud.setCommands([
+      { id: 'reseed-farm', label: 'Reseed Farm (60 wood)', slot: 4, hotkey: 'r', enabled: true },
+      { id: 'reseed', label: 'Auto-reseed farms: off', slot: 5, hotkey: 't', enabled: true, active: false },
+    ]);
+    expect(addBtn.querySelector('.command-count')).toBeNull();
+    expect(toggleBtn.classList.contains('active')).toBe(false);
+
+    // 2. Selection panel #training-queue displays the queued Farm tile with count badge "5", and clicking refunds.
+    fakeHud.setSelection({
+      name: 'Mill',
+      hp: 600,
+      maxHp: 600,
+      details: [],
+      trainingQueue: {
+        buildingId: 42,
+        cancelLabel: 'Click to stop creating this unit.',
+        entries: [],
+        reseed: {
+          count: 5,
+          name: 'Farm',
+          icon: "url('farm.png')",
+          cancelLabel: 'Click to subtract from the queue of farms to reseed.',
+        },
+      },
+    });
+    expect(trainingQueue.hidden).toBe(false);
+    expect(trainingActive.hidden).toBe(true);
+    const reseedTile = trainingQueue.querySelector('.reseed-portrait')!;
+    expect(reseedTile.querySelector('.queue-count')?.textContent).toBe('5');
+    expect(reseedTile.title).toContain('Farm (5)');
+
+    const click = new Event('click');
+    Object.defineProperty(click, 'shiftKey', { value: true });
+    reseedTile.dispatchEvent(click);
+    expect(cancelledReseeds).toEqual([{ buildingId: 42, shift: true }]);
   });
 });

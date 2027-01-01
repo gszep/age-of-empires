@@ -4,6 +4,7 @@ import { isBuilding, isUnit, type Cost } from './data';
 import { buildingRulesForEntity, unitRulesForEntity } from './rules';
 import type { DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState } from './types';
 import { hasSeat, occupiedSeats, seatRecords, seatValue } from './army-teams';
+import { getSpatialEntities } from './visibility';
 
 export interface ScoreBreakdown {
   military: number;
@@ -56,6 +57,12 @@ function sumExplored(tiles: readonly number[]): number {
   return sum;
 }
 
+/** In-bounds Gaia `kind === 'resource'` (`owner === 0`) entities have no owner
+ * and no garrison, so scoring over `nonResRefs` visits every score-contributing
+ * entity in exact ascending `state.entities` order while skipping 20,000+ trees. */
+function scorableTopLevelEntities(state: ReadonlyGameState): readonly DeepReadonly<Entity>[] {
+  return getSpatialEntities(state).nonResRefs;
+}
 export function calculateScore(state: ReadonlyGameState, player: PlayerId): ScoreBreakdown {
   const p = seatValue(state.players, player);
   let economy = resourceValue(p) / 10;
@@ -76,7 +83,7 @@ export function calculateScore(state: ReadonlyGameState, player: PlayerId): Scor
       if (entity.garrison) visit(entity.garrison);
     }
   };
-  visit(state.entities);
+  visit(scorableTopLevelEntities(state));
   const explored = sumExplored(seatValue(state.visibility, player).explored);
   const area = state.width * state.height;
   const technology = (p.scoreSpentOnResearch ?? 0) / 5
@@ -115,7 +122,7 @@ export function calculateAllScores(state: ReadonlyGameState): Record<PlayerId, S
       if (entity.garrison) visit(entity.garrison);
     }
   };
-  visit(state.entities);
+  visit(scorableTopLevelEntities(state));
   const area = state.width * state.height;
   return seatRecords(seats, seat => {
     const p = seatValue(state.players, seat);

@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { gridKey, placeCommands, unitStopSlotButton } from './command-grid';
+import {
+  MILL_ADD_FARM_ACTION,
+  MILL_ADD_FARM_SLOT,
+  MILL_AUTO_RESEED_ACTION,
+  MILL_AUTO_RESEED_SLOT,
+  farmReseedButtons,
+  gridKey,
+  placeCommands,
+  resolveCommandBinding,
+  unitStopSlotButton,
+} from './command-grid';
+import { matchEnabledCommandHotkey } from './command-help';
 import { commandHotkey, hotkeyLabel } from './hotkeys';
 import type { HotkeyProfile } from './assets';
 
@@ -78,5 +89,86 @@ describe('the command grid', () => {
     expect(hotkeyLabel(commandHotkey(classic, 'britons', 'auto-scout', gridKey(10), 213)!)).toBe('P');
     expect(hotkeyLabel(commandHotkey(classic, 'britons', 'stop', gridKey(10), 5)!)).toBe('S');
     expect(hotkeyLabel(commandHotkey(undefined, 'britons', 'auto-scout', gridKey(10), 213)!)).toBe('G');
+  });
+
+  it('places Mill / Settlement Reseed Farm (+1 / Shift +5) beside Auto-Reseed at slots 4 & 5 with native profile hotkeys (#345)', () => {
+    const buttons = farmReseedButtons({
+      autoReseed: true,
+      queued: 7,
+      queueLimit: 40,
+      costText: '60 wood',
+      costs: [{ resource: 'wood', amount: 60 }],
+      toggleIcon: 'url(reseed-on)',
+    });
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toMatchObject({
+      id: 'reseed-farm',
+      slot: MILL_ADD_FARM_SLOT,
+      count: 7,
+      enabled: true,
+    });
+    expect(buttons[0].tooltip.statusLines).toEqual(['Queued farms: 7/40']);
+    expect(buttons[1]).toMatchObject({
+      id: 'reseed',
+      slot: MILL_AUTO_RESEED_SLOT,
+      active: true,
+      enabled: true,
+    });
+
+    // Placed alongside Mill's slot-1 Horse Collar -> slots 1 (Q), 4 (R), 5 (T)
+    // and Settlement's slots 11..14 -> zero slot collisions at either venue!
+    const millCells = placeCommands([{ id: 'research-horse-collar', slot: 1 }, ...buttons]);
+    expect(millCells[0]?.id).toBe('research-horse-collar');
+    expect(millCells[3]?.id).toBe('reseed-farm');
+    expect(millCells[4]?.id).toBe('reseed');
+
+    const settlementCells = placeCommands([
+      { id: 'research-horse-collar', slot: 11 },
+      { id: 'research-double-bit-axe', slot: 12 },
+      { id: 'research-gold-mining', slot: 13 },
+      { id: 'research-stone-mining', slot: 14 },
+      ...buttons,
+    ]);
+    expect(settlementCells[3]?.id).toBe('reseed-farm');
+    expect(settlementCells[4]?.id).toBe('reseed');
+    expect(settlementCells.slice(10, 14).map(c => c?.id)).toEqual([
+      'research-horse-collar', 'research-double-bit-axe', 'research-gold-mining', 'research-stone-mining',
+    ]);
+
+    // Full queue reports native string 3039; empty queue omits count badge.
+    const full = farmReseedButtons({ autoReseed: false, queued: 40, queueLimit: 40, costText: '60 wood' });
+    expect(full[0].tooltip.statusLines).toEqual(['The reseed Farm queue is full.']);
+    const empty = farmReseedButtons({ autoReseed: false, queued: 0, queueLimit: 40, costText: '60 wood' });
+    expect(empty[0].count).toBeUndefined();
+
+    // Hotkey bindings across Definitive (R / T), Classic (F / unbound) and Shift+R batching:
+    const definitive: HotkeyProfile = {
+      names: { MILL_ADD_FARM: { key: 'R' }, MILL_AUTO_QUEUE_SEEDS: { key: 'T' } },
+      commands: {},
+      actions: { [MILL_ADD_FARM_ACTION]: { key: 'R' }, [MILL_AUTO_RESEED_ACTION]: { key: 'T' } },
+    };
+    const classic: HotkeyProfile = {
+      names: { MILL_ADD_FARM: { key: 'F' }, MILL_AUTO_QUEUE_SEEDS: null },
+      commands: {},
+      actions: { [MILL_ADD_FARM_ACTION]: { key: 'F' }, [MILL_AUTO_RESEED_ACTION]: null },
+    };
+    const defAdd = resolveCommandBinding(definitive, 'britons', 'reseed-farm', gridKey(4), MILL_ADD_FARM_ACTION, 'MILL_ADD_FARM');
+    const defToggle = resolveCommandBinding(definitive, 'britons', 'reseed', gridKey(5), MILL_AUTO_RESEED_ACTION, 'MILL_AUTO_QUEUE_SEEDS');
+    expect(hotkeyLabel(defAdd!)).toBe('R');
+    expect(hotkeyLabel(defToggle!)).toBe('T');
+    expect(hotkeyLabel(resolveCommandBinding(classic, 'britons', 'reseed-farm', undefined, MILL_ADD_FARM_ACTION, 'MILL_ADD_FARM')!)).toBe('F');
+    expect(resolveCommandBinding(classic, 'britons', 'reseed', undefined, MILL_AUTO_RESEED_ACTION, 'MILL_AUTO_QUEUE_SEEDS')).toBeUndefined();
+
+    // Shift + R matches reseed-farm for +5 batching, while Shift + T does not trigger the toggle.
+    const bound = [
+      { ...buttons[0], binding: defAdd, hotkey: 'R' },
+      { ...buttons[1], binding: defToggle, hotkey: 'T' },
+    ];
+    expect(matchEnabledCommandHotkey(bound, {
+      key: 'R', code: 'KeyR', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false,
+    })?.id).toBe('reseed-farm');
+    expect(matchEnabledCommandHotkey(bound, {
+      key: 'T', code: 'KeyT', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false,
+    })).toBeUndefined();
   });
 });

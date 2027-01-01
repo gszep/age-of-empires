@@ -60,6 +60,12 @@ export type Order =
    * orders omit the marker. */
   | { kind: 'attack'; targetId: number; automatic?: true }
   | { kind: 'attack-ground'; target: Point }
+  /** Advance toward `target`, engaging hostiles in sight along the way and
+   * resuming the march once the target dies or leaves sight. */
+  | { kind: 'attack-move'; target: Point; engageTargetId?: number }
+  /** Loop continuously through `waypoints`, engaging hostiles along the way
+   * and resuming the patrol route after each kill. */
+  | { kind: 'patrol'; waypoints: Point[]; index: number; engageTargetId?: number }
   /** A trade cart shuttling to the market with this id and back to its own. */
   | { kind: 'trade'; targetId: number }
   /** A monk restoring a wounded ally's hit points. */
@@ -147,7 +153,7 @@ export interface Entity {
    */
   lastResource?: ResourceKind;
   /** v19 solid-resource continuation survives depletion and the banking trip. */
-  lastSolidNode?: 'gold' | 'stone' | 'berries';
+  lastSolidNode?: 'gold' | 'stone' | 'berries' | 'tree';
   /** Failed solid target whose partial load is being delivered before idle. */
   solidReturnTarget?: number;
   /** Last working position at sea. A fish can disappear during a dock trip;
@@ -174,7 +180,7 @@ export interface Entity {
    * "raise that site", never a plain right-click onto the building, so a
    * site another builder already finished is skipped, not garrisoned.
    */
-  orderQueue?: { target: Point; targetId?: number; build?: true; boardRam?: true }[];
+  orderQueue?: { target: Point; targetId?: number; build?: true; boardRam?: true; attackMove?: true }[];
   /** Buildings. */
   /** Half-extents in tiles when the footprint is not the square `radius` says:
    * a gate is two tiles by one, and which way round is its orientation. */
@@ -272,6 +278,12 @@ export interface PlayerState {
    * losing the venue does not clear it.
    */
   autoReseedFarms?: boolean;
+  /**
+   * Count of pre-paid farms queued at a Mill or Inca Settlement (#345);
+   * consumed before stockpile wood when farms deplete, and omitted when 0
+   * so historical snapshots and replay checksums stay byte-identical.
+   */
+  reseedQueue?: number;
   /** Raw resources spent on completed research; absent legacy counters = 0. */
   scoreSpentOnResearch?: number;
   /** Points from destroyed enemy assets (0.2 × paid resources), not bounties. */
@@ -380,11 +392,11 @@ export interface GameState {
    * spent farm's plot until it has banked and re-sown it (#410, #414, #419).
    * Absent in pre-v19 recordings/snapshots, which keep the older resolution. */
   controlFeelVersion?: 1;
-  /** New matches stand miners and foragers off from every solid
-   * gold/stone/berries pile while approaching, working and banking, with
-   * standable perimeter poses; absent in pre-v19 recordings/snapshots keeps
-   * the v17 anchored-gatherer rules (#413). */
-  solidResourceVersion?: 1;
+  /** v19 (`1`) stands miners and foragers off from gold/stone/berries piles
+   * (#413); v20 (`2`) extends solid stand-off and co-gatherer perimeter slots
+   * to trees (#381). Absent in pre-v19 recordings/snapshots keeps the v17
+   * anchored-gatherer rules. */
+  solidResourceVersion?: 1 | 2;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
    * 4: detailed Black Forest; 5: DE-calibrated Arabia woodlines/stragglers/ponds and Black Forest flat-skirt ponds (no tilted water).
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
@@ -454,6 +466,8 @@ export type ReadonlyGameState = DeepReadonly<GameState>;
 
 export type Command =
   | { kind: 'attack-ground'; player: PlayerId; entityIds: number[]; target: Point }
+  | { kind: 'attack-move'; player: PlayerId; entityIds: number[]; target: Point; queue?: boolean }
+  | { kind: 'patrol'; player: PlayerId; entityIds: number[]; target: Point; queue?: boolean }
   | { kind: 'treason'; player: PlayerId; castleId: number }
   | { kind: 'exchange'; player: PlayerId; marketId: number; resource: 'wood' | 'food' | 'stone'; side: 'buy' | 'sell'; amount: 100 | 500 }
   /** Local testing cheat: 1000 of each resource, as AoE2's four resource cheat
@@ -484,6 +498,10 @@ export type Command =
   | { kind: 'research'; player: PlayerId; buildingId: number; tech: string }
   /** Toggle player-wide farm re-sowing at an owned Mill or Inca Settlement (v13+ matches). */
   | { kind: 'reseed'; player: PlayerId; buildingId: number; enabled: boolean }
+  /** Pre-pay and add 1..40 farms (default 1; Shift sends 5) to the player's reseed queue (#345). */
+  | { kind: 'queue-reseed'; player: PlayerId; buildingId: number; count?: number }
+  /** Subtract 1..40 pre-paid farms (default 1; Shift sends 5) from the player's reseed queue and refund them (#345). */
+  | { kind: 'cancel-reseed'; player: PlayerId; buildingId: number; count?: number }
   /** Set a siege engine up to shoot, or pack it up to travel. */
   | { kind: 'pack'; player: PlayerId; entityIds: number[]; unpacked: boolean }
   /** Take the last unit off a building's queue and refund it. */

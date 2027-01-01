@@ -122,7 +122,7 @@ function outcomes(rules: GameRules) {
         expect(legacy.sheep.owner).toBe(expected);
         const { herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, orderQueueVersion, buildingPrereqVersion, controlFeelVersion, solidResourceVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current.state));
         expect(controlFeelVersion).toBe(1);
-        expect(solidResourceVersion).toBe(1);
+        expect(solidResourceVersion).toBe(2);
         expect(herdClaimVersion).toBe(1);
         expect(settlementReseedVersion).toBe(1);
         expect(farmMotionVersion).toBe(1);

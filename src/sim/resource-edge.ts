@@ -1,11 +1,11 @@
 /**
- * Solid resource stand-off for v19 matches (#413).
+ * Solid resource stand-off for v19 matches (#413, #381).
  *
- * A villager mining or foraging stands outside every gold, stone and berries
- * pile's disc — pile radius plus villager radius — while it approaches, works
- * and walks its load home, and keeps disc contact with every co-worker that
- * is already gathering. Nothing here runs for a state without
- * `solidResourceVersion`: trees, herd, farms, fish and hunts keep the v17
+ * A villager mining, foraging or chopping wood stands outside every gold,
+ * stone, berries and tree disc — resource radius plus villager radius — while
+ * it approaches, works and walks its load home, and keeps disc contact with
+ * every co-worker that is already gathering. Nothing here runs for a state
+ * without `solidResourceVersion`: herd, farms, fish and hunts keep the v17
  * anchored-gatherer rules, and so does every replayed or restored older game.
  *
  * Every decision is a pure function of visible state. Standable perimeter
@@ -17,21 +17,27 @@
 import { NODE_OF_RESOURCE, TICK_SECONDS, isBuilding, isUnit, restrictionOf, type NodeKind } from './data';
 import { rulesForPlayer } from './civilizations';
 import {
-  distance, findPath, halfExtent, isSolidCellBlocked as isBlocked, solidPilesFor, terrainLayer, tileOf,
-  violatesSolidPile, type NavGrid, type SolidPile,
+  distance, findPath, findPathWithinRange, halfExtent, isSolidCellBlocked as isBlocked, solidPileById, solidPilesFor,
+  someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile, type NavGrid, type SolidPile,
 } from './nav';
 import { isEntityVisible, isTileVisible } from './visibility';
 import type { Entity, GameState, PlayerId, Point } from './types';
 
-/** The node kinds whose piles are solid ground to a villager (#413). */
-export const isSolidNodeKind = (node: NodeKind | undefined): node is 'gold' | 'stone' | 'berries' =>
-  node === 'gold' || node === 'stone' || node === 'berries';
+export type SolidNodeKind = 'gold' | 'stone' | 'berries' | 'tree';
 
-/** The solid mining/foraging node this entity is, if it is one. */
-export function solidNodeOf(entity: Entity | undefined): 'gold' | 'stone' | 'berries' | undefined {
+/** The node kinds whose piles are solid ground to a villager (#413, #381). */
+export const isSolidNodeKind = (
+  node: NodeKind | undefined, version: GameState['solidResourceVersion'] = 2,
+): node is SolidNodeKind =>
+  !!version && (node === 'gold' || node === 'stone' || node === 'berries' || (version >= 2 && node === 'tree'));
+
+/** The solid mining/foraging/wood node this entity is, if it is one. */
+export function solidNodeOf(
+  entity: Entity | undefined, version: GameState['solidResourceVersion'] = 2,
+): SolidNodeKind | undefined {
   if (!entity || entity.kind !== 'resource') return undefined;
   const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
-  return isSolidNodeKind(node) ? node : undefined;
+  return isSolidNodeKind(node, version) ? node : undefined;
 }
 
 /** Solid piles and live unit references for this tick: one pass over the
@@ -41,6 +47,7 @@ export function solidNodeOf(entity: Entity | undefined): 'gold' | 'stone' | 'ber
 export interface SolidContext {
   piles: SolidPile[];
   units: Entity[];
+  version?: 1 | 2;
 }
 
 const EMPTY_CONTEXT: SolidContext = { piles: [], units: [] };
@@ -48,15 +55,22 @@ const contextCache = new WeakMap<GameState, { tick: number; context: SolidContex
 
 export function solidContext(state: GameState, candidates?: readonly Entity[]): SolidContext {
   if (!state.solidResourceVersion) return EMPTY_CONTEXT;
+  const piles = solidPilesFor(state);
   let cached = contextCache.get(state);
-  if (!cached || cached.tick !== state.tick) {
-    const units: Entity[] = [];
-    const src = candidates ?? state.entities;
-    for (let i = 0, len = src.length; i < len; i++) {
-      const entity = src[i];
-      if (!entity.dead && entity.kind !== 'resource' && isUnit(entity.kind)) units.push(entity);
+  if (!cached || cached.tick !== state.tick || cached.context.piles !== piles
+    || cached.context.version !== state.solidResourceVersion) {
+    let units: Entity[];
+    if (cached && cached.tick === state.tick && !candidates) {
+      units = cached.context.units;
+    } else {
+      units = [];
+      const src = candidates ?? state.entities;
+      for (let i = 0, len = src.length; i < len; i++) {
+        const entity = src[i];
+        if (!entity.dead && entity.kind !== 'resource' && isUnit(entity.kind)) units.push(entity);
+      }
     }
-    cached = { tick: state.tick, context: { piles: solidPilesFor(state), units } };
+    cached = { tick: state.tick, context: { piles, units, version: state.solidResourceVersion } };
     contextCache.set(state, cached);
   }
   return cached.context;
@@ -121,15 +135,22 @@ export interface SolidSlot {
  * is swept against the real grid and all supplied piles. Long or crowded
  * routes retain the existing grid fallback. This estimates slot costs only,
  * never authorizes movement or declares a global route unreachable. */
-function localApproachCosts(grid: NavGrid, from: Point, goals: Point[], radius: number, piles: SolidPile[]) {
+function localApproachCosts(
+  grid: NavGrid, from: Point, goals: Point[], radius: number, piles: SolidPile[], sealCorners = true,
+) {
   const points = [from, ...goals];
   const minX = Math.min(...points.map(p => p.x)) - radius - 1;
   const maxX = Math.max(...points.map(p => p.x)) + radius + 1;
   const minY = Math.min(...points.map(p => p.y)) - radius - 1;
   const maxY = Math.max(...points.map(p => p.y)) + radius + 1;
-  const nearby = piles.filter(p => p.x + p.radius >= minX && p.x - p.radius <= maxX
-    && p.y + p.radius >= minY && p.y - p.radius <= maxY);
-  if (nearby.length > 16 || maxX - minX > 16 || maxY - minY > 16) return undefined;
+  if (maxX - minX > 16 || maxY - minY > 16) return undefined;
+  const nearby: SolidPile[] = [];
+  someSolidPileInBox(piles, minX, minY, maxX, maxY, 0, pile => {
+    if (pile.x + pile.radius >= minX && pile.x - pile.radius <= maxX
+      && pile.y + pile.radius >= minY && pile.y - pile.radius <= maxY) nearby.push(pile);
+    return false;
+  });
+  if (nearby.length > 80) return undefined;
   const sides = 16;
   for (const pile of nearby) {
     const ring = (pile.radius + radius) / Math.cos(Math.PI / sides) + 1e-3;
@@ -137,7 +158,10 @@ function localApproachCosts(grid: NavGrid, from: Point, goals: Point[], radius: 
       const angle = k * Math.PI * 2 / sides;
       const point = { x: pile.x + Math.cos(angle) * ring, y: pile.y + Math.sin(angle) * ring };
       if (!isBlocked(grid, Math.floor(point.x), Math.floor(point.y))
-        && !violatesSolidPile(piles, point.x, point.y, radius)) points.push(point);
+        && !violatesSolidPile(piles, point.x, point.y, radius)) {
+        points.push(point);
+        if (points.length > 400) return undefined;
+      }
     }
   }
   const costs = points.map(() => Infinity);
@@ -154,7 +178,7 @@ function localApproachCosts(grid: NavGrid, from: Point, goals: Point[], radius: 
       if (visited.has(i)) continue;
       const cost = costs[next]! + distance(points[next]!, points[i]!);
       if (cost >= costs[i]! - 1e-9
-        || !solidSegmentClear(grid, points[next]!, points[i]!, radius, piles)) continue;
+        || !solidSegmentClear(grid, points[next]!, points[i]!, radius, piles, undefined, sealCorners)) continue;
       costs[i] = cost;
     }
   }
@@ -193,13 +217,17 @@ export function solidWorkSlot(
   // 0.01 short incorrectly declares all of its legal boundary poses sealed.
   const rings = [reach + 1e-3, reach + 0.3];
   const scope = reach + 2.5;
-  const nearPiles: SolidPile[] = [];
+  const nearPileEntries: { index: number; pile: SolidPile }[] = [];
   const nearUnits: Entity[] = [];
-  for (const pile of ctx.piles) {
-    if (pile.id === node.id) continue; // the rings are built at its stand-off
-    if (!isTileVisible(state, entity.owner as PlayerId, pile.x, pile.y)) continue;
-    if (distance(pile, node.position) <= scope + pile.radius) nearPiles.push(pile);
-  }
+  const nx = node.position.x, ny = node.position.y;
+  someSolidPileInBox(ctx.piles, nx - scope, ny - scope, nx + scope, ny + scope, 0, (pile, index) => {
+    if (pile.id === node.id) return false; // the rings are built at its stand-off
+    if (!isTileVisible(state, entity.owner as PlayerId, pile.x, pile.y)) return false;
+    if (distance(pile, node.position) <= scope + pile.radius) nearPileEntries.push({ index, pile });
+    return false;
+  });
+  nearPileEntries.sort((a, b) => a.index - b.index);
+  const nearPiles = nearPileEntries.map(entry => entry.pile);
   for (const unit of ctx.units) {
     if (unit.dead || unit.id === entity.id) continue;
     if (!isEntityVisible(state, entity.owner as PlayerId, unit)) continue;   // public knowledge only
@@ -217,7 +245,7 @@ export function solidWorkSlot(
     if (unitOrder.kind !== 'gather' || !unit.pathGoal) continue;
     if (unit.solidReturnTarget !== undefined
       || (unit.activity !== 'moving' && unit.activity !== 'carrying')) continue;
-    const target = ctx.piles.find(pile => pile.id === unitOrder.targetId);
+    const target = solidPileById(ctx.piles, unitOrder.targetId);
     if (!target) continue;
     const range = target.radius + unit.radius, d = distance(target, unit.pathGoal);
     if (d < range - 1e-9 || d > range + 0.3 + 1e-9
@@ -225,11 +253,30 @@ export function solidWorkSlot(
       || isBlocked(grid, Math.floor(unit.pathGoal.x), Math.floor(unit.pathGoal.y))) continue;
     reserved.push({ x: unit.pathGoal.x, y: unit.pathGoal.y, radius: unit.radius });
   }
+  const planningPiles = [{ id: node.id, ...node.position, radius: node.radius }, ...nearPiles];
+  const checkExit = (state.solidResourceVersion ?? 0) >= 2;
+  const hasFreeExit = (pt: Point): boolean => {
+    if (!checkExit) return true;
+    const cx = Math.floor(pt.x), cy = Math.floor(pt.y);
+    if (cx >= 0 && cy >= 0 && cx < grid.width && cy < grid.height && grid.blocked[cy * grid.width + cx] === 0) {
+      return true;
+    }
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = cx + dx, ny = cy + dy;
+        if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height) continue;
+        if (grid.blocked[ny * grid.width + nx] !== 0) continue;
+        if (solidSegmentClear(grid, pt, { x: nx + 0.5, y: ny + 0.5 }, entity.radius, planningPiles)) return true;
+      }
+    }
+    return false;
+  };
   const goal = entity.pathGoal;
   if (goal && distance(goal, node.position) >= reach - 1e-9
     && distance(goal, node.position) <= reach + 0.3 + 1e-9
     && !isBlocked(grid, Math.floor(goal.x), Math.floor(goal.y))
     && !nearPiles.some(pile => distance(goal, pile) < pile.radius + entity.radius)
+    && hasFreeExit(goal)
     && !nearUnits.some(unit => unit.activity === 'gathering'
       && distance(goal, unit.position) < unit.radius + entity.radius + 1e-3)
     && !reserved.some(hold => distance(goal, hold) < hold.radius + entity.radius + 1e-3)) {
@@ -250,7 +297,7 @@ export function solidWorkSlot(
         const need = pile.radius + entity.radius + 1e-3;
         if (dx * dx + dy * dy < need * need) { ok = false; break; }
       }
-      if (!ok) continue;
+      if (!ok || !hasFreeExit({ x, y })) continue;
       standing = true;
       for (const unit of nearUnits) {
         const dx = x - unit.position.x, dy = y - unit.position.y;
@@ -283,7 +330,6 @@ export function solidWorkSlot(
     .sort((a, b) => b.remaining - a.remaining || a.unit.id - b.unit.id);
   queue.push({ unit: entity, origin: entity.position, remaining: 0 });
   const allocated: Point[] = [];
-  const planningPiles = [{ id: node.id, ...node.position, radius: node.radius }, ...nearPiles];
   // Several returners often share a drop site. Reuse only pure, call-local
   // estimates: no hidden reservation state or per-slot global A*.
   const costByOrigin = new Map<string, number[] | undefined>();
@@ -291,7 +337,7 @@ export function solidWorkSlot(
     let best: Point | undefined, bestKey = Infinity;
     const key = `${entry.origin.x},${entry.origin.y}`;
     if (!costByOrigin.has(key)) costByOrigin.set(key,
-      localApproachCosts(grid, entry.origin, candidates, entity.radius, planningPiles));
+      localApproachCosts(grid, entry.origin, candidates, entity.radius, planningPiles, checkExit));
     const costs = costByOrigin.get(key);
     const available = candidates.map((point, i) => ({ point, i }))
       .filter(({ point }) => !allocated.some(hold => distance(hold, point) < entity.radius * 2 + 1e-3));
@@ -379,7 +425,7 @@ export function solidDropApproach(state: GameState, entity: Entity, drop: Entity
       const open = other.buildProgress === undefined && building?.passableForOwner && other.gateState === 'open';
       if (open && building.gateOpening === undefined) continue;
       const otherNode = other.node ?? NODE_OF_RESOURCE[other.resourceKind ?? 'wood'];
-      if (other.kind === 'resource' && (other.amount ?? 0) > 0 && isSolidNodeKind(otherNode)) continue;
+      if (other.kind === 'resource' && (other.amount ?? 0) > 0 && isSolidNodeKind(otherNode, state.solidResourceVersion)) continue;
       const oh = halfExtent(other);
       const ox0 = Math.max(tileMinX, Math.floor(other.position.x - oh.x + 1e-6));
       const ox1 = Math.min(tileMaxX, Math.ceil(other.position.x + oh.x - 1e-6) - 1);
@@ -422,19 +468,9 @@ function segmentHitsBox(from: Point, to: Point, box: SolidDropApproach): boolean
   return t0 <= t1;
 }
 
-/** A shortcut is legal only when the entire segment clears both the grid
- * and every pile disc. Tile traversal is linear in crossed cells, not a
- * bounding-box scan; a blocked start may exit, never enter another obstacle. */
-export function solidSegmentClear(
-  grid: NavGrid, from: Point, to: Point, radius: number, piles: SolidPile[], drop?: SolidDropApproach,
+function gridSegmentClear(
+  grid: NavGrid, from: Point, to: Point, dx: number, dy: number, drop?: SolidDropApproach,
 ): boolean {
-  if (drop && segmentHitsBox(from, to, drop)) return false;
-  const dx = to.x - from.x, dy = to.y - from.y, squared = dx * dx + dy * dy;
-  for (const pile of piles) {
-    const t = squared ? Math.max(0, Math.min(1, ((pile.x - from.x) * dx + (pile.y - from.y) * dy) / squared)) : 0;
-    const need = pile.radius + radius - 1e-9;
-    if ((from.x + dx * t - pile.x) ** 2 + (from.y + dy * t - pile.y) ** 2 < need * need) return false;
-  }
   const cellBlocked = (cx: number, cy: number): boolean =>
     isBlocked(grid, cx, cy) && !(drop !== undefined && cx >= 0 && cy >= 0 && cx < grid.width && cy < grid.height
       && drop.cells.has(cy * grid.width + cx));
@@ -461,6 +497,52 @@ export function solidSegmentClear(
   return true;
 }
 
+/** A shortcut is legal only when the entire segment clears both the grid
+ * and every pile disc, including diagonal corner seams between touching trees
+ * or piles. Tile traversal is linear in crossed cells; a blocked start may
+ * exit, never enter another obstacle. */
+export function solidSegmentClear(
+  grid: NavGrid, from: Point, to: Point, radius: number, piles: SolidPile[], drop?: SolidDropApproach,
+  sealCorners = true,
+): boolean {
+  if (drop && segmentHitsBox(from, to, drop)) return false;
+  const dx = to.x - from.x, dy = to.y - from.y, squared = dx * dx + dy * dy;
+  if (!gridSegmentClear(grid, from, to, dx, dy, drop)) return false;
+  const minX = Math.min(from.x, to.x), maxX = Math.max(from.x, to.x);
+  const minY = Math.min(from.y, to.y), maxY = Math.max(from.y, to.y);
+  const corners: SolidPile[] = [];
+  const hitDisc = someSolidPileInBox(piles, minX, minY, maxX, maxY, radius + (sealCorners ? 0.05 : 0), pile => {
+    const t = squared ? Math.max(0, Math.min(1, ((pile.x - from.x) * dx + (pile.y - from.y) * dy) / squared)) : 0;
+    const need = pile.radius + radius - 1e-9;
+    const distSq = (from.x + dx * t - pile.x) ** 2 + (from.y + dy * t - pile.y) ** 2;
+    if (distSq < need * need) return true;
+    if (sealCorners && radius > 0 && squared > 0 && distSq <= (need + 0.05) ** 2) corners.push(pile);
+    return false;
+  });
+  if (hitDisc) return false;
+  if (!sealCorners) return true;
+  // Two diagonally touching piles/trees seal their shared corner on the grid;
+  // do not slip through the sub-0.02 gap between their inscribed discs.
+  for (let i = 0; i < corners.length; i++) {
+    const a = corners[i]!;
+    for (let j = i + 1; j < corners.length; j++) {
+      const b = corners[j]!;
+      const abx = b.x - a.x, aby = b.y - a.y;
+      if (Math.abs(abx) <= 1e-6 || Math.abs(aby) <= 1e-6) continue;
+      const span = a.radius + b.radius + 1e-6;
+      if (Math.abs(abx) > span || Math.abs(aby) > span) continue;
+      if (Math.hypot(abx, aby) >= a.radius + b.radius + radius * 2 + 0.05) continue;
+      const c1 = dx * (a.y - from.y) - dy * (a.x - from.x);
+      const c2 = dx * (b.y - from.y) - dy * (b.x - from.x);
+      if (c1 * c2 >= -1e-12) continue;
+      const c3 = abx * (from.y - a.y) - aby * (from.x - a.x);
+      const c4 = abx * (to.y - a.y) - aby * (to.x - a.x);
+      if (c3 * c4 < -1e-12 || (Math.abs(c4) <= 1e-12 && Math.abs(c3) > 1e-12)) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * One clearance-checked step. A step may enter the tile it already stands on
  * (a worker recovering from inside a footprint keeps moving), never a tile
@@ -470,6 +552,7 @@ export function solidSegmentClear(
  */
 function stepToward(
   grid: NavGrid, entity: Entity, target: Point, step: number, piles: SolidPile[], drop?: SolidDropApproach,
+  sealCorners = true,
 ): StepResult {
   const from = entity.position;
   const dx = target.x - from.x, dy = target.y - from.y;
@@ -479,7 +562,7 @@ function stepToward(
   const accept = (x: number, y: number): boolean => {
     // All fallbacks obey the same swept segment/corner check, not merely
     // endpoint clearance. A diagonal cannot slip through two blocked cells.
-    if (!solidSegmentClear(grid, from, { x, y }, entity.radius, piles, drop)) return false;
+    if (!solidSegmentClear(grid, from, { x, y }, entity.radius, piles, drop, sealCorners)) return false;
     entity.position.x = x;
     entity.position.y = y;
     return true;
@@ -490,13 +573,20 @@ function stepToward(
   // covers what an axis staircase pays sqrt(2) for.
   let blocking: SolidPile | undefined;
   let blockingScore = Infinity;
+  let blockingIndex = Infinity;
   const straightX = from.x + dx / d * length, straightY = from.y + dy / d * length;
-  for (const pile of piles) {
+  someSolidPileInBox(piles, straightX, straightY, straightX, straightY, entity.radius, (pile, index) => {
     const pdx = straightX - pile.x, pdy = straightY - pile.y;
     const need = pile.radius + entity.radius - 1e-9;
     const score = pdx * pdx + pdy * pdy;
-    if (score < need * need && score < blockingScore) { blocking = pile; blockingScore = score; }
-  }
+    if (score < need * need && (score < blockingScore - 1e-12
+      || (Math.abs(score - blockingScore) <= 1e-12 && index < blockingIndex))) {
+      blocking = pile;
+      blockingScore = score;
+      blockingIndex = index;
+    }
+    return false;
+  });
   if (blocking) {
     const nx = from.x - blocking.x, ny = from.y - blocking.y;
     const nl = Math.hypot(nx, ny) || 1;
@@ -527,9 +617,17 @@ function stepToward(
  */
 export function escapeSolidPiles(grid: NavGrid, entity: Entity, step: number, piles: SolidPile[]): boolean {
   const from = { x: entity.position.x, y: entity.position.y };
+  const margin = step + entity.radius;
+  const localEntries: { index: number; pile: SolidPile }[] = [];
+  someSolidPileInBox(
+    piles, from.x - margin, from.y - margin, from.x + margin, from.y + margin, 0,
+    (pile, index) => { localEntries.push({ index, pile }); return false; },
+  );
+  localEntries.sort((a, b) => a.index - b.index);
+  const local = localEntries.map(entry => entry.pile);
   const violation = (x: number, y: number): number => {
     let total = 0;
-    for (const pile of piles) {
+    for (const pile of local) {
       const gap = pile.radius + entity.radius - 1e-9 - Math.hypot(x - pile.x, y - pile.y);
       if (gap > 0) total += gap * gap;
     }
@@ -540,7 +638,7 @@ export function escapeSolidPiles(grid: NavGrid, entity: Entity, step: number, pi
   const accept = (x: number, y: number): boolean => {
     if (!solidSegmentClear(grid, from, { x, y }, 0, [])) return false;
     // Escape an existing overlap, never create a new one with another pile.
-    for (const pile of piles) {
+    for (const pile of local) {
       const need = pile.radius + entity.radius - 1e-9;
       if (Math.hypot(from.x - pile.x, from.y - pile.y) >= need
         && !solidSegmentClear(grid, from, { x, y }, entity.radius, [pile])) return false;
@@ -553,7 +651,7 @@ export function escapeSolidPiles(grid: NavGrid, entity: Entity, step: number, pi
   // The outward gradient, plus a per-worker tilt so the seam between two
   // touching piles never cancels it exactly; ties resolve by axis order.
   let gx = 0, gy = 0;
-  for (const pile of piles) {
+  for (const pile of local) {
     const dx = from.x - pile.x, dy = from.y - pile.y;
     const d = Math.hypot(dx, dy);
     const gap = pile.radius + entity.radius - 1e-9 - d;
@@ -585,6 +683,7 @@ export function moveSolidGatherer(
 ): StepResult {
   const step = speed * TICK_SECONDS;
   const piles = ctx.piles;
+  const v2 = (ctx.version ?? 2) >= 2;
   if (violatesSolidPile(piles, entity.position.x, entity.position.y, entity.radius)) {
     const escaped = escapeSolidPiles(grid, entity, step, piles);
     entity.stuckTicks = escaped ? 0 : (entity.stuckTicks ?? 0) + 1;
@@ -593,11 +692,11 @@ export function moveSolidGatherer(
   // A clear route to an exact work slot needs no tile-centre detour, even
   // before the final-approach radius. Check the entire route, not just this
   // tick's endpoint; the direct-range fallback below can still skirt a rim.
-  if (solidSegmentClear(grid, entity.position, destination, entity.radius, piles, drop)) {
+  if (solidSegmentClear(grid, entity.position, destination, entity.radius, piles, drop, v2)) {
     delete entity.path;
     delete entity.pathGoal;
     entity.pathGoal = { ...destination };
-    const result = stepToward(grid, entity, destination, step, piles, drop);
+    const result = stepToward(grid, entity, destination, step, piles, drop, v2);
     entity.stuckTicks = result === 'held' ? (entity.stuckTicks ?? 0) + 1 : 0;
     // Keep the slot claim until the task actually starts work. Separation
     // runs after movement and may nudge an arriving worker off the boundary.
@@ -616,8 +715,8 @@ export function moveSolidGatherer(
       x: entity.position.x + (destination.x - entity.position.x) * fraction,
       y: entity.position.y + (destination.y - entity.position.y) * fraction,
     };
-    if (solidSegmentClear(grid, entity.position, approach, entity.radius, piles, drop)) {
-      const result = stepToward(grid, entity, destination, step, piles, drop);
+    if (solidSegmentClear(grid, entity.position, approach, entity.radius, piles, drop, v2)) {
+      const result = stepToward(grid, entity, destination, step, piles, drop, v2);
       if (result !== 'held') {
         delete entity.path;
         delete entity.pathGoal;
@@ -632,7 +731,7 @@ export function moveSolidGatherer(
   // than walking a staircase or walking on the spot. A held direct step falls
   // through to the grid route instead of freezing on the spot.
   if (directRange > 0 && distance(entity.position, destination) <= directRange) {
-    const result = stepToward(grid, entity, destination, step, piles, drop);
+    const result = stepToward(grid, entity, destination, step, piles, drop, v2);
     if (result === 'arrived') {
       delete entity.path;
       delete entity.pathGoal;
@@ -663,7 +762,15 @@ export function moveSolidGatherer(
     // these v19 route keys before inserting them, including after JSON load.
     delete entity.path;
     delete entity.pathGoal;
-    entity.path = findPath(routing, entity.position, destination);
+    let path = findPath(routing, entity.position, destination);
+    if (v2 && directRange > 0
+      && (!path || !path.length || distance(path[path.length - 1]!, destination) > directRange)) {
+      const tightRange = Math.max(1.5, directRange - 0.6);
+      const detour = findPathWithinRange(routing, entity.position, destination, tightRange)
+        ?? findPathWithinRange(routing, entity.position, destination, directRange);
+      if (detour) path = detour;
+    }
+    entity.path = path;
     entity.pathGoal = { ...destination };
     if (!entity.path) {
       // Remember a failed search as an empty route. Clearing it also cleared
@@ -677,7 +784,7 @@ export function moveSolidGatherer(
   // observed return leg they made workers walk away from the mill to a cell
   // centre even though the next segment was already clear.
   while (entity.path.length > 1
-    && solidSegmentClear(grid, entity.position, entity.path[1]!, entity.radius, piles, drop)) entity.path.shift();
+    && solidSegmentClear(grid, entity.position, entity.path[1]!, entity.radius, piles, drop, v2)) entity.path.shift();
   let result: StepResult;
   if (!entity.path.length) {
     const tile = tileOf(destination);
@@ -685,16 +792,20 @@ export function moveSolidGatherer(
       entity.stuckTicks = (entity.stuckTicks ?? 0) + 1;
       return 'held';
     }
-    result = stepToward(grid, entity, destination, step, piles, drop);
+    result = stepToward(grid, entity, destination, step, piles, drop, v2);
   } else {
-    result = stepToward(grid, entity, entity.path[0], step, piles, drop);
+    result = stepToward(grid, entity, entity.path[0], step, piles, drop, v2);
   }
   if (result === 'arrived' && !entity.path.length) {
     delete entity.path;
     entity.stuckTicks = 0;
     return 'arrived';
   }
-  if (distance(before, entity.position) < step * 0.5) entity.stuckTicks = (entity.stuckTicks ?? 0) + 1;
-  else entity.stuckTicks = 0;
+  const closer = v2 && distance(entity.position, destination) < distance(before, destination) - 1e-6;
+  if (distance(before, entity.position) < step * 0.5 || (v2 && !entity.path?.length && !closer)) {
+    entity.stuckTicks = (entity.stuckTicks ?? 0) + 1;
+  } else {
+    entity.stuckTicks = 0;
+  }
   return result;
 }

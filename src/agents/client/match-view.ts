@@ -211,6 +211,11 @@ export class MatchView {
       snapshot.start.mapgenVersion ?? 3,
     );
     let initial = checksumState(state);
+    // v19 starts used solidResourceVersion: 1 (minerals/berries only, before #381 trees).
+    if (initial !== snapshot.start.initialChecksum) {
+      state.solidResourceVersion = 1;
+      initial = checksumState(state);
+    }
     // v18 starts predate all v19 markers (#405, #406, #410/#414/#419, #413).
     // Peel the entire v19 group in one step before the v18 markers below.
     if (initial !== snapshot.start.initialChecksum) {

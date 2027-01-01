@@ -136,8 +136,9 @@ export function pollCues(
   // grace clock while auto-reseed is on, affordable, and that farmer is still
   // bound to the spent farm on its banking trip (or on the single banking tick
   // immediately before `reseedFarm` runs).
-  const canReseed = Boolean(self.autoReseedFarms)
-    && !shortfall(state as GameState, player, buildingRulesFor(state as GameState, player, 'farm').cost);
+  const canReseed = (self.reseedQueue ?? 0) > 0
+    || (Boolean(self.autoReseedFarms)
+      && !shortfall(state as GameState, player, buildingRulesFor(state as GameState, player, 'farm').cost));
   const farmCapacity = canReseed ? carryCapacityFor(state as GameState, player, 'farmer') : 0;
   const spentFarms = new Set<number>();
   const pendingReseedTargets = new Set<number>();

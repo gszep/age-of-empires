@@ -182,11 +182,12 @@ it('keeps shallow contact beside a wall from repeatedly waking the herd, but spl
   expect(distance(a.position, b.position)).toBeGreaterThan(0);
 });
 
-it('keeps a blocked full-load return beside its tree visible to the stuck-walk audit', () => {
+it.each(['v19', 'v20'] as const)('keeps a blocked full-load return beside its tree visible to the stuck-walk audit (%s)', mode => {
   const { state, units: [worker] } = lane(1, 'villager');
+  if (mode === 'v19') state.solidResourceVersion = 1;
   // The tree blocks the direct step west to the TC; water closes the other exits.
   state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!.position = { x: 30, y: 60.5 };
-  worker.position = { x: 40.02, y: 60.5 };
+  worker.position = { x: mode === 'v19' ? 40.02 : 40.2, y: 60.5 };
   const tree: Entity = { ...worker, id: state.nextId++, kind: 'resource', owner: 0, radius: .5,
     position: { x: 39.5, y: 60.5 }, node: 'tree', resourceKind: 'wood', amount: 100 };
   state.entities.push(tree);
@@ -243,8 +244,9 @@ it('keeps working through in-place banking and a farm reseed with no false trave
   expect(worker.position).toEqual(west);
 });
 
-it('holds the work pose between real trips and keeps the crowded v15 harvest rate', () => {
+it.each(['v19', 'v20'] as const)('holds the work pose between real trips and keeps the crowded harvest rate (%s)', mode => {
   const { state } = lane(0);
+  if (mode === 'v19') state.solidResourceVersion = 1;
   const villager = state.rules.units.villager;
   const groups = (['wood', 'gold'] as const).map((resource, index) => {
     const y = index ? 63 : 57;
@@ -258,7 +260,8 @@ it('holds the work pose between real trips and keeps the crowded v15 harvest rat
     const { hp, radius } = state.rules.buildings[kind];
     state.entities.push(...workers, target, { ...workers[0], id: state.nextId++, kind,
       hp, maxHp: hp, radius, position: { x: 38, y } });
-    return { workers, target, resource, initial: state.players[1][resource], baseline: index ? 260 : 266 };
+    return { workers, target, resource, initial: state.players[1][resource],
+      baseline: index ? 260 : mode === 'v19' ? 266 : 272 };
   });
   updateVisibility(state);
   for (const { workers, target } of groups) order(state, workers, target.position, target.id);

@@ -14,6 +14,26 @@
     },
     {
       "type": "object", "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "attack-move" }, "player": { "enum": [1, 2] },
+        "entityIds": { "type": "array", "items": { "type": "integer" }, "minItems": 1 },
+        "target": { "$ref": "#/definitions/point" },
+        "queue": { "type": "boolean" }
+      },
+      "required": ["kind", "player", "entityIds", "target"]
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "patrol" }, "player": { "enum": [1, 2] },
+        "entityIds": { "type": "array", "items": { "type": "integer" }, "minItems": 1 },
+        "target": { "$ref": "#/definitions/point" },
+        "queue": { "type": "boolean" }
+      },
+      "required": ["kind", "player", "entityIds", "target"]
+    },
+    {
+      "type": "object", "additionalProperties": false,
       "properties": { "kind": { "const": "treason" }, "player": { "enum": [1, 2] }, "castleId": { "type": "integer" } },
       "required": ["kind", "player", "castleId"]
     },
@@ -369,6 +389,66 @@
         "player",
         "buildingId",
         "enabled"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "queue-reseed"
+        },
+        "player": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "buildingId": {
+          "type": "integer",
+          "$comment": "One of the player's finished Mills or Inca Settlements (#345)."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40,
+          "$comment": "How many farms to pre-pay and enqueue (1 on click, 5 on Shift-click, capped at 40)."
+        }
+      },
+      "required": [
+        "kind",
+        "player",
+        "buildingId"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "cancel-reseed"
+        },
+        "player": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "buildingId": {
+          "type": "integer",
+          "$comment": "One of the player's finished Mills or Inca Settlements (#345)."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40,
+          "$comment": "How many pre-paid queued farms to remove and refund (default 1)."
+        }
+      },
+      "required": [
+        "kind",
+        "player",
+        "buildingId"
       ],
       "additionalProperties": false
     },

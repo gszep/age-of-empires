@@ -11,13 +11,14 @@ import { isGateKind, isWallLineKind } from './buildings';
 import { updateGates } from './gates';
 import { elevationAt, elevationAllowsPlacement, elevationDamageMultiplier, levelStartingFootprint } from './elevation';
 import {
-  buildNavGrid, distance, entityGrid, findPath, halfExtent, isBlocked, separateUnits, terrainLayer, tileOf,
-  violatesSolidPile, type NavGrid,
+  buildNavGrid, distance, entityGrid, findPath, findPathWithinRange, halfExtent, invalidateSolidPiles, isBlocked,
+  separateUnits, solidPilesFor, someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile,
+  type NavGrid, type SolidPile,
   hasSeparationObserver, motionObserverBoundaryActive, notifyMotionObserver, withMotionObserverErrors,
 } from './nav';
 import {
   clearSolidPath, isSolidNodeKind, moveSolidGatherer, solidContext, solidDropApproach, solidNodeOf, solidWorkLegal,
-  solidWorkSlot, type SolidContext, type SolidDropApproach,
+  solidWorkSlot, type SolidContext, type SolidDropApproach, type SolidNodeKind,
 } from './resource-edge';
 import { random01, seedFrom } from './random';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, combine, hitPointsAfterEffect, inheritConvertedUnit, playerAttributeFor, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity, withRulesCache } from './rules';
@@ -38,6 +39,8 @@ import { applyTreason, livingKings, matchOver, placeRegicideStart } from './regi
 import { createVisibility, isEntityVisible, updateVisibility } from './visibility';
 import { buildKnownNavGrid, canAutoScout, pickAutoScoutTarget, targetStillReveals } from './auto-scout';
 export { canAutoScout } from './auto-scout';
+import { FORMATION_GAP, computeFormationSlots, offsetFormationWaypoints, planGroupFormationSlots } from './formation';
+export { FORMATION_GAP, computeFormationSlots } from './formation';
 import type {
   AnimalKind, BuildingKind, Command, Entity, GameState, Order, PlayerId, Point, Projectile, ResourceKind,
   UnitKind, ReadonlyGameState, DeepReadonly, GameMode,
@@ -239,9 +242,9 @@ export function createGame(
     orderQueueVersion: 1,
     buildingPrereqVersion: 1,
     controlFeelVersion: 1,
-    // v19: villagers stand off from every solid gold/stone/berries pile while
-    // approaching, working and banking (#413).
-    solidResourceVersion: 1,
+    // v20: villagers stand off from every solid gold/stone/berries/tree node
+    // while approaching, working and banking (#413, #381).
+    solidResourceVersion: 2,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 5 ? { mapgenVersion: 5 as const }
       : map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
@@ -350,8 +353,10 @@ export const gameTimeSeconds = (state: GameState): number => state.tick * TICK_S
 export function recalculatePopulation(state: GameState): void {
   const seats = occupiedSeats(state);
   const population = seatRecords(seats, () => 0);
-  const count = (entities: Entity[]) => {
-    for (const e of entities) {
+  const housingByOwner = seatRecords(seats, () => 0);
+  const count = (entities: readonly Entity[]) => {
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const e = entities[i];
       if (e.dead) continue;
       if (e.owner !== 0 && isUnit(e.kind)) population[e.owner] += unitRulesForEntity(state, e).popCost;
       // Nested passengers remain people, including an immune King whose
@@ -359,13 +364,18 @@ export function recalculatePopulation(state: GameState): void {
       if (e.garrison?.length) count(e.garrison);
     }
   };
-  count(state.entities);
+  count(nonResourcesOf(state));
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const e = blds[i];
+    if (!e.dead && e.owner !== 0 && e.buildProgress === undefined && isBuilding(e.kind)) {
+      housingByOwner[e.owner] += buildingRulesForEntity(state, e).popSupport;
+    }
+  }
   for (const player of seats) {
     const rules = rulesForPlayer(state, player);
     state.players[player].population = population[player];
-    const housing = rules.startingPopulationCap + (state.players[player].retainedHousing ?? 0) + state.entities
-      .filter(e => !e.dead && e.owner === player && isBuilding(e.kind) && e.buildProgress === undefined)
-      .reduce((sum, e) => sum + buildingRulesForEntity(state, e).popSupport, 0);
+    const housing = rules.startingPopulationCap + (state.players[player].retainedHousing ?? 0) + housingByOwner[player];
     state.players[player].populationCap = Math.min(housing, populationLimitFor(state, player));
   }
 }
@@ -487,12 +497,29 @@ const FALLOW_RESEED_PATIENCE_TICKS = 20 * TICKS_PER_SECOND;
  * what to work next. Only the plot's position matters: the caller may name a
  * remembered plot (#410) as well as the spent farm's own corpse.
  */
+/** Maximum number of pre-paid farms a player can hold in the Mill/Settlement reseed queue (#345). */
+export const FARM_RESEED_QUEUE_LIMIT = 40;
+
+/** Whether a player wants depleted farms replanted (either pre-paid in `reseedQueue` or via `autoReseedFarms`). */
+export function wantsFarmReseed(player: { readonly autoReseedFarms?: boolean; readonly reseedQueue?: number }): boolean {
+  return Boolean(player.autoReseedFarms) || (player.reseedQueue ?? 0) > 0;
+}
+
 function reseedFarm(state: GameState, builder: Entity, plot: Point): Entity | undefined {
   const owner = builder.owner;
-  if (owner === 0 || !state.players[owner as PlayerId].autoReseedFarms) return undefined;
+  if (owner === 0) return undefined;
+  const player = state.players[owner as PlayerId];
+  if (!wantsFarmReseed(player)) return undefined;
   const at = { ...plot };
+  if (!Number.isFinite(at.x) || !Number.isFinite(at.y)) return undefined;
   if (!placementLegal(state, 'farm', at, 'x', owner).ok) return undefined;
-  if (!spend(state, owner as PlayerId, 'farm').ok) return undefined;
+  if ((player.reseedQueue ?? 0) > 0) {
+    const next = (player.reseedQueue ?? 0) - 1;
+    if (next > 0) player.reseedQueue = next;
+    else delete player.reseedQueue;
+  } else if (!spend(state, owner as PlayerId, 'farm').ok) {
+    return undefined;
+  }
   const rules = buildingRulesFor(state, owner, 'farm');
   const site = addEntity(state, 'farm', owner, at, rules, { hp: 1, buildProgress: 0 });
   site.maxHp = rules.hp;
@@ -520,7 +547,10 @@ function researchedAttribute(
 ): number {
   let value = base;
   if (owner === 0) return value;
-  for (const key of state.players[owner as PlayerId].researched) {
+  const researched = state.players[owner as PlayerId].researched;
+  for (let i = 0; i < researched.length; i++) {
+    const key = researched[i];
+    if (researched.indexOf(key) !== i) continue;
     for (const effect of technologyFor(rulesForPlayer(state, owner), key)?.effects ?? []) {
       if (effect.attribute !== attribute || effect.unit !== unit) continue;
       value = combine(effect.operation, value, effect.amount);
@@ -665,8 +695,11 @@ export function isCarcass(entity: Entity): boolean {
  * immediately. Lowest id resolves duplicate orders in pre-fix saved matches. */
 function farmWorker(state: GameState, farm: Entity): Entity | undefined {
   let farmer: Entity | undefined;
-  for (const worker of state.entities) {
-    if (worker.dead || worker.kind !== (farm.kind === 'fish-trap' ? 'fishing-ship' : 'villager')
+  const wantedKind = farm.kind === 'fish-trap' ? 'fishing-ship' : 'villager';
+  const candidates = nonResourcesOf(state);
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const worker = candidates[i];
+    if (worker.dead || worker.kind !== wantedKind
       || (farm.kind === 'fish-trap' && worker.owner !== farm.owner)
       || worker.order.kind !== 'gather' || worker.order.targetId !== farm.id) continue;
     if (!farmer || worker.id < farmer.id) farmer = worker;
@@ -710,8 +743,11 @@ function isGatherable(state: GameState, entity: Entity, gatherer: Entity, explic
 function nearbyFreeFarm(state: GameState, worker: Entity, origin: Point): Entity | undefined {
   let best: Entity | undefined;
   let bestDistance = autoContinueRange(state, worker);
-  for (const candidate of state.entities) {
-    if (candidate.kind !== (worker.kind === 'fishing-ship' ? 'fish-trap' : 'farm') || !isGatherable(state, candidate, worker)
+  const wantedKind = worker.kind === 'fishing-ship' ? 'fish-trap' : 'farm';
+  const candidates = buildingsOf(state);
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const candidate = candidates[i];
+    if (candidate.kind !== wantedKind || !isGatherable(state, candidate, worker)
       || !isEntityVisible(state, worker.owner as PlayerId, candidate)) continue;
     const d = distance(origin, candidate.position);
     if (d < bestDistance || (d === bestDistance && (!best || candidate.id < best.id))) {
@@ -751,6 +787,33 @@ function acceptsCarriedResource(state: GameState, carrier: Entity, building: Ent
 /** Pure right-click classification, shared by execution and cursor feedback.
  * In particular, checking a hover must not reserve farms or reset work progress.
  */
+export const MECHANICAL_UNIT_CLASSES = new Set([2, 13, 20, 21, 22, 51, 54, 55]);
+
+/**
+ * Units a monk can heal: living injured organic units on the same side
+ * (including allied co-op teammates in `state.armies`), never self, buildings,
+ * siege engines, ships, or dead units.
+ */
+export function canHealUnit(
+  state: ReadonlyGameState,
+  monk: Pick<Entity, 'id' | 'kind' | 'owner' | 'dead' | 'relics'>,
+  target: Pick<Entity, 'id' | 'kind' | 'owner' | 'dead' | 'hp' | 'maxHp'>,
+): boolean {
+  if (monk.dead || !isUnit(monk.kind) || monk.relics?.length) return false;
+  const monkRules = unitRulesForEntity(state as GameState, monk as Entity);
+  if (!monkRules?.heal) return false;
+  if (target.dead || target.id === monk.id || !isUnit(target.kind)) return false;
+  if (!sameSide(state, target.owner, monk.owner)) return false;
+  if (target.hp <= 0 || target.hp >= target.maxHp) return false;
+  const targetRules = unitRulesForEntity(state as GameState, target as Entity);
+  if (targetRules.terrainRestriction !== undefined && rowAdmitsWater(rulesForPlayer(state as GameState, target.owner), targetRules.terrainRestriction)) return false;
+  if (targetRules.datClass !== undefined && MECHANICAL_UNIT_CLASSES.has(targetRules.datClass)) return false;
+  if (target.kind === 'battering-ram' || target.kind === 'capped-ram' || target.kind === 'mangonel'
+    || target.kind === 'onager' || target.kind === 'scorpion' || target.kind === 'heavy-scorpion'
+    || target.kind === 'trebuchet' || target.kind === 'siege-tower') return false;
+  return true;
+}
+
 export function resolveUnitOrder(state: GameState, entity: Entity, target: Point, targetEntity?: Entity, boardRam = false): Order {
   // A boarding request is never a generic click, even if the target changed.
   if (boardRam) return targetEntity && canGarrison(state, entity, targetEntity, true)
@@ -778,9 +841,7 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
   } else if (targetEntity && isGatherable(state, targetEntity, entity, true)) {
     return { kind: 'gather', targetId: targetEntity.id };
   } else if (
-    unitRules?.heal && !entity.relics?.length && targetEntity && targetEntity.id !== entity.id
-    && sameSide(state, targetEntity.owner, entity.owner) && isUnit(targetEntity.kind)
-    && targetEntity.hp < targetEntity.maxHp
+    targetEntity && canHealUnit(state, entity, targetEntity)
   ) {
     return { kind: 'heal', targetId: targetEntity.id };
   } else if (
@@ -832,7 +893,8 @@ function assignOrder(state: GameState, entity: Entity, target: Point, targetEnti
   // Don't reset either while an existing return is in progress.
   if (state.solidResourceVersion && entity.kind === 'villager'
     && (order.kind === 'gather' || order.kind === 'drop')
-    && (isSolidNodeKind(entity.carrying?.node) || solidNodeOf(targetEntity))) clearSolidPath(entity);
+    && (isSolidNodeKind(entity.carrying?.node, state.solidResourceVersion)
+      || solidNodeOf(targetEntity, state.solidResourceVersion))) clearSolidPath(entity);
   entity.fishingPosition = undefined;
   if (order.kind === 'idle') { becomeIdle(entity); return; }
   if (order.kind === 'trade') entity.carrying = undefined;
@@ -849,6 +911,7 @@ function assignOrder(state: GameState, entity: Entity, target: Point, targetEnti
       if (entity.unpacked) startPacking(entity, unitRules.unpacked.seconds);
       else entity.packingTicks = undefined;
     }
+    if ((state.solidResourceVersion ?? 0) >= 2 && state.controlFeelVersion) clearPath(entity);
   }
   entity.order = order;
   entity.activity = 'moving';
@@ -989,6 +1052,22 @@ export function buildingPrerequisitesMet(
   return unmetBuildingPrerequisites(state, owner, kind).length === 0;
 }
 
+export const MAX_PATROL_WAYPOINTS = 16;
+
+/** Military units that can execute Attack-Move and Patrol orders. */
+export function canAttackMove(
+  state: ReadonlyGameState,
+  entity: Pick<Entity, 'kind' | 'owner' | 'dead'>,
+): boolean {
+  if (entity.dead || !isUnit(entity.kind)) return false;
+  if (entity.kind === 'villager' || entity.kind === 'trade-cart' || entity.kind === 'fishing-ship'
+    || entity.kind === 'trade-cog' || entity.kind === 'king') return false;
+  if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) return false;
+  const rules = unitRulesForEntity(state as GameState, entity as Entity);
+  if (rules.speed <= 0) return false;
+  return (rules.unpacked?.attacks ?? rules.attacks).some(attack => attack.amount > 0);
+}
+
 export function applyCommand(state: GameState, command: Command): CommandResult {
   if (unitTeleportObserver && !motionObserverBoundaryActive()) {
     return withMotionObserverErrors(() => applyCommand(state, command));
@@ -1015,6 +1094,45 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       unit.autoUnpackSuppressed = undefined;
       unit.order = { kind: 'attack-ground', target: { ...command.target } };
       unit.activity = 'attacking'; unit.orderQueue = undefined;
+    }
+    return { ok: true };
+  }
+  if (command.kind === 'attack-move' || command.kind === 'patrol') {
+    if (!state.players[command.player] || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
+      || command.target.x < 0 || command.target.y < 0 || command.target.x >= state.width || command.target.y >= state.height) {
+      return rejected('target is not on the map');
+    }
+    const units = state.entities.filter(e => !e.dead && e.owner === command.player
+      && command.entityIds.includes(e.id) && canAttackMove(state, e));
+    if (!units.length) return rejected('no selected military unit can execute that order');
+    for (const unit of units) {
+      if (unit.bellReturn) unit.bellReturn = undefined;
+      unit.autoUnpackSuppressed = undefined;
+      if (command.kind === 'patrol') {
+        if (command.queue && unit.order.kind === 'patrol') {
+          if (unit.order.waypoints.length < MAX_PATROL_WAYPOINTS) {
+            unit.order.waypoints.push({ ...command.target });
+          }
+        } else {
+          becomeIdle(unit);
+          unit.orderQueue = undefined;
+          unit.order = {
+            kind: 'patrol',
+            waypoints: [{ ...unit.position }, { ...command.target }],
+            index: 1,
+          };
+          unit.activity = 'moving';
+        }
+      } else {
+        if (command.queue && unit.order.kind !== 'idle') {
+          unit.orderQueue = [...(unit.orderQueue ?? []), { target: { ...command.target }, attackMove: true }];
+        } else {
+          becomeIdle(unit);
+          unit.orderQueue = undefined;
+          unit.order = { kind: 'attack-move', target: { ...command.target } };
+          unit.activity = 'moving';
+        }
+      }
     }
     return { ok: true };
   }
@@ -1123,6 +1241,35 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
         if (missing) return rejected(missing);
       }
     }
+    const immediateMoveSlots = new Map<number, Point>();
+    const queuedMoveSlots = new Map<number, Point>();
+    if ((state.solidResourceVersion ?? 0) >= 2 && state.controlFeelVersion && command.kind === 'order') {
+      const immediateEntries: { unit: Entity; origin: Point; restriction: number }[] = [];
+      const queuedEntries: { unit: Entity; origin: Point; restriction: number }[] = [];
+      for (const entity of state.entities) {
+        if (entity.dead || !command.entityIds.includes(entity.id) || entity.owner !== command.player) continue;
+        if (!isUnit(entity.kind) || canShoot(state, entity)) continue;
+        const restriction = restrictionOf(rulesForPlayer(state, entity.owner), entity);
+        const queuing = !!command.queue && (!!entity.orderQueue?.some(next => next.boardRam)
+          || (entity.order.kind !== 'idle' && entity.order.kind !== 'auto-scout'));
+        if (queuing) {
+          if (command.targetId === undefined) {
+            const origin = entity.orderQueue?.length
+              ? entity.orderQueue[entity.orderQueue.length - 1]!.target
+              : entity.order.kind === 'move' ? entity.order.target : entity.position;
+            queuedEntries.push({ unit: entity, origin, restriction });
+          }
+        } else if (resolveUnitOrder(state, entity, command.target, targetEntity).kind === 'move') {
+          immediateEntries.push({ unit: entity, origin: entity.position, restriction });
+        }
+      }
+      for (const [id, slot] of planGroupFormationSlots(state, command.player, immediateEntries, command.target)) {
+        immediateMoveSlots.set(id, slot);
+      }
+      for (const [id, slot] of planGroupFormationSlots(state, command.player, queuedEntries, command.target)) {
+        queuedMoveSlots.set(id, slot);
+      }
+    }
     let matched = 0;
     for (const entity of state.entities) {
       if (entity.dead || !command.entityIds.includes(entity.id) || entity.owner !== command.player) continue;
@@ -1132,7 +1279,8 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       // A subsequent Shift waypoint must not erase pending boarding during
       // handoff either. Wholly unmarked historical routes retain their rules.
       if (command.kind === 'order' && command.queue && entity.orderQueue?.some(next => next.boardRam)) {
-        appendOrder(entity, command);
+        const slot = queuedMoveSlots.get(entity.id);
+        appendOrder(entity, slot ? { ...command, target: slot } : command);
         continue;
       }
       // A new player order supersedes a bell's remembered work assignment.
@@ -1168,7 +1316,8 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
         // Shift-click: fall in behind what it is doing. Only a unit already
         // busy has anything to queue behind -- an idle one takes the order
         // now, which is what a player expects of the first click of a route.
-        appendOrder(entity, command);
+        const slot = queuedMoveSlots.get(entity.id);
+        appendOrder(entity, slot ? { ...command, target: slot } : command);
       } else if (defensive) {
         // A tower cannot be sent anywhere, so only a hostile target means
         // anything to it: pointing at the ground releases it back to
@@ -1179,7 +1328,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       } else {
         // A fresh order replaces the whole plan, not just the current step.
         entity.orderQueue = undefined;
-        assignOrder(state, entity, command.target, targetEntity);
+        assignOrder(state, entity, immediateMoveSlots.get(entity.id) ?? command.target, targetEntity);
       }
     }
     return matched ? { ok: true } : rejected('no owned units matched');
@@ -1404,14 +1553,48 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     return { ok: true };
   }
 
-  if (command.kind === 'reseed') {
-    // Mill and Settlement expose the same player-wide toggle; the venue
-    // need not be near the farms, and losing it does not clear the option.
+  if (command.kind === 'reseed' || command.kind === 'queue-reseed' || command.kind === 'cancel-reseed') {
+    // Mill and Settlement expose the same player-wide toggle and pre-paid queue (#321, #345);
+    // the venue need not be near the farms, and losing it later does not clear paid state.
     const venue = state.entities.find(
       e => e.id === command.buildingId && e.owner === command.player && !e.dead && offersFarmReseed(e.kind, state));
     if (!venue) return rejected(`building ${command.buildingId} does not offer farm reseeding for this player`);
     if (venue.buildProgress !== undefined) return rejected('building is under construction');
-    state.players[command.player].autoReseedFarms = command.enabled;
+    const player = state.players[command.player];
+    if (command.kind === 'reseed') {
+      player.autoReseedFarms = command.enabled;
+      return { ok: true };
+    }
+    const wanted = command.count ?? 1;
+    if (!Number.isInteger(wanted) || wanted < 1) return rejected('invalid reseed queue count');
+    const current = player.reseedQueue ?? 0;
+    if (command.kind === 'queue-reseed') {
+      if (current >= FARM_RESEED_QUEUE_LIMIT) return rejected('The reseed Farm queue is full.');
+      const room = Math.min(wanted, FARM_RESEED_QUEUE_LIMIT - current);
+      let added = 0;
+      let failureReason = 'not enough wood';
+      for (let i = 0; i < room; i++) {
+        const paid = spend(state, command.player, 'farm');
+        if (!paid.ok) {
+          failureReason = paid.reason;
+          break;
+        }
+        added++;
+      }
+      if (added === 0) return rejected(failureReason);
+      player.reseedQueue = current + added;
+      return { ok: true };
+    }
+    if (current <= 0) return rejected('no farms queued to reseed');
+    const removed = Math.min(wanted, current);
+    const cost = buildingRulesFor(state, command.player, 'farm').cost;
+    player.food += cost.food * removed;
+    player.wood += cost.wood * removed;
+    player.gold += cost.gold * removed;
+    player.stone += cost.stone * removed;
+    const next = current - removed;
+    if (next > 0) player.reseedQueue = next;
+    else delete player.reseedQueue;
     return { ok: true };
   }
 
@@ -1549,6 +1732,109 @@ function clearPath(entity: Entity): void {
 }
 
 /**
+ * When a straight step `before -> after` enters a solid resource disc from
+ * outside, find the earliest disc contact along the segment. When `canSkirt`
+ * is true, spend any remaining tick budget sliding around that disc's stand-off
+ * rim toward `destination`; otherwise stop flush at the stand-off boundary.
+ */
+function resolveSolidPileStep(
+  piles: SolidPile[],
+  entity: Entity,
+  before: Point,
+  after: Point,
+  destination: Point,
+  step: number,
+  canSkirt: boolean,
+  refused: (p: Point) => boolean,
+): 'moved' | 'blocked' {
+  const radius = entity.radius;
+  const ux = after.x - before.x, uy = after.y - before.y;
+  const segLen = Math.hypot(ux, uy);
+  if (segLen <= 1e-12) {
+    entity.position = before;
+    return 'blocked';
+  }
+  const dx = ux / segLen, dy = uy / segLen;
+  let blocker: SolidPile | undefined;
+  let bestT = Infinity;
+  someSolidPileInBox(
+    piles,
+    Math.min(before.x, after.x), Math.min(before.y, after.y),
+    Math.max(before.x, after.x), Math.max(before.y, after.y),
+    radius,
+    pile => {
+      const r = pile.radius + radius;
+      const fx = before.x - pile.x, fy = before.y - pile.y;
+      const b = fx * dx + fy * dy;
+      if (b >= 0) return false;
+      const c = fx * fx + fy * fy - r * r;
+      let t = 0;
+      if (c > 0) {
+        const disc = b * b - c;
+        if (disc <= 0) return false;
+        t = -b - Math.sqrt(disc);
+        if (t > segLen) return false;
+        if (t < 0) t = 0;
+      }
+      if (t < bestT - 1e-12 || (Math.abs(t - bestT) <= 1e-12 && blocker && pile.id < blocker.id)) {
+        bestT = t;
+        blocker = pile;
+      }
+      return false;
+    },
+  );
+  if (!blocker) {
+    entity.position = before;
+    return 'blocked';
+  }
+
+  const rSafe = blocker.radius + radius + 1e-11;
+  const rawHitX = before.x + dx * bestT;
+  const rawHitY = before.y + dy * bestT;
+  const theta0 = Math.atan2(rawHitY - blocker.y, rawHitX - blocker.x);
+  const hit = {
+    x: blocker.x + Math.cos(theta0) * rSafe,
+    y: blocker.y + Math.sin(theta0) * rSafe,
+  };
+  const hitDist = distance(before, hit);
+  const hitLegal = hitDist <= step + 1e-9 && !refused(hit);
+
+  if (canSkirt) {
+    const rem = Math.max(0, step - Math.min(step, hitDist));
+    const toDestX = destination.x - blocker.x;
+    const toDestY = destination.y - blocker.y;
+    if (rem > 1e-7 && Math.hypot(toDestX, toDestY) >= 1e-9) {
+      const thetaDest = Math.atan2(toDestY, toDestX);
+      let dTheta = Math.atan2(Math.sin(thetaDest - theta0), Math.cos(thetaDest - theta0));
+      if (Math.abs(Math.abs(dTheta) - Math.PI) < 1e-6) {
+        dTheta = (entity.id % 2 ? 1 : -1) * Math.PI;
+      }
+      if (Math.abs(dTheta) > 1e-7) {
+        const maxDelta = Math.sign(dTheta) * Math.min(Math.abs(dTheta), rem / rSafe);
+        for (const frac of [1, 0.5, 0.25]) {
+          const theta = theta0 + maxDelta * frac;
+          const cand = {
+            x: blocker.x + Math.cos(theta) * rSafe,
+            y: blocker.y + Math.sin(theta) * rSafe,
+          };
+          if (distance(before, cand) <= step + 1e-9 && !refused(cand)) {
+            entity.position = cand;
+            return distance(before, cand) > 1e-6 ? 'moved' : 'blocked';
+          }
+        }
+      }
+    }
+  }
+
+  if (hitLegal && hitDist > 1e-6) {
+    entity.position = hit;
+    return 'moved';
+  }
+  entity.position = before;
+  return 'blocked';
+}
+
+/**
  * Grid path following with repathing on dynamic obstruction or lack of
  * progress. Returns true once the destination (or its nearest reachable
  * tile) is reached.
@@ -1562,13 +1848,34 @@ function clearPath(entity: Entity): void {
  * stands, and reporting arrival is how the caller learns to give up rather than
  * walking on the spot forever.
  */
-function moveDirect(grid: NavGrid, entity: Entity, destination: Point, speed: number): boolean {
+function moveDirect(
+  state: GameState, grid: NavGrid, entity: Entity, destination: Point, speed: number, onPath = false,
+): boolean {
   const from = tileOf(entity.position);
   const before = { ...entity.position };
   const arrived = moveToward(entity, destination, speed);
-  const to = tileOf(entity.position);
-  if ((to.x !== from.x || to.y !== from.y)
-    && isBlocked(grid, to.x, to.y) && !isBlocked(grid, from.x, from.y)) {
+  const tileRefused = (p: Point): boolean => {
+    const to = tileOf(p);
+    return (to.x !== from.x || to.y !== from.y) && isBlocked(grid, to.x, to.y) && !isBlocked(grid, from.x, from.y);
+  };
+  if ((state.solidResourceVersion ?? 0) >= 2) {
+    const piles = solidPilesFor(state);
+    if (violatesSolidPile(piles, entity.position.x, entity.position.y, entity.radius)
+      && !violatesSolidPile(piles, before.x, before.y, entity.radius)) {
+      const destTile = tileOf(destination);
+      const canSkirt = onPath || (distance(before, destination) <= 1.5
+        && !isBlocked(grid, destTile.x, destTile.y)
+        && !violatesSolidPile(piles, destination.x, destination.y, entity.radius));
+      const outcome = resolveSolidPileStep(
+        piles, entity, before, entity.position, destination, speed * TICK_SECONDS, canSkirt,
+        p => tileRefused(p) || violatesSolidPile(piles, p.x, p.y, entity.radius),
+      );
+      if (!canSkirt) return true;
+      if (outcome === 'blocked') return !onPath;
+      return distance(entity.position, destination) <= 1e-6;
+    }
+  }
+  if (tileRefused(entity.position)) {
     entity.position = before;
     return true;
   }
@@ -1585,14 +1892,25 @@ function moveDirect(grid: NavGrid, entity: Entity, destination: Point, speed: nu
  */
 function moveTowardOnGround(state: GameState, entity: Entity, target: Point, speed: number): boolean {
   const layer = terrainLayer(state, restrictionOf(rulesForPlayer(state, entity.owner), entity), entity.owner);
+  const piles = (state.solidResourceVersion ?? 0) >= 2 ? solidPilesFor(state) : undefined;
+  const before = { ...entity.position };
+  const outsidePiles = !!piles && !violatesSolidPile(piles, before.x, before.y, entity.radius);
   const refused = (p: Point): boolean => {
     const tile = tileOf(p);
-    return tile.x < 0 || tile.y < 0 || tile.x >= state.width || tile.y >= state.height
-      || layer[tile.y * state.width + tile.x] === 1;
+    if (tile.x < 0 || tile.y < 0 || tile.x >= state.width || tile.y >= state.height
+      || layer[tile.y * state.width + tile.x] === 1) return true;
+    return outsidePiles && violatesSolidPile(piles!, p.x, p.y, entity.radius);
   };
-  const before = { ...entity.position };
   const arrived = moveToward(entity, target, speed);
   if (!refused(entity.position)) return arrived;
+  if (outsidePiles && violatesSolidPile(piles!, entity.position.x, entity.position.y, entity.radius)) {
+    const canSkirt = !violatesSolidPile(piles!, target.x, target.y, entity.radius);
+    const outcome = resolveSolidPileStep(
+      piles!, entity, before, entity.position, target, speed * TICK_SECONDS, canSkirt, refused,
+    );
+    if (!canSkirt) return true;
+    if (outcome === 'moved') return distance(entity.position, target) <= 1e-6;
+  }
   // The straight line leaves the ground: slide along the bank instead, one
   // axis at a time, which is what brings a caster to the corner of its tile
   // nearest the fish rather than leaving it a step short on the diagonal.
@@ -1633,7 +1951,21 @@ function moveAlongStep(state: GameState, grid: NavGrid, entity: Entity, destinat
     ? isBlocked(routing, Math.floor(entity.path[0].x), Math.floor(entity.path[0].y))
     : false;
   if (goalChanged || nextBlocked || !entity.path || (entity.stuckTicks ?? 0) > 30) {
-    entity.path = findPath(routing, entity.position, destination);
+    let path = findPath(routing, entity.position, destination);
+    // When nearestFreeTile picks an enclosed pocket on one face of a building
+    // (e.g. between a TC, monastery and house), route to any accessible face
+    // within interaction range instead of slamming into the blocking house (#370).
+    const v20Motion = (state.solidResourceVersion ?? 0) >= 2;
+    if (v20Motion && directRange > 0
+      && (!path || distance(path[path.length - 1], destination) > directRange)) {
+      const tightRange = Math.max(1.5, directRange - 0.6);
+      const detour = findPathWithinRange(routing, entity.position, destination, tightRange)
+        ?? findPathWithinRange(routing, entity.position, destination, directRange);
+      if (detour) path = detour;
+    }
+    entity.path = v20Motion && state.controlFeelVersion && entity.order.kind === 'move' && directRange === 0
+      ? offsetFormationWaypoints(routing, path, destination, entity.radius)
+      : path;
     entity.pathGoal = { ...destination };
     entity.stuckTicks = 0;
     if (!entity.path) {
@@ -1643,7 +1975,7 @@ function moveAlongStep(state: GameState, grid: NavGrid, entity: Entity, destinat
       // of. It goes straight at its destination until it is out again, which
       // is how it got in.
       clearPath(entity);
-      return moveDirect(grid, entity, destination, speed);
+      return moveDirect(state, grid, entity, destination, speed);
     }
   }
   const before = { ...entity.position };
@@ -1657,12 +1989,12 @@ function moveAlongStep(state: GameState, grid: NavGrid, entity: Entity, destinat
     // is how the walker got in there in the first place.
     const far = distance(entity.position, destination) > Math.max(directRange, 1.5);
     const arrivedExactly = !isBlocked(grid, tile.x, tile.y) || far
-      ? moveDirect(grid, entity, destination, speed)
+      ? moveDirect(state, grid, entity, destination, speed)
       : true;
     if (arrivedExactly) clearPath(entity);
     return arrivedExactly;
   }
-  moveDirect(grid, entity, entity.path[0], speed);
+  moveDirect(state, grid, entity, entity.path[0], speed, true);
   if (distance(before, entity.position) < speed * TICK_SECONDS * 0.5) {
     entity.stuckTicks = (entity.stuckTicks ?? 0) + 1;
   } else {
@@ -1893,18 +2225,27 @@ function nextToWork(
 ): Entity | undefined {
   const range = autoContinueRange(state, entity);
   const owner = entity.owner as PlayerId;
+  const px = entity.position.x;
+  const py = entity.position.y;
   let best: Entity | undefined;
   let bestKey = Infinity;
-  for (const candidate of state.entities) {
-    if (candidate.dead && !isAnimal(candidate.kind, rulesForPlayer(state, candidate.owner))) continue;
+  const entities = state.entities;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const candidate = entities[i];
     if (candidate.resourceKind !== resource || (candidate.amount ?? 0) <= 0) continue;
+    const dx = candidate.position.x - px;
+    if (dx > range || dx < -range) continue;
+    const dy = candidate.position.y - py;
+    if (dy > range || dy < -range) continue;
+    const animal = candidate.kind !== 'resource' && isAnimal(candidate.kind, rulesForPlayer(state, candidate.owner));
+    if (candidate.dead && !animal) continue;
     if (!isGatherable(state, candidate, entity)) continue;
     // A claimed herdable is an asset its owner walked home, not a pile
     // anybody may wander onto. Carrying on from a bush onto the flock spends
     // it without being asked (issue #21); carrying on from one sheep to the
     // next is the same job and stays, and a carcass is already spent.
-    if (isAnimal(candidate.kind, rulesForPlayer(state, candidate.owner)) && !candidate.dead && candidate.kind !== was) continue;
-    const d = distance(entity.position, candidate.position);
+    if (animal && !candidate.dead && candidate.kind !== was) continue;
+    const d = Math.hypot(dx, dy);
     if (d > range) continue;
     if (!isEntityVisible(state, owner, candidate)) continue;
     if (!hasElbowRoom(grid, candidate)) continue;
@@ -1914,10 +2255,10 @@ function nextToWork(
     // Finish a carcass before opening another live animal. When the old one
     // runs out, follow a fellow worker's next animal rather than each killing
     // whichever member of the flock happens to be closest (#85).
-    const alreadyWorked = isAnimal(candidate.kind, rulesForPlayer(state, candidate.owner)) && state.entities.some(worker =>
+    const alreadyWorked = animal && nonResourcesOf(state).some(worker =>
       worker.owner === entity.owner && !worker.dead && worker.order.kind === 'gather'
       && worker.order.targetId === candidate.id);
-    const herdPriority = isAnimal(candidate.kind, rulesForPlayer(state, candidate.owner)) ? candidate.dead ? 0 : alreadyWorked ? 1 : 2 : 0;
+    const herdPriority = animal ? candidate.dead ? 0 : alreadyWorked ? 1 : 2 : 0;
     const key = d + (candidate.kind === was ? 0 : 4 * (range + 1)) + herdPriority * (range + 1);
     if (key < bestKey - 1e-9 || (Math.abs(key - bestKey) <= 1e-9 && best && candidate.id < best.id)) {
       best = candidate;
@@ -1933,19 +2274,29 @@ function workAfterBuilding(state: GameState, grid: NavGrid, builder: Entity, sit
   if (builder.dead || builder.kind !== 'villager' || builder.owner !== site.owner
     || builder.activity !== 'building' || builder.orderQueue?.length) return;
   if (site.kind !== 'lumber-camp' && site.kind !== 'mining-camp' && site.kind !== 'mill') return;
+  const range = autoContinueRange(state, builder);
+  const bx = builder.position.x;
+  const by = builder.position.y;
   let best: Entity | undefined;
   let bestDistance = Infinity;
-  for (const candidate of state.entities) {
+  const entities = state.entities;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const candidate = entities[i];
+    if (candidate.dead || (candidate.amount ?? 0) <= 0) continue;
+    const dx = candidate.position.x - bx;
+    if (dx > range || dx < -range) continue;
+    const dy = candidate.position.y - by;
+    if (dy > range || dy < -range) continue;
     const node = candidate.kind === 'resource' ? nodeOf(candidate) : undefined;
     const appropriate = site.kind === 'lumber-camp' ? node === 'tree'
       : site.kind === 'mining-camp' ? node === 'gold' || node === 'stone'
       : node === 'berries' || candidate.kind === 'farm';
-    if (!appropriate || candidate.dead || (candidate.amount ?? 0) <= 0
+    if (!appropriate
       || !isGatherable(state, candidate, builder)
       || !isEntityVisible(state, builder.owner as PlayerId, candidate)
       || !hasElbowRoom(grid, candidate)) continue;
-    const d = distance(builder.position, candidate.position);
-    if (d > autoContinueRange(state, builder)) continue;
+    const d = Math.hypot(dx, dy);
+    if (d > range) continue;
     if (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && best && candidate.id < best.id)) {
       best = candidate;
       bestDistance = d;
@@ -1963,6 +2314,7 @@ interface PersistentEntityCache {
   entitiesRef: Entity[];
   entitiesLen: number;
   byId: Map<number, Entity>;
+  resources: Entity[];
   nonResources: Entity[];
   buildings: Entity[];
 }
@@ -1973,26 +2325,32 @@ function getPersistentCache(state: GameState): PersistentEntityCache {
   let cache = persistentEntityCache.get(state);
   if (!cache || cache.entitiesRef !== entities || entities.length < cache.entitiesLen) {
     const byId = cache ? cache.byId : new Map<number, Entity>();
+    const resources = cache ? cache.resources : [];
     const nonResources = cache ? cache.nonResources : [];
     const buildings = cache ? cache.buildings : [];
     byId.clear();
+    resources.length = 0;
     nonResources.length = 0;
     buildings.length = 0;
     for (let i = 0, len = entities.length; i < len; i++) {
       const e = entities[i];
       byId.set(e.id, e);
-      if (e.kind !== 'resource') {
+      if (e.kind === 'resource') {
+        resources.push(e);
+      } else {
         nonResources.push(e);
         if (isBuilding(e.kind)) buildings.push(e);
       }
     }
-    cache = { entitiesRef: entities, entitiesLen: entities.length, byId, nonResources, buildings };
+    cache = { entitiesRef: entities, entitiesLen: entities.length, byId, resources, nonResources, buildings };
     persistentEntityCache.set(state, cache);
   } else if (entities.length > cache.entitiesLen) {
     for (let i = cache.entitiesLen, len = entities.length; i < len; i++) {
       const e = entities[i];
       cache.byId.set(e.id, e);
-      if (e.kind !== 'resource') {
+      if (e.kind === 'resource') {
+        cache.resources.push(e);
+      } else {
         cache.nonResources.push(e);
         if (isBuilding(e.kind)) cache.buildings.push(e);
       }
@@ -2003,6 +2361,14 @@ function getPersistentCache(state: GameState): PersistentEntityCache {
 }
 
 let activeTickState: GameState | undefined;
+
+function nonResourcesOf(state: GameState): readonly Entity[] {
+  return activeTickState === state ? getPersistentCache(state).nonResources : state.entities;
+}
+
+function buildingsOf(state: GameState): readonly Entity[] {
+  return activeTickState === state ? getPersistentCache(state).buildings : state.entities;
+}
 
 function findEntity(state: GameState, id: number): Entity | undefined {
   if (activeTickState === state) return getPersistentCache(state).byId.get(id);
@@ -2151,6 +2517,7 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
   }
   else if (entity.garrison?.length) ungarrisonAll(state, entity);
   entity.dead = true;
+  if (entity.kind === 'resource' && (state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
   entity.activity = 'dying';
   entity.order = { kind: 'idle' };
   entity.training = undefined;
@@ -2199,7 +2566,7 @@ function moveSolidTracked(
  * continuation range, and able to stand around it. */
 function nextSolidNode(
   state: GameState, grid: NavGrid, entity: Entity,
-  family: 'gold' | 'stone' | 'berries', excludeId: number,
+  family: SolidNodeKind, excludeId: number,
 ): Entity | undefined {
   const range = autoContinueRange(state, entity);
   const owner = entity.owner as PlayerId;
@@ -2207,7 +2574,7 @@ function nextSolidNode(
   let bestKey = Infinity;
   for (const candidate of state.entities) {
     if (candidate.id === excludeId || candidate.dead || candidate.kind !== 'resource') continue;
-    if ((candidate.amount ?? 0) <= 0 || solidNodeOf(candidate) !== family) continue;
+    if ((candidate.amount ?? 0) <= 0 || solidNodeOf(candidate, state.solidResourceVersion) !== family) continue;
     if (!isGatherable(state, candidate, entity)) continue;
     const d = distance(entity.position, candidate.position);
     if (d > range) continue;
@@ -2297,12 +2664,14 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   const speed = unitRulesForEntity(state, entity).speed;
   const capacity = holdOf(state, entity, assigned);
   const carrying = entity.carrying;
-  // v19: a villager mining or foraging gold, stone or berries keeps every
-  // pile's stand-off while it approaches, works and banks (#413). Other
-  // gatherers, and every older game, keep the shared walker.
-  const solidMotion = !!(state.solidResourceVersion && entity.kind === 'villager'
-    && (solidNodeOf(assigned) || (!assigned && entity.lastSolidNode) || (carrying && (carrying.node === 'gold'
-      || carrying.node === 'stone' || carrying.node === 'berries'))));
+  // v19: a villager mining, foraging or chopping wood keeps every solid
+  // resource's stand-off while it approaches, works and banks (#413, #381).
+  // Other gatherers, and every older game, keep the shared walker.
+  const solidVersion = state.solidResourceVersion;
+  const solidMotion = !!(solidVersion && entity.kind === 'villager'
+    && (solidNodeOf(assigned, solidVersion)
+      || (!assigned && isSolidNodeKind(entity.lastSolidNode, solidVersion))
+      || (carrying && isSolidNodeKind(carrying.node, solidVersion))));
   if (solidMotion && entity.solidReturnTarget === assignedId) {
     finishSolidGatherer(state, grid, entity, speed);
     return;
@@ -2315,7 +2684,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     // window (#410): remember the fallow plot now, so the farmer that banked
     // the load can still sow it again when it gets back.
     if (state.controlFeelVersion && assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0
-      && state.players[entity.owner as PlayerId].autoReseedFarms) {
+      && wantsFarmReseed(state.players[entity.owner as PlayerId])) {
       entity.fallowFarm = { ...assigned.position };
     }
     entity.activity = 'carrying';
@@ -2333,7 +2702,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
 
   let node = assigned && (assigned.amount ?? 0) > 0 && (!assigned.dead || isCarcass(assigned)) ? assigned : undefined;
   if (!node) {
-    if (solidMotion && entity.orderQueue?.length) {
+    if (solidMotion && assigned?.resourceKind !== 'wood' && queuedPlanWaiting(state, entity)) {
       parkSolidGatherer(entity);
       return;
     }
@@ -2388,7 +2757,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         // instead of idling on an impossible foundation forever.
         const spentFarm = assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0 ? assigned : undefined;
         if (spentFarm) {
-          if (state.players[entity.owner as PlayerId].autoReseedFarms) {
+          if (wantsFarmReseed(state.players[entity.owner as PlayerId])) {
             entity.fallowFarm = { ...spentFarm.position };
           }
         } else if (assigned && entity.fallowFarm) {
@@ -2398,7 +2767,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         const fallowAt = spentFarm ? { ...spentFarm.position }
           : !assigned && entity.fallowFarm ? entity.fallowFarm : undefined;
         if (fallowAt) {
-          if (!state.players[entity.owner as PlayerId].autoReseedFarms) {
+          if (!wantsFarmReseed(state.players[entity.owner as PlayerId])) {
             entity.fallowFarm = undefined;
             entity.fallowRetryTicks = undefined;
           } else if (!placementLegal(state, 'farm', fallowAt, 'x', entity.owner).ok) {
@@ -2437,9 +2806,10 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
       // #413: a spent solid pile continues on the same node family, so a
       // forager steps to the next bush rather than onto anything else that
       // happens to yield food.
-      const solidFamily = state.solidResourceVersion && entity.kind === 'villager'
-        ? solidNodeOf(previous) ?? (previous === undefined && entity.lastWorked === 'resource'
-          ? entity.lastSolidNode ?? (carrying && isSolidNodeKind(carrying.node) ? carrying.node : undefined) : undefined)
+      const solidFamily = solidVersion && entity.kind === 'villager'
+        ? solidNodeOf(previous, solidVersion) ?? (previous === undefined && entity.lastWorked === 'resource'
+          ? (isSolidNodeKind(entity.lastSolidNode, solidVersion) ? entity.lastSolidNode : undefined)
+            ?? (carrying && isSolidNodeKind(carrying.node, solidVersion) ? carrying.node : undefined) : undefined)
         : undefined;
       node = solidFamily
         ? nextSolidNode(state, grid, entity, solidFamily, previous?.id ?? 0)
@@ -2468,8 +2838,8 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     } else { becomeIdle(entity); return; }
   }
 
-  const solidNode = state.solidResourceVersion && entity.kind === 'villager'
-    ? solidNodeOf(node) : undefined;
+  const solidNode = solidVersion && entity.kind === 'villager'
+    ? solidNodeOf(node, solidVersion) : undefined;
   if (solidNode) {
     // A legal working pose is a standable perimeter position, not the pile's
     // centre: on standable ground, outside every disc, within the reach v17
@@ -2489,10 +2859,17 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
       }
       const slot = solidWorkSlot(state, grid, entity, node, ctx);
       if (!slot.standing || (entity.stuckTicks ?? 0) > 90) {
+        // Clicking an interior forest tree from across the map still means
+        // walking up to that woodline (within sight) before picking a front tree.
+        const sight = unitRulesForEntity(state, entity).lineOfSight;
+        if ((state.solidResourceVersion ?? 0) >= 2 && !slot.standing && (entity.stuckTicks ?? 0) <= 90
+          && distance(entity.position, node.position) > sight) {
+          if (moveSolidTracked(state, grid, entity, node.position, speed, ctx) !== 'arrived') return;
+        }
         // Nowhere to stand around this node at all: a blocked approach. Hand
         // over to the nearest visible pile of the same family, or park the
         // worker honestly — never remote work, never a different resource.
-        const reach = !entity.orderQueue?.length && nextSolidNode(state, grid, entity, solidNode, node.id);
+        const reach = !queuedPlanWaiting(state, entity) && nextSolidNode(state, grid, entity, solidNode, node.id);
         if (reach) {
           clearSolidPath(entity);
           entity.order = { kind: 'gather', targetId: reach.id };
@@ -2564,6 +2941,9 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     entity.carrying.node = node.kind === 'resource' ? nodeOf(node) : undefined;
     if (entity.kind === 'villager') entity.carrying.task = villagerTaskOn(state, node);
   }
+  if (node.kind === 'resource' && (node.amount ?? 0) <= 0 && (state.solidResourceVersion ?? 0) >= 2) {
+    invalidateSolidPiles(state);
+  }
   // In-field travel remains part of the existing harvest-rate budget; it must
   // not multiply output or silently reduce it by inserting unpaid work ticks.
   // The load-local waypoint policy is not calibrated native timing/geometry.
@@ -2595,13 +2975,34 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
 }
 
 /**
- * A market a cart may trade with: a finished market belonging to somebody else.
- * Trading with your own market earns nothing in AoE2, and the route needs a
- * counterparty, so this is what makes an order a trade order rather than a walk.
+ * A market (or dock, for a Trade Cog) a trader may trade with:
+ * - Must be completed and alive, belonging to a non-Gaia player other than self.
+ * - In team / co-op army matches (`state.armies`), requires an allied teammate
+ *   (`sameSide`) so enemy Markets/Docks are cleanly rejected.
+ * - Legacy 2-player 1v1 matches (`!state.armies`) keep the existing counterparty
+ *   rule so historical replays and 1v1 trade tests stay 100% bit-identical.
  */
-function isTradePartner(state: GameState, cart: Entity, target: Entity): boolean {
-  return target.kind === (cart.kind === 'trade-cog' ? 'dock' : 'market') && !target.dead
-    && target.buildProgress === undefined && target.owner !== cart.owner && target.owner !== 0;
+export function isTradePartner(state: ReadonlyGameState, cart: Pick<Entity, 'kind' | 'owner'>, target: Pick<Entity, 'kind' | 'owner' | 'dead' | 'buildProgress'>): boolean {
+  if (target.kind !== (cart.kind === 'trade-cog' ? 'dock' : 'market')) return false;
+  if (target.dead || target.buildProgress !== undefined) return false;
+  if (target.owner === cart.owner || target.owner === 0) return false;
+  if (state.armies && !sameSide(state, cart.owner, target.owner)) return false;
+  return true;
+}
+
+/** Nearest valid allied partner market/dock when a co-op trade partner is lost. */
+function fallbackTradePartner(state: GameState, entity: Entity): Entity | undefined {
+  let best: Entity | undefined;
+  let bestDistance = Infinity;
+  for (const candidate of state.entities) {
+    if (!isTradePartner(state, entity, candidate)) continue;
+    const d = distance(entity.position, candidate.position);
+    if (d < bestDistance || (d === bestDistance && best && candidate.id < best.id)) {
+      best = candidate;
+      bestDistance = d;
+    }
+  }
+  return best;
 }
 
 /** The cart's own nearest finished market: where a loaded cart unloads. */
@@ -2635,14 +3036,21 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
   const rules = unitRulesForEntity(state, entity);
   const rate = rules.tradeRatePerSecond ?? 0;
   const capacity = rules.tradeCapacity ?? 0;
-  const goods = () => Math.min(capacity, Math.floor(entity.gatherProgress ?? 0));
+  const safeProgress = () => Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+  const goods = () => Math.max(0, Math.min(capacity, Math.floor(safeProgress())));
   const travel = () => {
-    entity.gatherProgress = Math.min(capacity + 1, (entity.gatherProgress ?? 0) + rate * TICK_SECONDS);
+    entity.gatherProgress = Math.min(capacity + 1, safeProgress() + rate * TICK_SECONDS);
   };
 
   if (!entity.carrying) {
-    const far = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId);
-    if (!far || !isTradePartner(state, entity, far)) { becomeIdle(entity); return; }
+    let far = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId);
+    if (!far || !isTradePartner(state, entity, far)) {
+      const replacement = state.armies ? fallbackTradePartner(state, entity) : undefined;
+      if (!replacement) { becomeIdle(entity); return; }
+      entity.order = { kind: 'trade', targetId: replacement.id };
+      clearPath(entity);
+      far = replacement;
+    }
     entity.activity = 'moving';
     if (!inRange(entity, far, 0.3)) {
       travel();
@@ -2673,7 +3081,7 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
   clearPath(entity);
   const delivered = goods();
   state.players[entity.owner as PlayerId].gold += delivered;
-  entity.gatherProgress = (entity.gatherProgress ?? 0) - delivered;
+  entity.gatherProgress = Math.max(0, safeProgress() - delivered);
   entity.carrying = undefined;
 }
 
@@ -2687,8 +3095,12 @@ function adjacentSite(state: GameState, site: Entity, builder: Entity): Entity |
   // The whole run the finished piece belongs to, walked through what is
   // already standing: a builder half way along a wall would otherwise dead-end
   // at the last thing it touches and leave the far half of the drag unbuilt.
-  const run = state.entities.filter(e => !e.dead && e.owner === site.owner
-    && sameRun(e.kind, site.kind));
+  const run: Entity[] = [];
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const e = blds[i];
+    if (!e.dead && e.owner === site.owner && sameRun(e.kind, site.kind)) run.push(e);
+  }
   const connected = [site];
   const seen = new Set([site.id]);
   for (let i = 0; i < connected.length; i++) {
@@ -2729,7 +3141,8 @@ const sameRun = (a: Entity['kind'], b: Entity['kind']): boolean =>
 
 function updateBuilder(state: GameState, grid: NavGrid, entity: Entity, builderCounts: Map<number, number>): void {
   if (entity.order.kind !== 'build') return;
-  const site = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
+  const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+  const site = found && !found.dead ? found : undefined;
   if (!site || site.buildProgress === undefined) { becomeIdle(entity); return; }
   if (!inRange(entity, site, 0.4)) {
     entity.activity = 'moving';
@@ -2747,13 +3160,15 @@ function updateBuilder(state: GameState, grid: NavGrid, entity: Entity, builderC
  * search goes wherever the worker's own rules say. */
 function updateDropper(state: GameState, grid: NavGrid, entity: Entity): void {
   if (entity.order.kind !== 'drop') return;
-  const site = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
+  const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+  const site = found && !found.dead ? found : undefined;
   if (!site || !acceptsCarriedResource(state, entity, site)) {
     resumeAfterDrop(state, grid, entity);
     return;
   }
   const carrying = entity.carrying;
-  const solid = state.solidResourceVersion && entity.kind === 'villager' && isSolidNodeKind(carrying?.node);
+  const solid = state.solidResourceVersion && entity.kind === 'villager'
+    && isSolidNodeKind(carrying?.node, state.solidResourceVersion);
   if (!inRange(entity, site, 0.3)) {
     entity.activity = 'carrying';
     const speed = unitRulesForEntity(state, entity).speed;
@@ -2781,8 +3196,8 @@ function resumeAfterDrop(state: GameState, grid: NavGrid, entity: Entity): void 
     return;
   }
   const resumeId = entity.order.kind === 'drop' ? (entity.order as { resumeId?: number }).resumeId : undefined;
-  const resume = resumeId === undefined ? undefined
-    : state.entities.find(e => e.id === resumeId && (!e.dead || isCarcass(e)));
+  const foundResume = resumeId === undefined ? undefined : findEntity(state, resumeId);
+  const resume = foundResume && (!foundResume.dead || isCarcass(foundResume)) ? foundResume : undefined;
   if (resume && isGatherable(state, resume, entity)) {
     entity.order = { kind: 'gather', targetId: resume.id };
     entity.activity = 'moving';
@@ -2926,7 +3341,7 @@ function sidestepMelee(
       x: entity.position.x + dx / norm * step,
       y: entity.position.y + dy / norm * step,
     };
-    moveDirect(grid, entity, destination, speed);
+    moveDirect(state, grid, entity, destination, speed);
     return entity.position.x !== before.x || entity.position.y !== before.y;
   };
   if (!attempt(preferred)) attempt(-preferred);
@@ -3174,8 +3589,9 @@ function updateHealer(state: GameState, grid: NavGrid, entity: Entity, healedTar
   if (entity.order.kind !== 'heal') return;
   const rules = unitRulesForEntity(state, entity);
   const heal = rules.heal;
-  const target = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
-  if (!heal || !target || !sameSide(state, target.owner, entity.owner) || target.hp >= target.maxHp) {
+  const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+  const target = found && !found.dead ? found : undefined;
+  if (!heal || !target || !canHealUnit(state, entity, target)) {
     becomeIdle(entity);
     return;
   }
@@ -3190,7 +3606,9 @@ function updateHealer(state: GameState, grid: NavGrid, entity: Entity, healedTar
   // Only an in-range healer consumes the full-rate slot for this tick.
   const factor = healedTargets.has(target.id) ? 0.5 : 1;
   healedTargets.add(target.id);
-  entity.gatherProgress = (entity.gatherProgress ?? 0) + heal.hitPointsPerSecond * factor * TICK_SECONDS;
+  const baseProgress = Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+  const rate = Number.isFinite(heal.hitPointsPerSecond) ? heal.hitPointsPerSecond : 0;
+  entity.gatherProgress = baseProgress + rate * factor * TICK_SECONDS;
   const whole = Math.floor(entity.gatherProgress);
   if (whole >= 1) {
     entity.gatherProgress -= whole;
@@ -3233,7 +3651,8 @@ export function repairRateFor(state: GameState, repairer: Entity, target: Entity
 function updateRepairer(state: GameState, grid: NavGrid, entity: Entity): void {
   if (entity.order.kind !== 'repair') return;
   const rules = unitRulesForEntity(state, entity);
-  const target = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
+  const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+  const target = found && !found.dead ? found : undefined;
   if (!rules.repair || !target || !isRepairable(state, entity, target)) {
     entity.repaired = undefined;
     becomeIdle(entity);
@@ -3293,7 +3712,7 @@ function canCrossWall(state: GameState, carrier: Entity, wall: Entity): boolean 
 function updateWallUnloader(state: GameState, grid: NavGrid, carrier: Entity): void {
   if (carrier.order.kind !== 'cross-wall') return;
   const id = carrier.order.targetId;
-  const wall = state.entities.find(entity => entity.id === id);
+  const wall = findEntity(state, id);
   if (!wall || !canCrossWall(state, carrier, wall)) { becomeIdle(carrier); return; }
   const half = halfExtent(wall);
   const dx = carrier.position.x - wall.position.x, dy = carrier.position.y - wall.position.y;
@@ -3420,14 +3839,17 @@ export function volleyArrows(state: GameState, building: Entity): number {
   const buildingDps = (attack?.attacks.find(a => a.class === 3)?.amount ?? 0) / (attack?.reloadSeconds || 1);
   let power = 0;
   for (const unit of building.garrison ?? []) {
+    if (unit.dead) continue;
     const rules = unitRulesForEntity(state, unit);
-    const firepower = rules.garrisonFirepower ?? 0;
+    const firepower = Number.isFinite(rules.garrisonFirepower) ? rules.garrisonFirepower! : 0;
     const dps = (rules.attacks.find(a => a.class === 3)?.amount ?? 0) / (rules.attackReloadSeconds || 1);
-    power += firepower < 0 ? dps - firepower : dps * firepower;
+    const contribution = firepower < 0 ? dps - firepower : dps * firepower;
+    if (Number.isFinite(contribution) && contribution > 0) power += contribution;
   }
   const base = volley.ownProjectile ? volley.base : 0;
   const max = volley.max - (volley.ownProjectile ? 0 : 1);
-  return Math.max(0, Math.min(max, Math.floor(base + (buildingDps > 0 ? power / buildingDps : 0))));
+  const raw = buildingDps > 0 && Number.isFinite(buildingDps) ? base + power / buildingDps : base;
+  return Math.max(0, Math.min(max, Number.isFinite(raw) ? Math.floor(raw) : base));
 }
 
 /**
@@ -3446,7 +3868,8 @@ function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void
   if (entity.order.kind !== 'garrison') return;
   const rules = unitRulesForEntity(state, entity);
   const { targetId, boardRam } = entity.order;
-  const building = state.entities.find(e => !e.dead && e.id === targetId);
+  const found = findEntity(state, targetId);
+  const building = found && !found.dead ? found : undefined;
   if (!building || !canGarrison(state, entity, building, boardRam)) { becomeIdle(entity); return; }
   if (!inRange(entity, building, 0.4)) {
     entity.activity = 'moving';
@@ -3478,10 +3901,11 @@ function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void
  */
 function updateGarrison(state: GameState, building: Entity): void {
   const garrison = buildingRulesForEntity(state, building).garrison;
-  if (!garrison || !building.garrison?.length || garrison.healRate <= 0) return;
+  if (!garrison || !building.garrison?.length || !Number.isFinite(garrison.healRate) || garrison.healRate <= 0) return;
   for (const unit of building.garrison) {
-    if (unit.hp >= unit.maxHp) continue;
-    unit.gatherProgress = (unit.gatherProgress ?? 0) + garrison.healRate * TICK_SECONDS;
+    if (unit.dead || unit.hp <= 0 || unit.hp >= unit.maxHp) continue;
+    const baseProgress = Number.isFinite(unit.gatherProgress) ? unit.gatherProgress! : 0;
+    unit.gatherProgress = baseProgress + garrison.healRate * TICK_SECONDS;
     const whole = Math.floor(unit.gatherProgress);
     if (whole >= 1) {
       unit.gatherProgress -= whole;
@@ -3570,7 +3994,8 @@ export function ungarrisonAll(state: GameState, building: Entity): Entity[] {
 function updateConverter(state: GameState, grid: NavGrid, entity: Entity): void {
   if (entity.order.kind !== 'convert') return;
   const rules = unitRulesForEntity(state, entity);
-  const target = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
+  const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+  const target = found && !found.dead ? found : undefined;
   if (!rules.convert || !target || !canConvert(state, entity, target)) {
     entity.convertTicks = undefined;
     becomeIdle(entity);
@@ -3618,10 +4043,12 @@ function applyDamage(
   state: GameState, target: Entity, attacks: AttackValue[], attackerId: number,
   origin: Point, ignoresArmor = false, attackerOwner?: Entity['owner'],
 ): void {
-  if (target.kind === 'relic') return;
-  target.hp -= damageFrom(state, target, attacks, origin, ignoresArmor);
+  if (target.dead || target.kind === 'relic') return;
+  const dealt = damageFrom(state, target, attacks, origin, ignoresArmor);
+  if (!Number.isFinite(dealt) || dealt <= 0) return;
+  target.hp -= dealt;
   if (target.hp <= 0) {
-    const attacker = state.entities.find(e => e.id === attackerId);
+    const attacker = findEntity(state, attackerId);
     if (!target.dead && attacker && !sameSide(state, attacker.owner, target.owner) && attacker.owner !== 0 && isUnit(attacker.kind) && isUnit(target.kind)) {
       const targetRules = unitRulesForEntity(state, target);
       // Gold reward from DAT kill bounties.
@@ -3638,7 +4065,8 @@ function applyDamage(
   // angers a boar usually arrives as an arrow.
   if (isAnimal(target.kind, rulesForPlayer(state, target.owner)) && unitRulesForEntity(state, target).attacks.some(a => a.amount > 0)
     && target.order.kind !== 'attack') {
-    const attacker = state.entities.find(e => e.id === attackerId && !e.dead);
+    const foundAttacker = findEntity(state, attackerId);
+    const attacker = foundAttacker && !foundAttacker.dead ? foundAttacker : undefined;
     if (attacker && !sameSide(state, attacker.owner, target.owner)) {
       target.order = { kind: 'attack', targetId: attackerId };
       target.activity = 'moving';
@@ -3666,6 +4094,7 @@ const MISS_TILES = 1;
 
 /** Where a target will be when a shot fired now reaches it. */
 function leadPoint(state: GameState, shooter: Entity, target: Entity, speed: number): Point {
+  if (target.dead || !(speed > 0) || !Number.isFinite(speed)) return { ...target.position };
   const velocity = velocityOf(state, target);
   if (velocity.x === 0 && velocity.y === 0) return { ...target.position };
   // Two passes: guess the flight time from the present distance, then re-time
@@ -3682,14 +4111,17 @@ function leadPoint(state: GameState, shooter: Entity, target: Entity, speed: num
 
 /** A unit's present velocity in tiles a second, from the step it is taking. */
 function velocityOf(state: GameState, entity: Entity): Point {
+  if (entity.dead) return { x: 0, y: 0 };
   const next = entity.path?.[0];
   if (!next || entity.activity !== 'moving') return { x: 0, y: 0 };
+  if (!Number.isFinite(next.x) || !Number.isFinite(next.y)) return { x: 0, y: 0 };
   const dx = next.x - entity.position.x;
   const dy = next.y - entity.position.y;
   const gap = Math.hypot(dx, dy);
-  if (gap < 1e-6) return { x: 0, y: 0 };
+  if (!(gap >= 1e-6)) return { x: 0, y: 0 };
   const unit = isUnit(entity.kind) ? unitRulesForEntity(state, entity) : undefined;
   const speed = unit ? unit.speed + infantryCrewCount(state, entity) * (unit.infantryCrew?.speed ?? 0) : 0;
+  if (!(speed > 0) || !Number.isFinite(speed)) return { x: 0, y: 0 };
   return { x: dx / gap * speed, y: dy / gap * speed };
 }
 
@@ -3787,6 +4219,7 @@ function applyBlast(
   directHitId: number, excludeOwner?: Entity['owner'], origin: Point = at, ignoresArmor = false,
   blastDamage = 1, killer: Entity['owner'] = excludeOwner ?? 0,
 ): void {
+  if (!(radius > 0) || !Number.isFinite(radius) || !Number.isFinite(blastDamage) || blastDamage === 0) return;
   for (const other of [...state.entities]) {
     if (other.dead || other.kind === 'relic' || other.id === directHitId) continue;
     if (excludeOwner !== undefined && sameSide(state, other.owner, excludeOwner)) continue;
@@ -3796,9 +4229,12 @@ function applyBlast(
       // A tree caught by an onager's stone comes down and yields nothing, as
       // in AoE2: a felled node is a spent one.
       other.amount = 0;
+      if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
       continue;
     }
-    other.hp -= blastDamage < 0 ? -blastDamage : damageFrom(state, other, attacks, origin, ignoresArmor) * blastDamage;
+    const splash = blastDamage < 0 ? -blastDamage : damageFrom(state, other, attacks, origin, ignoresArmor) * blastDamage;
+    if (!Number.isFinite(splash) || splash <= 0) continue;
+    other.hp -= splash;
     if (other.hp <= 0) kill(state, other, killer);
   }
 }
@@ -3853,7 +4289,9 @@ function updateProjectiles(state: GameState): void {
     const dx = projectile.aim.x - projectile.position.x;
     const dy = projectile.aim.y - projectile.position.y;
     const gap = Math.hypot(dx, dy);
-    const landing = gap <= step;
+    if (!Number.isFinite(gap)) continue;
+    const zeroStep = !(step > 0) || !Number.isFinite(step);
+    const landing = zeroStep || gap <= step;
     const next = landing ? { ...projectile.aim } : {
       x: projectile.position.x + dx / gap * step,
       y: projectile.position.y + dy / gap * step,
@@ -3861,7 +4299,10 @@ function updateProjectiles(state: GameState): void {
 
     if (projectile.piercing) {
       const bolt = projectile.piercing;
-      for (const other of state.entities) {
+      // Copy candidate slice because applyDamage can kill/ungarrison entities.
+      const candidates = nonResourcesOf(state).slice();
+      for (let i = 0, len = candidates.length; i < len; i++) {
+        const other = candidates[i];
         if (other.dead || other.kind === 'resource' || sameSide(state, other.owner, projectile.owner) || bolt.hitIds.includes(other.id)) continue;
         if (pointToSegment(other.position, projectile.position, next) > other.radius + bolt.radius) continue;
         bolt.hitIds.push(other.id);
@@ -3876,11 +4317,26 @@ function updateProjectiles(state: GameState): void {
 
     // Anything outside the shooter's team can be struck, gaia's animals included:
     // a hunter's arrow is the same arrow.
-    const intended = projectile.interceptRadius !== undefined
-      ? state.entities.filter(e => !e.dead && !sameSide(state, e.owner, projectile.owner) && e.kind !== 'resource' && e.kind !== 'relic'
-        && pointToSegment(e.position, projectile.position, next) <= e.radius + projectile.interceptRadius!)
-        .sort((a, b) => distance(a.position, projectile.position) - distance(b.position, projectile.position) || a.id - b.id)[0]
-      : state.entities.find(e => e.id === projectile.targetId && !e.dead && !sameSide(state, e.owner, projectile.owner));
+    let intended: Entity | undefined;
+    if (projectile.interceptRadius !== undefined) {
+      const candidates = nonResourcesOf(state);
+      let bestDist = Infinity;
+      for (let i = 0, len = candidates.length; i < len; i++) {
+        const e = candidates[i];
+        if (e.dead || sameSide(state, e.owner, projectile.owner) || e.kind === 'resource' || e.kind === 'relic') continue;
+        if (pointToSegment(e.position, projectile.position, next) > e.radius + projectile.interceptRadius) continue;
+        const d = distance(e.position, projectile.position);
+        if (d < bestDist || (d === bestDist && intended !== undefined && e.id < intended.id)) {
+          bestDist = d;
+          intended = e;
+        }
+      }
+    } else {
+      const foundTarget = findEntity(state, projectile.targetId);
+      if (foundTarget && !foundTarget.dead && !sameSide(state, foundTarget.owner, projectile.owner)) {
+        intended = foundTarget;
+      }
+    }
     if (intended && pointToSegment(intended.position, projectile.position, next) <= intended.radius + (projectile.interceptRadius ?? 0)) {
       const at = { ...intended.position };
       applyDamage(state, intended, projectile.attacks, projectile.shooterId, projectile.origin, projectile.ignoresArmor, projectile.owner);
@@ -3912,7 +4368,9 @@ function updateProjectiles(state: GameState): void {
 function struckBy(state: GameState, projectile: Projectile, at: Point): Entity | undefined {
   let closest: Entity | undefined;
   let best = Infinity;
-  for (const entity of state.entities) {
+  const candidates = nonResourcesOf(state);
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
     if (entity.dead || entity.kind === 'resource' || sameSide(state, entity.owner, projectile.owner)) continue;
     const gap = distance(entity.position, at);
     if (gap > entity.radius) continue;
@@ -3955,16 +4413,14 @@ function autoAcquire(state: GameState, entity: Entity): void {
   acquireAutomaticTarget(state, entity);
 }
 
-/** Also lets a holding catapult choose a different safe target at the existing
- * acquisition cadence. If none is safe, retain its current automatic order. */
-function acquireAutomaticTarget(state: GameState, entity: Entity): void {
+function findNearestAutomaticTarget(state: GameState, entity: Entity): Entity | undefined {
   const rules = unitRulesForEntity(state, entity);
-  if (!(rules.unpacked?.attacks ?? rules.attacks).some(attack => attack.amount > 0)) return;
+  if (!(rules.unpacked?.attacks ?? rules.attacks).some(attack => attack.amount > 0)) return undefined;
   // Native build185872: idle packed engines do not deploy even for a visible
   // in-range building. Public attack orders still approach and unpack normally.
   // Pre-v8 recordings/marker-less snapshots retain suppression-aware deployment.
   if (rules.unpacked && !entity.unpacked
-    && (state.trebuchetTargetingVersion === 1 || entity.autoUnpackSuppressed)) return;
+    && (state.trebuchetTargetingVersion === 1 || entity.autoUnpackSuppressed)) return undefined;
   const los = Math.min(rules.lineOfSight, rules.searchRadius ?? rules.lineOfSight);
   let best: Entity | undefined;
   let bestDistance = Infinity;
@@ -3981,11 +4437,83 @@ function acquireAutomaticTarget(state: GameState, entity: Entity): void {
       bestDistance = d;
     }
   }
+  return best;
+}
+
+/** Also lets a holding catapult choose a different safe target at the existing
+ * acquisition cadence. If none is safe, retain its current automatic order. */
+function acquireAutomaticTarget(state: GameState, entity: Entity): void {
+  const rules = unitRulesForEntity(state, entity);
+  const best = findNearestAutomaticTarget(state, entity);
   if (best) {
     entity.order = rules.unpacked || guardsFriendlyBlast(entity, rules)
       ? { kind: 'attack', targetId: best.id, automatic: true }
       : { kind: 'attack', targetId: best.id };
     entity.activity = 'moving';
+  }
+}
+
+/**
+ * Execute an Attack-Move or Patrol order without ever losing the unit's route:
+ * engage any visible hostile in line of sight along the way, and immediately
+ * resume advancing along the attack-move / patrol path once the target dies or
+ * leaves sight.
+ */
+function updateAttackMoveOrPatrol(
+  state: GameState, grid: NavGrid, entity: Entity, getUnits: () => readonly Entity[],
+): void {
+  const order = entity.order;
+  if (order.kind !== 'attack-move' && order.kind !== 'patrol') return;
+
+  if (order.engageTargetId !== undefined) {
+    const engaged = state.entities.find(e => !e.dead && e.id === order.engageTargetId);
+    if (!engaged || sameSide(state, engaged.owner, entity.owner) || engaged.hp <= 0
+      || !isEntityVisible(state, entity.owner as PlayerId, engaged)) {
+      order.engageTargetId = undefined;
+      entity.attackWindup = undefined;
+      entity.attackVolley = undefined;
+      entity.attackWeapon = undefined;
+      clearPath(entity);
+    }
+  }
+
+  if (order.engageTargetId === undefined) {
+    const found = findNearestAutomaticTarget(state, entity);
+    if (found && isEntityVisible(state, entity.owner as PlayerId, found)) {
+      order.engageTargetId = found.id;
+      clearPath(entity);
+    }
+  }
+
+  if (order.engageTargetId !== undefined) {
+    const engagedId = order.engageTargetId;
+    entity.order = { kind: 'attack', targetId: engagedId, automatic: true };
+    updateAttacker(state, grid, entity, getUnits);
+    const stillEngaged = entity.order.kind === 'attack'
+      && state.entities.some(e => !e.dead && e.id === engagedId && e.hp > 0);
+    order.engageTargetId = stillEngaged ? engagedId : undefined;
+    entity.order = order;
+    if (stillEngaged) return;
+    // Target died or became unreachable on this tick: resume advancing along the route.
+    clearPath(entity);
+  }
+
+  const rules = unitRulesForEntity(state, entity);
+  const destination = order.kind === 'attack-move' ? order.target : order.waypoints[order.index];
+  if (!destination) {
+    becomeIdle(entity);
+    return;
+  }
+  entity.activity = 'moving';
+  if (moveAlong(state, grid, entity, destination, rules.speed)) {
+    if (order.kind === 'attack-move') {
+      becomeIdle(entity);
+    } else if (order.waypoints.length > 1) {
+      order.index = (order.index + 1) % order.waypoints.length;
+      clearPath(entity);
+    } else {
+      becomeIdle(entity);
+    }
   }
 }
 
@@ -4005,8 +4533,9 @@ function updateTower(state: GameState, entity: Entity): void {
   // and stays in range; once it does not, the tower goes back to defending
   // itself rather than sitting idle on a target it can no longer reach.
   if (entity.order.kind === 'attack') {
-    const ordered = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId && !e.dead
-      && (!state.armies || hostileTarget(state, entity.owner, e.owner)));
+    const found = findEntity(state, (entity.order as { targetId: number }).targetId);
+    const ordered = found && !found.dead && (!state.armies || hostileTarget(state, entity.owner, found.owner))
+      ? found : undefined;
     const reachable = ordered
       && distance(entity.position, ordered.position) - ordered.radius <= entity.radius + attack.range
       && !tooClose(state, entity, ordered);
@@ -4017,20 +4546,24 @@ function updateTower(state: GameState, entity: Entity): void {
     }
   }
 
-  for (const candidate of target ? [] : state.entities) {
-    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
-    // Buildings are valid targets too, but a unit in range is the live threat,
-    // so units outrank them however close the building is.
-    if (target && isUnit(target.kind) && !isUnit(candidate.kind)) continue;
-    const outranks = isUnit(candidate.kind) && target && !isUnit(target.kind);
-    const d = distance(entity.position, candidate.position) - candidate.radius;
-    if (d > entity.radius + attack.range) continue;
-    // ...and not somebody stood against the wall, inside the minimum range
-    // the DAT gives a tower. Murder Holes is the technology that removes it.
-    if (tooClose(state, entity, candidate)) continue;
-    if (outranks || d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (target?.id ?? Infinity) > candidate.id)) {
-      target = candidate;
-      bestDistance = d;
+  if (!target) {
+    const candidates = nonResourcesOf(state);
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const candidate = candidates[i];
+      if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
+      // Buildings are valid targets too, but a unit in range is the live threat,
+      // so units outrank them however close the building is.
+      if (target && isUnit(target.kind) && !isUnit(candidate.kind)) continue;
+      const outranks = isUnit(candidate.kind) && target && !isUnit(target.kind);
+      const d = distance(entity.position, candidate.position) - candidate.radius;
+      if (d > entity.radius + attack.range) continue;
+      // ...and not somebody stood against the wall, inside the minimum range
+      // the DAT gives a tower. Murder Holes is the technology that removes it.
+      if (tooClose(state, entity, candidate)) continue;
+      if (outranks || d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (target?.id ?? Infinity) > candidate.id)) {
+        target = candidate;
+        bestDistance = d;
+      }
     }
   }
   if (!target) { entity.attackWindup = undefined; return; }
@@ -4175,8 +4708,8 @@ function updateUnit(
     if (state.orderQueueVersion !== undefined) {
       while (entity.orderQueue?.length && entity.orderQueue[0].build) {
         const head = entity.orderQueue[0];
-        const site = head.targetId === undefined ? undefined
-          : state.entities.find(e => e.id === head.targetId && !e.dead);
+        const foundSite = head.targetId === undefined ? undefined : findEntity(state, head.targetId);
+        const site = foundSite && !foundSite.dead ? foundSite : undefined;
         if (site && site.buildProgress !== undefined) break;
         entity.orderQueue = entity.orderQueue.slice(1);
       }
@@ -4184,21 +4717,25 @@ function updateUnit(
     if (entity.orderQueue?.length) {
       const [next, ...rest] = entity.orderQueue;
       entity.orderQueue = rest.length ? rest : undefined;
-      const target = next.targetId === undefined
-        ? undefined
-        : state.entities.find(e => e.id === next.targetId && (!e.dead || isCarcass(e)));
+      const foundTarget = next.targetId === undefined ? undefined : findEntity(state, next.targetId);
+      const target = foundTarget && (!foundTarget.dead || isCarcass(foundTarget)) ? foundTarget : undefined;
       if (next.boardRam && (!target || !canGarrison(state, entity, target, true))) {
         // Never walk to a lost/full carrier or auto-acquire an enemy on the
         // tick between this refusal and the next queued waypoint.
         entity.activity = 'idle';
         return;
       }
-      assignOrder(state, entity, next.target, target, next.boardRam);
+      if (next.attackMove) {
+        entity.order = { kind: 'attack-move', target: { ...next.target } };
+        entity.activity = 'moving';
+      } else {
+        assignOrder(state, entity, next.target, target, next.boardRam);
+      }
     }
   }
   switch (entity.order.kind) {
     case 'relic': {
-      const target = state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId);
+      const target = findEntity(state, (entity.order as { targetId: number }).targetId);
       if (!target || !relicOrder(state, entity, target)) { becomeIdle(entity); return; }
       const reach = target.kind === 'monastery' ? 1 : 0;
       if (inRange(entity, target, reach)) {
@@ -4206,7 +4743,7 @@ function updateUnit(
         becomeIdle(entity);
         clearPath(entity);
         if (entity.relics?.length && !entity.orderQueue?.length) {
-          const home = state.entities.filter(e => e.kind === 'monastery' && relicOrder(state, entity, e))
+          const home = buildingsOf(state).filter(e => e.kind === 'monastery' && relicOrder(state, entity, e))
             .sort((a, b) => distance(entity.position, a.position) - distance(entity.position, b.position) || a.id - b.id)[0];
           if (home) entity.order = { kind: 'relic', targetId: home.id };
         }
@@ -4237,6 +4774,8 @@ function updateUnit(
     case 'drop': return updateDropper(state, grid, entity);
     case 'attack':
     case 'attack-ground': return updateAttacker(state, grid, entity, getUnits);
+    case 'attack-move':
+    case 'patrol': return updateAttackMoveOrPatrol(state, grid, entity, getUnits);
     case 'heal': return updateHealer(state, grid, entity, healedTargets);
     case 'repair': return updateRepairer(state, grid, entity);
     case 'garrison': return updateGarrisoner(state, grid, entity);
@@ -4356,13 +4895,19 @@ function spawnTrainedUnit(state: GameState, building: Entity, kind: UnitKind, pa
 
 /** Fixed-point activation preserves DAT count gates and completion order. */
 export function activateAutomaticTechnologies(state: GameState): void {
+  const blds = buildingsOf(state);
   for (const owner of occupiedSeats(state)) {
     const rules = rulesForPlayer(state, owner);
     const nodes = rules.civilizationBonuses?.nodes;
     if (!nodes) continue;
     const player = state.players[owner];
-    const buildings = new Set(state.entities.filter(e => !e.dead && e.owner === owner
-      && e.buildProgress === undefined && isBuilding(e.kind)).map(e => e.kind));
+    const buildings = new Set<BuildingKind>();
+    for (let i = 0, len = blds.length; i < len; i++) {
+      const e = blds[i];
+      if (!e.dead && e.owner === owner && e.buildProgress === undefined && isBuilding(e.kind)) {
+        buildings.add(e.kind);
+      }
+    }
     const hasBuilding = (kinds: string[]) => kinds.some(kind => buildings.has(kind as BuildingKind));
     let changed: boolean;
     do {
@@ -4378,6 +4923,7 @@ export function activateAutomaticTechnologies(state: GameState): void {
         // (#254); explicit building-trigger nodes above still require one.
         if (!node.automatic && node.researchedAt && !hasBuilding([node.researchedAt])) continue;
         completeResearch(state, owner, node.key);
+        // Refresh blds in case completeResearch spawned buildings/entities.
         changed = true;
       }
     } while (changed);
@@ -4596,12 +5142,12 @@ function isDefeated(state: GameState, player: PlayerId, candidates: readonly Ent
 /** Evaluate every seat before resolving simultaneous losses. Defeat sticks,
  * even if an ally survives. Leave remaining assets on the board, not under
  * another player's control; stop active orders and production. */
-function updateArmyConquest(state: GameState): void {
+function updateArmyConquest(state: GameState, candidates: readonly Entity[] = state.entities): void {
   const seats = state.armies!.seats;
   let team = 0, contested = false;
   for (const seat of seats) {
     if (seat.defeated) continue;
-    if (isDefeated(state, seat.id)) {
+    if (isDefeated(state, seat.id, candidates)) {
       seat.defeated = true;
       for (const entity of state.entities) {
         if (entity.dead || entity.owner !== seat.id) continue;
@@ -4709,31 +5255,32 @@ function applyPassiveRegeneration(state: GameState, entity: Entity): void {
 
 function stepGameBody(state: GameState): void {
   if (matchOver(state)) return;
-  activateAutomaticTechnologies(state);
-  state.tick += 1;
-
-  // Reuse the persistent per-GameState entity index (zero Map.set calls when
-  // state.entities did not grow or reallocate since last tick).
-  const cache = getPersistentCache(state);
-  const nonResources = cache.nonResources;
-  const buildings = cache.buildings;
-  // Snapshot the non-resource list (typically 20-80 items, not 1,500 trees) plus
-  // any dead resources whose decay timer must tick down this frame.
-  const active: Entity[] = nonResources.slice();
-  const entitiesStart = state.entities;
-  const entitiesStartLen = entitiesStart.length;
-  for (let i = 0; i < entitiesStartLen; i++) {
-    const e = entitiesStart[i];
-    if (e.dead && e.kind === 'resource') active.push(e);
-  }
-  let hasGates = false;
-  for (let i = 0, len = buildings.length; i < len; i++) {
-    const b = buildings[i];
-    if (!b.dead && isGateKind(b.kind)) { hasGates = true; break; }
-  }
   const previousTickState = activeTickState;
   activeTickState = state;
   try {
+    activateAutomaticTechnologies(state);
+    state.tick += 1;
+
+    // Reuse the persistent per-GameState entity index (zero Map.set calls when
+    // state.entities did not grow or reallocate since last tick).
+    const cache = getPersistentCache(state);
+    const nonResources = cache.nonResources;
+    const buildings = cache.buildings;
+    const resources = cache.resources;
+    // Snapshot the non-resource list (typically 20-80 items, not 1,500 trees) plus
+    // any dead resources whose decay timer must tick down this frame.
+    const active: Entity[] = nonResources.slice();
+    const entitiesStart = state.entities;
+    const entitiesStartLen = entitiesStart.length;
+    for (let i = 0, rLen = resources.length; i < rLen; i++) {
+      const e = resources[i];
+      if (e.dead) active.push(e);
+    }
+    let hasGates = false;
+    for (let i = 0, len = buildings.length; i < len; i++) {
+      const b = buildings[i];
+      if (!b.dead && isGateKind(b.kind)) { hasGates = true; break; }
+    }
     updateAnimals(state, active);
     if (hasGates) updateGates(state);
     // Warm solidContext from the ~50 non-resources instead of scanning 1,200 trees.
@@ -4803,8 +5350,10 @@ function stepGameBody(state: GameState): void {
       if (entity.dead) {
         entity.decayTicks = (entity.decayTicks ?? 0) - 1;
         if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) && (entity.amount ?? 0) > 0) {
-          const rate = rulesForPlayer(state, entity.owner).units[entity.kind].foodDecayPerSecond ?? 0;
-          const progress = (entity.foodDecayProgress ?? 0) + rate * TICK_SECONDS;
+          const rawRate = rulesForPlayer(state, entity.owner).units[entity.kind].foodDecayPerSecond ?? 0;
+          const rate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 0;
+          const prev = Number.isFinite(entity.foodDecayProgress) ? entity.foodDecayProgress! : 0;
+          const progress = prev + rate * TICK_SECONDS;
           const spoiled = Math.floor(progress + 1e-9);
           entity.foodDecayProgress = Math.max(0, progress - spoiled);
           entity.amount = Math.max(0, entity.amount! - spoiled);
@@ -4942,7 +5491,7 @@ function stepGameBody(state: GameState): void {
         // A v19 solid pose is a standable perimeter position, not mere reach
         // (#413); everything else keeps the v17 pose rule.
         const solidNode = order.kind === 'gather' && state.solidResourceVersion
-          && unit.kind === 'villager' ? solidNodeOf(target) : undefined;
+          && unit.kind === 'villager' ? solidNodeOf(target, state.solidResourceVersion) : undefined;
         if (from.activity === 'gathering' && unit.activity === 'carrying') {
           // The last load can outlive its node. Finishing it on the spot
           // still belongs to the work just performed.
@@ -4962,17 +5511,39 @@ function stepGameBody(state: GameState): void {
 
     let newlyDead = false;
     let expired = false;
-    const endEntities = state.entities;
-    for (let i = 0, len = endEntities.length; i < len; i++) {
-      const entity = endEntities[i];
-      if (!entity.dead) {
-        if (entity.hp <= 0 || (entity.kind === 'resource' && (entity.amount ?? 0) <= 0)) {
-          kill(state, entity);
-          newlyDead = true;
+    const endCache = getPersistentCache(state);
+    const endNonRes = endCache.nonResources;
+    const endRes = endCache.resources;
+    let needsEndSweep = false;
+    for (let i = 0, len = endNonRes.length; i < len; i++) {
+      const e = endNonRes[i];
+      if (!e.dead ? e.hp <= 0 : ((e.decayTicks ?? 0) <= 0 && (e.amount ?? 0) <= 0)) {
+        needsEndSweep = true;
+        break;
+      }
+    }
+    if (!needsEndSweep) {
+      for (let i = 0, len = endRes.length; i < len; i++) {
+        const e = endRes[i];
+        if (!e.dead ? (e.hp <= 0 || (e.amount ?? 0) <= 0) : ((e.decayTicks ?? 0) <= 0 && (e.amount ?? 0) <= 0)) {
+          needsEndSweep = true;
+          break;
         }
       }
-      if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) {
-        expired = true;
+    }
+    if (needsEndSweep) {
+      const endEntities = state.entities;
+      for (let i = 0, len = endEntities.length; i < len; i++) {
+        const entity = endEntities[i];
+        if (!entity.dead) {
+          if (entity.hp <= 0 || (entity.kind === 'resource' && (entity.amount ?? 0) <= 0)) {
+            kill(state, entity);
+            newlyDead = true;
+          }
+        }
+        if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) {
+          expired = true;
+        }
       }
     }
     // A carcass outlasts the corpse window while it still has food on it: that is
@@ -4988,9 +5559,9 @@ function stepGameBody(state: GameState): void {
     // own kill the moment the blow lands, so a town center razed in a fight never
     // reaches that flag. One match ran the full half hour with the loser's town
     // center rubble and nothing left to decide it.
-    if (state.armies) { updateArmyConquest(state); return; }
+    const finalCandidates = newlyDead || expired ? getPersistentCache(state).nonResources : postActive;
+    if (state.armies) { updateArmyConquest(state, finalCandidates); return; }
     const kings = state.mode === 'regicide' ? livingKings(state) : undefined;
-    const finalCandidates = newlyDead || expired ? state.entities : postActive;
     const p1Out = kings ? !kings.some(k => k.owner === 1) : isDefeated(state, 1, finalCandidates);
     const p2Out = kings ? !kings.some(k => k.owner === 2) : isDefeated(state, 2, finalCandidates);
     if (p1Out && !p2Out) state.winner = 2;

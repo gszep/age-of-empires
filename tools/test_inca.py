@@ -259,6 +259,20 @@ class IncaSourceContractTest(unittest.TestCase):
                 self.assertIn({'unit': f'dat-unit-{uid}', 'attribute': 'armor', 'operation': 'add',
                                'armorClass': armor, 'amount': 1}, shields['effects'])
 
+    def test_xolotl_and_catapult_galleon_stay_availability_bookkeeping(self):
+        # #322: both are rostered with their DAT venues and no new behaviour.
+        # Xolotl 1570 cannot be produced: the Inca tree has no Stable (101).
+        xolotl = self.entities['dat-unit-1570']
+        self.assertEqual(xolotl['train'], {'buildingId': 101, 'seconds': 30, 'button': 1})
+        self.assertIn(1570, self.civilization['unavailable']['units'])
+        self.assertIn(101, self.civilization['unavailable']['buildings'])
+        # Catapult Galleon 2633 rides the shared dock roster; the Inca dock
+        # stays available, so its availability is bookkeeping only.
+        galleon = self.entities['dat-unit-2633']
+        self.assertEqual(galleon['train'], {'buildingId': 45, 'seconds': 55, 'button': 9})
+        self.assertNotIn(2633, self.civilization['unavailable']['units'])
+        self.assertNotIn(45, self.civilization['unavailable']['buildings'])
+
     def test_settlement_economy_uses_secondary_dat_venues_and_buttons(self):
         for key, tid, button in [('horse-collar', 14, 11), ('heavy-plow', 13, 11),
                                  ('double-bit-axe', 202, 12), ('bow-saw', 203, 12),

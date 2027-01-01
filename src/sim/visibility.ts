@@ -82,6 +82,131 @@ function remember(state: GameState, player: PlayerId, entity: Entity): void {
   state.visibility[player].memory[entity.id] = snapshot;
 }
 
+/** Tile-bucketed spatial index of in-bounds Gaia `kind === 'resource'` entities
+ * (`owner === 0`) alongside all remaining entities in ascending `state.entities`
+ * order. Validated on every `updateVisibility` and `observe` call so mid-tick
+ * position/owner/kind/array mutations immediately rebuild. */
+export interface SpatialEntityIndex {
+  width: number;
+  height: number;
+  entitiesLen: number;
+  resCount: number;
+  resIndices: Int32Array;
+  resRefs: Entity[];
+  resX: Float64Array;
+  resY: Float64Array;
+  tileHead: Int32Array;
+  resNext: Int32Array;
+  nonResIndices: number[];
+  nonResRefs: Entity[];
+}
+
+const spatialIndexCache = new WeakMap< readonly Entity[], SpatialEntityIndex>();
+
+function validSpatialEntityIndex(
+  cached: SpatialEntityIndex, entities: readonly Entity[], width: number, height: number,
+): boolean {
+  if (cached.width !== width || cached.height !== height || entities.length < cached.entitiesLen) {
+    return false;
+  }
+  const { resCount, resIndices, resRefs, resX, resY, nonResIndices, nonResRefs } = cached;
+  for (let k = 0; k < resCount; k++) {
+    const e = entities[resIndices[k]];
+    if (e !== resRefs[k] || e.kind !== 'resource' || e.owner !== 0) return false;
+    const pos = e.position;
+    if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
+  }
+  for (let m = 0, mLen = nonResIndices.length; m < mLen; m++) {
+    if (entities[nonResIndices[m]] !== nonResRefs[m]) return false;
+  }
+  if (entities.length > cached.entitiesLen) {
+    for (let i = cached.entitiesLen, len = entities.length; i < len; i++) {
+      const e = entities[i];
+      if (e.kind === 'resource' && e.owner === 0) return false;
+    }
+    for (let i = cached.entitiesLen, len = entities.length; i < len; i++) {
+      nonResIndices.push(i);
+      nonResRefs.push(entities[i]);
+    }
+    cached.entitiesLen = entities.length;
+  }
+  return true;
+}
+
+function buildSpatialEntityIndex(
+  entities: readonly Entity[], width: number, height: number,
+): SpatialEntityIndex {
+  const len = entities.length;
+  const size = Math.max(0, width * height);
+  let resCount = 0;
+  for (let i = 0; i < len; i++) {
+    const e = entities[i];
+    if (e.kind !== 'resource' || e.owner !== 0) continue;
+    const tx = Math.floor(e.position.x), ty = Math.floor(e.position.y);
+    if (tx >= 0 && ty >= 0 && tx < width && ty < height) resCount++;
+  }
+  const resIndices = new Int32Array(resCount);
+  const resRefs = new Array<Entity>(resCount);
+  const resX = new Float64Array(resCount);
+  const resY = new Float64Array(resCount);
+  const tileHead = new Int32Array(size).fill(-1);
+  const resNext = new Int32Array(resCount);
+  const nonResIndices: number[] = [];
+  const nonResRefs: Entity[] = [];
+
+  let k = 0;
+  for (let i = 0; i < len; i++) {
+    const e = entities[i];
+    if (e.kind === 'resource' && e.owner === 0) {
+      const px = e.position.x, py = e.position.y;
+      const tx = Math.floor(px), ty = Math.floor(py);
+      if (tx >= 0 && ty >= 0 && tx < width && ty < height) {
+        const tile = ty * width + tx;
+        resIndices[k] = i;
+        resRefs[k] = e;
+        resX[k] = px;
+        resY[k] = py;
+        resNext[k] = tileHead[tile];
+        tileHead[tile] = k;
+        k++;
+        continue;
+      }
+    }
+    nonResIndices.push(i);
+    nonResRefs.push(e);
+  }
+  return {
+    width,
+    height,
+    entitiesLen: len,
+    resCount,
+    resIndices,
+    resRefs,
+    resX,
+    resY,
+    tileHead,
+    resNext,
+    nonResIndices,
+    nonResRefs,
+  };
+}
+
+export function getSpatialEntities(
+  state: { width: number; height: number; entities: readonly unknown[] },
+): SpatialEntityIndex {
+  const entities = state.entities as readonly Entity[];
+  const width = state.width;
+  const height = state.height;
+  let cached = spatialIndexCache.get(entities);
+  if (!cached || !validSpatialEntityIndex(cached, entities, width, height)) {
+    cached = buildSpatialEntityIndex(entities, width, height);
+    spatialIndexCache.set(entities, cached);
+  }
+  return cached;
+}
+
+let stampedVisTiles = new Int32Array(4096);
+
 export function updateVisibility(state: GameState): void {
   // Only stale memories need a living-entity lookup. Most updates merely
   // refresh visible objects, so defer indexing the whole map until needed.
@@ -92,13 +217,19 @@ export function updateVisibility(state: GameState): void {
   const entities = state.entities;
   const width = state.width;
   const height = state.height;
-  const gaiaRules = state.rules;
-  // Pre-filter living non-Gaia actors once per tick instead of scanning tens of
-  // thousands of static Gaia forest trees per seat in the LOS stamp pass (#386).
-  const ownedActors: Entity[] = [];
-  for (let i = 0, n = entities.length; i < n; i++) {
-    const entity = entities[i];
-    if (!entity.dead && entity.owner !== 0) ownedActors.push(entity);
+  const area = width * height;
+  if (stampedVisTiles.length < area) stampedVisTiles = new Int32Array(area);
+  const spatial = getSpatialEntities(state);
+  const nonResRefs = spatial.nonResRefs;
+  const tileHead = spatial.tileHead;
+  const resNext = spatial.resNext;
+  const resRefs = spatial.resRefs;
+  // Collect living non-Gaia sight sources from the ~80 non-resources instead
+  // of scanning tens of thousands of Gaia trees.
+  const sightSources: Entity[] = [];
+  for (let i = 0, len = nonResRefs.length; i < len; i++) {
+    const entity = nonResRefs[i];
+    if (!entity.dead && entity.owner !== 0) sightSources.push(entity);
   }
   // Share the sight granted by Spies too, not the research journal. Team
   // numbers are bounded 1..5, so no per-player sets or nested research scans.
@@ -113,15 +244,15 @@ export function updateVisibility(state: GameState): void {
   }
   for (const player of players) {
     const visibility = seatValue(state.visibility, player);
-    const visibleGrid = visibility.visible;
-    const exploredGrid = visibility.explored;
+    const vis = visibility.visible;
+    const exp = visibility.explored;
     const memory = visibility.memory;
     const refreshed = new Set<number>();
-    visibleGrid.fill(0);
-    let visMinX = width, visMaxX = -1, visMinY = height, visMaxY = -1;
+    vis.fill(0);
+    let stampedCount = 0;
     const spies = spyingTeams & (1 << (armySeat(state, player)?.team ?? player));
-    for (let i = 0, n = ownedActors.length; i < n; i++) {
-      const entity = ownedActors[i];
+    for (let i = 0, n = sightSources.length; i < n; i++) {
+      const entity = sightSources[i];
       const friendly = sameSide(state, player, entity.owner);
       const spying = spies && !friendly;
       // Allies share vision in an army match (#374): an ally's line of
@@ -133,15 +264,13 @@ export function updateVisibility(state: GameState): void {
       if (spying) {
         const sx = Math.floor(cx), sy = Math.floor(cy);
         const at = sy * width + sx;
-        visibleGrid[at] = 1; exploredGrid[at] = 1;
-        if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
-          if (sx < visMinX) visMinX = sx;
-          if (sx > visMaxX) visMaxX = sx;
-          if (sy < visMinY) visMinY = sy;
-          if (sy > visMaxY) visMaxY = sy;
-        } else if (at >= 0 && at < width * height) {
-          visMinX = 0; visMaxX = width - 1; visMinY = 0; visMaxY = height - 1;
+        if (vis[at] !== 1) {
+          vis[at] = 1;
+          if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+            stampedVisTiles[stampedCount++] = at;
+          }
         }
+        exp[at] = 1;
       }
       const los = lineOfSightOf(state, entity);
       if (los <= 0) continue;
@@ -154,47 +283,51 @@ export function updateVisibility(state: GameState): void {
         const dy = y + 0.5 - cy;
         const dy2 = dy * dy;
         if (dy2 > losSquared) continue;
-        const rowOffset = y * width;
-        let rowHit = false;
+        const row = y * width;
         for (let x = minX; x <= maxX; x++) {
           const dx = x + 0.5 - cx;
           if (dx * dx + dy2 > losSquared) continue;
-          const index = rowOffset + x;
-          visibleGrid[index] = 1;
-          exploredGrid[index] = 1;
-          if (x < visMinX) visMinX = x;
-          if (x > visMaxX) visMaxX = x;
-          rowHit = true;
-        }
-        if (rowHit) {
-          if (y < visMinY) visMinY = y;
-          if (y > visMaxY) visMaxY = y;
+          const idx = row + x;
+          if (vis[idx] !== 1) {
+            vis[idx] = 1;
+            stampedVisTiles[stampedCount++] = idx;
+          }
+          exp[idx] = 1;
         }
       }
     }
 
     // Refresh or create memory for visible non-owned entities that the fog
-    // keeps. A soldier walking into the dark is gone, not frozen in a neutral
-    // pose where he was last seen (issue #4); a wood, a gold pile and a sheep
-    // stay where you found them.
-    const visMaxX1 = visMaxX + 1;
-    const visMaxY1 = visMaxY + 1;
-    for (let i = 0, n = entities.length; i < n; i++) {
-      const entity = entities[i];
-      const owner = entity.owner;
-      if (owner === 0) {
+    // keeps. Non-resources (~80 items) are checked directly; in-bounds Gaia
+    // resources are queried only on the `stampedCount` visible tiles.
+    const gaiaRules = rulesForPlayer(state, 0);
+    for (let i = 0, len = nonResRefs.length; i < len; i++) {
+      const entity = nonResRefs[i];
+      if (entity.owner === player) {
+        if (memory[entity.id] !== undefined) delete memory[entity.id];
+        continue;
+      }
+      if (entity.dead) continue;
+      const px = entity.position.x, py = entity.position.y;
+      const tx = Math.floor(px), ty = Math.floor(py);
+      if (!sameSide(state, player, entity.owner)) {
+        if (tx < 0 || ty < 0 || tx >= width || ty >= height || vis[ty * width + tx] !== 1) continue;
+      }
+      const ownerRules = entity.owner === 0 ? gaiaRules : rulesForPlayer(state, entity.owner);
+      if (!lingersInFog(ownerRules, entity)) continue;
+      remember(state, player, entity);
+      refreshed.add(entity.id);
+    }
+    for (let t = 0; t < stampedCount; t++) {
+      for (let k = tileHead[stampedVisTiles[t]]; k !== -1; k = resNext[k]) {
+        const entity = resRefs[k];
         if (entity.dead) continue;
-        const px = entity.position.x, py = entity.position.y;
-        if (!(px >= visMinX && px < visMaxX1 && py >= visMinY && py < visMaxY1)) continue;
-        if (visibleGrid[(py | 0) * width + (px | 0)] !== 1) continue;
-        // Fast path for already-remembered static resources: update lastSeenAt
-        // in place with identical field values and key order, avoiding hundreds
-        // of object allocations per tick.
         const existing = memory[entity.id];
-        if (existing && entity.kind === 'resource' && existing.owner === 0
-          && existing.kind === 'resource' && existing.buildProgress === undefined && existing.hasGarrison === undefined) {
+        if (existing && existing.owner === 0 && existing.kind === 'resource'
+          && existing.buildProgress === undefined && existing.hasGarrison === undefined) {
           const amt = entity.amount !== undefined ? Math.floor(entity.amount) : undefined;
           const hp = Math.max(0, Math.ceil(entity.hp));
+          const px = entity.position.x, py = entity.position.y;
           if (existing.amount === amt && existing.hp === hp && existing.maxHp === entity.maxHp
             && existing.x === Math.round(px * 100) / 100 && existing.y === Math.round(py * 100) / 100
             && existing.resource === entity.resourceKind && existing.node === entity.node
@@ -207,35 +340,14 @@ export function updateVisibility(state: GameState): void {
         if (!lingersInFog(gaiaRules, entity)) continue;
         remember(state, player, entity);
         refreshed.add(entity.id);
-        continue;
       }
-      if (owner === player) {
-        // A memory is of somebody else's thing, and a claimed sheep has
-        // stopped being one. Skipping what the player owns left the snapshot
-        // taken where the sheep was found never refreshed and never dropped
-        // -- the forget pass below only examines spots the player can
-        // presently see -- so the discovery spot went on drawing an
-        // unclaimed sheep beside the real one for the rest of the match
-        // (issue #17). The observation hid it and the renderer did not: it
-        // reads this map directly.
-        if (memory[entity.id] !== undefined) delete memory[entity.id];
-        continue;
-      }
-      if (entity.dead) continue;
-      // The observer and its fog were checked once above. Avoid revalidating
-      // them twice per tree per tick, without weakening public sight queries.
-      if (!sameSide(state, player, owner)
-        && !tileVisible(state, visibility, entity.position.x, entity.position.y)) continue;
-      if (!lingersInFog(rulesForPlayer(state, owner), entity)) continue;
-      remember(state, player, entity);
-      refreshed.add(entity.id);
     }
     // Forget remembered entities whose last position is seen empty.
     for (const key in memory) {
       const remembered = memory[Number(key)];
       if (refreshed.has(remembered.id)) continue;
       const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
-      if (!visibleGrid[index]) continue;
+      if (!vis[index]) continue;
       if (!livingById) {
         livingById = new Map();
         for (let i = 0, len = entities.length; i < len; i++) {

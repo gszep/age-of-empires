@@ -233,30 +233,86 @@ export interface ExampleAiOptions {
   unavailableTechs?: ReadonlySet<string>;
 }
 
+const ARMY_UNIT_KINDS = new Set<string>([
+  'militia', 'man-at-arms', 'long-swordsman', 'two-handed-swordsman', 'champion',
+  'archer', 'crossbowman', 'arbalester',
+]);
+
 export function exampleAiCommands(
   observation: SimulationObservation, options: ExampleAiOptions = {},
 ): Command[] {
   if (observation.winner || observation.teamVictory || observation.defeated?.includes(observation.player)) return [];
   const player = observation.player;
   const commands: Command[] = [];
+  const obsEntities = observation.entities;
+  const obsMemory = observation.memory;
+  const totalKnown = obsEntities.length + obsMemory.length;
   // Visible entities plus fogged memory: everything legitimately known.
-  const known: Spotted[] = [...observation.entities, ...observation.memory];
-  const mine = observation.entities.filter(e => e.owner === player);
-  const villagers = mine.filter(e => e.kind === 'villager');
+  type OwnEntity = SimulationObservation['entities'][number];
+  const known = new Array<Spotted>(totalKnown);
+  const mine: OwnEntity[] = [];
+  const villagers: OwnEntity[] = [];
+  const resourceNodesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
+  const nonFishResourcesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
+  let enemySoldiersCount = 0;
+  let enemyTcVisible: Spotted | undefined;
+
+  let kIdx = 0;
+  for (let i = 0, len = obsEntities.length; i < len; i++) {
+    const e = obsEntities[i];
+    known[kIdx++] = e;
+    if (e.owner === player) {
+      mine.push(e);
+      if (e.kind === 'villager') villagers.push(e);
+    } else if (observedEnemy(observation, e.owner)) {
+      if (e.kind === 'town-center' && !enemyTcVisible) enemyTcVisible = e;
+      if (e.hp > 0 && e.kind !== 'villager' && !isBuilding(e.kind as EntityKind)) enemySoldiersCount++;
+    }
+    if (e.kind === 'resource' && e.resource && (e.amount ?? 1) > 0) {
+      resourceNodesByKind[e.resource].push(e);
+      if (!isFishKind(e.node)) nonFishResourcesByKind[e.resource].push(e);
+    }
+  }
+  for (let i = 0, len = obsMemory.length; i < len; i++) {
+    const m = obsMemory[i];
+    known[kIdx++] = m;
+    if (!enemyTcVisible && m.kind === 'town-center' && observedEnemy(observation, m.owner)) {
+      enemyTcVisible = m;
+    }
+    if (m.kind === 'resource' && m.resource && (m.amount ?? 1) > 0) {
+      resourceNodesByKind[m.resource].push(m);
+      if (!isFishKind(m.node)) nonFishResourcesByKind[m.resource].push(m);
+    }
+  }
+  let visibleIds: Set<number> | undefined;
+  const isVisibleId = (id: number): boolean => {
+    if (!visibleIds) {
+      visibleIds = new Set<number>();
+      for (let i = 0, len = obsEntities.length; i < len; i++) visibleIds.add(obsEntities[i].id);
+    }
+    return visibleIds.has(id);
+  };
+
   const inca = observation.civilization === 'incas';
   // Keep one Champi on the opening scout duty, including after its upgrade.
   // Later recruits join the army; a lone Kamayuk or Slinger is never a scout.
   // Bounded strategy approximation: lowest observed owned Champi id wins.
   // Losing the original therefore pulls the oldest surviving paid recruit
   // onto scout duty. No hidden spawn history or non-serializable AI memory.
-  const champiScout = inca ? mine.filter(e => CHAMPI.includes(e.kind as UnitKind))
-    .sort((a, b) => a.id - b.id)[0] : undefined;
+  let champiScout: Spotted | undefined;
+  if (inca) {
+    for (let i = 0; i < mine.length; i++) {
+      const e = mine[i];
+      if (CHAMPI.includes(e.kind as UnitKind) && (!champiScout || e.id < champiScout.id)) {
+        champiScout = e;
+      }
+    }
+  }
   // Everything that fights. The army is not militia any more once the Feudal
   // Age opens the archery range, and the attack, the endgame raze and the
   // decision to keep saving all count soldiers rather than militia.
   const army = mine.filter(
-    e => ['militia', 'man-at-arms', 'long-swordsman', 'two-handed-swordsman', 'champion',
-      'archer', 'crossbowman', 'arbalester'].includes(e.kind)
+    e => ARMY_UNIT_KINDS.has(e.kind)
       || (inca && CHAMPI.includes(e.kind as UnitKind) && e.id !== champiScout?.id));
   const siege = options.siege === false ? undefined : siegePlan(observation, army.length);
   const stoneWorkers = new Set(villagers.map((_, index) => index)
@@ -327,18 +383,41 @@ export function exampleAiCommands(
     // after the berries run out.
     // Fishing ships get their own water-component orders below; villagers
     // must not be repeatedly sent at fish they cannot reach from land.
-    const node = known
-      .filter(e => e.resource === wanted && (e.amount ?? 1) > 0
-        && !isFishKind(e.node)
-        && (e.kind === 'resource' || e.id === dinner?.id
-          || (e.kind === 'farm' && e.owner === player && e.buildProgress === undefined && !reservedFarms.has(e.id))))
-      // A claimed herdable first, as the reference opening eats sheep before
-      // berries -- and since the map's distance bands became the original's
-      // boxes, the near sheep can stand in a band corner a few tiles beyond
-      // the berries, where "nearest food wins" left every one of them to rot.
-      .sort((a, b) =>
-        Number(a.id !== dinner?.id) - Number(b.id !== dinner?.id)
-        || distance(villager, a) - distance(villager, b) || a.id - b.id)[0];
+    // Single-pass minimum over the strict total order (notDinner, distance, id):
+    let node: Spotted | undefined;
+    let bestNotDinner = 2;
+    let bestDist = Infinity;
+    if (dinner && dinner.resource === wanted && (dinner.amount ?? 1) > 0 && !isFishKind(dinner.node)) {
+      node = dinner;
+      bestNotDinner = 0;
+      bestDist = distance(villager, dinner);
+    }
+    if (bestNotDinner > 0) {
+      const resCandidates = nonFishResourcesByKind[wanted];
+      for (let i = 0, len = resCandidates.length; i < len; i++) {
+        const e = resCandidates[i];
+        const nd = e.id !== dinner?.id ? 1 : 0;
+        const d = distance(villager, e);
+        if (nd < bestNotDinner || (nd === bestNotDinner && (d < bestDist || (d === bestDist && (!node || e.id < node.id))))) {
+          node = e;
+          bestNotDinner = nd;
+          bestDist = d;
+        }
+      }
+      if (wanted === 'food') {
+        for (let i = 0, len = mine.length; i < len; i++) {
+          const e = mine[i];
+          if (e.kind !== 'farm' || e.resource !== 'food' || (e.amount ?? 1) <= 0
+            || e.buildProgress !== undefined || reservedFarms.has(e.id)) continue;
+          const d = distance(villager, e);
+          if (1 < bestNotDinner || (1 === bestNotDinner && (d < bestDist || (d === bestDist && (!node || e.id < node.id))))) {
+            node = e;
+            bestNotDinner = 1;
+            bestDist = d;
+          }
+        }
+      }
+    }
     if (node) {
       if (node.id === dinner?.id) dinnerAssigned = true;
       if (node.kind === 'farm') reservedFarms.add(node.id);
@@ -364,12 +443,21 @@ export function exampleAiCommands(
     if (wanted === 'food') continue; // food assigns itself; the herd rule below
     if (villager.order === 'idle' || villager.order === 'build') continue;
     if (villager.carrying?.kind === wanted) continue;
-    const nodes = known.filter(e =>
-      e.kind === 'resource' && e.resource === wanted && (e.amount ?? 1) > 0);
+    const nodes = resourceNodesByKind[wanted];
     if (!nodes.length) continue;
-    if (nodes.some(n => distance(villager, n) < 3)) continue;
-    const nearest = nodes
-      .sort((a, b) => distance(villager, a) - distance(villager, b) || a.id - b.id)[0];
+    let nearAny = false;
+    let nearest: Spotted | undefined;
+    let bestDist = Infinity;
+    for (let i = 0, len = nodes.length; i < len; i++) {
+      const n = nodes[i];
+      const d = distance(villager, n);
+      if (d < 3) { nearAny = true; break; }
+      if (d < bestDist || (d === bestDist && (!nearest || n.id < nearest.id))) {
+        bestDist = d;
+        nearest = n;
+      }
+    }
+    if (nearAny || !nearest) continue;
     commands.push({
       kind: 'order', player, entityIds: [villager.id],
       target: { x: nearest.x, y: nearest.y }, targetId: nearest.id,
@@ -383,7 +471,14 @@ export function exampleAiCommands(
     for (const [index, worker] of villagers.entries()) {
       if (constructionWorkers.has(worker.id) || returningShepherds.has(worker.id) || ASSIGNMENT[index % ASSIGNMENT.length] !== 'food'
         || worker.order !== 'gather' || worker.gatherTargetId === dinner.id) continue;
-      const current = known.find(e => e.id === worker.gatherTargetId);
+      // Active gather targets are nearby visible entities 99% of the time; scan known directly without Map allocation:
+      let current: Spotted | undefined;
+      const gId = worker.gatherTargetId;
+      if (gId !== undefined) {
+        for (let k = 0; k < totalKnown; k++) {
+          if (known[k].id === gId) { current = known[k]; break; }
+        }
+      }
       if (dinnerAssigned && !dinnerAnimal(current)) continue;
       commands.push({
         kind: 'order', player, entityIds: [worker.id],
@@ -483,29 +578,62 @@ export function exampleAiCommands(
   // barracks or a camp and a house, and on a map where the trees are twenty
   // tiles out, spending it all on the barracks buys one militia and then a
   // wood queue that never clears.
+  const sortedSupplyCache: Partial<Record<ResourceKind, Spotted[]>> = {};
+  let woodCellBuckets: Map<number, Spotted[]> | undefined;
+  const CELL_STRIDE = 2048;
+  const hasWoodCompany = (node: Spotted, nodes: Spotted[]): boolean => {
+    if (!woodCellBuckets) {
+      woodCellBuckets = new Map();
+      for (let i = 0, len = nodes.length; i < len; i++) {
+        const n = nodes[i];
+        const key = (Math.floor(n.y / 5) + 512) * CELL_STRIDE + (Math.floor(n.x / 5) + 512);
+        let bucket = woodCellBuckets.get(key);
+        if (!bucket) { bucket = []; woodCellBuckets.set(key, bucket); }
+        bucket.push(n);
+      }
+    }
+    const cx = Math.floor(node.x / 5) + 512;
+    const cy = Math.floor(node.y / 5) + 512;
+    let neighbours = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const rowKey = (cy + dy) * CELL_STRIDE;
+      for (let dx = -1; dx <= 1; dx++) {
+        const bucket = woodCellBuckets.get(rowKey + cx + dx);
+        if (!bucket) continue;
+        for (let i = 0, bLen = bucket.length; i < bLen; i++) {
+          const other = bucket[i];
+          if (other !== node && Math.abs(other.x - node.x) <= 4 && Math.abs(other.y - node.y) <= 4) {
+            if (++neighbours >= 4) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   /** Known supply in home-distance order. A served or unsuitable nearest node
    * must not hide another patch that actually needs a camp (#147). */
   const supply = function* (resource: ResourceKind, unservedOnly = false) {
-    const nodes = known
-      .filter(e => e.kind === 'resource' && e.resource === resource && (e.amount ?? 0) > 0
-        && !isFishKind(e.node))
-      .sort((a, b) => distance(tc ?? a, a) - distance(tc ?? b, b) || a.id - b.id);
+    let nodes = sortedSupplyCache[resource];
+    if (!nodes) {
+      nodes = nonFishResourcesByKind[resource]
+        .filter(e => (e.amount ?? 0) > 0)
+        .sort((a, b) => distance(tc ?? a, a) - distance(tc ?? b, b) || a.id - b.id);
+      sortedSupplyCache[resource] = nodes;
+    }
     const sites = mine.filter(e => (BANKS[e.kind] ?? []).includes(resource) && e.buildProgress === undefined);
     // A lumber camp goes by a *wood*. The map scatters lone trees, and a camp
     // anchored on the nearest one -- a hundred wood, then nothing -- starved
     // the whole military opening: measured, no barracks in thirty minutes.
     // A real wood is a tree with company.
     for (const node of nodes) {
-      const walk = sites.reduce((best, site) => Math.min(best, distance(site, node)), Infinity);
-      if (unservedOnly && walk <= CAMP_RANGE) continue;
-      if (resource === 'wood') {
-        let neighbours = 0;
-        for (const other of nodes) {
-          if (other !== node && Math.abs(other.x - node.x) <= 4 && Math.abs(other.y - node.y) <= 4) neighbours++;
-          if (neighbours >= 4) break;
-        }
-        if (neighbours < 4) continue;
+      let walk = Infinity;
+      for (let s = 0; s < sites.length; s++) {
+        const d = distance(sites[s], node);
+        if (d < walk) walk = d;
       }
+      if (unservedOnly && walk <= CAMP_RANGE) continue;
+      if (resource === 'wood' && !hasWoodCompany(node, nodes)) continue;
       yield { node, walk };
     }
   };
@@ -833,16 +961,6 @@ export function exampleAiCommands(
     goldLeft -= 45;
   }
 
-  // What could actually stop a demolition. Villagers are not it: counting them
-  // meant that against an opponent who simply sat there -- the passive side of
-  // every headless test -- the field was never "clear", the villagers never
-  // joined the raze, and five militia were left to chew through a town center
-  // with two thousand four hundred hit points on their own.
-  const enemySoldiers = observation.entities.filter(
-    e => e.hp > 0 && observedEnemy(observation, e.owner) && e.kind !== 'villager' && !isBuilding(e.kind as EntityKind),
-  );
-  const enemyTcVisible = known.find(e => e.kind === 'town-center' && observedEnemy(observation, e.owner));
-
   // March only with an army the age would call one. Three militia marched
   // the moment they existed, and once the barracks stood by minute seven the
   // match was a mutual Dark Age raid decided at fourteen minutes -- no
@@ -852,7 +970,7 @@ export function exampleAiCommands(
   // once the enemy field is clear, villagers join the demolition. Only at
   // march strength: "no soldiers in sight" across a fogged map once sent
   // three militia and the whole economy on a fifteen-minute villager rush.
-  if (!deadline && enemyTcVisible && army.length >= marchAt && enemySoldiers.length === 0) {
+  if (!deadline && enemyTcVisible && army.length >= marchAt && enemySoldiersCount === 0) {
     // The food villagers stay home. Sending the whole economy stopped every
     // farm for the minutes the town center's twenty-four hundred hit points
     // take to chew through -- which is exactly when the surplus would have
@@ -864,7 +982,7 @@ export function exampleAiCommands(
       commands.push({
         kind: 'order', player, entityIds: razers.map(e => e.id).sort((a, b) => a - b),
         target: { x: enemyTcVisible.x, y: enemyTcVisible.y },
-        targetId: observation.entities.some(e => e.id === enemyTcVisible.id) ? enemyTcVisible.id : undefined,
+        targetId: isVisibleId(enemyTcVisible.id) ? enemyTcVisible.id : undefined,
       });
     }
   }
@@ -891,7 +1009,7 @@ export function exampleAiCommands(
     // Reissuing attacks aborts windup; let already engaged troops finish.
     commands.push({ kind: 'order', player, entityIds: responders.map(e => e.id).sort((a, b) => a - b),
       target: { x: deadline.x, y: deadline.y },
-      ...(observation.entities.some(e => e.id === deadline.entityId) ? { targetId: deadline.entityId } : {}) });
+      ...(isVisibleId(deadline.entityId) ? { targetId: deadline.entityId } : {}) });
   } else if (!deadline && (idleMilitia.length >= 5 || (idleMilitia.length && militia.length >= marchAt))) {
     const enemyTc = enemyTcVisible;
     // Anything of theirs that is still standing, nearest first: an army whose
@@ -901,9 +1019,20 @@ export function exampleAiCommands(
     // Buildings only: a negative list of unit names silently gained every
     // Castle Age unit the moment they existed, and sent the army marching at
     // whichever monk it last saw instead of at something that stays put.
-    const enemyBuilding = known
-      .filter(e => observedEnemy(observation, e.owner) && isBuilding(e.kind as EntityKind))
-      .sort((a, b) => distance(idleMilitia[0], a) - distance(idleMilitia[0], b) || a.id - b.id)[0];
+    let enemyBuilding: Spotted | undefined;
+    if (!enemyTc && (!tc || observation.enemies)) {
+      let bestDist = Infinity;
+      const leader = idleMilitia[0];
+      for (let i = 0, len = known.length; i < len; i++) {
+        const e = known[i];
+        if (!observedEnemy(observation, e.owner) || !isBuilding(e.kind as EntityKind)) continue;
+        const d = distance(leader, e);
+        if (d < bestDist || (d === bestDist && (!enemyBuilding || e.id < enemyBuilding.id))) {
+          bestDist = d;
+          enemyBuilding = e;
+        }
+      }
+    }
     // Only 1v1 has a mirrored base. Army waves wait for scouting.
     const target = enemyTc
       ? { x: enemyTc.x, y: enemyTc.y }
@@ -913,7 +1042,7 @@ export function exampleAiCommands(
       commands.push({
         kind: 'order', player, entityIds: idleMilitia.map(e => e.id).sort((a, b) => a - b),
         target,
-        targetId: enemyTc && observation.entities.some(e => e.id === enemyTc.id) ? enemyTc.id : undefined,
+        targetId: enemyTc && isVisibleId(enemyTc.id) ? enemyTc.id : undefined,
       });
     }
   }

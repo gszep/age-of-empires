@@ -523,16 +523,22 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
     // Working an animal is not foraging, and the DAT splits it in two: the
     // shepherd's crook (unit 592, task class 58) is for a herdable standing
     // still, the hunter's bow (122) for game that has to be brought down.
-    variant = animalVariant(state, entity) ?? variant;
+    const target = gatherTarget(state, entity);
+    variant = animalVariant(state, target) ?? variant;
     if (variant === 'villager') {
       // A farm is its own task unit too (259, task unit 50): the farmer's
       // scythe rather than the forager's basket (issue #71).
-      const target = gatherTarget(state, entity);
       const resource = entity.carrying?.kind ?? target?.resourceKind;
       // The fisherman (56) is the task unit for a fish worked from the bank.
       const node = entity.carrying?.node ?? target?.node;
       if (target?.kind === 'farm') variant = 'villager-farmer';
       else if (isFishKind(node)) variant = 'villager-fisher';
+      // The load keeps the task that gathered it (`carrying.task`, set on
+      // every gather tick). When the order no longer names a node -- a
+      // corpse, a force-drop, a redirected walk -- that memory is the only
+      // thing left saying which task unit the load belongs to: food from a
+      // farm is not the forager's basket.
+      else if (!target && entity.carrying?.task) variant = `villager-${entity.carrying.task}`;
       else if (resource === 'food') variant = 'villager-forager';
       else if (resource === 'wood') variant = 'villager-lumberjack';
       else if (resource === 'gold') variant = 'villager-goldminer';
@@ -563,9 +569,52 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
   }
 }
 
+interface EntityLookupEntry {
+  index: number;
+  entity: DeepReadonly<Entity>;
+}
+interface EntityLookupCache {
+  entitiesRef: readonly DeepReadonly<Entity>[];
+  length: number;
+  nextId: number;
+  first: DeepReadonly<Entity> | undefined;
+  last: DeepReadonly<Entity> | undefined;
+  byId: Map<number, EntityLookupEntry>;
+}
+const stateEntityLookup = new WeakMap<ReadonlyGameState, EntityLookupCache>();
+
+function findStateEntityById(state: ReadonlyGameState, targetId: number): DeepReadonly<Entity> | undefined {
+  const entities = state.entities;
+  const len = entities.length;
+  if (len <= 64) {
+    for (let i = 0; i < len; i++) {
+      if (entities[i].id === targetId) return entities[i];
+    }
+    return undefined;
+  }
+  let cached = stateEntityLookup.get(state);
+  const first = entities[0];
+  const last = entities[len - 1];
+  if (!cached || cached.entitiesRef !== entities || cached.length !== len
+    || cached.nextId !== state.nextId || cached.first !== first || cached.last !== last) {
+    const byId = new Map<number, EntityLookupEntry>();
+    for (let i = 0; i < len; i++) {
+      const e = entities[i];
+      if (!byId.has(e.id)) byId.set(e.id, { index: i, entity: e });
+    }
+    cached = { entitiesRef: entities, length: len, nextId: state.nextId, first, last, byId };
+    stateEntityLookup.set(state, cached);
+  }
+  const hit = cached.byId.get(targetId);
+  if (hit && entities[hit.index] === hit.entity && hit.entity.id === targetId) return hit.entity;
+  for (let i = 0; i < len; i++) {
+    if (entities[i].id === targetId) return entities[i];
+  }
+  return undefined;
+}
+
 /** The villager variant an animal task calls for, or undefined for anything else. */
-function animalVariant(state: ReadonlyGameState, entity: Entity): string | undefined {
-  const target = gatherTarget(state, entity);
+function animalVariant(state: ReadonlyGameState, target: DeepReadonly<Entity> | undefined): string | undefined {
   if (!target || !isAnimal(target.kind, rulesForPlayer(state, target.owner))) return undefined;
   // A herdable is walked home and milked where it stands; everything else on
   // four legs is hunted. The rules already draw that line for gathering.
@@ -578,20 +627,18 @@ function animalVariant(state: ReadonlyGameState, entity: Entity): string | undef
 function huntingTarget(state: ReadonlyGameState, entity: Entity): boolean {
   const order = entity.order;
   if (order.kind !== 'attack') return false;
-  const target = state.entities.find(e => e.id === order.targetId);
+  const target = findStateEntityById(state, order.targetId);
   return !!target && isAnimal(target.kind, rulesForPlayer(state, target.owner));
 }
 
 function gatherTarget(state: ReadonlyGameState, entity: Entity): DeepReadonly<Entity> | undefined {
   if (entity.order.kind !== 'gather') return undefined;
-  const targetId = entity.order.targetId;
-  return state.entities.find(e => e.id === targetId);
+  return findStateEntityById(state, entity.order.targetId);
 }
 
 function buildTarget(state: ReadonlyGameState, entity: Entity): DeepReadonly<Entity> | undefined {
   if (entity.order.kind !== 'build') return undefined;
-  const targetId = entity.order.targetId;
-  return state.entities.find(e => e.id === targetId);
+  return findStateEntityById(state, entity.order.targetId);
 }
 
 export function gatherTargetResource(state: ReadonlyGameState, entity: Entity) {
@@ -619,37 +666,113 @@ function configureShadow(piece: Piece, assets: ContentAssets): void {
   material.color.setRGB(...(assets.shadows?.color ?? [0, 0, 0]));
 }
 
+function refreshPieceTexture(piece: Piece | undefined, assets: ContentAssets, contour: boolean): void {
+  if (!piece) return;
+  if (!piece.mesh.visible && !piece.pendingTexture && !contour) return;
+  const image = piece.textureImage ?? piece.pendingTexture;
+  if (!image) return;
+  const texture = spriteTexture(assets, image);
+  if (!texture) {
+    piece.pendingTexture = image;
+    piece.mesh.visible = false;
+    return;
+  }
+  const pending = !!piece.pendingTexture;
+  bindTexture(piece, texture);
+  piece.pendingTexture = undefined;
+  // Contour visibility belongs to updateOcclusion, not to a texture load.
+  if (pending && !contour) piece.mesh.visible = true;
+}
+
+function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentAssets, contour = false): void {
+  if (!pieces) return;
+  for (let i = 0; i < pieces.length; i++) refreshPieceTexture(pieces[i], assets, contour);
+}
+
 /** Finish loading a fog snapshot without re-reading live state, choosing a
  * newer age/animation, or advancing its clock. The pose was laid out when the
  * snapshot was made; only its texture binding is allowed to change here. */
 export function refreshEntityTextures(view: EntityView, assets: ContentAssets | undefined): void {
   if (!assets) return;
-  for (const piece of [view.body, view.shadow, view.color, view.damage, view.leap,
-    ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? []), ...(view.layerDamage ?? []),
-    ...(view.garrisonFlags ?? []), ...(view.garrisonColors ?? []), ...view.flames, view.outline]) {
-    if (!piece) continue;
-    const contour = piece === view.outline || !!view.layerOutlines?.includes(piece);
-    if (!piece.mesh.visible && !piece.pendingTexture && !contour) continue;
-    const image = piece.textureImage ?? piece.pendingTexture;
-    if (!image) continue;
-    const texture = spriteTexture(assets, image);
-    if (!texture) {
-      piece.pendingTexture = image;
-      piece.mesh.visible = false;
-      continue;
-    }
-    const pending = !!piece.pendingTexture;
-    bindTexture(piece, texture);
-    piece.pendingTexture = undefined;
-    // Contour visibility belongs to updateOcclusion, not to a texture load.
-    if (pending && !contour) piece.mesh.visible = true;
-  }
+  refreshPieceTexture(view.body, assets, false);
+  refreshPieceTexture(view.shadow, assets, false);
+  refreshPieceTexture(view.color, assets, false);
+  refreshPieceTexture(view.damage, assets, false);
+  refreshPieceTexture(view.leap, assets, false);
+  refreshPieceList(view.annexes, assets);
+  refreshPieceList(view.annexColors, assets);
+  refreshPieceList(view.annexShadows, assets);
+  refreshPieceList(view.layerShadows, assets);
+  refreshPieceList(view.layerOutlines, assets, true);
+  refreshPieceList(view.layerDamage, assets);
+  refreshPieceList(view.garrisonFlags, assets);
+  refreshPieceList(view.garrisonColors, assets);
+  refreshPieceList(view.flames, assets);
+  refreshPieceTexture(view.outline, assets, true);
 }
+
+const DEFAULT_SHADOW_COLOR = [0, 0, 0] as const;
+const ENTITY_VIEW_KEY_CAP = 65536;
+const entityViewKeyCache: (string | undefined)[] = new Array(ENTITY_VIEW_KEY_CAP);
+function entityViewKey(id: number): string {
+  if (id >= 0 && id < ENTITY_VIEW_KEY_CAP && (id | 0) === id) {
+    return entityViewKeyCache[id] ??= `e${id}`;
+  }
+  return `e${id}`;
+}
+
+interface StaticResourcePoseCache {
+  assets: ContentAssets;
+  importedKey: string;
+  imported: ImportedEntity;
+  animName: string;
+  shadowAtlasKey: string;
+  animation: AnimationInfo;
+  alpha: number;
+  bodyAtlas: Atlas;
+  shadowAtlas: Atlas | undefined;
+  id: number;
+  resourceKind: Entity['resourceKind'];
+  node: Entity['node'];
+  felled: boolean;
+  matchSeed: number;
+  x: number;
+  y: number;
+  raise: number;
+  shadowStrength: number;
+  shadowR: number;
+  shadowG: number;
+  shadowB: number;
+  frameIndex: number;
+  bodyImage: string | undefined;
+  bodyAtlasW: number;
+  bodyAtlasH: number;
+  bodyScale: number;
+  bodyFx: number;
+  bodyFy: number;
+  bodyFw: number;
+  bodyFh: number;
+  bodyFcx: number;
+  bodyFcy: number;
+  shadowImage: string | undefined;
+  shadowAtlasW: number;
+  shadowAtlasH: number;
+  shadowScale: number;
+  shadowFx: number;
+  shadowFy: number;
+  shadowFw: number;
+  shadowFh: number;
+  shadowFcx: number;
+  shadowFcy: number;
+  soundPose: SoundPose;
+}
+const staticResourcePoseCache = new WeakMap<EntityView, StaticResourcePoseCache>();
 
 /** Called once when making a last-seen view. Dim RGB rather than opacity:
  * remembered trees keep their entire silhouette, with no terrain showing
  * through their trunks. Shadows and farm patches already receive ground fog. */
 export function dimFogSnapshot(view: EntityView): void {
+  staticResourcePoseCache.delete(view);
   for (const piece of [view.body, view.color, view.outline, view.damage, view.leap,
     ...view.annexes, ...view.annexColors, ...(view.layerDamage ?? []),
     ...(view.garrisonFlags ?? []), ...(view.garrisonColors ?? []), ...view.flames]) {
@@ -1023,53 +1146,193 @@ export function updateProjectileView(
  * unit; other units do not hide each other in AoE2.
  */
 const HIDDEN_FRACTION = 0.5;
+const OCCLUSION_BUCKET_PX = 128;
+
+interface OccluderBox {
+  depth: number;
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+}
+
+interface OcclusionUnitCandidate {
+  view: EntityView;
+  depth: number;
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+  minOverlapArea: number;
+}
 
 export function updateOcclusion(views: Map<string, EntityView>, state: ReadonlyGameState): void {
-  const occluders: { depth: number; x: number; y: number; width: number; height: number }[] = [];
-  for (const entity of state.entities) {
-    if (entity.dead) continue;
-    const tall = isBuilding(entity.kind) || (entity.kind === 'resource' && entity.resourceKind === 'wood');
-    if (!tall) continue;
-    const view = views.get(`e${entity.id}`);
-    if (!view) continue;
-    const depth = isoDepth(entity.position.x, entity.position.y);
-    // Annexes are the building's art too — the town center's roofs are all
-    // annex, and they are what a unit walks behind.
-    for (const piece of [view.body, ...view.annexes]) {
-      const mesh = piece.mesh;
-      if (!mesh.visible) continue;
-      occluders.push({
-        depth,
-        x: mesh.position.x, y: mesh.position.y,
-        width: mesh.scale.x, height: mesh.scale.y,
-      });
-    }
-  }
-  for (const entity of state.entities) {
+  const candidates: OcclusionUnitCandidate[] = [];
+  let minUnitX = Infinity;
+  let maxUnitX = -Infinity;
+  let minUnitY = Infinity;
+  let maxUnitY = -Infinity;
+  let minUnitDepth = Infinity;
+
+  const entities = state.entities;
+  const entityCount = entities.length;
+  for (let i = 0; i < entityCount; i++) {
+    const entity = entities[i];
     if (entity.dead || !isUnit(entity.kind)) continue;
-    const view = views.get(`e${entity.id}`);
+    const view = views.get(entityViewKey(entity.id));
     const mesh = view?.outline.mesh;
     if (!view || !mesh || !view.body.mesh.visible) continue;
-    const at = view.motion?.position ?? entity.position;
-    const depth = isoDepth(at.x, at.y);
+    const mainReady = !!view.outline.textureImage && !view.outline.pendingTexture;
+    let layerReady = false;
+    if (view.layerOutlines) {
+      for (let j = 0; j < view.layerOutlines.length; j++) {
+        const part = view.layerOutlines[j];
+        if (part.textureImage && !part.pendingTexture) { layerReady = true; break; }
+      }
+    }
+    if (!mainReady && !layerReady) {
+      mesh.visible = false;
+      if (view.layerOutlines) {
+        for (let j = 0; j < view.layerOutlines.length; j++) view.layerOutlines[j].mesh.visible = false;
+      }
+      continue;
+    }
     const body = view.body.mesh;
     const area = body.scale.x * body.scale.y;
+    if (!(area > 0)) {
+      mesh.visible = false;
+      if (view.layerOutlines) {
+        for (let j = 0; j < view.layerOutlines.length; j++) view.layerOutlines[j].mesh.visible = false;
+      }
+      continue;
+    }
+    const at = view.motion?.position ?? entity.position;
+    const depth = isoDepth(at.x, at.y);
+    const halfW = body.scale.x * 0.5;
+    const halfH = body.scale.y * 0.5;
+    const left = body.position.x - halfW;
+    const right = body.position.x + halfW;
+    const bottom = body.position.y - halfH;
+    const top = body.position.y + halfH;
+    if (left < minUnitX) minUnitX = left;
+    if (right > maxUnitX) maxUnitX = right;
+    if (bottom < minUnitY) minUnitY = bottom;
+    if (top > maxUnitY) maxUnitY = top;
+    if (depth < minUnitDepth) minUnitDepth = depth;
+    candidates.push({
+      view, depth, left, right, bottom, top,
+      minOverlapArea: area * HIDDEN_FRACTION,
+    });
+  }
+
+  if (candidates.length === 0) return;
+
+  const cols = Math.max(1, Math.floor((maxUnitX - minUnitX) / OCCLUSION_BUCKET_PX) + 1);
+  const rows = Math.max(1, Math.floor((maxUnitY - minUnitY) / OCCLUSION_BUCKET_PX) + 1);
+  const cellCount = cols * rows;
+  const cellMinDepth = new Float64Array(cellCount).fill(Infinity);
+  for (let i = 0; i < candidates.length; i++) {
+    const u = candidates[i];
+    const c0 = Math.max(0, Math.floor((u.left - minUnitX) / OCCLUSION_BUCKET_PX));
+    const c1 = Math.min(cols - 1, Math.floor((u.right - minUnitX) / OCCLUSION_BUCKET_PX));
+    const r0 = Math.max(0, Math.floor((u.bottom - minUnitY) / OCCLUSION_BUCKET_PX));
+    const r1 = Math.min(rows - 1, Math.floor((u.top - minUnitY) / OCCLUSION_BUCKET_PX));
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        if (u.depth < cellMinDepth[rowBase + c]) cellMinDepth[rowBase + c] = u.depth;
+      }
+    }
+  }
+
+  const buckets: (OccluderBox[] | undefined)[] = new Array(cellCount);
+  const addPieceOccluder = (mesh: THREE.Mesh, depth: number) => {
+    if (!mesh.visible) return;
+    const halfW = mesh.scale.x * 0.5;
+    const left = mesh.position.x - halfW;
+    const right = mesh.position.x + halfW;
+    if (right <= minUnitX || left >= maxUnitX) return;
+    const halfH = mesh.scale.y * 0.5;
+    const bottom = mesh.position.y - halfH;
+    const top = mesh.position.y + halfH;
+    if (top <= minUnitY || bottom >= maxUnitY) return;
+    const c0 = Math.max(0, Math.floor((left - minUnitX) / OCCLUSION_BUCKET_PX));
+    const c1 = Math.min(cols - 1, Math.floor((right - minUnitX) / OCCLUSION_BUCKET_PX));
+    const r0 = Math.max(0, Math.floor((bottom - minUnitY) / OCCLUSION_BUCKET_PX));
+    const r1 = Math.min(rows - 1, Math.floor((top - minUnitY) / OCCLUSION_BUCKET_PX));
+    let anyActiveCell = false;
+    for (let r = r0; r <= r1 && !anyActiveCell; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        if (depth > cellMinDepth[rowBase + c]) { anyActiveCell = true; break; }
+      }
+    }
+    if (!anyActiveCell) return;
+    const box: OccluderBox = { depth, left, right, bottom, top };
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        const cell = rowBase + c;
+        if (depth <= cellMinDepth[cell]) continue;
+        let list = buckets[cell];
+        if (!list) { list = []; buckets[cell] = list; }
+        list.push(box);
+      }
+    }
+  };
+
+  for (let i = 0; i < entityCount; i++) {
+    const entity = entities[i];
+    if (entity.dead) continue;
+    const tall = entity.kind === 'resource' ? entity.resourceKind === 'wood' : isBuilding(entity.kind);
+    if (!tall) continue;
+    const depth = isoDepth(entity.position.x, entity.position.y);
+    if (depth <= minUnitDepth) continue;
+    const view = views.get(entityViewKey(entity.id));
+    if (!view) continue;
+    // Annexes are the building's art too — the town center's roofs are all
+    // annex, and they are what a unit walks behind.
+    addPieceOccluder(view.body.mesh, depth);
+    for (let j = 0; j < view.annexes.length; j++) addPieceOccluder(view.annexes[j].mesh, depth);
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    const u = candidates[i];
+    const c0 = Math.max(0, Math.floor((u.left - minUnitX) / OCCLUSION_BUCKET_PX));
+    const c1 = Math.min(cols - 1, Math.floor((u.right - minUnitX) / OCCLUSION_BUCKET_PX));
+    const r0 = Math.max(0, Math.floor((u.bottom - minUnitY) / OCCLUSION_BUCKET_PX));
+    const r1 = Math.min(rows - 1, Math.floor((u.top - minUnitY) / OCCLUSION_BUCKET_PX));
+    let covered = false;
     // Most of the unit has to be behind the thing, not a sliver of it: a
     // sprite's box includes its transparent margins, so brushing past a tree
     // would otherwise light the contour up.
-    const covered = area > 0 && occluders.some(o => {
-      const overlapX = Math.min(o.x + o.width / 2, body.position.x + body.scale.x / 2)
-        - Math.max(o.x - o.width / 2, body.position.x - body.scale.x / 2);
-      const overlapY = Math.min(o.y + o.height / 2, body.position.y + body.scale.y / 2)
-        - Math.max(o.y - o.height / 2, body.position.y - body.scale.y / 2);
-      return o.depth > depth && overlapX > 0 && overlapY > 0
-        && (overlapX * overlapY) / area >= HIDDEN_FRACTION;
-    });
+    for (let r = r0; r <= r1 && !covered; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1 && !covered; c++) {
+        const list = buckets[rowBase + c];
+        if (!list) continue;
+        for (let k = 0; k < list.length; k++) {
+          const o = list[k];
+          if (o.depth <= u.depth) continue;
+          const overlapX = Math.min(o.right, u.right) - Math.max(o.left, u.left);
+          if (overlapX <= 0) continue;
+          const overlapY = Math.min(o.top, u.top) - Math.max(o.bottom, u.bottom);
+          if (overlapY > 0 && overlapX * overlapY >= u.minOverlapArea) {
+            covered = true;
+            break;
+          }
+        }
+      }
+    }
     // Occlusion may choose to show a contour, but cannot make an absent,
     // pending or retired frame drawable. Its old texture may be evicted (#172).
-    mesh.visible = covered && !!view.outline.textureImage && !view.outline.pendingTexture;
-    for (const part of view.layerOutlines ?? []) {
-      part.mesh.visible = covered && !!part.textureImage && !part.pendingTexture;
+    const view = u.view;
+    view.outline.mesh.visible = covered && !!view.outline.textureImage && !view.outline.pendingTexture;
+    if (view.layerOutlines) {
+      for (let j = 0; j < view.layerOutlines.length; j++) {
+        const part = view.layerOutlines[j];
+        part.mesh.visible = covered && !!part.textureImage && !part.pendingTexture;
+      }
     }
   }
 }
@@ -1201,6 +1464,85 @@ function updateGarrisonFlags(
   }
 }
 
+function retirePiece(piece: Piece): void {
+  piece.mesh.visible = false;
+  piece.pendingTexture = undefined;
+  piece.textureImage = undefined;
+}
+
+function retirePieces(pieces: readonly Piece[] | undefined): void {
+  if (!pieces) return;
+  for (let i = 0; i < pieces.length; i++) retirePiece(pieces[i]);
+}
+
+function tryUpdateStaticResourceFast(
+  view: EntityView,
+  assets: ContentAssets,
+  state: ReadonlyGameState,
+  entity: Entity,
+  raise: number,
+  sample: Point,
+): boolean {
+  const cached = staticResourcePoseCache.get(view);
+  if (!cached || cached.assets !== assets || view.fallback) return false;
+  if (entity.id !== cached.id || entity.owner !== 0 || entity.dead) return false;
+  if (entity.resourceKind !== cached.resourceKind || entity.node !== cached.node) return false;
+  if (sample.x !== cached.x || sample.y !== cached.y || raise !== cached.raise) return false;
+  if ((state.matchSeed ?? 0) !== cached.matchSeed) return false;
+  if (treeIsFelled(state, entity) !== cached.felled) return false;
+  if (assets.entities[cached.importedKey] !== cached.imported) return false;
+  const imported = cached.imported;
+  if (imported.animations[cached.animName] !== cached.animation || cached.animation.frameSeconds !== 0) return false;
+  if ((cached.animation.alpha ?? 1) !== cached.alpha) return false;
+  if (imported.atlases[cached.animName] !== cached.bodyAtlas) return false;
+  if (imported.atlases[cached.shadowAtlasKey] !== cached.shadowAtlas) return false;
+  if (imported.animationLayers || imported.annexes?.length || imported.atlases.leap) return false;
+  const shadowStrength = assets.shadows?.strength ?? 1;
+  const shadowColor = assets.shadows?.color ?? DEFAULT_SHADOW_COLOR;
+  if (shadowStrength !== cached.shadowStrength
+    || shadowColor[0] !== cached.shadowR || shadowColor[1] !== cached.shadowG || shadowColor[2] !== cached.shadowB) {
+    return false;
+  }
+  const bodyFrame = cached.bodyAtlas.frames[Math.min(cached.frameIndex, cached.bodyAtlas.frames.length - 1)];
+  const bodyPage = bodyFrame && atlasPage(cached.bodyAtlas, bodyFrame);
+  if ((bodyPage && bodyFrame && bodyFrame.w > 0 && bodyFrame.h > 0 ? bodyPage.image : undefined) !== cached.bodyImage) return false;
+  if (bodyFrame && bodyPage) {
+    if (bodyPage.size[0] !== cached.bodyAtlasW || bodyPage.size[1] !== cached.bodyAtlasH
+      || (cached.bodyAtlas.scale ?? 1) !== cached.bodyScale
+      || bodyFrame.x !== cached.bodyFx || bodyFrame.y !== cached.bodyFy
+      || bodyFrame.w !== cached.bodyFw || bodyFrame.h !== cached.bodyFh
+      || bodyFrame.cx !== cached.bodyFcx || bodyFrame.cy !== cached.bodyFcy) return false;
+  }
+  const bodyMat = view.body.mesh.material as THREE.MeshBasicMaterial;
+  if (bodyMat.color.r !== 1 || bodyMat.color.g !== 1 || bodyMat.color.b !== 1 || view.body.pendingTexture) return false;
+  if (cached.bodyImage) {
+    const bodyTex = spriteTexture(assets, cached.bodyImage);
+    if (!bodyTex || bodyMat.map !== bodyTex || !view.body.mesh.visible) return false;
+  } else if (view.body.mesh.visible) {
+    return false;
+  }
+  const shadowFrame = cached.shadowAtlas?.frames[Math.min(cached.frameIndex, cached.shadowAtlas.frames.length - 1)];
+  const shadowPage = cached.shadowAtlas && shadowFrame ? atlasPage(cached.shadowAtlas, shadowFrame) : undefined;
+  const expectedShadowImage = shadowPage && shadowFrame && shadowFrame.w > 0 && shadowFrame.h > 0 ? shadowPage.image : undefined;
+  if (expectedShadowImage !== cached.shadowImage || view.shadow.pendingTexture) return false;
+  if (shadowFrame && shadowPage && cached.shadowAtlas) {
+    if (shadowPage.size[0] !== cached.shadowAtlasW || shadowPage.size[1] !== cached.shadowAtlasH
+      || (cached.shadowAtlas.scale ?? 1) !== cached.shadowScale
+      || shadowFrame.x !== cached.shadowFx || shadowFrame.y !== cached.shadowFy
+      || shadowFrame.w !== cached.shadowFw || shadowFrame.h !== cached.shadowFh
+      || shadowFrame.cx !== cached.shadowFcx || shadowFrame.cy !== cached.shadowFcy) return false;
+  }
+  if (cached.shadowImage) {
+    const shadowMat = view.shadow.mesh.material as THREE.MeshBasicMaterial;
+    const shadowTex = spriteTexture(assets, cached.shadowImage);
+    if (!shadowTex || shadowMat.map !== shadowTex || !view.shadow.mesh.visible) return false;
+  } else if (view.shadow.mesh.visible) {
+    return false;
+  }
+  view.soundPose = cached.soundPose;
+  return true;
+}
+
 export function updateEntityView(
   view: EntityView,
   assets: ContentAssets | undefined,
@@ -1211,39 +1553,36 @@ export function updateEntityView(
   sample = entity.position,
   motionTime = time,
 ): void {
-  const motion = isUnit(entity.kind) ? view.motion ??= new UnitMotion() : undefined;
+  const unit = isUnit(entity.kind);
+  const motion = unit ? view.motion ??= new UnitMotion() : undefined;
   if (motion) view.facing = motion.update(state, entity, sample, motionTime, view.facing);
   const facing = motion?.displayFacing ?? view.facing;
   const position = motion?.position ?? sample;
   let depth = isoDepth(position.x, position.y);
   let raise = interpolatedElevationAt(state, position.x, position.y) * ELEVATION_PIXELS;
+  if (entity.kind === 'resource' && assets && !hasGarrison && !view.garrisonFlags?.length) {
+    if (tryUpdateStaticResourceFast(view, assets, state, entity, raise, sample)) return;
+  }
+  staticResourcePoseCache.delete(view);
   view.soundPose = undefined;
   // A new animation may have no contour. Do not leave the previous animation
   // eligible for updateOcclusion to revive after its texture expires.
   const clearOutlines = () => {
-    for (const piece of [view.outline, ...(view.layerOutlines ?? [])]) {
-      piece.mesh.visible = false;
-      piece.textureImage = undefined;
-      piece.pendingTexture = undefined;
-    }
+    retirePiece(view.outline);
+    retirePieces(view.layerOutlines);
   };
-  const coherentUnit = !!assets && !view.fallback && isUnit(entity.kind) && !entity.dead;
+  const coherentUnit = !!assets && !view.fallback && unit && !entity.dead;
   if (!coherentUnit) clearOutlines();
   // Retire old annex masks even on early returns (missing death art). A late
   // page must not revive one in a frozen construction/death snapshot.
-  for (const piece of [...(view.annexShadows ?? []), ...(view.layerDamage ?? []), ...(coherentUnit ? [] : view.layerShadows ?? [])]) {
-    piece.mesh.visible = false;
-    piece.pendingTexture = undefined;
-    piece.textureImage = undefined;
-  }
+  retirePieces(view.annexShadows);
+  retirePieces(view.layerDamage);
+  if (!coherentUnit) retirePieces(view.layerShadows);
   // Buildings can carry both annexes and extra graphic layers. Retire the
   // previous pose's pieces/pending pages even when death has no body atlas.
   if (!coherentUnit) {
-    for (const piece of [...view.annexes, ...view.annexColors]) {
-      piece.mesh.visible = false;
-      piece.pendingTexture = undefined;
-      piece.textureImage = undefined;
-    }
+    retirePieces(view.annexes);
+    retirePieces(view.annexColors);
   }
   updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
   if (entity.kind === 'farm') {
@@ -1604,10 +1943,61 @@ export function updateEntityView(
     view.annexes.push(piece); view.annexColors.push(colorPiece);
     view.group.add(piece.mesh, colorPiece.mesh);
   }
-  for (const piece of view.layerShadows ?? []) {
-    piece.mesh.visible = false;
-    piece.pendingTexture = undefined;
-    piece.textureImage = undefined;
+  retirePieces(view.layerShadows);
+  if (entity.kind === 'resource' && entity.owner === 0 && !entity.dead
+    && !hasGarrison && !view.garrisonFlags?.length && animation.frameSeconds === 0
+    && imported && !imported.animationLayers && !annexes.length && !leapAtlas
+    && !view.body.pendingTexture && !view.shadow.pendingTexture && view.soundPose) {
+    const bodyFrame = atlas.frames[Math.min(frameIndex, atlas.frames.length - 1)];
+    const bodyPage = bodyFrame && atlasPage(atlas, bodyFrame);
+    const shadowFrame = shadowAtlas?.frames[Math.min(frameIndex, shadowAtlas.frames.length - 1)];
+    const shadowPage = shadowAtlas && shadowFrame ? atlasPage(shadowAtlas, shadowFrame) : undefined;
+    const shadowColor = assets.shadows?.color ?? DEFAULT_SHADOW_COLOR;
+    staticResourcePoseCache.set(view, {
+      assets,
+      importedKey: choice.key,
+      imported,
+      animName: choice.name,
+      shadowAtlasKey: `${choice.name}-shadow`,
+      animation,
+      alpha: animation.alpha ?? 1,
+      bodyAtlas: atlas,
+      shadowAtlas,
+      id: entity.id,
+      resourceKind: entity.resourceKind,
+      node: entity.node,
+      felled: treeIsFelled(state, entity),
+      matchSeed: state.matchSeed ?? 0,
+      x: sample.x,
+      y: sample.y,
+      raise,
+      shadowStrength: assets.shadows?.strength ?? 1,
+      shadowR: shadowColor[0],
+      shadowG: shadowColor[1],
+      shadowB: shadowColor[2],
+      frameIndex,
+      bodyImage: view.body.textureImage,
+      bodyAtlasW: bodyPage?.size[0] ?? 0,
+      bodyAtlasH: bodyPage?.size[1] ?? 0,
+      bodyScale: atlas.scale ?? 1,
+      bodyFx: bodyFrame?.x ?? 0,
+      bodyFy: bodyFrame?.y ?? 0,
+      bodyFw: bodyFrame?.w ?? 0,
+      bodyFh: bodyFrame?.h ?? 0,
+      bodyFcx: bodyFrame?.cx ?? 0,
+      bodyFcy: bodyFrame?.cy ?? 0,
+      shadowImage: view.shadow.textureImage,
+      shadowAtlasW: shadowPage?.size[0] ?? 0,
+      shadowAtlasH: shadowPage?.size[1] ?? 0,
+      shadowScale: shadowAtlas?.scale ?? 1,
+      shadowFx: shadowFrame?.x ?? 0,
+      shadowFy: shadowFrame?.y ?? 0,
+      shadowFw: shadowFrame?.w ?? 0,
+      shadowFh: shadowFrame?.h ?? 0,
+      shadowFcx: shadowFrame?.cx ?? 0,
+      shadowFcy: shadowFrame?.cy ?? 0,
+      soundPose: view.soundPose,
+    });
   }
   if (imported?.animationLayers) {
     view.layerShadows ??= []; view.layerOutlines ??= [];

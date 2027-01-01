@@ -705,7 +705,11 @@ export function matchEnabledCommandHotkey<T extends { id: string; enabled: boole
   event: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey'>,
 ): T | undefined {
   return commands.find(command => command.enabled
-    && matchesHotkey(event, command.binding ?? (command.hotkey ? { key: command.hotkey } : undefined), command.id.startsWith('train-')));
+    && matchesHotkey(
+      event,
+      command.binding ?? (command.hotkey ? { key: command.hotkey } : undefined),
+      command.id.startsWith('train-') || command.id === 'reseed-farm' || command.id.startsWith('exchange-'),
+    ));
 }
 
 /**

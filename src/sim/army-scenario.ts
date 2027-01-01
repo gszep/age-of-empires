@@ -172,8 +172,8 @@ export function createArmyGame(
     orderQueueVersion: 1,
     buildingPrereqVersion: 1,
     controlFeelVersion: 1,
-    // v19: mining and foraging villagers keep the solid stand-off (#413).
-    solidResourceVersion: 1,
+    // v20: mining, foraging and wood-chopping villagers keep the solid stand-off (#413, #381).
+    solidResourceVersion: 2,
     gridSpawnVersion: 1,
     ...(populationLimit !== undefined ? { populationLimit } : {}),
     // The validated roster's seat and team split, as neutral data.

@@ -33,9 +33,14 @@ export function transferRelic(state: GameState, monk: Entity, target: Entity): v
 }
 
 export function releaseRelics(state: GameState, holder: Entity, at = holder.position): void {
+  const clamped = {
+    x: Math.max(0.5, Math.min(state.width - 0.5, Number.isFinite(at.x) ? at.x : 0.5)),
+    y: Math.max(0.5, Math.min(state.height - 0.5, Number.isFinite(at.y) ? at.y : 0.5)),
+  };
   for (const relic of holder.relics ?? []) {
-    relic.position = { ...at };
+    relic.position = { ...clamped };
     relic.owner = 0;
+    relic.dead = undefined;
     state.entities.push(relic);
   }
   holder.relics = undefined;
@@ -50,9 +55,10 @@ export function releaseRelics(state: GameState, holder: Entity, at = holder.posi
 
 /** XS resource191 = 30 gold/minute for Britons; fractions persist in saves. */
 export function updateRelicIncome(state: GameState, monastery: Entity): void {
-  if (monastery.owner === 0 || !monastery.relics?.length) return;
+  if (monastery.dead || monastery.owner === 0 || !monastery.relics?.length) return;
   const rate = playerAttributeFor(state, monastery.owner, 'relicRate') ?? 30;
-  const total = (monastery.relicGoldProgress ?? 0) + rate * monastery.relics.length * TICK_SECONDS / 60;
+  const prev = Number.isFinite(monastery.relicGoldProgress) ? monastery.relicGoldProgress! : 0;
+  const total = prev + rate * monastery.relics.length * TICK_SECONDS / 60;
   const earned = Math.floor(total + 1e-9);
   state.players[monastery.owner].gold += earned;
   monastery.relicGoldProgress = Math.max(0, total - earned);

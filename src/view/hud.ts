@@ -142,6 +142,8 @@ export interface CommandButton {
   hotkey?: string;
   binding?: ImportedHotkey;
   icon?: string; // css background url
+  /** Optional numeric badge drawn on the button (e.g. Mill pre-paid farm reseed queue #345). */
+  count?: number;
   enabled: boolean;
   active?: boolean;
 }
@@ -171,6 +173,8 @@ export interface SelectionInfo {
     buildingId: number; cancelLabel: string; entries: { kind: string; name: string; icon?: string }[];
     /** Active technology followed by FIFO waiting entries; indices are cancellation targets. */
     research?: { name: string; icon?: string; cancelLabel: string }[];
+    /** Pre-paid Mill / Settlement farm reseed queue count (#345); clicking subtracts and refunds. */
+    reseed?: { count: number; name: string; icon?: string; cancelLabel: string };
   };
   /**
    * One entry per selected entity, when more than one is. AoE2 shows the
@@ -186,11 +190,14 @@ export interface HudCallbacks {
   onPreferences?(preferences: Preferences): void;
   /** A grid button was pressed; `shift` is the reference's batch modifier. */
   onCommand(id: string, shift?: boolean): void;
+  /** Right-click on a command button (e.g. refunding queued farms at a Mill #345). */
+  onCancelCommand?(id: string, shift?: boolean): void;
   onTribute?(draft: TributeDraft, recipient: PlayerId): { ok: boolean; reason?: string };
   /** A portrait in the group grid was clicked: select that one entity. */
   onSelectMember(id: number): void;
   onCancelTraining(buildingId: number, index: number): void;
   onCancelResearch?(buildingId: number, index: number): void;
+  onCancelReseed?(buildingId: number, shift?: boolean): void;
   onMinimapNavigate(point: Point): void;
   /** The flare button, then one click on the minimap: signal that spot
    * (canvas point). The consumer disarms the flare only when the spot is on
@@ -780,6 +787,16 @@ export class Hud {
     });
 
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
+    this.root.addEventListener('contextmenu', event => {
+      const target = event.target as HTMLElement | null;
+      const commandButton = target?.closest<HTMLElement>('[data-command]');
+      if (!commandButton || (commandButton as HTMLButtonElement).disabled) return;
+      const command = commandButton.dataset.command;
+      if (command && this.callbacks.onCancelCommand) {
+        event.preventDefault();
+        this.callbacks.onCancelCommand(command, event.shiftKey);
+      }
+    });
     this.root.addEventListener('click', event => {
       const target = event.target as HTMLElement;
       const perspectiveChoice = parseSpectatorPerspective(target.closest<HTMLElement>('[data-perspective]')?.dataset.perspective);
@@ -1307,6 +1324,20 @@ export class Hud {
     else delete element.dataset.status;
     element.classList.toggle('active', Boolean(button.active));
     element.style.backgroundImage = button.icon ? `${button.icon}, ${blank}` : blank;
+    const existingCount = element.querySelector<HTMLElement>('.command-count');
+    if (button.count !== undefined && button.count > 0) {
+      const countText = String(button.count);
+      if (existingCount) {
+        existingCount.textContent = countText;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'command-count';
+        badge.textContent = countText;
+        element.appendChild(badge);
+      }
+    } else if (existingCount) {
+      existingCount.remove();
+    }
     const existingKey = element.querySelector<HTMLElement>('.hotkey');
     if (button.hotkey) {
       const label = button.hotkey.toUpperCase();
@@ -1503,10 +1534,11 @@ export class Hud {
     active.replaceChildren();
     // Research holds the active slot, so every training entry waits in the row.
     const research = queue?.research ?? [];
+    const reseed = queue?.reseed && queue.reseed.count > 0 ? queue.reseed : undefined;
     const firstWaiting = research.length ? 0 : 1;
-    row.hidden = !queue || (queue.entries.length <= firstWaiting && research.length <= 1);
+    row.hidden = !queue || (queue.entries.length <= firstWaiting && research.length <= 1 && !reseed);
     active.hidden = !queue || (!queue.entries.length && !research.length) || !showActive;
-    if (!queue || (!queue.entries.length && !research.length)) return;
+    if (!queue || (!queue.entries.length && !research.length && !reseed)) return;
     const layout = this.ui?.layouts.commandpanel;
     const anchor = widgetBox(layout, 'BackgroundRight', 'QueueButtons');
     const progress = widgetBox(layout, 'BackgroundRight', 'Progress');
@@ -1524,25 +1556,26 @@ export class Hud {
       }
     }
     const portrait = (entry: { kind: string; name: string; icon?: string }, index: number, count = 1,
-      cancelLabel = queue.cancelLabel, cancel = () => this.callbacks.onCancelTraining(queue.buildingId, index)): HTMLButtonElement => {
+      cancelLabel = queue.cancelLabel, cancel: (shift: boolean) => void = () => this.callbacks.onCancelTraining(queue.buildingId, index),
+      alwaysShowCount = false): HTMLButtonElement => {
       const button = document.createElement('button');
       button.className = 'production-portrait command-button';
       button.dataset.index = String(index);
       button.dataset.kind = entry.kind;
-      button.title = `${entry.name}${count > 1 ? ` (${count})` : ''}\n${cancelLabel}`;
+      button.title = `${entry.name}${count > 1 || alwaysShowCount ? ` (${count})` : ''}\n${cancelLabel}`;
       button.setAttribute('aria-label', button.title);
       button.style.backgroundImage = entry.icon
         ? `${entry.icon}, ${this.texture('ButtonCmdIconNormal')}` : this.texture('ButtonCmdIconNormal');
       if (!entry.icon) button.textContent = entry.name;
-      if (count > 1) {
+      if (count > 1 || alwaysShowCount) {
         const number = document.createElement('span');
         number.className = 'queue-count';
         number.textContent = String(count);
         button.appendChild(number);
       }
-      button.addEventListener('click', () => {
+      button.addEventListener('click', event => {
         this.callbacks.onSound('button_ui');
-        cancel();
+        cancel(event.shiftKey);
       });
       return button;
     };
@@ -1577,6 +1610,18 @@ export class Hud {
       button.classList.add('training-portrait');
       row.appendChild(button);
       index = end;
+    }
+    if (reseed) {
+      const button = portrait(
+        { kind: 'farm-reseed', name: reseed.name, icon: reseed.icon },
+        0,
+        reseed.count,
+        reseed.cancelLabel,
+        shift => this.callbacks.onCancelReseed?.(queue.buildingId, shift),
+        true,
+      );
+      button.classList.add('reseed-portrait');
+      row.appendChild(button);
     }
   }
 

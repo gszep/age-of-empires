@@ -123,6 +123,24 @@ retention, payloads or upload behavior. This adapter adds no DAT/RMS/XS value,
 gameplay timing or compatibility marker. See the
 [comparison and evidence limits](aoe2de-binary-learnings.md).
 
+## Solid tree stand-off and co-lumberjack perimeter spacing (#381; match format 20)
+
+**Lab approximation.** Imported DAT `tree-oak` (`FOAK`, unit 349) has the same
+`collision: [0.5, 0.5]`, `clearance: [0.5, 0.5]` and `passable: false` footprint
+as gold, stone and forage bushes, and the first validated single-player Steam DE
+trace (#349) showed co-lumberjacks holding `0.399998` tiles during simultaneous
+chopping and `>= 0.2968` tiles while moving (versus `0.0004–0.011` stacking and
+`-0.136` tree-disc penetration in Lab). `solidResourceVersion: 2` (match format
+20) extends the `#413` solid-resource contract to `'tree'` with a per-tick cell
+bucket spatial index, mid-tick depletion/felling invalidation and diagonal
+corner-seam guard so woodlines remain solid walls at scale, and keeps
+non-gatherer walkers (`moveDirect`, `moveTowardOnGround` and `steerUnits`)
+outside solid resource stand-off discs (skirting protruding caps on walkable
+segments and stopping flush at blocked woodlines). Formats through 18 omit
+`solidResourceVersion`; format 19 keeps `solidResourceVersion: 1` (gold, stone
+and berries only, gatherer-only steering) so recorded v19 matches and snapshots
+replay byte-identically.
+
 ## Melee approach spacing (#365, #381; match format 18)
 
 **Lab approximation.** No owned source states how DE spaces melee attackers
@@ -132,7 +150,12 @@ inside hit tolerance around a unit target, or ordered points along the
 reachable side of a building footprint. An already-attacking unit holds its
 strike (and is still an anchored disc for incoming same-side walkers);
 an approaching attacker that overlaps it sidesteps through free ground rather
-than starting a frozen overlapping pose. Building attackers no longer close
+than starting a frozen overlapping pose. Under `controlFeelVersion: 1`
+(format 19+), both the evasive sidestep and any arrival-tick settling nudge
+cap their correction from the proposed locomotion endpoint (as well as net tick
+displacement from tick start) to one walking step so separation cannot reverse
+a forward stride into a `2x`-step bounce (#371, #381); formats through 18 keep
+their recorded trajectories. Building attackers no longer close
 from the hit tolerance during reload. The separation budget, target reach,
 damage, deterministic order and pathing are unchanged, and no renderer offset
 is involved. This is a chosen white-box spacing rule, not native collision
@@ -199,14 +222,13 @@ and already engaged units can still overlap. It is not a formation, a guarantee
 of melee spacing, or new pathfinding. Formats 1–15 and marker-less saves keep
 the original stationary pair loop, including its landing jumps.
 
-## Deterministic formation slots evaluation (#333, 2026-10-17)
+## Deterministic formation slots (#333)
 
-**Evaluated, not adopted:** Deterministic line/column formation slots remain unimplemented. A full evaluation (docs/formation-slots-evaluation.md) measured the current baseline with the harness (seed 42, flat map: 0.60–1.08 tiles maximum arrival radius across 9/12/25-unit, mixed-radii, reverse and 50-tile groups) and concluded that current golden-angle collision separation already produces compact 2D arrivals. Formation slots alone would introduce a breaking change without recovering native behavior or delivering selectable formation modes (box/line/staggered/flank), slowest-member speed limiting, or garrison-formation preservation. Better alternatives include:
-- Measuring native arrival spreads via high-FPS capture (Issue #311)
-- Implementing slowest-member speed limiting (Issue #54 motion/formation)
-- Preserving garrison-formation positions on ungarrison (Issue #54 garrison)
-
-**Through format 15:** nav.ts `separateUnits` applies entity-ID-based golden-angle perturbation (1e-6 tile offset) to collision normals, avoiding axis-only tie-breaks. Contact distance is the sum of unit radii. A deterministic evaluation harness exists at `tools/formation_slots_eval.mts`.
+**Chosen geometry under `controlFeelVersion` (format 19+), not recovered native AoE2:DE formation rules:** Multi-unit ground move orders (including Shift-queued ground waypoints) partition matched movers by terrain restriction (`restrictionOf`) and assign deterministic line/column slots (`src/sim/formation.ts`) centred on the clicked destination:
+- **Layout & sizing:** `columns = ceil(sqrt(N * 1.5))` across the front (perpendicular to the group-centroid → destination march vector) by `rows = ceil(N / columns)` deep. Row depths use each rank's maximum DAT `radius`; lateral column offsets accumulate adjacent `r_a + r_b + 0.12` tiles (`FORMATION_GAP = 0.12`) and centre each rank, keeping mixed-radii groups overlap-free.
+- **Stable assignment:** Units project onto the forward march and lateral right-hand axes (front ranks and left-to-right flanks preserved on reverse/wheeling orders) with ascending `entity.id` tie-breaking so stacked starts are invariant to `entityIds` permutation and consume no RNG.
+- **Blocked terrain & march lanes:** Blocked slots fold toward the clicked anchor or clamp within the nearest reachable free tile; `moveAlong` preserves each walker's sub-tile slot offset along A* waypoints (clamped clear of adjacent blocked tiles) so parallel columns do not collapse onto a shared `+.5` tile centreline mid-march. Selectable formation modes (box/line/staggered/flank), slowest-member speed limiting, and garrison-formation restoration remain unimplemented.
+- **Historical recordings:** Formats 1–18 and marker-less snapshots omit `controlFeelVersion`, retaining identical shared-point orders and `separateUnits` / `steerUnits` replay hashes.
 
 ## Herdable claim owner ruling (#308/#330, 2026-10-13)
 
@@ -1558,7 +1580,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Farm re-sow from the mill/settlement | core `createGame`/`launchGame` off by default; fresh human launches enable it by default (`launchHumanGame`: solo P1, shared non-live P1/P2, shared restart); Mill/Settlement toggle remains opt-out; v19 (`controlFeelVersion: 1`) remembers a depleted plot on the banking farmer for up to 20 s of retry patience past corpse expiry | engine convenience; DAT gives the farm one build location. Core simulation stays off by default for replay/headless compatibility, while fresh human matches enable it as a Lab owner preference (#394); saved checkpoints, dev sessions and legacy matches are preserved untouched, and live-agent P2 stays unset. The 20 s fallow-plot retry ceiling (#410) is **chosen** so outer farms re-seed cleanly after long banking walks without idling permanently if another structure claims the ground | `game.ts`, `launch-game.ts`, `shared/server.ts`, `shared/match.ts`, `shared/client.ts`, `main.ts`, `cues.ts` | #321/#394/#410 |
 | Farm reservation and overflow | current gather order reserves a farm across owners during travel and banking; surplus direct orders choose a visible free owned farm within 3×LOS of the clicked farm, otherwise idle; one participating builder becomes its farmer | single-worker limit **owned** (farm help string 26149); reservation lifetime, cross-owner arbitration, overflow search and deterministic first-worker/lowest-id legacy conflict resolution **inferred**. Stop/death/retasking releases the reservation; queued orders re-evaluate on execution. Automatic continuation and mill-completion assignment retain their own-farm policy; foreign capture requires an explicit target | `game.ts` `farmWorker`, `farmAvailable`, `nearbyFreeFarm` | #82/#156 |
 | Abandoned enemy farms | villagers can gather completed, nonempty farms without an incumbent; transfer ownership on entering the existing gathering range; preserve crop, HP and maximum HP; credit worker's owner and reseed at that owner's expense | Permission and one-worker rule **owned** (26149); farmer 259 task 5 targets farm 50/class 49, but inspected fields do not define capture timing/arbitration. Capture by starting to gather is corroborated by the [community Farm reference](https://ageofempires.fandom.com/wiki/Farm_(Age_of_Empires_II)); exact contact timing, retained crop/HP and order-reservation policy are **inferred/chosen**, not native-runtime calibrated. No remote/hover ownership mutation; friendly incoming claimants prevent surplus workers attacking the still-foreign farm. Enemy occupied farms retain normal hostile targeting; fish-trap ownership policy unchanged | `game.ts`; `farm-claim.test.ts`, `farm_occupancy_smoke.mts` | #156 |
-| Gathering after camp construction | participating lumber-camp builders choose trees; mining-camp builders choose nearest gold/stone; mill builders choose berries/free owned farms; queued orders take precedence | target categories checked against owned `resources/_common/dat/dropsites.json` (562/584/68; farms `worker_num: 0`); narrower mill policy **human-specified** in #79, not the full food drop-off list. Worker-centred nearest selection, existing visible 3×LOS bound, elbow-room filter, id tie-break and priority over adjacent same-kind construction **inferred**; no full reachability guarantee | `game.ts` `workAfterBuilding` | #79 |
+| Gathering after camp construction | participating lumber-camp builders choose trees; mining-camp builders choose nearest gold/stone; mill builders choose berries/free owned farms; queued orders take precedence | target categories checked against owned `resources/_common/dat/dropsites.json` (562/584/68; farms `worker_num: 0`); narrower mill policy **human-specified** in #79, not the full food drop-off list. Worker-centred nearest selection, existing visible 3×LOS bound, elbow-room filter, id tie-break and priority over adjacent same-kind construction **inferred**; no full reachability guarantee. Depletion audit (2027-01): the same gates bind every continuation search (`nextToWork`, solid `nextSolidNode`), and a candidate that leaves every line of sight between the working spot and the banking walk is *not* continued — the worker banks and parks honestly; visibility is currently-visible, not explored memory | `game.ts` `workAfterBuilding` | #79 |
 | Fishing continuation | check clearance outside the entire resource footprint; after banking a vanished node's load, return to the ship's last working position before selecting visible fish | half-extents **owned**: DAT Gaia 458 deep fish 1×1, 69 shore fish 0.5×0.5; ship 13 collision 0.4×0.4, LOS 5, terrain row 13. Remembered-position return and existing visible 3×LOS search **inferred**; the ship's owned `bird.search_radius = 12` has not been established as this task's continuation radius. No unseen fish are selected and no global reachability guarantee is added | `game.ts` `hasElbowRoom`, `updateGatherer`; `types.ts` `fishingPosition` | #87 |
 | Example AI construction continuity | do not retask active builders; houses/ranges fall back to the other existing building-position lists | **chosen** strategy, not an imported engine rule. #79 changed idle-worker timing and exposed abandoned foundations and exhausted position lists on seed 7; passive-opponent victory retains its 2400-second bound | `ai.ts`, `ai-construction.test.ts` | #79; related #146, #86 |
 | AI recovery of paid house foundations | one replacement per unstaffed owned house, oldest id first; prefer idle villagers, then nearest gatherer with id tie-break; reserve assignments against the rest of the same decision and keep builders out of demolition | **chosen** strategy. Owned `ai/Promisory/buildings.per` lines 1284–1304 exclude active builders when placing another house and reassign builders to pending houses; lines 11916–11929 also assign house builders. These support reassignment but do not specify our selection policy. Observation v2 exposes own `buildTargetId` instead of guessing assignments from proximity. Presence of `buildProgress`, including a rounded 1, identifies unfinished foundations. Reachability of a still-assigned builder remains the navigation system's responsibility | `ai.ts`, `observe.ts`, `ai-house-recovery.test.ts` | #146 |
@@ -2313,6 +2335,12 @@ Shift-queued gather completing in order.
 
 **Limits (not implemented):**
 - **Drag-place wall runs:** the reference allows dragging to place a whole wall in one gesture; we still place walls one segment at a time on individual clicks. The Shift-held mode queues them the same way separate clicks would.
+
+## Garrison mechanics audit (extra arrows, healing, ungarrison)
+
+- **Extra arrows (`volleyArrows` in `src/sim/game.ts`):** TC (`ownProjectile: false`, 0 empty -> capped at 10), Watch Tower / Guard Tower / Keep (`base 1` -> `max 5`), and Castle (`base 5` -> `max 21`) sum garrisoned unit DPS contributions using DAT `garrisonFirepower`, skipping dead passengers and guarding non-finite values.
+- **Garrison healing (`updateGarrison` in `src/sim/game.ts`):** runs exclusively for completed buildings with `garrison.healRate > 0` (Castle `0.2 HP/s` > TC/Towers `0.1 HP/s`; Herbal Medicine multiplies `garrisonHealRate` by 6). Dead units (`dead` or `hp <= 0`) and Battering Ram passengers never heal; healed HP clamps strictly to `maxHp`.
+- **Ungarrison & Back-to-Work:** `ungarrisonAll` searches 4 expanding `spawnFree` rings around the building footprint so released units never strand inside solid trees/buildings (retaining passengers safely inside if completely blocked), and `town-bell` off restores each bell-sheltered worker's prior gather/build job. Manual `ungarrison` currently leaves released units `idle` at the spawn ring rather than marching them to `rallyPoint` (preserved as a replay-safe approximation so historical v1..v19 replays remain bit-identical).
 - **UI text cues:** the reference may highlight or annotate the build cursor differently under Shift; we have no such feedback.
 - **Foundation legality recheck on Shift-held:** if a Shift-queued placement fails (e.g., overlaps with another building placed in the meantime), we reject it and keep the mode active. The player sees the rejection once and may click again or release Shift.
 - **Queue length cap:** the queue accepts as many Shift-queued entries as the player clicks; a long palisade drag queues one entry per segment, with no cap yet.
@@ -2332,3 +2360,25 @@ Subtle villager `work*` animation foley (such as shepherd/hunter meat carving
 `events/364962026`, whose source PCM RMS is ~0.0078 vs ~0.06–0.10 for combat and
 deaths) plays at `worldSoundVolume` `1.0` instead of the `0.6` attenuation used
 for combat/death/idle world events.
+
+## The load's own task names a carrier's corpse art (#315)
+
+**Demonstrated defect, fixed in the view:** `chooseAnimation` derived a
+villager's task art from the gather order's target, so the moment the order no
+longer named a node the resource kind alone decided. Food was the forager's
+whatever its provenance: a farmer killed while carrying the harvest, or one
+force-dropping it (`#414`), lay as the forager instead of the farmer. The
+simulation already records the answer on the load itself -- `carrying.task` is
+set on every gather tick (`game.ts`, `villagerTaskOn`) and is what `holdOf`
+reads when a depleted target disappears -- so the fix is one branch in
+`chooseAnimation`: when the order names no node and the load carries a task,
+that task selects the variant. States where the order still names a node are
+untouched (the target's farm/fish/animal answer keeps ruling, which is what
+`farm-motion` and `naval` pin), and loads gathered before this field existed
+fall back to the resource kind exactly as before.
+
+**Limit (not measured):** which task art the reference draws for a villager
+redirected, load in hand, onto a different node is unmeasured -- the load's
+recorded task and the new node's task can disagree, and this fix deliberately
+keeps the node's answer there. The native comparison decided for #312 would
+settle it.

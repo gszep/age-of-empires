@@ -4,7 +4,7 @@ import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
-import { TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type AttackValue, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
@@ -33,7 +33,21 @@ import { objectivesAvailable, objectivesModel } from './view/objectives';
 import { civilizationRules } from './sim/civilizations';
 import { profileArtKey, renderShotPosition } from './view/sprites';
 import { sharedMotionTime } from './view/unit-motion';
-import { dedupeBindingHotkeys, ramGarrisonButton, ramUngarrisonChoice, resolveCommandBinding, gridKey, placeCommands, unitStopSlotButton } from './view/command-grid';
+import {
+  MILL_ADD_FARM_ACTION,
+  MILL_AUTO_RESEED_ACTION,
+  attackMoveButton,
+  dedupeBindingHotkeys,
+  farmReseedButtons,
+  farmReseedIcon,
+  gridKey,
+  patrolButton,
+  placeCommands,
+  ramGarrisonButton,
+  ramUngarrisonChoice,
+  resolveCommandBinding,
+  unitStopSlotButton,
+} from './view/command-grid';
 import {
   buildingHelpStats,
   costEntriesFor,
@@ -49,7 +63,7 @@ import type { ConfirmationResult, ProductionItem, ResourceStatus, ScoreRow } fro
 import { costLabel, displayName as nameFrom, plainHelp } from './view/names';
 import { contextCursor, cursorCss } from './view/cursors';
 import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, type EntityView } from './view/sprites';
-import { createBattlefieldScene, createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS } from './view/world';
+import { createBattlefieldScene, createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
 import { createScatter, fillScatter } from './view/scatter';
 import { buildingShadowPass } from './view/building-shadows';
 import { createCueWatcher, defeatedSeats, matchOutcome, pollCues } from './view/cues';
@@ -243,6 +257,8 @@ function selectEntities(ids: number[]): void {
 /** The villager's Repair button is down: the next click names what to mend. */
 let repairMode = false;
 let groundAttackers: number[] = [];
+let attackMoveMode: 'attack-move' | 'patrol' | undefined;
+let attackMoveActors: number[] = [];
 let unloadShips: number[] = [];
 /** The HUD Garrison button is down: the next map click names a friendly ram. */
 let garrisonActors: number[] = [];
@@ -342,6 +358,8 @@ function startReplay(raw: unknown): boolean {
   selectEntities([]);
   repairMode = false;
   groundAttackers = [];
+  attackMoveMode = undefined;
+  attackMoveActors = [];
   unloadShips = [];
   garrisonActors = [];
   paused = false;
@@ -413,6 +431,35 @@ const outlinePool: THREE.Mesh[] = [];
 // bodies (1000+), so a building covers the back of its own ground outline.
 const selectionRings = new THREE.Group();
 scene.add(selectionRings);
+const groundOrderRingsGroup = new THREE.Group();
+scene.add(groundOrderRingsGroup);
+interface GroundOrderRing {
+  kind: 'attack-move' | 'patrol';
+  point: Point;
+  startedAt: number;
+  mesh: THREE.Mesh;
+}
+let groundOrderRings: GroundOrderRing[] = [];
+function clearGroundOrderRings(): void {
+  for (const ring of groundOrderRings) {
+    groundOrderRingsGroup.remove(ring.mesh);
+    ring.mesh.geometry.dispose();
+    (ring.mesh.material as THREE.Material).dispose();
+  }
+  groundOrderRings = [];
+}
+function spawnGroundOrderRing(kind: 'attack-move' | 'patrol', point: Point): void {
+  if (groundOrderRings.length >= 12) {
+    const oldest = groundOrderRings.shift()!;
+    groundOrderRingsGroup.remove(oldest.mesh);
+    oldest.mesh.geometry.dispose();
+    (oldest.mesh.material as THREE.Material).dispose();
+  }
+  const mesh = view.createSelectionRing(kind === 'attack-move' ? ATTACK_MOVE_RING_COLOR : PATROL_RING_COLOR);
+  mesh.renderOrder = 955;
+  groundOrderRingsGroup.add(mesh);
+  groundOrderRings.push({ kind, point: { ...point }, startedAt: performance.now() / 1000, mesh });
+}
 const SELECTION_COLOR = 0xf5f0dc;
 
 /**
@@ -597,6 +644,9 @@ function createHud(): Hud {
     onPreferences: applyPreferences,
     onCommand: (id, shift) => runUiCommand(id, shift),
     onSpectatorPerspective: perspective => setSpectatorPerspective(perspective),
+    onCancelCommand: (id, shift) => {
+      if (id === 'reseed-farm') runUiCommand('cancel-reseed-farm', shift);
+    },
     onTribute: (amounts, recipient) => {
       if (isSpectatorMode() || matchOver(game)) return { ok: false, reason: 'read-only' };
       return applyCommand(game, { kind: 'tribute-batch', player: localPlayer, recipient, amounts });
@@ -643,6 +693,15 @@ function createHud(): Hud {
       if (isSpectatorMode()) return;
       const result = applyCommand(game, { kind: 'cancel-research', player: localPlayer, buildingId, index });
       if (!result.ok) reject(result.reason);
+      hud.setSelection(selectionInfo());
+    },
+    onCancelReseed: (buildingId, shift) => {
+      if (replay) return;
+      const result = applyCommand(game, {
+        kind: 'cancel-reseed', player: localPlayer, buildingId, count: shift ? BATCH_TRAIN_COUNT : 1,
+      });
+      if (!result.ok) reject(result.reason);
+      hud.setCommands(currentCommands());
       hud.setSelection(selectionInfo());
     },
     onMenu: action => {
@@ -877,6 +936,7 @@ function resetMatchView(): void {
   cameraCenter = homeCamera(game);
   selectEntities([]);
   armedInputs.clear(true);
+  clearGroundOrderRings();
   orderFlash = undefined;
   aiClock = 0;
   accumulator = 0;
@@ -924,11 +984,14 @@ const armedInputs = createArmedIntentController({
     wallStart = undefined;
     repairMode = false;
     groundAttackers = [];
+    attackMoveMode = undefined;
+    attackMoveActors = [];
     gatherPointBuildings = [];
     unloadShips = [];
     garrisonActors = [];
   },
-  hasCommand: () => groundAttackers.length > 0 || gatherPointBuildings.length > 0
+  hasCommand: () => groundAttackers.length > 0 || attackMoveMode !== undefined
+    || gatherPointBuildings.length > 0
     || unloadShips.length > 0 || garrisonActors.length > 0 || buildMode !== undefined || repairMode,
   isFlareArmed: () => hud.flareArmed,
   consumeFlare: () => { hud.consumeFlare(); },
@@ -1078,6 +1141,27 @@ function runUiCommand(id: string, shift = false): void {
     armedInputs.armCommand(() => { groundAttackers = attackers; });
     return;
   }
+  if (id === 'reseed-farm' || id === 'cancel-reseed-farm') {
+    const venue = selection.find(e => offersFarmReseed(e.kind, game) && e.buildProgress === undefined);
+    if (!venue) return;
+    const result = applyCommand(game, {
+      kind: id === 'reseed-farm' ? 'queue-reseed' : 'cancel-reseed',
+      player: localPlayer,
+      buildingId: venue.id,
+      count: shift ? BATCH_TRAIN_COUNT : 1,
+    });
+    if (!result.ok) reject(result.reason);
+    return;
+  }
+  if (id === 'attack-move' || id === 'patrol') {
+    const actors = selection.filter(e => canAttackMove(game, e)).map(e => e.id);
+    if (!actors.length) return;
+    armedInputs.armCommand(() => {
+      attackMoveMode = id;
+      attackMoveActors = actors;
+    });
+    return;
+  }
   if (id === 'reseed') {
     const venue = selection.find(e => offersFarmReseed(e.kind, game) && e.buildProgress === undefined);
     if (!venue) return;
@@ -1220,6 +1304,29 @@ renderer.domElement.addEventListener('pointerdown', event => {
     garrisonActors = [];
     // A right press cancels; a left press is the same forced intent as Alt-right.
     if (!isSpectatorMode() && armed && event.button === 0) contextOrder(point, { queue: event.shiftKey, boardRam: true });
+    return;
+  }
+  if (attackMoveMode && !isSpectatorMode()) {
+    const mode = attackMoveMode;
+    const actors = attackMoveActors.filter(id => ownSelected().some(e => e.id === id));
+    if (event.button === 0 && actors.length) {
+      const result = applyCommand(game, {
+        kind: mode, player: localPlayer, entityIds: actors, target: point,
+        ...(event.shiftKey ? { queue: true } : {}),
+      });
+      if (!result.ok) reject(result.reason);
+      else {
+        acknowledge('attack');
+        spawnGroundOrderRing(mode, point);
+      }
+      if (!event.shiftKey) {
+        attackMoveMode = undefined;
+        attackMoveActors = [];
+      }
+    } else {
+      attackMoveMode = undefined;
+      attackMoveActors = [];
+    }
     return;
   }
   if (groundAttackers.length && !isSpectatorMode()) {
@@ -1388,6 +1495,10 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
 
 function updateContextCursor(): void {
   if (groundAttackers.some(id => !ownSelected().some(e => e.id === id))) groundAttackers = [];
+  if (attackMoveMode && attackMoveActors.some(id => !ownSelected().some(e => e.id === id))) {
+    attackMoveMode = undefined;
+    attackMoveActors = [];
+  }
   if (gatherPointSelection !== selectedIds.join(',')
     || gatherPointBuildings.some(id => !ownSelected().some(e => e.id === id && e.buildProgress === undefined))) gatherPointBuildings = [];
   if (garrisonActors.length) {
@@ -1397,13 +1508,13 @@ function updateContextCursor(): void {
   // Held state drives hover only. Orders use the actual canvas gesture's Alt.
   const boardRam = garrisonActors.length > 0 || heldKeys.has('Alt');
   const readOnly = isSpectatorMode();
-  const stamp = `${pointerOnCanvas}/${game.tick}/${selectedIds.join(',')}/${buildMode}/${repairMode}/${groundAttackers.join(',')}/${unloadShips.length}/${boardRam}/${gatherPointBuildings.join(',')}/${readOnly}/${cursorPoint.x}/${cursorPoint.y}/${cameraCenter.x}/${cameraCenter.y}/${zoom}`;
+  const stamp = `${pointerOnCanvas}/${game.tick}/${selectedIds.join(',')}/${buildMode}/${repairMode}/${groundAttackers.join(',')}/${attackMoveMode ?? ''}/${unloadShips.length}/${boardRam}/${gatherPointBuildings.join(',')}/${readOnly}/${cursorPoint.x}/${cursorPoint.y}/${cameraCenter.x}/${cameraCenter.y}/${zoom}`;
   if (game === cursorGame && stamp === cursorStamp) return;
   cursorGame = game; cursorStamp = stamp;
   const point = screenToWorld(cursorPoint.x, cursorPoint.y);
   const selection = pointerOnCanvas ? ownSelected() : [];
   const target = pointerOnCanvas && selection.length ? pickEntity(point) : undefined;
-  const name = pointerOnCanvas && groundAttackers.length ? 'attack' : pointerOnCanvas ? contextCursor(game, localPlayer, selection, point, target,
+  const name = pointerOnCanvas && (groundAttackers.length || attackMoveMode !== undefined) ? 'attack' : pointerOnCanvas ? contextCursor(game, localPlayer, selection, point, target,
     { build: !!buildMode, repair: repairMode, unload: !!unloadShips.length,
       rally: !!gatherPointBuildings.length, replay: readOnly, boardRam }) : 'default';
   const css = cursorCss(uiAssets, name);
@@ -1622,7 +1733,7 @@ function currentCommands(): CommandButton[] {
     return [{ id: 'cancel', label: 'Cancel garrison', hotkey: 'escape', enabled: true,
       active: true, icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel }];
   }
-  if (gatherPointBuildings.length || groundAttackers.length) {
+  if (gatherPointBuildings.length || groundAttackers.length || attackMoveMode !== undefined) {
     return [{ id: 'cancel', label: messages.cancel ?? 'Cancel', hotkey: 'escape', enabled: true,
       active: true, icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel }];
   }
@@ -1700,6 +1811,12 @@ function currentCommands(): CommandButton[] {
     },
   );
   if (stopOrScout) buttons.push(stopOrScout);
+  const militarySelected = !(buildPage && selection.some(e => e.kind === 'villager'))
+    && selection.some(e => canAttackMove(game, e));
+  const patrolBtn = patrolButton(militarySelected);
+  if (patrolBtn) buttons.push(patrolBtn);
+  const attackMoveBtn = attackMoveButton(militarySelected);
+  if (attackMoveBtn) buttons.push(attackMoveBtn);
   if (selection.some(e => isUnit(e.kind) && !!((unitRulesForEntity(game, e).abilityFlags ?? 0) & 8))) {
     const title = messages.attackGround ?? 'Attack Ground';
     const parsed = parseHelpMarkup(messages.attackGroundHelp, title);
@@ -1862,7 +1979,6 @@ function currentCommands(): CommandButton[] {
       },
       icon: hud.iconFor('Techs', source?.iconId, localPlayer) });
   }
-  const player1 = game.players[localPlayer];
   for (const descriptor of researchCommandsForSelection(game, localPlayer, selection, displayName)) {
     buttons.push({
       id: descriptor.id,
@@ -1875,20 +1991,23 @@ function currentCommands(): CommandButton[] {
       icon: hud.iconFor('Techs', descriptor.iconId, localPlayer),
     });
   }
-  // Mill and Inca Settlement offer the same player-wide auto-reseed option
-  // (native observation #321). Counted farm queue buttons remain separate (#345).
+  // Mill and Inca Settlement offer the pre-paid farm reseed queue (+1 / Shift +5,
+  // action 173) right beside the player-wide auto-reseed toggle (action 184) (#321, #345).
   const venue = selection.find(e => offersFarmReseed(e.kind, game) && e.buildProgress === undefined);
   if (venue) {
-    const on = player1.autoReseedFarms === true;
+    const on = player.autoReseedFarms === true;
     const farmCost = buildingRulesFor(game, localPlayer, 'farm').cost;
-    const title = `Auto-reseed farms: ${on ? 'on' : 'off'}`;
-    buttons.push({
-      id: 'reseed',
-      label: `${title} (${costLabel(farmCost)} each)`,
-      tooltip: { title, costs: costEntriesFor(farmCost, player) },
-      icon: hud.actionIcon(on ? ACTION_ICON.reseedOn : ACTION_ICON.reseedOff),
-      enabled: true,
-    });
+    const farmIcon = hud.iconFor('Buildings', importedEntity('farm', localPlayer)?.iconId, localPlayer)
+      ?? farmReseedIcon();
+    buttons.push(...farmReseedButtons({
+      autoReseed: on,
+      queued: player.reseedQueue ?? 0,
+      queueLimit: FARM_RESEED_QUEUE_LIMIT,
+      costText: costLabel(farmCost),
+      costs: costEntriesFor(farmCost, player),
+      addIcon: farmIcon,
+      toggleIcon: hud.actionIcon(on ? ACTION_ICON.reseedOn : ACTION_ICON.reseedOff),
+    }));
   }
   // Keep native/DAT cells while resolving the active profile's binding.
   // Only unmapped Definitive extension commands fall back to grid letters;
@@ -1897,7 +2016,8 @@ function currentCommands(): CommandButton[] {
     if (!button) return [];
     const actions: Record<string, number> = { 'page-economic': 116, 'page-military': 115, repair: 31,
       stop: 5, 'auto-scout': 213, pack: 110, unpack: 111, 'attack-ground': 23, 'set-gather-point': 51, 'town-bell': 163,
-      ungarrison: ungarrisonActionId ?? 78 };
+      ungarrison: ungarrisonActionId ?? 78,
+      'reseed-farm': MILL_ADD_FARM_ACTION, reseed: MILL_AUTO_RESEED_ACTION };
     const profile = selectedHotkeys();
     const training = producer && button.id.startsWith('train-')
       ? trainingAt(unitRulesFor(game, localPlayer, button.id.slice(6) as UnitKind), producer.kind) : undefined;
@@ -1907,7 +2027,9 @@ function currentCommands(): CommandButton[] {
       actions[button.id],
       button.id.startsWith('exchange-') ? `MARKET_${button.id.slice(9).replaceAll('-', '_').toUpperCase()}`
         : button.id === 'treason' ? 'CASTLE_TREASON'
-          : button.id === 'garrison' ? 'GARRISON' : undefined);
+          : button.id === 'garrison' ? 'GARRISON'
+            : button.id === 'reseed-farm' ? 'MILL_ADD_FARM'
+              : button.id === 'reseed' ? 'MILL_AUTO_QUEUE_SEEDS' : undefined);
     const hotkey = binding ? hotkeyLabel(binding) : undefined;
     return [{
       ...button,
@@ -2185,11 +2307,13 @@ function selectionInfo(): SelectionInfo | undefined {
       fraction,
     };
   }
+  const reseedQueued = entity.owner === localPlayer && entity.buildProgress === undefined
+    && offersFarmReseed(entity.kind, game) ? (game.players[localPlayer].reseedQueue ?? 0) : 0;
   const iconIndex = view.portraitIconId(assets, game, entity);
   const category = isUnit(entity.kind) ? 'Units' : 'Buildings';
   return {
     members,
-    trainingQueue: !isSpectatorMode() && entity.owner === localPlayer && (entity.training || entity.researching) && selection.length === 1 ? {
+    trainingQueue: !isSpectatorMode() && entity.owner === localPlayer && (entity.training || entity.researching || reseedQueued > 0) && selection.length === 1 ? {
       buildingId: entity.id,
       cancelLabel: messages.stopCreating ?? 'Click to stop creating this unit.',
       entries: (entity.training ? [entity.training.kind, ...(entity.trainingQueue ?? [])] : []).map(kind => ({
@@ -2205,6 +2329,12 @@ function selectionInfo(): SelectionInfo | undefined {
           cancelLabel: messages.stopResearching ?? 'Click to stop researching this item.',
         };
       }) } : {}),
+      ...(reseedQueued > 0 ? { reseed: {
+        count: reseedQueued,
+        name: displayName('farm'),
+        icon: hud.iconFor('Buildings', importedEntity('farm', entity.owner)?.iconId, entity.owner) ?? farmReseedIcon(),
+        cancelLabel: 'Click to subtract from the queue of farms to reseed.',
+      } } : {}),
     } : undefined,
     name,
     hpColor: preferences.palette !== 'default' && entity.owner !== 0
@@ -2486,6 +2616,27 @@ function syncScene(time: number): void {
     const entity = game.entities.find(e => e.id === id && (!e.dead || isCarcass(e)));
     if (entity) drawMarker(entity);
   }
+  // Animate red-tinted pulsing ground rings for Attack-Move and Patrol clicks.
+  if (groundOrderRings.length) {
+    const nowSeconds = performance.now() / 1000;
+    const kept: GroundOrderRing[] = [];
+    for (const ring of groundOrderRings) {
+      const sample = groundRingPulseSample(nowSeconds - ring.startedAt);
+      if (sample.done) {
+        groundOrderRingsGroup.remove(ring.mesh);
+        ring.mesh.geometry.dispose();
+        (ring.mesh.material as THREE.Material).dispose();
+        continue;
+      }
+      const iso = elevatedWorldToIso(game, ring.point.x, ring.point.y);
+      view.updateSelectionRing(ring.mesh, sample.radiusTiles);
+      ring.mesh.position.set(iso.x, iso.y, 0);
+      (ring.mesh.material as THREE.MeshBasicMaterial).opacity = sample.opacity;
+      kept.push(ring);
+    }
+    groundOrderRings = kept;
+  }
+
   // The last order's clicked target blinks its marker (see `orderFlash`).
   if (orderFlash) {
     const elapsed = time - orderFlash.startedAt;

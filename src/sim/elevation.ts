@@ -8,9 +8,11 @@ type ElevationGrid = Pick<ReadonlyGameState, 'width' | 'height'> & { readonly el
 export function elevationAt(
   state: ElevationGrid, x: number, y: number,
 ): number {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || state.width <= 0 || state.height <= 0) return 0;
   const tx = Math.max(0, Math.min(state.width - 1, Math.floor(x)));
   const ty = Math.max(0, Math.min(state.height - 1, Math.floor(y)));
-  return state.elevation?.[ty * state.width + tx] ?? 0;
+  const sample = state.elevation?.[ty * state.width + tx];
+  return sample !== undefined && Number.isFinite(sample) ? sample : 0;
 }
 
 /** Fixed advantage, not proportional to hill height. Base multipliers are

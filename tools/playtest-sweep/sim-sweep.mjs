@@ -22,21 +22,34 @@ import { rulesFromManifest } from '../../src/sim/data.ts';
 import { applyCommand, createGame, gameTimeSeconds, placementLegal, stepGame } from '../../src/sim/game.ts';
 import { createCueWatcher, pollCues } from '../../src/view/cues.ts';
 import {
-  ARABIA_DE_OPENING_BOUNDS,
+  SINGLE_TICK_JUMP_THRESHOLD,
   SOLID_RESOURCE_NODES,
   auditGatherAndHerdableAudio,
   check,
-  evaluateArabiaOpeningBounds,
+  createMotionJumpTracker,
   formatReport,
   isFailure,
-  isSevereUnitOverlap,
   oscillationScore,
   overlapDepth,
-  penetratesSolidResource,
   solidResourceClearance,
   stuckIdle,
   summarize,
 } from './lib.mjs';
+import { runEarnedFeudalAudit } from './earned-age.mjs';
+import {
+  ARABIA_DE_OPENING_BOUNDS,
+  DE_LUMBERJACK_TELEMETRY,
+  GOLD_CROWD_PROBE,
+  STACK_STREAK_SAMPLES,
+  STANDOFF_SLACK_TILES,
+  evaluateArabiaOpeningBounds,
+  goldCrowdClean,
+  isSevereUnitOverlap,
+  lumberjackParityOk,
+  noSevereCoMinerStacking,
+  noSolidPenetration,
+  penetratesSolidResource,
+} from './parity-bounds.mjs';
 
 const TICKS_PER_SECOND = 20; // the simulation's own clock
 const VILLAGER_SIGHT = 4; // the villager's own line of sight, in tiles
@@ -167,12 +180,13 @@ function rallyGathersAndBanks(state, target, resource) {
 }
 
 /**
- * Focused multi-miner gold pile stress test (#413): send 6 villagers across an
- * active gold cluster (one pile as obstacle between walker and target pile,
- * plus co-miners banking across the cluster) for 60 game-seconds and measure
- * both solid-pile penetration (`dist < r_u + r_res - 0.12` against any solid
- * resource node) and severe co-miner stacking (`dist < 0.5 * (r1 + r2)` for 3+
- * consecutive samples).
+ * Focused multi-miner gold pile stress test (#413): send `GOLD_CROWD_PROBE.miners`
+ * villagers across an active gold cluster (one pile as obstacle between walker
+ * and target pile, plus co-miners banking across the cluster) for 30
+ * game-seconds and measure both solid-pile penetration (`dist < r_u + r_res -
+ * STANDOFF_SLACK_TILES` against any solid resource node) and severe co-miner
+ * stacking (`dist < 0.5 * (r1 + r2)` for STACK_STREAK_SAMPLES+ consecutive
+ * samples). Thresholds and the verdict live in `parity-bounds.mjs`.
  */
 function checkGoldMiningCrowding(seed, map, rules) {
   const state = createGame(seed, rules, undefined, map);
@@ -180,7 +194,7 @@ function checkGoldMiningCrowding(seed, map, rules) {
   const golds = nodesOf(state, 'gold')
     .map(e => ({ e, d: Math.hypot(e.position.x - tc.position.x, e.position.y - tc.position.y) }))
     .sort((a, b) => a.d - b.d)
-    .slice(0, 7)
+    .slice(0, GOLD_CROWD_PROBE.pilesScouted)
     .map(x => x.e);
   const gold = golds[0];
   if (!gold) return { ok: false, penetration: [], coMinerOverlap: [], detail: 'no gold node on board' };
@@ -188,7 +202,7 @@ function checkGoldMiningCrowding(seed, map, rules) {
   const baseVillagers = own(state, 'villager');
   if (baseVillagers.length >= 1) {
     const template = baseVillagers[0];
-    while (own(state, 'villager').length < 6) {
+    while (own(state, 'villager').length < GOLD_CROWD_PROBE.miners) {
       state.entities.push({
         ...structuredClone(template),
         id: state.nextId++,
@@ -196,7 +210,7 @@ function checkGoldMiningCrowding(seed, map, rules) {
       });
     }
   }
-  const miners = own(state, 'villager').slice(0, 6);
+  const miners = own(state, 'villager').slice(0, GOLD_CROWD_PROBE.miners);
   // Place miners on the side of `gold` opposite `farGold` so `directRange`
   // (`target.radius + 1.6 = 2.1`) and crowding test whether walkers cross right
   // through solid gold tiles on `farGold` / `gold`.
@@ -204,38 +218,39 @@ function checkGoldMiningCrowding(seed, map, rules) {
   const dy = gold.position.y - farGold.position.y || 0;
   const len = Math.hypot(dx, dy) || 1;
   miners.forEach((v, idx) => {
-    const lateral = (idx - 2.5) * 0.25;
+    const lateral = (idx - (GOLD_CROWD_PROBE.miners - 1) / 2) * 0.25;
     v.position = {
       x: gold.position.x + (dx / len) * 0.9 - (dy / len) * lateral,
       y: gold.position.y + (dy / len) * 0.9 + (dx / len) * lateral,
     };
   });
   // Half target the back pile across `gold`, half target `gold` directly.
+  const halfCrowd = GOLD_CROWD_PROBE.miners / 2;
   applyCommand(state, {
-    kind: 'order', player: 1, entityIds: miners.slice(0, 3).map(m => m.id),
+    kind: 'order', player: 1, entityIds: miners.slice(0, halfCrowd).map(m => m.id),
     target: { ...farGold.position }, targetId: farGold.id,
   });
   applyCommand(state, {
-    kind: 'order', player: 1, entityIds: miners.slice(3).map(m => m.id),
+    kind: 'order', player: 1, entityIds: miners.slice(halfCrowd).map(m => m.id),
     target: { ...gold.position }, targetId: gold.id,
   });
 
   const penetration = [];
   const coMinerOverlap = [];
   const streaks = new Map();
-  for (let sample = 0; sample < 120; sample++) {
-    step(state, 5);
+  for (let sample = 0; sample < GOLD_CROWD_PROBE.samples; sample++) {
+    step(state, GOLD_CROWD_PROBE.ticksPerSample);
     const liveSolids = state.entities.filter(e => !e.dead && e.kind === 'resource'
       && SOLID_RESOURCE_NODES.includes(e.node) && (e.amount ?? 0) > 0);
     const liveMiners = miners.map(m => state.entities.find(e => e.id === m.id && !e.dead)).filter(Boolean);
     for (const miner of liveMiners) {
       for (const solid of liveSolids) {
         if (Math.abs(miner.position.x - solid.position.x) > 1.5 || Math.abs(miner.position.y - solid.position.y) > 1.5) continue;
-        if (penetratesSolidResource(miner, solid, 0.12)) {
+        if (penetratesSolidResource(miner, solid, STANDOFF_SLACK_TILES)) {
           penetration.push({
             tick: state.tick, id: miner.id, node: solid.node,
             dist: Math.round(Math.hypot(miner.position.x - solid.position.x, miner.position.y - solid.position.y) * 1000) / 1000,
-            allowed: Math.round((miner.radius + solid.radius - 0.12) * 1000) / 1000,
+            allowed: Math.round((miner.radius + solid.radius - STANDOFF_SLACK_TILES) * 1000) / 1000,
           });
         }
       }
@@ -246,7 +261,7 @@ function checkGoldMiningCrowding(seed, map, rules) {
         if (isSevereUnitOverlap(liveMiners[a], liveMiners[b])) {
           const s = (streaks.get(key) ?? 0) + 1;
           streaks.set(key, s);
-          if (s >= 3) {
+          if (s >= GOLD_CROWD_PROBE.stackStreakSamples) {
             coMinerOverlap.push({
               tick: state.tick, a: liveMiners[a].id, b: liveMiners[b].id,
               dist: Math.round(Math.hypot(
@@ -262,7 +277,7 @@ function checkGoldMiningCrowding(seed, map, rules) {
       }
     }
   }
-  return { ok: penetration.length === 0 && coMinerOverlap.length === 0, penetration, coMinerOverlap };
+  return { ok: goldCrowdClean({ penetration, coMinerOverlap }), penetration, coMinerOverlap };
 }
 
 /**
@@ -551,7 +566,20 @@ function runSoak(state, minutes) {
   const overlaps = new Map(); // "a|b" -> consecutive deep-overlap samples
   const severeOverlaps = new Map(); // "a|b" -> consecutive <0.5*(r1+r2) samples
   const resourcePenetrations = new Set(); // "unitId|resId" deduplicated episodes
-  const violations = { stuck: [], oscillating: [], overlap: [], severeOverlap: [], solidPenetration: [] };
+  const jumpTracker = createMotionJumpTracker({
+    threshold: SINGLE_TICK_JUMP_THRESHOLD,
+    isMobileUnit: e => !e.dead && (e.owner === 1 || e.owner === 2) && MOBILE_KINDS.includes(e.kind),
+  });
+  jumpTracker.step(state.tick, state.entities);
+  const violations = {
+    stuck: [],
+    oscillating: [],
+    overlap: [],
+    severeOverlap: [],
+    solidPenetration: [],
+    motionJumps: [],
+    maxSingleTickStep: 0,
+  };
   const totalTicks = minutes * 60 * TICKS_PER_SECOND;
 
   // Task the three dealt villagers so the stuck-idle detector only judges
@@ -577,7 +605,10 @@ function runSoak(state, minutes) {
       && Math.hypot(e.position.x - villager.position.x, e.position.y - villager.position.y) <= VILLAGER_SIGHT);
 
   while (state.tick < totalTicks) {
-    for (let i = 0; i < 50 && state.tick < totalTicks; i++) stepGame(state);
+    for (let i = 0; i < 50 && state.tick < totalTicks; i++) {
+      stepGame(state);
+      jumpTracker.step(state.tick, state.entities);
+    }
     soakThink(state, script);
     // The house is up: send its builder back to wood.
     if (script.house) {
@@ -633,7 +664,7 @@ function runSoak(state, minutes) {
       for (const solid of solids) {
         if (Math.abs(unit.position.x - solid.position.x) > 2 || Math.abs(unit.position.y - solid.position.y) > 2) continue;
         const pKey = `${unit.id}|${solid.id}`;
-        if (penetratesSolidResource(unit, solid, 0.12)) {
+        if (penetratesSolidResource(unit, solid, STANDOFF_SLACK_TILES)) {
           if (!resourcePenetrations.has(pKey)) {
             resourcePenetrations.add(pKey);
             violations.solidPenetration.push({
@@ -656,7 +687,7 @@ function runSoak(state, minutes) {
         if (clearance < allowance) {
           const streak = (overlaps.get(key) ?? 0) + 1;
           overlaps.set(key, streak);
-          if (streak >= 3) { // 3 samples = settled, not a passing stride
+          if (streak >= STACK_STREAK_SAMPLES) { // settled, not a passing stride
             violations.overlap.push({ tick: state.tick, a: units[a].id, b: units[b].id,
               kindA: units[a].kind, kindB: units[b].kind,
               depth: Math.round(-clearance * 1000) / 1000 });
@@ -667,7 +698,7 @@ function runSoak(state, minutes) {
         if (isSevereUnitOverlap(units[a], units[b])) {
           const sStreak = (severeOverlaps.get(key) ?? 0) + 1;
           severeOverlaps.set(key, sStreak);
-          if (sStreak >= 3) {
+          if (sStreak >= STACK_STREAK_SAMPLES) {
             violations.severeOverlap.push({
               tick: state.tick, a: units[a].id, b: units[b].id,
               kindA: units[a].kind, kindB: units[b].kind,
@@ -682,6 +713,9 @@ function runSoak(state, minutes) {
       }
     }
   }
+  const jumpSummary = jumpTracker.summary();
+  violations.motionJumps = jumpSummary.violations;
+  violations.maxSingleTickStep = jumpSummary.maxDisplacement;
   return violations;
 }
 
@@ -808,12 +842,12 @@ function runScenario(map, seed, minutes, publication = undefined) {
   // ---- focused 6-miner gold pile stand-off & co-miner spacing (#413) ----
   const goldCrowd = checkGoldMiningCrowding(seed, map, rules);
   add('6 co-miners stand outside gold pile without penetration (#413)',
-    goldCrowd.penetration.length === 0,
+    noSolidPenetration(goldCrowd),
     goldCrowd.penetration.length
       ? `${goldCrowd.penetration.length} samples inside gold footprint; first villager #${goldCrowd.penetration[0].id} at dist ${goldCrowd.penetration[0].dist} < ${goldCrowd.penetration[0].allowed} (tick ${goldCrowd.penetration[0].tick})`
       : 'zero solid-resource penetrations');
   add('6 co-miners avoid severe <0.5*(r1+r2) stacking (#413/#365)',
-    goldCrowd.coMinerOverlap.length === 0,
+    noSevereCoMinerStacking(goldCrowd),
     goldCrowd.coMinerOverlap.length
       ? `${goldCrowd.coMinerOverlap.length} sustained co-miner stacks; first #${goldCrowd.coMinerOverlap[0].a}/#${goldCrowd.coMinerOverlap[0].b} dist ${goldCrowd.coMinerOverlap[0].dist} at tick ${goldCrowd.coMinerOverlap[0].tick}`
       : 'zero severe co-miner overlaps');
@@ -901,31 +935,46 @@ function runScenario(map, seed, minutes, publication = undefined) {
   if (map === 'arabia') {
     const deProbe = createGame(seed, rules, { 1: 'britons', 2: 'britons' }, 'arabia');
     const deTc = tcOf(deProbe);
-    const deVills = own(deProbe, 'villager').slice(0, 3);
+    const deVills = own(deProbe, 'villager').slice(0, DE_LUMBERJACK_TELEMETRY.villagers);
     const nearestStraggler = nearest(nodesOf(deProbe, 'tree'), deTc.position);
     const startWood = deProbe.players[1].wood;
     let firstBankSec = null;
-    if (nearestStraggler && deVills.length === 3) {
+    if (nearestStraggler && deVills.length === DE_LUMBERJACK_TELEMETRY.villagers) {
       applyCommand(deProbe, {
         kind: 'order', player: 1, entityIds: deVills.map(v => v.id),
         target: { ...nearestStraggler.e.position }, targetId: nearestStraggler.e.id,
       });
-      for (let t = 1; t <= 123 * TICKS_PER_SECOND; t++) {
+      for (let t = 1; t <= DE_LUMBERJACK_TELEMETRY.activeSeconds * TICKS_PER_SECOND; t++) {
         stepGame(deProbe);
         if (firstBankSec === null && deProbe.players[1].wood > startWood) {
-          firstBankSec = 59 + t / TICKS_PER_SECOND;
+          firstBankSec = DE_LUMBERJACK_TELEMETRY.startSeconds + t / TICKS_PER_SECOND;
         }
       }
     }
     const banked = deProbe.players[1].wood - startWood;
     add('DE telemetry parity: 3 Briton lumberjacks on TC straggler (#349/#398)',
-      firstBankSec !== null && firstBankSec <= 105 && banked >= 80,
-      `tree=${nearestStraggler?.d.toFixed(2) ?? '?'}t, firstBank=${firstBankSec?.toFixed(1) ?? 'never'}s (DE 93.0s), banked=+${banked} wood over 123s (DE +100.3)`);
+      lumberjackParityOk({ firstBankSeconds: firstBankSec, woodBanked: banked }),
+      `tree=${nearestStraggler?.d.toFixed(2) ?? '?'}t, firstBank=${firstBankSec?.toFixed(1) ?? 'never'}s (DE ${DE_LUMBERJACK_TELEMETRY.firstBankSeconds.toFixed(1)}s), banked=+${banked} wood over ${DE_LUMBERJACK_TELEMETRY.activeSeconds}s (DE +${DE_LUMBERJACK_TELEMETRY.woodBanked.toFixed(1)})`);
   }
+
+  // ---- earned Dark -> Feudal progression & per-tick #371 motion-jump audit ----
+  const earnedState = createGame(seed, rules, undefined, map);
+  const earned = runEarnedFeudalAudit(earnedState, {
+    maxTicks: Math.max(18000, Math.round(minutes * 60 * TICKS_PER_SECOND)),
+  });
+  add('earned Dark -> Feudal progression from starting resources',
+    earned.progressionOk, earned.progressionDetail);
+  add('zero >0.20-tile single-tick jumps during earned Feudal buildup (#371)',
+    earned.noMotionJumps, earned.jumpDetail);
 
   // ---- the opening soak with its live invariants ----
   const soakState = createGame(seed, rules, undefined, map);
   const violations = runSoak(soakState, minutes);
+  add('no single-tick >0.20-tile motion jumps in opening soak (#371)',
+    violations.motionJumps.length === 0,
+    violations.motionJumps.length
+      ? `${violations.motionJumps.length} jumps; first at tick ${violations.motionJumps[0].tick}, ${violations.motionJumps[0].kind}#${violations.motionJumps[0].id} moved ${violations.motionJumps[0].displacement} tiles`
+      : `0 jumps (max step ${violations.maxSingleTickStep.toFixed(4)} tiles)`);
   add('no stuck idle villagers with work in sight', violations.stuck.length === 0,
     violations.stuck.length
       ? `${violations.stuck.length} episodes; first at tick ${violations.stuck[0].tick}, villager ${violations.stuck[0].id} at ${violations.stuck[0].at.x},${violations.stuck[0].at.y}`

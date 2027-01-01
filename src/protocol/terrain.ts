@@ -51,10 +51,15 @@ export function decodeObservedTerrain(observation: Pick<PlayerObservation, 'mapW
   const elevation = new Float64Array(width * height).fill(-1);
   for (let y = 0; y < height; y++) {
     let x = 0;
-    for (const [length, tile, level] of terrain[y]) {
+    const rowOffset = y * width;
+    const rowRuns = terrain[y];
+    for (let i = 0, rLen = rowRuns.length; i < rLen; i++) {
+      const [length, tile, level] = rowRuns[i];
       if (!Number.isInteger(length) || length < 1 || x + length > width || !Number.isInteger(tile) || tile < -1 || !Number.isFinite(level)) return;
-      tiles.fill(tile, y * width + x, y * width + x + length);
-      elevation.fill(level, y * width + x, y * width + x + length);
+      const start = rowOffset + x;
+      const end = start + length;
+      if (tile !== -1) tiles.fill(tile, start, end);
+      if (level !== -1) elevation.fill(level, start, end);
       x += length;
     }
     if (x !== width) return;

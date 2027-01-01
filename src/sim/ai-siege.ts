@@ -26,27 +26,46 @@ export function observedEnemy(observation: SimulationObservation, owner: PlayerI
 
 export function siegePlan(observation: SimulationObservation, army: number) {
   const deadline = enemyWonderDeadline(observation);
-  const mine = observation.entities.filter(e => e.owner === observation.player && e.hp > 0);
-  const castles = mine.filter(e => e.kind === 'castle').sort((a, b) => a.id - b.id);
-  const engines = mine.filter(e => e.kind === 'trebuchet');
-  const targets = [...observation.entities, ...observation.memory]
-    .filter(e => e.hp > 0 && observedEnemy(observation, e.owner) && isBuilding(e.kind));
+  const castles: SimulationObservation['entities'] = [];
+  const engines: SimulationObservation['entities'] = [];
+  for (let i = 0, len = observation.entities.length; i < len; i++) {
+    const e = observation.entities[i];
+    if (e.owner !== observation.player || e.hp <= 0) continue;
+    if (e.kind === 'castle') castles.push(e);
+    else if (e.kind === 'trebuchet') engines.push(e);
+  }
+  if (observation.age < 2 && engines.length === 0) {
+    return { needsCastle: false, gatherStone: false, reserve: 0, producer: undefined, orders: [] as Command[] };
+  }
+  castles.sort((a, b) => a.id - b.id);
+  const targets: (SimulationObservation['entities'][number] | SimulationObservation['memory'][number])[] = [];
+  for (let i = 0, len = observation.entities.length; i < len; i++) {
+    const e = observation.entities[i];
+    if (e.hp > 0 && observedEnemy(observation, e.owner) && isBuilding(e.kind)) targets.push(e);
+  }
+  for (let i = 0, len = observation.memory.length; i < len; i++) {
+    const m = observation.memory[i];
+    if (m.hp > 0 && observedEnemy(observation, m.owner) && isBuilding(m.kind)) targets.push(m);
+  }
   const active = observation.age >= 2 && (deadline !== undefined || (army >= 10 && targets.length > 0));
-  const count = engines.length + castles.filter(e => e.training?.kind === 'trebuchet').length;
+  let queuedTrebs = 0;
+  for (let i = 0; i < castles.length; i++) if (castles[i].training?.kind === 'trebuchet') queuedTrebs++;
+  const count = engines.length + queuedTrebs;
   const saving = active && observation.age >= 3 && count < TREBUCHET_LIMIT;
   const producer = saving ? castles.find(e => e.buildProgress === undefined && !e.training && !e.researching) : undefined;
   const orders: Command[] = [];
+  let visible: Set<number> | undefined;
   for (const engine of engines) {
     if (engine.order !== 'idle' && engine.order !== 'move') continue;
+    visible ??= new Set(observation.entities.map(e => e.id));
     if (deadline) {
       orders.push({ kind: 'order', player: observation.player, entityIds: [engine.id],
         target: { x: deadline.x, y: deadline.y },
-        ...(observation.entities.some(e => e.id === deadline.entityId) ? { targetId: deadline.entityId } : {}) });
+        ...(visible.has(deadline.entityId) ? { targetId: deadline.entityId } : {}) });
       continue;
     }
-    const visible = new Set(observation.entities.map(e => e.id));
-    const target = targets.filter(e => engine.order === 'idle' || visible.has(e.id))
-      .sort((a, b) => Number(!visible.has(a.id)) - Number(!visible.has(b.id))
+    const target = targets.filter(e => engine.order === 'idle' || visible!.has(e.id))
+      .sort((a, b) => Number(!visible!.has(a.id)) - Number(!visible!.has(b.id))
         || distance(engine, a) - distance(engine, b) || a.id - b.id)[0];
     if (!target) continue;
     // A fog memory is a destination, never an attack on a hidden live entity.

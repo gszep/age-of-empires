@@ -50,7 +50,7 @@ function queuedBuildStream(version: 13 | 17 | 18): GameState {
 }
 
 
-it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
+it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
   const rules = trebuchetReplayRules(), original = JSON.stringify(rules);
   const state = createReplayGame({ version, seed: 131, civilizations: { 1: 'open', 2: 'open' },
     mode: version === 1 ? undefined : 'random-map' }, rules);
@@ -71,7 +71,7 @@ it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] as c
   expect(state.orderQueueVersion).toBe(version >= 19 ? 1 : undefined);
   expect(state.buildingPrereqVersion).toBe(version >= 19 ? 1 : undefined);
   expect(state.controlFeelVersion).toBe(version >= 19 ? 1 : undefined);
-  expect(state.solidResourceVersion).toBe(version >= 19 ? 1 : undefined);
+  expect(state.solidResourceVersion).toBe(version >= 20 ? 2 : version === 19 ? 1 : undefined);
   expect(state.rules.units.trebuchet.unpacked!.seconds).toBeCloseTo(version >= 6 ? 50 / 4.5 : 4.5);
   const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'trebuchet' }).ok).toBe(true);
@@ -121,4 +121,61 @@ it('v13 frozen farming replay preserves historical checksums without farm motion
     }
     expect(checksumState(state), `tick ${expected.tick}`).toBe(expected.hash);
   }
+});
+
+// Captured from f419c44 format-19 wood rules (`solidResourceVersion: 1`,
+// before #381 extended solid stand-off to trees in format 20). Never
+// regenerate; a mismatch means format-19 wood replays drifted.
+const v19WoodStreamHashes = ['89e66c2a', '27c60b62', '572d3436', '997c32d9', 'be7247e0'];
+it('preserves format-19 wood-gathering checksums byte-identically while format 20 spaces co-lumberjacks (#381)', () => {
+  const buildWoodArena = (version: 19 | 20) => {
+    const state = createReplayGame({ version, seed: 7, civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
+    state.entities = state.entities.filter(e => (e.owner === 1 && e.kind === 'villager') || e.kind === 'town-center');
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 22, y: 60 };
+    const [v2, v3, v4] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const firstTree: Entity = {
+      id: state.nextId++, kind: 'resource', owner: 0, position: { x: 26.5, y: 62.5 }, radius: 0.5,
+      hp: 1, maxHp: 1, node: 'tree', resourceKind: 'wood', amount: 8, activity: 'idle', order: { kind: 'idle' },
+    };
+    const tree1237: Entity = { ...firstTree, id: state.nextId++, position: { x: 26.5, y: 57.5 }, amount: 500 };
+    const frontTree: Entity = { ...firstTree, id: state.nextId++, position: { x: 25.5, y: 56.5 }, amount: 500 };
+    const backTree: Entity = { ...firstTree, id: state.nextId++, position: { x: 26.5, y: 56.5 }, amount: 500 };
+    state.entities.push(firstTree, tree1237, frontTree, backTree);
+    v2.position = { x: 25.8, y: 62.5 };
+    v3.position = { x: 26.5, y: 63.2 };
+    v4.position = { x: 24.2, y: 56.5 };
+    expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [v2.id, v3.id],
+      target: firstTree.position, targetId: firstTree.id })).toEqual({ ok: true });
+    expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [v4.id],
+      target: backTree.position, targetId: backTree.id })).toEqual({ ok: true });
+    return { state, villagers: [v2, v3, v4], trees: [firstTree, tree1237, frontTree, backTree] };
+  };
+
+  const legacy19 = buildWoodArena(19);
+  expect(legacy19.state.solidResourceVersion).toBe(1);
+  for (let i = 0; i < v19WoodStreamHashes.length; i++) {
+    while (legacy19.state.tick < (i + 1) * 200) stepGame(legacy19.state);
+    expect(checksumState(legacy19.state), `v19 tick ${legacy19.state.tick}`).toBe(v19WoodStreamHashes[i]);
+  }
+
+  const modern20 = buildWoodArena(20);
+  expect(modern20.state.solidResourceVersion).toBe(2);
+  let minPair = Infinity, minClearance = Infinity;
+  const [v2, v3] = modern20.villagers;
+  for (let t = 0; t < 1000; t++) {
+    stepGame(modern20.state);
+    if (v2.activity === 'gathering' && v3.activity === 'gathering') {
+      minPair = Math.min(minPair, Math.hypot(v2.position.x - v3.position.x, v2.position.y - v3.position.y));
+    }
+    for (const v of modern20.villagers) for (const tr of modern20.trees) {
+      if (!tr.dead && (tr.amount ?? 0) > 0) {
+        minClearance = Math.min(minClearance,
+          Math.hypot(v.position.x - tr.position.x, v.position.y - tr.position.y) - (v.radius + tr.radius));
+      }
+    }
+  }
+  expect(minPair).toBeGreaterThanOrEqual(0.4 - 1e-7);
+  expect(minClearance).toBeGreaterThanOrEqual(-1e-7);
 });

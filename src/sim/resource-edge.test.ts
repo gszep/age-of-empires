@@ -13,7 +13,7 @@
 import { expect, it } from 'vitest';
 import { applyCommand, createGame, setLocomotionObserver, stepGame, unitRulesForEntity } from './game';
 import { canonicalSnapshot, checksumState } from './checksum';
-import { buildNavGrid, distance, separateUnits } from './nav';
+import { buildNavGrid, distance, invalidateSolidPiles, separateUnits, solidPilesFor } from './nav';
 import { TICK_SECONDS } from './data';
 import { TERRAIN_WATER } from './mapgen';
 import { isEntityVisible, updateVisibility } from './visibility';
@@ -58,11 +58,12 @@ function miningScene(
   return { state, workers, piles, camp };
 }
 
-it('v19 refuses a melee sidestep into the pile without changing v18 or unrelated walkers', () => {
-  for (const mode of ['legacy', 'miner', 'loaded', 'walker'] as const) {
+it('v19 refuses a melee sidestep into the pile without changing v18 or unrelated walkers, while v20 protects walkers too', () => {
+  for (const mode of ['legacy', 'miner', 'loaded', 'walker', 'v20-walker'] as const) {
     const { state, workers: [worker, ally], piles: [pile] } = miningScene('gold', { workers: 2 });
     if (mode === 'legacy') delete state.solidResourceVersion;
-    worker.order = mode === 'walker' || mode === 'loaded'
+    if (mode === 'walker') state.solidResourceVersion = 1;
+    worker.order = mode === 'walker' || mode === 'v20-walker' || mode === 'loaded'
       ? { kind: 'move', target: { x: 32.79, y: 68 } } : { kind: 'gather', targetId: pile.id };
     worker.activity = 'moving';
     if (mode === 'loaded') worker.carrying = { kind: 'gold', node: 'gold', amount: 2 };
@@ -72,8 +73,11 @@ it('v19 refuses a melee sidestep into the pile without changing v18 or unrelated
     ally.position = { x: 32.5, y: 66.5 };
     separateUnits(state, [worker, ally], buildNavGrid(state), [start, { ...ally.position }]);
     const clearance = distance(worker.position, pile.position);
-    if (mode === 'miner' || mode === 'loaded') expect(clearance).toBeGreaterThanOrEqual(STAND_OFF);
-    else expect(clearance).toBeLessThan(STAND_OFF);
+    if (mode === 'miner' || mode === 'loaded' || mode === 'v20-walker') {
+      expect(clearance).toBeGreaterThanOrEqual(STAND_OFF);
+    } else {
+      expect(clearance).toBeLessThan(STAND_OFF);
+    }
     expect(distance(start, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
     expect(ally.position).toEqual({ x: 32.5, y: 66.5 });
   }
@@ -649,7 +653,7 @@ it('v17 keeps anchored control; v19 stands off', () => {
     mode: 'random-map' }).solidResourceVersion).toBeUndefined();
   const current = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 7,
     civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
-  expect(current.solidResourceVersion).toBe(1);
+  expect(current.solidResourceVersion).toBe(2);
 
   const inside = (): Scene => {
     const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 33.5, y: 66 }) });
@@ -683,7 +687,7 @@ it('a v19 mining match is deterministic through a JSON snapshot', () => {
   for (let t = 0; t < 500; t++) stepGame(scene.state);
   const restored = JSON.parse(canonicalSnapshot(scene.state)) as GameState;
   restored.rules = scene.state.rules;   // a snapshot names the rules by origin; restore the live table
-  expect(restored.solidResourceVersion).toBe(1);
+  expect(restored.solidResourceVersion).toBe(2);
   for (let t = 0; t < 300; t++) {
     stepGame(scene.state);
     stepGame(restored);
@@ -860,4 +864,268 @@ it('banks loads cleanly at an unsnapped drop-off whose rasterized footprint spil
   }
   expect(state.players[1].food).toBe(startFood + 10);
   expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+});
+
+it('co-lumberjacks retargeting with partial wood keep contact spacing and clear every tree disc (#381)', () => {
+  const runFor = (version: 19 | typeof MATCH_FORMAT_VERSION) => {
+    const state = createReplayGame({ version, seed: 7, civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
+    state.entities = state.entities.filter(e => (e.owner === 1 && e.kind === 'villager') || e.kind === 'town-center');
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 22, y: 60 };
+    const [v2, v3, v4] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const firstTree: Entity = {
+      id: state.nextId++, kind: 'resource', owner: 0, position: { x: 26.5, y: 62.5 }, radius: 0.5,
+      hp: 1, maxHp: 1, node: 'tree', resourceKind: 'wood', amount: 8, activity: 'idle', order: { kind: 'idle' },
+    };
+    const tree1237: Entity = { ...firstTree, id: state.nextId++, position: { x: 26.5, y: 57.5 }, amount: 500 };
+    const frontTree: Entity = { ...firstTree, id: state.nextId++, position: { x: 25.5, y: 56.5 }, amount: 500 };
+    const backTree: Entity = { ...firstTree, id: state.nextId++, position: { x: 26.5, y: 56.5 }, amount: 500 };
+    const trees = [firstTree, tree1237, frontTree, backTree];
+    state.entities.push(...trees);
+    v2!.position = { x: 25.8, y: 62.5 };
+    v3!.position = { x: 26.5, y: 63.2 };
+    v4!.position = { x: 24.2, y: 56.5 };
+    updateVisibility(state);
+    expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [v2!.id, v3!.id],
+      target: firstTree.position, targetId: firstTree.id }).ok).toBe(true);
+    expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [v4!.id],
+      target: backTree.position, targetId: backTree.id }).ok).toBe(true);
+    const villagers = [v2!, v3!, v4!];
+    const budget = stepBudget(state, v2!);
+    const startWood = state.players[1].wood;
+    let minGatheringPair = Infinity, minClearance = Infinity, peakStep = 0;
+    let restored: GameState | undefined;
+    for (let t = 0; t < 1200; t++) {
+      const before = villagers.map(v => ({ ...v.position }));
+      stepGame(state);
+      if (restored) stepGame(restored);
+      if (t === 399) {
+        restored = JSON.parse(canonicalSnapshot(state)) as GameState;
+        restored.rules = state.rules;
+      }
+      if (v2!.activity === 'gathering' && v3!.activity === 'gathering') {
+        minGatheringPair = Math.min(minGatheringPair, distance(v2!.position, v3!.position));
+      }
+      for (const [i, v] of villagers.entries()) {
+        peakStep = Math.max(peakStep, distance(before[i]!, v.position));
+        for (const tr of trees) {
+          if (!tr.dead && (tr.amount ?? 0) > 0) {
+            minClearance = Math.min(minClearance, distance(v.position, tr.position) - STAND_OFF);
+          }
+        }
+      }
+    }
+    expect(checksumState(restored!)).toBe(checksumState(state));
+    return { minGatheringPair, minClearance, peakStep, budget, banked: state.players[1].wood - startWood };
+  };
+
+  // Format 19 (`solidResourceVersion: 1`) reproduces both #381 failures.
+  const preFix = runFor(19);
+  expect(preFix.minGatheringPair).toBeLessThan(0.05);
+  expect(preFix.minClearance).toBeLessThan(-0.12);
+
+  // Format 20 (`solidResourceVersion: 2`) keeps co-lumberjacks spaced and outside every tree disc.
+  const fixed = runFor(MATCH_FORMAT_VERSION);
+  expect(fixed.minGatheringPair).toBeGreaterThanOrEqual(CONTACT - 1e-7);
+  expect(fixed.minClearance).toBeGreaterThanOrEqual(-1e-7);
+  expect(fixed.peakStep).toBeLessThanOrEqual(fixed.budget + 1e-7);
+  expect(fixed.banked).toBeGreaterThanOrEqual(30);
+});
+
+it('six lumberjacks chop a woodline face and bank loads without clipping trees or stacking (#381)', () => {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  const rules = state.rules.units.villager;
+  const campRules = state.rules.buildings['lumber-camp'];
+  const camp = { id: state.nextId++, kind: 'lumber-camp', owner: 1, hp: campRules.hp, maxHp: campRules.hp,
+    radius: campRules.radius, position: { x: 28, y: 66 }, order: { kind: 'idle' }, activity: 'idle' } as Entity;
+  const trees: Entity[] = [];
+  for (let dx = 0; dx < 3; dx++) {
+    for (let dy = -2; dy <= 2; dy++) {
+      trees.push({ id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5, hp: 1, maxHp: 1,
+        amount: 400, node: 'tree', resourceKind: 'wood', position: { x: 33.5 + dx, y: 66.5 + dy },
+        order: { kind: 'idle' }, activity: 'idle' } as Entity);
+    }
+  }
+  const workers = Array.from({ length: 6 }, (_, i): Entity => ({
+    id: state.nextId++, kind: 'villager', owner: 1, hp: rules.hp, maxHp: rules.hp,
+    radius: rules.radius, position: { x: 30.5, y: 65.25 + i * 0.5 }, order: { kind: 'idle' }, activity: 'idle',
+  } as Entity));
+  state.entities.push(camp, ...trees, ...workers);
+  updateVisibility(state);
+  const frontMiddle = trees.find(t => t.position.x === 33.5 && t.position.y === 66.5)!;
+  expect(applyCommand(state, { kind: 'order', player: 1, entityIds: workers.map(w => w.id),
+    target: { ...frontMiddle.position }, targetId: frontMiddle.id }).ok).toBe(true);
+  const budget = stepBudget(state, workers[0]!);
+  const startWood = state.players[1].wood;
+  let badTree = 0, badPair = 0, peakStep = 0;
+  for (let t = 0; t < 2200; t++) {
+    const before = workers.map(w => ({ ...w.position }));
+    stepGame(state);
+    const working = workers.filter(w => w.activity === 'gathering');
+    for (const [i, w] of workers.entries()) {
+      peakStep = Math.max(peakStep, distance(before[i]!, w.position));
+      const liveTrees = trees.filter(tr => !tr.dead && (tr.amount ?? 0) > 0);
+      if (Math.min(...liveTrees.map(tr => distance(w.position, tr.position))) < STAND_OFF - 1e-7) badTree++;
+      for (const other of w.activity === 'gathering' ? working : []) {
+        if (w.id < other.id && distance(w.position, other.position) < CONTACT - 1e-7) badPair++;
+      }
+    }
+  }
+  expect(badTree).toBe(0);
+  expect(badPair).toBe(0);
+  expect(peakStep).toBeLessThanOrEqual(budget + 1e-7);
+  expect(state.players[1].wood - startWood).toBeGreaterThanOrEqual(120);
+});
+
+it('clicking an interior tree across the field walks to the woodline and chops an exposed front tree (#381)', () => {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  state.visibility[1].visible.fill(1);
+  state.visibility[1].explored.fill(1);
+  const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+  tc.position = { x: 22, y: 60 };
+  const vRules = state.rules.units.villager;
+  const worker = { id: state.nextId++, kind: 'villager', owner: 1, hp: vRules.hp, maxHp: vRules.hp,
+    radius: vRules.radius, position: { x: 25.5, y: 60.5 }, order: { kind: 'idle' }, activity: 'idle' } as Entity;
+  // A 5x5 woodline clump 20 tiles east (beyond autoContinueRange = 12), plus a
+  // straggler behind the villager that must NOT steal the order to the east wood.
+  const behindStraggler = { id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5, hp: 1, maxHp: 1,
+    amount: 500, node: 'tree', resourceKind: 'wood', position: { x: 18.5, y: 60.5 },
+    order: { kind: 'idle' }, activity: 'idle' } as Entity;
+  const woodline: Entity[] = [];
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dy = -2; dy <= 2; dy++) {
+      woodline.push({ ...behindStraggler, id: state.nextId++, position: { x: 46.5 + dx, y: 60.5 + dy } });
+    }
+  }
+  const interior = woodline.find(t => t.position.x === 46.5 && t.position.y === 60.5)!;
+  state.entities.push(worker, behindStraggler, ...woodline);
+  expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id],
+    target: { ...interior.position }, targetId: interior.id }).ok).toBe(true);
+  for (let t = 0; t < 1200 && (worker.carrying?.amount ?? 0) < 3; t++) stepGame(state);
+  expect(worker.carrying?.amount).toBeGreaterThanOrEqual(3);
+  expect(worker.order.kind).toBe('gather');
+  expect((worker.order as { targetId: number }).targetId).not.toBe(behindStraggler.id);
+  expect(worker.position.x).toBeGreaterThan(42);
+});
+
+it('solid gatherers cannot shortcut diagonally through a two-tree diagonal forest wall (#381)', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64), solidOnly: new Uint8Array(64) };
+  grid.blocked[3 * 8 + 3] = 1; grid.solidOnly[3 * 8 + 3] = 1;
+  grid.blocked[4 * 8 + 4] = 1; grid.solidOnly[4 * 8 + 4] = 1;
+  const diagonalTrees = [
+    { id: 1, x: 3.5, y: 3.5, radius: 0.5 },
+    { id: 2, x: 4.5, y: 4.5, radius: 0.5 },
+  ];
+  expect(solidSegmentClear(grid, { x: 3.5, y: 4.5 }, { x: 4.5, y: 3.5 }, 0.2, diagonalTrees)).toBe(false);
+  const worker = { id: 10, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 3.2, y: 4.8 }, order: { kind: 'idle' } } as Entity;
+  for (let t = 0; t < 200; t++) {
+    const before = { ...worker.position };
+    moveSolidGatherer(grid, worker, { x: 4.8, y: 3.2 }, 0.8, { piles: diagonalTrees, units: [worker] });
+    expect(solidSegmentClear(grid, before, worker.position, worker.radius, diagonalTrees)).toBe(true);
+  }
+  expect(distance(worker.position, { x: 4.8, y: 3.2 })).toBeLessThan(0.05);
+});
+
+it('scout-cavalry ordered into a woodline pocket or across protruding tree caps never penetrates tree discs (#381)', () => {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  const scoutRules = state.rules.units['scout-cavalry'];
+  const scout = {
+    id: state.nextId++, kind: 'scout-cavalry', owner: 1, hp: scoutRules.hp, maxHp: scoutRules.hp,
+    radius: scoutRules.radius, position: { x: 1.5, y: 45.5 }, order: { kind: 'idle' }, activity: 'idle',
+  } as Entity;
+  // Woodline wall matching Arabia v5 seed 7 tree 447 at (3.5, 43.5) around an unreachable pocket (4.32, 42.32),
+  // plus a single isolated straggler at (3.5, 48.5) to test grazing its protruding north cap.
+  const treeCoords: Point[] = [
+    { x: 3.5, y: 41.5 }, { x: 4.5, y: 41.5 }, { x: 5.5, y: 41.5 },
+    { x: 3.5, y: 42.5 }, { x: 4.5, y: 42.5 }, { x: 5.5, y: 42.5 },
+    { x: 3.5, y: 43.5 }, { x: 4.5, y: 43.5 }, { x: 5.5, y: 43.5 },
+    { x: 3.5, y: 48.5 },
+  ];
+  const trees = treeCoords.map((position): Entity => ({
+    id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5, hp: 1, maxHp: 1,
+    amount: 100, node: 'tree', resourceKind: 'wood', position, order: { kind: 'idle' }, activity: 'idle',
+  } as Entity));
+  state.entities.push(scout, ...trees);
+  updateVisibility(state);
+
+  const standOff = 0.5 + scout.radius;
+  const budget = stepBudget(state, scout);
+  let minClearance = Infinity, peakStep = 0;
+
+  // 1. Order into the blocked woodline pocket {x: 4.3223, y: 42.3223}: must stop cleanly at >= 0.75 stand-off.
+  expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [scout.id],
+    target: { x: 4.3223, y: 42.3223 } }).ok).toBe(true);
+  for (let t = 0; t < 160; t++) {
+    const before = { ...scout.position };
+    stepGame(state);
+    peakStep = Math.max(peakStep, distance(before, scout.position));
+    for (const tr of trees) minClearance = Math.min(minClearance, distance(scout.position, tr.position) - standOff);
+  }
+  expect(scout.order.kind).toBe('idle');
+  expect(minClearance).toBeGreaterThanOrEqual(-1e-7);
+
+  // 2. Graze straight across the protruding north cap of straggler (3.5, 48.5) within walkable row y = 47.90.
+  scout.position = { x: 3.01, y: 47.9 };
+  expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [scout.id],
+    target: { x: 3.99, y: 47.9 } }).ok).toBe(true);
+  for (let t = 0; t < 80 && scout.order.kind !== 'idle'; t++) {
+    const before = { ...scout.position };
+    stepGame(state);
+    peakStep = Math.max(peakStep, distance(before, scout.position));
+    for (const tr of trees) minClearance = Math.min(minClearance, distance(scout.position, tr.position) - standOff);
+  }
+  expect(distance(scout.position, { x: 3.99, y: 47.9 })).toBeLessThan(0.05);
+  expect(minClearance).toBeGreaterThanOrEqual(-1e-7);
+  expect(peakStep).toBeLessThanOrEqual(budget + 1e-7);
+});
+
+it('direct-range approach skirts an intervening straggler tree and mid-tick tree depletion invalidates pile caches (#381)', () => {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+  tc.position = { x: 30, y: 60 };
+  const vRules = state.rules.units.villager;
+  // Straggler sits inside TC directRange (3.2) directly between garrisoning villager and TC center.
+  const straggler = {
+    id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5, hp: 1, maxHp: 1,
+    amount: 1, node: 'tree', resourceKind: 'wood', position: { x: 27.5, y: 60 },
+    order: { kind: 'idle' }, activity: 'idle',
+  } as Entity;
+  const walker = {
+    id: state.nextId++, kind: 'villager', owner: 1, hp: vRules.hp, maxHp: vRules.hp,
+    radius: vRules.radius, position: { x: 26.7, y: 60.05 }, order: { kind: 'garrison', targetId: tc.id },
+    activity: 'moving',
+  } as Entity;
+  state.entities.push(straggler, walker);
+  updateVisibility(state);
+
+  let minDist = Infinity;
+  for (let t = 0; t < 120 && state.entities.includes(walker); t++) {
+    stepGame(state);
+    if (state.entities.includes(walker)) minDist = Math.min(minDist, distance(walker.position, straggler.position));
+  }
+  expect(state.entities.includes(walker)).toBe(false);
+  expect(tc.garrison?.some(u => u.id === walker.id)).toBe(true);
+  expect(minDist).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+
+  // Verify mid-tick solid pile invalidation drops depleted trees immediately on the same tick.
+  expect(solidPilesFor(state).some(p => p.id === straggler.id)).toBe(true);
+  expect(solidContext(state).piles.some(p => p.id === straggler.id)).toBe(true);
+  straggler.amount = 0;
+  invalidateSolidPiles(state);
+  expect(solidPilesFor(state).some(p => p.id === straggler.id)).toBe(false);
+  expect(solidContext(state).piles.some(p => p.id === straggler.id)).toBe(false);
 });

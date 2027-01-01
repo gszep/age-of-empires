@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { skinRoll } from '../../src/view/skins.ts';
+import { createCompactDarkAgeBoard, runEarnedFeudalAudit } from './earned-age.mjs';
 import {
   CANONICAL_CAPTURE_SPECS,
   DEFAULT_SWEEP_ZOOM,
+  QUALIFYING_DARK_AGE_BUILDINGS,
+  SINGLE_TICK_JUMP_THRESHOLD,
   TC_FAN,
   TREE_FAN,
   UNIT_FAN,
@@ -10,7 +13,9 @@ import {
   buildCaptureIndex,
   check,
   combineShadowAttenuation,
+  createMotionJumpTracker,
   evaluateArabiaOpeningBounds,
+  evaluateEarnedFeudalAudit,
   expectedRingRatio,
   findFloatTailLiterals,
   firstFailure,
@@ -418,5 +423,158 @@ describe('the invariant helpers', () => {
     );
     expect(measureEntity(TC_FAN, tcShadow, tcBody, true).dip).toBeGreaterThanOrEqual(75);
     expect(measureEntity(TC_FAN, tcShadow, tcBody, false).dip).toBe(0);
+  });
+
+  it('tracks single-tick >0.20-tile motion jumps (#371) while excluding spawns and garrison transitions', () => {
+    expect(SINGLE_TICK_JUMP_THRESHOLD).toBe(0.20);
+    const tracker = createMotionJumpTracker();
+    const tc = { id: 1, kind: 'town-center', owner: 1, position: { x: 20, y: 20 }, garrison: [] };
+
+    // Tick 0 -> 1 -> 2: normal villager (0.04/tick) and scout (0.0775/tick) steps.
+    tracker.step(0, [
+      tc,
+      { id: 10, kind: 'villager', owner: 1, position: { x: 22.0, y: 20.0 }, activity: 'moving', order: { kind: 'gather' } },
+      { id: 11, kind: 'scout-cavalry', owner: 1, position: { x: 24.0, y: 20.0 }, activity: 'moving', order: { kind: 'move' } },
+    ]);
+    tracker.step(1, [
+      tc,
+      { id: 10, kind: 'villager', owner: 1, position: { x: 22.04, y: 20.0 }, activity: 'moving', order: { kind: 'gather' } },
+      { id: 11, kind: 'scout-cavalry', owner: 1, position: { x: 24.0775, y: 20.0 }, activity: 'moving', order: { kind: 'move' } },
+      // Newly trained villager spawns far from other units on tick 1 -> not a jump.
+      { id: 12, kind: 'villager', owner: 1, position: { x: 18.5, y: 22.5 }, activity: 'idle', order: { kind: 'idle' } },
+    ]);
+    expect(tracker.summary().violations).toEqual([]);
+    expect(tracker.summary().maxDisplacement).toBeCloseTo(0.0775, 4);
+
+    // Tick 2: villager #10 garrisons into TC, then ungarrisons on tick 3 2.5 tiles away -> excluded.
+    tracker.step(2, [
+      { ...tc, garrison: [{ id: 10 }] },
+      { id: 10, kind: 'villager', owner: 1, position: { x: 20.0, y: 20.0 }, activity: 'idle', order: { kind: 'idle' } },
+      { id: 11, kind: 'scout-cavalry', owner: 1, position: { x: 24.15, y: 20.0 }, activity: 'moving', order: { kind: 'move' } },
+      { id: 12, kind: 'villager', owner: 1, position: { x: 18.54, y: 22.5 }, activity: 'moving', order: { kind: 'gather' } },
+    ]);
+    tracker.step(3, [
+      tc,
+      { id: 10, kind: 'villager', owner: 1, position: { x: 17.5, y: 20.0 }, activity: 'idle', order: { kind: 'idle' } },
+      { id: 11, kind: 'scout-cavalry', owner: 1, position: { x: 24.22, y: 20.0 }, activity: 'moving', order: { kind: 'move' } },
+      { id: 12, kind: 'villager', owner: 1, position: { x: 18.58, y: 22.5 }, activity: 'gathering', order: { kind: 'gather' } },
+    ]);
+    expect(tracker.summary().violations).toEqual([]);
+
+    // Tick 4: #371-style 0.24-tile single-tick shove beside a busy camp on villager #12 -> caught!
+    tracker.step(4, [
+      tc,
+      { id: 10, kind: 'villager', owner: 1, position: { x: 17.54, y: 20.0 }, activity: 'moving', order: { kind: 'gather' } },
+      { id: 11, kind: 'scout-cavalry', owner: 1, position: { x: 24.29, y: 20.0 }, activity: 'moving', order: { kind: 'move' } },
+      { id: 12, kind: 'villager', owner: 1, position: { x: 18.82, y: 22.5 }, activity: 'gathering', order: { kind: 'gather' } },
+    ]);
+    const summary = tracker.summary();
+    expect(summary.missedTicks).toBe(0);
+    expect(summary.violations).toHaveLength(1);
+    expect(summary.violations[0]).toMatchObject({
+      tick: 4,
+      id: 12,
+      kind: 'villager',
+      owner: 1,
+      displacement: 0.24,
+      activity: 'gathering',
+      order: 'gather',
+      from: { x: 18.58, y: 22.5 },
+      to: { x: 18.82, y: 22.5 },
+    });
+
+    // Skipping ticks records missedTicks so coarse sampling cannot masquerade as per-tick audit:
+    tracker.step(10, [tc]);
+    expect(tracker.summary().missedTicks).toBe(5);
+    const skippedEval = evaluateEarnedFeudalAudit({
+      startAge: 0,
+      finalAge: 1,
+      startingFood: 200,
+      injectedResources: 0,
+      qualifyingBuildings: ['lumber-camp', 'mill'],
+      feudalCommandAccepted: true,
+      feudalStartedTick: 8000,
+      feudalCompletedTick: 10600,
+      ticksElapsed: 10640,
+      jumpSummary: { ...tracker.summary(), violations: [] },
+    });
+    expect(skippedEval.noMotionJumps).toBe(false);
+    expect(skippedEval.ok).toBe(false);
+    expect(skippedEval.jumpDetail).toContain('missed 5 ticks');
+  });
+});
+
+describe('earned Dark -> Feudal progression and #371 single-tick jump audit', () => {
+  const templateBoard = createCompactDarkAgeBoard(7, undefined, 44);
+
+  it('earns Feudal Age from real starting resources with 0 single-tick >0.20-tile jumps', () => {
+    const board = structuredClone(templateBoard);
+    expect(board.players[1]).toMatchObject({ age: 0, food: 200, wood: 200, gold: 100, stone: 0 });
+
+    const audit = runEarnedFeudalAudit(board, { maxTicks: 16000, decideEveryTicks: 30 });
+    expect(audit.progressionDetail).toContain('reached age 1');
+    expect(audit.progressionOk).toBe(true);
+    expect(audit.noResourceInjection).toBe(true);
+    expect(audit.enoughQualifyingBuildings).toBe(true);
+    expect(audit.feudalStarted).toBe(true);
+    expect(audit.reachedFeudal).toBe(true);
+    expect(audit.noMotionJumps).toBe(true);
+    expect(audit.ok).toBe(true);
+
+    expect(audit.trace.injectedResources).toBe(0);
+    expect(audit.trace.villagersTrained).toBeGreaterThanOrEqual(5);
+    expect(audit.trace.qualifyingBuildings.every(k => QUALIFYING_DARK_AGE_BUILDINGS.includes(k))).toBe(true);
+    expect(audit.trace.qualifyingBuildings.length).toBeGreaterThanOrEqual(2);
+    expect(audit.trace.woodCampBusyTicks).toBeGreaterThan(0);
+    expect(audit.trace.jumpSummary.missedTicks).toBe(0);
+    expect(audit.trace.jumpSummary.violations).toEqual([]);
+    expect(audit.trace.jumpSummary.maxDisplacement).toBeLessThanOrEqual(SINGLE_TICK_JUMP_THRESHOLD);
+  });
+
+  it('rejects resource injection, economy starvation, and injected #371 single-tick camp shoves', () => {
+    // 1. Starved economy with all Gaia resources removed cannot earn Feudal Age:
+    const starved = structuredClone(templateBoard);
+    starved.entities = starved.entities.filter(e => e.owner !== 0);
+    const starvedAudit = runEarnedFeudalAudit(starved, { maxTicks: 400 });
+    expect(starvedAudit.progressionOk).toBe(false);
+    expect(starvedAudit.reachedFeudal).toBe(false);
+    expect(starvedAudit.ok).toBe(false);
+
+    // 2. Out-of-band resource top-up inside a custom driver is caught and rejected:
+    const cheated = structuredClone(templateBoard);
+    const cheatedAudit = runEarnedFeudalAudit(cheated, {
+      maxTicks: 40,
+      driver(state) {
+        if (state.tick === 0) state.players[1].food += 500;
+        return [];
+      },
+    });
+    expect(cheatedAudit.noResourceInjection).toBe(false);
+    expect(cheatedAudit.progressionOk).toBe(false);
+    expect(cheatedAudit.progressionDetail).toContain('injectedResources=500');
+
+    // 3. Single-tick 0.24-tile shove (#371) on an active villager fails noMotionJumps on exact tick:
+    const shoved = structuredClone(templateBoard);
+    const shovedVillager = shoved.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const shovedAudit = runEarnedFeudalAudit(shoved, {
+      maxTicks: 25,
+      afterStep(_state, tick) {
+        if (tick === 12) {
+          shovedVillager.position = {
+            x: shovedVillager.position.x + 0.24,
+            y: shovedVillager.position.y,
+          };
+        }
+      },
+    });
+    expect(shovedAudit.noMotionJumps).toBe(false);
+    expect(shovedAudit.ok).toBe(false);
+    expect(shovedAudit.trace.jumpSummary.violations).toHaveLength(1);
+    expect(shovedAudit.trace.jumpSummary.violations[0]).toMatchObject({
+      tick: 12,
+      id: shovedVillager.id,
+      kind: 'villager',
+    });
+    expect(shovedAudit.jumpDetail).toContain(`tick 12: villager#${shovedVillager.id}`);
   });
 });

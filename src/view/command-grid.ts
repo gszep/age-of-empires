@@ -116,6 +116,52 @@ export function ramGarrisonButton(canBoard: boolean, options: { icon?: string } 
   };
 }
 
+/** Distinct inline crossed-swords + forward-arrow art for Attack-Move. */
+export function attackMoveIcon(): string {
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='32' height='32'>"
+    + "<rect x='2' y='2' width='28' height='28' rx='4' fill='#5c241d' stroke='#e68a73' stroke-width='2'/>"
+    + "<path d='M8 24L22 10M15 9h8v8M9 11l6 6' fill='none' stroke='#ffdfd6' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+const defaultAttackMoveIcon = attackMoveIcon();
+
+/** Distinct inline looping-arrows art for Patrol. */
+export function patrolIcon(): string {
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='32' height='32'>"
+    + "<rect x='2' y='2' width='28' height='28' rx='4' fill='#57301e' stroke='#e8a574' stroke-width='2'/>"
+    + "<path d='M7 12h15l-4-4M25 20H10l4 4' fill='none' stroke='#ffe6d1' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+const defaultPatrolIcon = patrolIcon();
+
+/** AoE2:DE Attack-Move command button (slot 6 -> `A` on the default grid). */
+export function attackMoveButton(canAct: boolean, options: { icon?: string } = {}) {
+  if (!canAct) return undefined;
+  return {
+    id: 'attack-move',
+    label: 'Attack Move',
+    help: 'Advance toward the target ground and automatically engage enemies along the way. Hold Shift to queue waypoints.',
+    slot: 6,
+    hotkey: 'a',
+    enabled: true,
+    icon: options.icon ?? defaultAttackMoveIcon,
+  };
+}
+
+/** AoE2:DE Patrol command button (slot 1 -> `Q` on the default grid). */
+export function patrolButton(canAct: boolean, options: { icon?: string } = {}) {
+  if (!canAct) return undefined;
+  return {
+    id: 'patrol',
+    label: 'Patrol',
+    help: 'Patrol between the current position and target ground, engaging enemies along the route. Hold Shift to queue extra waypoints.',
+    slot: 1,
+    hotkey: 'q',
+    enabled: true,
+    icon: options.icon ?? defaultPatrolIcon,
+  };
+}
+
 export interface RamUngarrisonChoice {
   slot: number; actionId: number; label: string; building: boolean;
 }
@@ -165,4 +211,92 @@ export function dedupeBindingHotkeys<T extends { id: string; enabled: boolean; b
     return { ...button, binding: undefined, hotkey: undefined,
       ...(button.tooltip ? { tooltip: { ...button.tooltip, hotkey: undefined } } : {}) };
   });
+}
+
+/** Native AoE2DE Mill/Settlement farm reseed slots & action IDs (#345):
+ * action 173 (`MILL_ADD_FARM`, Definitive `R` = slot 4, Classic `F`) sits
+ * directly beside action 184 (`MILL_AUTO_QUEUE_SEEDS`, Definitive `T` = slot 5). */
+export const MILL_ADD_FARM_SLOT = 4;
+export const MILL_AUTO_RESEED_SLOT = 5;
+export const MILL_ADD_FARM_ACTION = 173;
+export const MILL_AUTO_RESEED_ACTION = 184;
+
+/** Open-content plowed-plot fallback icon when imported `035_farm.png` is absent. */
+export function farmReseedIcon(): string {
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='32' height='32'>"
+    + "<rect x='2' y='2' width='28' height='28' rx='4' fill='#5a4528' stroke='#d8c38a' stroke-width='2'/>"
+    + "<path d='M7 22l9-5 9 5-9 5z' fill='#8b6938' stroke='#e7d39b' stroke-width='1.5'/>"
+    + "<path d='M16 7v9M13 10l3-3 3 3' fill='none' stroke='#a8d86b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+const defaultFarmIcon = farmReseedIcon();
+
+export interface FarmReseedButtonsOptions<TCost> {
+  autoReseed: boolean;
+  queued: number;
+  queueLimit: number;
+  costText: string;
+  costs?: TCost[];
+  addIcon?: string;
+  toggleIcon?: string;
+}
+
+export interface FarmReseedButton<TCost> {
+  id: 'reseed-farm' | 'reseed';
+  label: string;
+  slot: number;
+  count?: number;
+  icon?: string;
+  enabled: true;
+  active?: boolean;
+  tooltip: {
+    title: string;
+    costs?: TCost[];
+    statusTone?: 'locked' | 'queued';
+    statusLines?: string[];
+    body: string[];
+  };
+}
+
+/** Build the sibling Mill / Inca Settlement farm-queue (`+1` / Shift `+5`) and
+ * auto-reseed toggle command buttons (#345). */
+export function farmReseedButtons<TCost>(options: FarmReseedButtonsOptions<TCost>): [FarmReseedButton<TCost>, FarmReseedButton<TCost>] {
+  const { autoReseed, queued, queueLimit, costText, costs } = options;
+  const full = queued >= queueLimit;
+  const addTitle = 'Reseed Farm';
+  const toggleTitle = `Auto-reseed farms: ${autoReseed ? 'on' : 'off'}`;
+  const statusLines = full
+    ? ['The reseed Farm queue is full.']
+    : queued > 0
+      ? [`Queued farms: ${queued}/${queueLimit}`]
+      : undefined;
+  return [
+    {
+      id: 'reseed-farm',
+      label: `${addTitle} (${costText})${queued > 0 ? ` [${queued}]` : ''}`,
+      slot: MILL_ADD_FARM_SLOT,
+      count: queued > 0 ? queued : undefined,
+      icon: options.addIcon ?? defaultFarmIcon,
+      enabled: true,
+      tooltip: {
+        title: addTitle,
+        costs,
+        ...(statusLines ? { statusTone: (full ? 'locked' : 'queued') as 'locked' | 'queued', statusLines } : {}),
+        body: ['Click to add a Farm to the queue (Shift-click adds 5; right-click refunds) so that it is automatically replanted after it expires.'],
+      },
+    },
+    {
+      id: 'reseed',
+      label: `${toggleTitle} (${costText} each)`,
+      slot: MILL_AUTO_RESEED_SLOT,
+      icon: options.toggleIcon,
+      enabled: true,
+      active: autoReseed,
+      tooltip: {
+        title: toggleTitle,
+        costs,
+        body: ['Click to toggle automatic Farm replanting.'],
+      },
+    },
+  ];
 }

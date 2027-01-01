@@ -3,10 +3,11 @@ import type { NodeKind } from '../sim/data';
 
 /** v12 adds optional livestock identity; v11 added population ceilings/Wonder countdowns; v10 scores; v9 waiting research. */
 export const PROTOCOL_VERSION = 12;
-/** v19 enforces completed DAT building prerequisites (#405), lets Shift-queued
+/** v20 extends solid resource stand-off and co-gatherer perimeter spacing to trees (#381);
+ * v19 enforces completed DAT building prerequisites (#405), lets Shift-queued
  * orders preempt automatic continuations and plain builds clear queues (#406),
  * adds outer-farm reseed/manual drop/tower aim (#410/#414/#419), and enforces
- * solid resource stand-off/co-miner spacing (#413);
+ * solid resource stand-off/co-miner spacing on gold, stone and berries (#413);
  * v18 excludes boarded passengers from separation and keeps allied melee attackers spaced;
  * v17 anchors working units during separation;
  * v16 separates overlapping walkers within their step budget;
@@ -19,7 +20,7 @@ export const PROTOCOL_VERSION = 12;
  * v7 excludes buildings from Siphons charge;
  * v6 calibrates packing work/time; v5 deals all Arabia biomes;
  * v4 records score receipts; v3 enables research queues. */
-export const MATCH_FORMAT_VERSION = 19;
+export const MATCH_FORMAT_VERSION = 20;
 
 export interface ObservedEntity {
   /** Public livestock identity from match rules, not ownership or current orders. */
@@ -121,7 +122,7 @@ export interface RejectedCommand {
 export interface MatchConfig {
   wonderVictory?: boolean;
   populationLimit?: number;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   maxTimeSeconds?: number;
   decideIntervalSeconds?: number;
@@ -153,7 +154,7 @@ export interface PlayerSummary {
 export interface MatchResult {
   mode?: import('../sim/types').GameMode;
   draw?: boolean;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   timeSeconds: number;
   winner?: PlayerId;
@@ -190,7 +191,7 @@ export interface MatchRecord {
   wonderVictory?: boolean;
   populationLimit?: number;
   mode?: import('../sim/types').GameMode;
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof MATCH_FORMAT_VERSION;
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof MATCH_FORMAT_VERSION;
   seed: number;
   rulesOrigin: 'fallback' | 'imported';
   /**
