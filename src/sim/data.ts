@@ -523,10 +523,17 @@ export const BUILDING_RESTRICTION = 4;
  * not carry refuses nothing -- the fallback lists the rows its own entities
  * name, and the importer lists every row an imported entity names, so an
  * unknown row is a new entity and not a hole in the table.
+ *
+ * Walkable/navigable shallows (DAT ids 4, 59; `is_water = 8`) are admitted on
+ * every DAT row that admits the beach (2) except walls (row 10) -- matching
+ * `empires2_x2_p1.dat` across all 22 shipped rows without mutating frozen
+ * `FALLBACK_RULES` hashes or `manifest.json`.
  */
 export function terrainAllows(rules: GameRules, row: number, terrain: number): boolean {
   const allowed = rules.terrainRestrictions[row];
-  return allowed === undefined || allowed.includes(terrain);
+  if (allowed === undefined) return true;
+  if (allowed.includes(terrain)) return true;
+  return SHALLOWS_TERRAINS.has(terrain) && row !== 10 && allowed.includes(2);
 }
 
 /**
@@ -535,6 +542,14 @@ export function terrainAllows(rules: GameRules, row: number, terrain: number): b
  * 32 for land.
  */
 export const OPEN_WATER_TERRAINS: ReadonlySet<number> = new Set([1, 22, 23, 15, 96, 97, 98]);
+
+/** Walkable and navigable shallows (`is_water = 8`: Shallows 4, Shallows Azure 59). */
+export const SHALLOWS_TERRAINS: ReadonlySet<number> = new Set([4, 59]);
+
+/** Whether a terrain is a walkable & ship-navigable shallows ford. */
+export function isShallows(terrain: number): boolean {
+  return SHALLOWS_TERRAINS.has(terrain);
+}
 
 /** Whether a restriction row admits any open water: a boat's row, or the dock's. */
 export function rowAdmitsWater(rules: GameRules, row: number): boolean {
@@ -545,12 +560,13 @@ export function rowAdmitsWater(rules: GameRules, row: number): boolean {
  * Whether something moving by `row` may stand on `terrain`. A row that
  * admits the sea is a boat's, and a boat is afloat or nowhere: the DAT lists
  * the beach in the ship rows (3, 13) as it does in the dock's (6), and it is
- * the engine that keeps a hull off the sand. Placement asks `terrainAllows`
- * and gets the beach; movement and spawning ask this.
+ * the engine that keeps a hull off the sand while letting hulls sail over
+ * shallows (4, 59). Placement asks `terrainAllows` and gets the beach;
+ * movement and spawning ask this.
  */
 export function groundAllows(rules: GameRules, row: number, terrain: number): boolean {
   if (!terrainAllows(rules, row, terrain)) return false;
-  return !rowAdmitsWater(rules, row) || OPEN_WATER_TERRAINS.has(terrain);
+  return !rowAdmitsWater(rules, row) || OPEN_WATER_TERRAINS.has(terrain) || SHALLOWS_TERRAINS.has(terrain);
 }
 
 /** The restriction row an entity obeys: its own, or its category's default. */

@@ -1,8 +1,8 @@
 import * as THREE from 'three/webgpu';
-import { attribute, floor, fract, smoothstep as smoothstepNode, texture as textureNode, uv, vec2 } from 'three/tsl';
+import { attribute, floor, fract, mix, smoothstep as smoothstepNode, texture as textureNode, uv, vec2 } from 'three/tsl';
 import { TILE_W, TILE_H, worldToIso, isoToWorld } from './iso';
-import { isOpenWater } from '../sim/mapgen';
-import { isUnit } from '../sim/data';
+import { isOpenWater, TERRAIN_BEACH, TERRAIN_SHALLOWS } from '../sim/mapgen';
+import { isShallows, isUnit } from '../sim/data';
 import { maskU, nativeMaskLayout, nativeWindowAtlas, type BlendMasks, type ContentAssets, type ImportedEntity, type ImportedTerrain } from './assets';
 import { directionalSlope, hillShade } from './hill-light';
 import { createFoam } from './foam';
@@ -76,14 +76,42 @@ export function elevatedIsoToWorld(state: ReadonlyGameState, sx: number, sy: num
  * family's colour rather than vanishing.
  */
 const FALLBACK_GROUND: Record<number, number> = {
-  0: 0x6f8f4a, 10: 0x315f35, 1: 0x4f91bd, 24: 0xb18a58,
+  0: 0x6f8f4a, 10: 0x315f35, 1: 0x4f91bd, 4: 0x68a8c4, 24: 0xb18a58,
 };
 const FALLBACK_DEFAULT = 0x6f8f4a;
 /** Mesh names for the four the open fallback draws, so a board without any
  * imported art still names its meshes what everything else calls them. */
 const FALLBACK_KEYS: Record<number, string> = {
-  0: 'ground', 10: 'forest', 1: 'water', 24: 'road',
+  0: 'ground', 10: 'forest', 1: 'water', 4: 'shallows', 24: 'road',
 };
+
+/**
+ * Bilinear shoreline water coverage transition band (#431): maps the continuous
+ * tile-grid wet coverage (`1` open water, `0.5` shallows, `0` dry land) into
+ * water opacity over the sandy seabed. Cuts across protruding 0.25 diagonal
+ * shore corners and fills 0.75 recessed notches while leaving open-water
+ * interior (`1.0`) completely unchanged.
+ */
+export const SHORE_EDGE_INNER = 0.18;
+export const SHORE_EDGE_OUTER = 0.72;
+export const SHALLOWS_WETNESS = 0.5;
+
+/** Mirrors the shoreline water material's `smoothstep` node for unit testing. */
+export function shoreWaterAlpha(wet: number): number {
+  return smoothstep(SHORE_EDGE_INNER, SHORE_EDGE_OUTER, wet);
+}
+
+/**
+ * Complementary two-way land crossing weight (#431): when terrain `there`
+ * draws over `here` at a shared tile edge (`shape = 1`), `there` takes
+ * `landCrossingWeight(M_here, M_there)` while the reverse pass takes
+ * `landCrossingWeight(M_there, M_here)`. Because the two sum identically to
+ * `1` at every pixel, constant masks such as `beach_soft.png` (149/255) never
+ * produce a straight tile-edge discontinuity against `grass.png` or `leaves.png`.
+ */
+export function landCrossingWeight(hereMask: number, thereMask: number): number {
+  return Math.max(0, Math.min(1, 0.5 + 0.5 * (thereMask - hereMask)));
+}
 
 export function createGround(state: ReadonlyGameState, assets?: ContentAssets): THREE.Group {
   // One mesh per terrain the board actually carries, rather than per hardcoded
@@ -92,6 +120,24 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
   // plain grass.
   const byId = new Map<number, { key: string; slot: ImportedTerrain }>();
   for (const [key, slot] of Object.entries(assets?.terrain ?? {})) byId.set(slot.terrainId, { key, slot });
+  // When imported content does not ship a dedicated `Shallows` (id 4) slot,
+  // synthesize a shallow-water visual from the shallow water tile so navigable
+  // river fords render as translucent sandy water rather than flat fallback green.
+  const waterEntry = byId.get(1);
+  if (waterEntry && !byId.has(TERRAIN_SHALLOWS)) {
+    byId.set(TERRAIN_SHALLOWS, {
+      key: 'shallows',
+      slot: {
+        ...waterEntry.slot,
+        terrainId: TERRAIN_SHALLOWS,
+        name: 'Shallows',
+        blendPriority: 155,
+        blendType: 4,
+        waterClass: 'walkable',
+        overlayMask: null,
+      },
+    });
+  }
   const present: number[] = [];
   const seen = new Set<number>();
   for (const id of state.terrain) {
@@ -129,11 +175,12 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
   // for the tile's class (shallow along the rim, normal in the open sea),
   // averaged at a corner over the water tiles meeting there so the step
   // between two classes is a ramp across one tile.
+  const isWaterOrShallows = (id: number): boolean => isOpenWater(id) || isShallows(id);
   const waterPreset = assets && waterPresetFor(state, assets);
   const weightOf = new Map<number, number>();
   if (waterPreset) {
     for (const { id } of classes) {
-      if (isOpenWater(id)) weightOf.set(id, surfaceOpacity(waterPreset, byId.get(id)?.slot.waterClass));
+      if (isWaterOrShallows(id)) weightOf.set(id, surfaceOpacity(waterPreset, byId.get(id)?.slot.waterClass));
     }
   }
   const weightAt = (px: number, py: number): number => {
@@ -148,6 +195,47 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
     }
     return wet ? sum / wet : 0;
   };
+  // Fractional corner water weight for shore overlays: averages over ALL
+  // in-bounds neighbour tiles so dry shore corners smoothly approach 0 while
+  // open-water interior corners retain 100% of their class weight (#431).
+  const shoreWeightAt = (px: number, py: number): number => {
+    let sum = 0;
+    let count = 0;
+    for (const [tx, ty] of [[px - 1, py - 1], [px, py - 1], [px - 1, py], [px, py]]) {
+      if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) continue;
+      count++;
+      const tid = state.terrain[ty * state.width + tx];
+      const weight = weightOf.get(tid);
+      if (weight !== undefined) sum += isShallows(tid) ? weight * SHALLOWS_WETNESS : weight;
+    }
+    return count ? sum / count : 0;
+  };
+  // Continuous tile-grid wet-coverage field (`1` open water, `0.5` shallows,
+  // `0` dry land) sampled bilinearly on both shoreline water tiles and shore
+  // overlays so diagonal coastlines curve smoothly into sandy beaches without
+  // sawtooth corners (#431).
+  const beachSlot = byId.get(TERRAIN_BEACH)?.slot;
+  const beachTexture = beachSlot && assets?.textures.get(beachSlot.image);
+  const smoothShore = !!(waterPreset && beachSlot && beachTexture && present.some(isWaterOrShallows));
+  let wetTexture: THREE.DataTexture | undefined;
+  if (smoothShore) {
+    const wetBytes = new Uint8Array(state.width * state.height * 2);
+    for (let i = 0; i < state.terrain.length; i++) {
+      const id = state.terrain[i];
+      const value = isOpenWater(id) ? 255 : isShallows(id) ? Math.round(SHALLOWS_WETNESS * 255) : 0;
+      wetBytes[i * 2] = value;
+      wetBytes[i * 2 + 1] = value;
+    }
+    wetTexture = new THREE.DataTexture(wetBytes, state.width, state.height, THREE.RGFormat);
+    wetTexture.colorSpace = THREE.NoColorSpace;
+    wetTexture.wrapS = THREE.ClampToEdgeWrapping;
+    wetTexture.wrapT = THREE.ClampToEdgeWrapping;
+    wetTexture.magFilter = THREE.LinearFilter;
+    wetTexture.minFilter = THREE.LinearFilter;
+    wetTexture.generateMipmaps = false;
+    wetTexture.unpackAlignment = 1;
+    wetTexture.needsUpdate = true;
+  }
   const weights = classes.map(() => [] as number[]);
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
@@ -185,14 +273,18 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
   // own edge.
   const blends = assets?.blends;
   const priority = (id: number): number => byId.get(id)?.slot.blendPriority ?? 0;
-  /** Whether `there` is drawn over `here` through its overlay mask: both land, and a mask to draw with. */
+  /** Whether a land-to-land crossing uses complementary two-way overlay masks:
+   * both sides are dry land and both carry an overlay mask so their shared-edge
+   * weights sum identically to 1 with zero straight tile seams (#431). */
   const masked = (here: number, there: number): boolean =>
-    !isOpenWater(here) && !isOpenWater(there) && !!byId.get(there)?.slot.overlayMask;
+    !isWaterOrShallows(here) && !isWaterOrShallows(there)
+    && !!byId.get(here)?.slot.overlayMask && !!byId.get(there)?.slot.overlayMask;
   const blendType = (id: number): number => byId.get(id)?.slot.blendType ?? 0;
   /** Blend quads per (overlying terrain id, mode), drawn in priority order. */
   const overlays = new Map<string, {
-    id: number; mode: number; back: boolean; gated: boolean; native: boolean; positions: number[]; uvs: number[];
-    uv1s: number[]; colors: number[]; weights: number[];
+    id: number; mode: number; back: boolean; gated: boolean; native: boolean;
+    waterToWater: boolean; shoreWater: boolean; partnerId?: number;
+    positions: number[]; uvs: number[]; uv1s: number[]; colors: number[]; weights: number[];
   }>();
   if (blends) {
     const at = (x: number, y: number): number | undefined =>
@@ -203,14 +295,27 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
         const here = at(x, y)!;
         const neighbour = (dx: number, dy: number) => at(x + dx, y + dy);
         // The higher terrain advances over this tile through the edge's
-        // shape; between two land terrains it is also gated by its own
-        // overlay mask, and the lower terrain reaches back over the
-        // higher's tile the same way, so the crossing is a band of each in
-        // the other rather than a line along the tile (#116). Water keeps
-        // the plain shape: its mask is a marble, not blobs, and the
-        // reference's shore is a rim, not a band.
+        // shape; between two masked land terrains both sides use complementary
+        // overlay weights summing to 1 at the shared edge (#116, #431).
+        const forward = [...blendInfluences(here, priority, neighbour)];
+        // Under smooth shoreline blending, `wetTexture` already blends water
+        // and shallows continuously across each tile, so keep at most one
+        // wet-shore overlay per dry tile and skip redundant water-over-shallows.
+        let highestWetShore = -1;
+        if (smoothShore && !isWaterOrShallows(here)) {
+          for (const [there] of forward) {
+            if (isWaterOrShallows(there)) highestWetShore = there;
+          }
+        }
         const influences = [
-          ...[...blendInfluences(here, priority, neighbour)].map(([there, bits]) => [there, bits, false] as const),
+          ...forward
+            .filter(([there]) => {
+              if (!smoothShore) return true;
+              if (isShallows(here) && isWaterOrShallows(there)) return false;
+              if (!isWaterOrShallows(here) && isWaterOrShallows(there)) return there === highestWetShore;
+              return true;
+            })
+            .map(([there, bits]) => [there, bits, false] as const),
           ...[...blendInfluences(here, id => -priority(id), neighbour)]
             .filter(([there]) => masked(here, there))
             .map(([there, bits]) => [there, bits, true] as const),
@@ -224,10 +329,17 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
           const native = !!layout;
           const maskSheet = layout ?? blends;
           const gated = masked(here, there);
-          const key = `${there}:${mode}:${native ? 'native' : 'classic'}:${back ? 'back' : gated ? 'masked' : 'over'}`;
+          const waterToWater = isOpenWater(here) && isOpenWater(there);
+          const shoreWater = smoothShore && !isWaterOrShallows(here) && isWaterOrShallows(there);
+          const partnerId = gated ? here : undefined;
+          const partnerKey = partnerId !== undefined ? `:${byId.get(partnerId)?.slot.overlayMask ?? ''}:${byId.get(partnerId)?.slot.dimensions.join('x') ?? ''}` : '';
+          const key = `${there}:${mode}:${native ? 'native' : 'classic'}:${back ? 'back' : gated ? 'masked' : shoreWater ? 'shore' : waterToWater ? 'w2w' : 'over'}${partnerKey}`;
           let bucket = overlays.get(key);
           if (!bucket) {
-            bucket = { id: there, mode, back, gated, native, positions: [], uvs: [], uv1s: [], colors: [], weights: [] };
+            bucket = {
+              id: there, mode, back, gated, native, waterToWater, shoreWater, partnerId,
+              positions: [], uvs: [], uv1s: [], colors: [], weights: [],
+            };
             overlays.set(key, bucket);
           }
           const [spanX, spanY] = slot.dimensions;
@@ -243,8 +355,13 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
               bucket!.uvs.push(px / spanX, py / spanY);
               bucket!.uv1s.push(mu(u1), v1);
               bucket!.colors.push(shade, shade, shade);
-              // Water lapping over a tile carries its own surface with it.
-              bucket!.weights.push(weightOf.get(there) ?? 0);
+              // Shore water overlays taper their surface weight smoothly to 0
+              // at dry corners; interior water-to-water blends keep full weight.
+              bucket!.weights.push(
+                waterToWater ? weightAt(px, py)
+                  : isWaterOrShallows(there) ? shoreWeightAt(px, py)
+                  : 0,
+              );
             };
             // North, west, south, east of the tile (+x runs down-left)
             // against the mask's own top, left, bottom and right points. The
@@ -272,6 +389,10 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
   const group = new THREE.Group();
   const foam = createFoam(state, assets);
   if (foam) group.add(foam);
+  const shoreAlphaFor = (spanX: number, spanY: number) => {
+    const boardUv = vec2(uv().x.mul(spanX / state.width), uv().y.mul(spanY / state.height));
+    return smoothstepNode(SHORE_EDGE_INNER, SHORE_EDGE_OUTER, textureNode(wetTexture!, boardUv).r);
+  };
   classes.forEach((entry, i) => {
     if (!buckets[i].positions.length) return;
     const geometry = new THREE.BufferGeometry();
@@ -282,13 +403,30 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
     const slot = byId.get(entry.id)?.slot;
     const texture = slot && assets?.textures.get(slot.image);
     // Water is its tile with the preset's surface over it, where the owned
-    // presets are in.
-    const material = weightOf.has(entry.id) && waterPreset && slot && texture
-      ? createWaterMaterial(assets!, waterPreset, { span: slot.dimensions[0], board: [state.width, state.height], tile: texture })
-      : new THREE.MeshBasicMaterial({
+    // presets are in. Along shorelines, smoothly mix water over the sandy
+    // seabed via `wetTexture` so protruding corners curve cleanly into beach
+    // while open-water interiors stay 100% opaque water (#431).
+    let material: THREE.Material;
+    if (weightOf.has(entry.id) && waterPreset && slot && texture) {
+      const waterMat = createWaterMaterial(assets!, waterPreset, {
+        span: slot.dimensions[0], board: [state.width, state.height], tile: texture,
+      });
+      if (smoothShore && wetTexture && beachSlot && beachTexture) {
+        const shoreAlpha = shoreAlphaFor(slot.dimensions[0], slot.dimensions[1]);
+        const beachUv = vec2(
+          uv().x.mul(slot.dimensions[0] / beachSlot.dimensions[0]),
+          uv().y.mul(slot.dimensions[1] / beachSlot.dimensions[1]),
+        );
+        const seabed = textureNode(beachTexture, beachUv).rgb.mul(attribute('color', 'vec3'));
+        waterMat.colorNode = mix(seabed, waterMat.colorNode!, shoreAlpha);
+      }
+      material = waterMat;
+    } else {
+      material = new THREE.MeshBasicMaterial({
         ...(texture ? { map: texture } : { color: entry.fallback }),
         vertexColors: true, side: THREE.DoubleSide,
       });
+    }
     const mesh = new THREE.Mesh(geometry, material);
     mesh.renderOrder = 0;
     mesh.name = `terrain-${entry.key}`;
@@ -312,16 +450,27 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
     geometry.setAttribute('uv1', new THREE.Float32BufferAttribute(bucket.uv1s, 2));
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(bucket.colors, 3));
     geometry.setAttribute('surfaceWeight', new THREE.Float32BufferAttribute(bucket.weights, 1));
-    // The edge's shape is the blend mask in `uv1`; within it the terrain
-    // shows through its own overlay mask at the tile's uv, as
-    // `TerrainBlend_ps` gates `g_LayerTexture` by `g_MaskTexture`, which is
-    // what makes the reference's crossings ragged below the tile (#116).
+    // The edge's shape is the blend mask in `uv1`; for two-way land crossings
+    // both terrains' overlay masks combine complementarily so the shared tile
+    // edge has zero step discontinuity (#116, #431).
     const overlay = bucket.gated && slot.overlayMask ? assets!.textures.get(slot.overlayMask) : undefined;
-    const material = weightOf.has(bucket.id) && waterPreset
-      ? createWaterMaterial(assets!, waterPreset, {
+    const partnerSlot = bucket.partnerId !== undefined ? byId.get(bucket.partnerId)?.slot : undefined;
+    const partnerOverlay = bucket.gated && partnerSlot?.overlayMask ? assets!.textures.get(partnerSlot.overlayMask) : undefined;
+    const partnerUvScale: [number, number] | undefined = partnerSlot
+      ? [slot.dimensions[0] / partnerSlot.dimensions[0], slot.dimensions[1] / partnerSlot.dimensions[1]]
+      : undefined;
+    let material: THREE.Material;
+    if (weightOf.has(bucket.id) && waterPreset) {
+      const waterMat = createWaterMaterial(assets!, waterPreset, {
         span: slot.dimensions[0], board: [state.width, state.height], tile: texture, masked: mask, overlay,
-      })
-      : createBlendMaterial(texture, mask, overlay);
+      });
+      if (bucket.shoreWater && wetTexture) {
+        waterMat.opacityNode = shoreAlphaFor(slot.dimensions[0], slot.dimensions[1]);
+      }
+      material = waterMat;
+    } else {
+      material = createBlendMaterial(texture, mask, overlay, partnerOverlay, partnerUvScale);
+    }
     const mesh = new THREE.Mesh(geometry, material);
     // Above every base terrain, below anything standing on the ground, and
     // in priority order among themselves.
@@ -334,18 +483,28 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
 
 /**
  * A land terrain drawn over a neighbour's tile: its texture in the ground's
- * shade, faded through the blend mask in `uv1`, and gated by its overlay
- * mask at the tile's own uv where it has one.
+ * shade, faded through the blend mask in `uv1`, and for two-way masked land
+ * crossings gated by the complementary weight `clamp(0.5 + 0.5*(M_there - M_here), 0, 1)`
+ * so both sides agree identically along the shared tile edge (#116, #431).
  */
 function createBlendMaterial(
   texture: THREE.Texture, mask: THREE.Texture, overlay: THREE.Texture | undefined,
+  partnerOverlay?: THREE.Texture, partnerUvScale?: [number, number],
 ): THREE.MeshBasicNodeMaterial {
   const material = new THREE.MeshBasicNodeMaterial({
     transparent: true, depthWrite: false, side: THREE.DoubleSide,
   });
   material.colorNode = textureNode(texture, uv()).rgb.mul(attribute('color', 'vec3'));
   const shape = textureNode(mask, uv(1)).r;
-  material.opacityNode = overlay ? shape.mul(textureNode(overlay, uv()).r) : shape;
+  if (overlay && partnerOverlay) {
+    const partnerUv = partnerUvScale && (partnerUvScale[0] !== 1 || partnerUvScale[1] !== 1)
+      ? vec2(uv().x.mul(partnerUvScale[0]), uv().y.mul(partnerUvScale[1]))
+      : uv();
+    const crossing = textureNode(overlay, uv()).r.sub(textureNode(partnerOverlay, partnerUv).r).mul(0.5).add(0.5).clamp(0, 1);
+    material.opacityNode = shape.mul(crossing);
+  } else {
+    material.opacityNode = overlay ? shape.mul(textureNode(overlay, uv()).r) : shape;
+  }
   return material;
 }
 
