@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGame } from '../sim/game';
+import { FALLBACK_RULES, TICK_SECONDS } from '../sim/data';
 import type { UiAssets } from './assets';
+import type { GlyphArray } from './sdf-text';
 import {
   Hud,
   condensePendingProductionItems,
@@ -700,5 +702,110 @@ describe('HUD polish: topbar height, minimap diamond inset, idle button state, m
     expect(flareBtn.classList.contains('active')).toBe(false);
     expect(flareBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/flare-normal.png')");
     expect(fakeHud.consumeFlare()).toBe(false);
+  });
+});
+
+describe('topbar advancing age banner SDF fitting (#440)', () => {
+  it('fits the advancing banner PointSize to the AgeBar width and restores 44 pt for plain age names', () => {
+    vi.stubGlobal('innerWidth', 1920);
+    vi.stubGlobal('innerHeight', 1080);
+    vi.stubGlobal('devicePixelRatio', 1);
+    vi.stubGlobal('document', { createElement: (tag: string) => new DomNode(tag) });
+    const root = new DomNode('div');
+    const resourceValues: Record<string, DomNode> = {};
+    for (const resource of ['wood', 'food', 'gold', 'stone', 'population']) {
+      const value = new DomNode('span');
+      value.dataset.value = resource;
+      resourceValues[resource] = value;
+      root.append(value);
+    }
+    for (const workers of ['wood', 'food', 'gold', 'stone', 'villagers', 'idle']) {
+      const count = new DomNode('span');
+      count.dataset.workers = workers;
+      root.append(count);
+    }
+    const idleButton = new DomNode('button');
+    idleButton.className = 'idle-villager';
+    const ageShield = new DomNode('div');
+    ageShield.dataset.ageShield = '';
+    const ageText = new DomNode('div');
+    ageText.dataset.ageText = '';
+    const ageBar = new DomNode('div');
+    ageBar.className = 'age-bar';
+    const ageFill = new DomNode('div');
+    ageFill.className = 'age-fill';
+    root.append(idleButton, ageShield, ageText, ageBar, ageFill);
+
+    // The shipped resourcepanel geometry: AgeBar is 378 reference px wide.
+    const ui: UiAssets = {
+      base: '/imported/aoe2/ui/',
+      layouts: {
+        resourcepanel: {
+          viewPort: { xorigin: 0, yorigin: 0, width: 1750, height: 276, alignment: 'TopLeft' },
+          widgets: [{
+            Name: 'Background',
+            ViewPort: { xorigin: 0, yorigin: 0, width: 1750, height: 276, alignment: 'TopLeft' },
+            ChildWidgets: [{
+              Name: 'AgeBar',
+              ViewPort: { alignment: 'CentreLeft', xorigin: 1250, yorigin: 57, width: 378, height: 52 },
+            }],
+          }],
+        },
+      },
+      materials: {
+        'ButtonsShieldDark-AgeNormal': { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/dark-age.png' },
+      },
+      icons: { Units: {}, Buildings: {}, Techs: {} },
+    };
+    expect(widgetBox(ui.layouts.resourcepanel, 'Background', 'AgeBar')!.width).toBe(378);
+    // Uniform 24/64-em advance: 'Advancing to Feudal Age (64%)' = 29 glyphs = 696.
+    const glyphs: Record<string, GlyphArray> = {};
+    for (const char of 'Advancing to Feudal Age (64%)Dark') {
+      glyphs[String(char.codePointAt(0))] = [10, 10, 0, 0, 0, 0, 0, 0, 0, 24];
+    }
+    ui.sdfFont = { sourceSize: 64, pages: ['fonts/hud-msdf.png'], glyphs };
+
+    const sdfStyles = new Map<unknown, unknown>();
+    for (const element of [...Object.values(resourceValues), ageText]) {
+      sdfStyles.set(element, { size: 44, outline: 0.025, treatment: { threshold: 0.5, edgeScale: 1 } });
+    }
+    const drawn: Array<{ text: string; size: number }> = [];
+    const fakeHud = Object.create(Hud.prototype) as Hud;
+    Object.assign(fakeHud as unknown as Record<string, unknown>, {
+      ui,
+      root,
+      resourceValues,
+      sdfStyles,
+      sdfLabels: {
+        resize: () => {},
+        set: (element: DomNode, text: string, size: number) => { drawn.push({ text, size }); element.textContent = text; },
+      },
+    });
+
+    const state = createGame(440, FALLBACK_RULES);
+    const townCenter = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const totalTicks = FALLBACK_RULES.technologies['feudal-age'].researchSeconds / TICK_SECONDS;
+    townCenter.researching = { tech: 'feudal-age', remainingTicks: totalTicks * (1 - 0.649) };
+    const status = {
+      workers: { wood: 0, food: 0, gold: 0, stone: 0 },
+      villagers: 3,
+      idle: 0,
+      ageName: 'Dark Age',
+      ageShield: 'ButtonsShieldDark-AgeNormal',
+      ageProgress: 0,
+    };
+
+    // 64.9% through Feudal: the 29-char banner draws at the fitted PointSize.
+    fakeHud.updateResources(state, 1, status);
+    expect(drawn.at(-1)).toEqual({ text: 'Advancing to Feudal Age (64%)', size: 30 });
+    expect(696 * 30 / 64).toBeLessThanOrEqual(378 - 48); // >= 24 px clear at both ends
+    expect(ageBar.classList.contains('age-advancing')).toBe(true);
+
+    // Research done: the plain age name is back at the widget's own 44 pt.
+    townCenter.researching = undefined;
+    state.tick++; // the resources dirty-check signature keys on the tick
+    fakeHud.updateResources(state, 1, status);
+    expect(drawn.at(-1)).toEqual({ text: 'Dark Age', size: 44 });
+    expect(ageBar.classList.contains('age-advancing')).toBe(false);
   });
 });

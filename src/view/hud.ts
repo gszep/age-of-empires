@@ -13,7 +13,7 @@ import { materialUrl, iconUrl, ownedIconUrl, type ImportedHotkey, type PlayerCol
 import { placeCommands } from './command-grid';
 import { CommandTooltip, formatCommandAriaLabel, type CommandHelp, type CommandHelpStatKind } from './command-help';
 import { formatGlobalQueueTitle } from './global-queue';
-import { widgetBox } from './layout';
+import { widgetBox, type WidgetBox } from './layout';
 import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
 import { SetupScreen } from './setup-screen';
@@ -51,7 +51,7 @@ import { formatAttackStatTitle } from './unit-bonuses';
 import { renderEventFeed, type MilestoneEvent } from './event-feed';
 import { HotkeyGuideDialog } from './hotkey-guide';
 import { EcoHealthTracker } from './eco-health';
-import { activeAgeAdvance, formatAgeBannerText, formatAgeBannerTooltip } from './age-indicator';
+import { activeAgeAdvance, AGE_BANNER_POINT_SIZE, fittedAgeBannerPointSize, formatAgeBannerText, formatAgeBannerTooltip } from './age-indicator';
 import { formatQueueCancelTooltip } from './queue-progress';
 import { resourceSlotTooltips } from './eco-tooltips';
 import { describeIdleHudBanners } from './idle-banners';
@@ -411,6 +411,41 @@ export function civilizationSelection(state: {
   return { 1: state.players[1]!.civilization, 2: state.players[2]!.civilization };
 }
 
+/** One queue row of placed production portraits, in reference px: the DE
+ * capture `setTrainingQueue` places from measures 36 px portraits on this
+ * 70 px pitch. */
+const QUEUE_ROW_REFERENCE_PITCH = 70;
+
+/** Inline style for one placed box, in reference px scaled by `--ui-scale`. */
+function placedBoxStyle(box: WidgetBox): string {
+  const scaled = (value: number): string => `calc(${value}px * var(--ui-scale))`;
+  return `left:${scaled(box.left)};top:${scaled(box.top)};`
+    + (box.width ? `width:${scaled(box.width)};` : '') + (box.height ? `height:${scaled(box.height)};` : '');
+}
+
+/**
+ * The placed detail line's own row while a training or research progress is
+ * showing (#437). The reference parks extra status detail in
+ * `ObjectOwnerStance`, whose band `StatusLabel`'s `Creating %` /
+ * `Researching %` text also occupies — a long right-aligned line there (the
+ * Market's live `Buy/Sell: ...` rates) runs straight across it. With a live
+ * progress the line takes the row below the Progress bar and the first
+ * queue row instead, spanning to the Clipped right edge so even the
+ * longest detail fits its box. No widget geometry means the caller keeps
+ * the reference's stance placement.
+ */
+export function detailBoxBelowProgress(
+  clip: WidgetBox | undefined, progress: WidgetBox | undefined,
+): WidgetBox | undefined {
+  if (!clip || !progress) return undefined;
+  return {
+    left: progress.left,
+    top: progress.top + progress.height + 4 + QUEUE_ROW_REFERENCE_PITCH + 2,
+    width: clip.left + clip.width - progress.left,
+    height: 40,
+  };
+}
+
 export class Hud {
   wonders: WonderPanel;
   /** The in-game chat surface (#318): the translucent feed and Enter's box. */
@@ -510,7 +545,7 @@ export class Hud {
     for (const [selector, widget, fallback] of [
       ['[data-value="wood"]', 'WoodStorage', 34], ['[data-value="food"]', 'FoodStorage', 34],
       ['[data-value="gold"]', 'GoldStorage', 34], ['[data-value="stone"]', 'StoneStorage', 34],
-      ['[data-value="population"]', 'PopulationCount', 34], ['[data-age-text]', 'AgeTextLabel', 44],
+      ['[data-value="population"]', 'PopulationCount', 34], ['[data-age-text]', 'AgeTextLabel', AGE_BANNER_POINT_SIZE],
     ] as const) {
       const states = findWidget(ui?.layouts.resourcepanel?.widgets ?? [], widget)?.StateMaterials;
       const font = (states?.StateNormal ?? states?.UserState0)?.Font;
@@ -1882,10 +1917,7 @@ export class Hud {
    */
   private placedStyle(name: string): string {
     const box = widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', name);
-    if (!box) return '';
-    const scaled = (value: number): string => `calc(${value}px * var(--ui-scale))`;
-    return `left:${scaled(box.left)};top:${scaled(box.top)};`
-      + (box.width ? `width:${scaled(box.width)};` : '') + (box.height ? `height:${scaled(box.height)};` : '');
+    return box ? placedBoxStyle(box) : '';
   }
 
   setSelection(info: SelectionInfo | undefined): void {
@@ -2009,9 +2041,21 @@ export class Hud {
     // the portrait, the hit-point bar under it with the number beneath, the
     // owner's line in the top-right (`ObjectOwnerNameCulture`), any extra
     // status detail beneath it (`ObjectOwnerStance`), and the training or
-    // research bar where `StatusLabel` and `Progress` sit.
+    // research bar where `StatusLabel` and `Progress` sit. While a progress is
+    // showing the status detail takes its own row below the Progress bar
+    // (#437): the stance row is the StatusLabel's, and a long right-aligned
+    // line there runs straight across `Creating %` / `Researching %`.
     const at = (name: string): string => `class="placed-box" style="${this.placedStyle(name)}`;
     const detailWidget = info.ownerLabel ? 'ObjectOwnerStance' : 'ObjectOwnerNameCulture';
+    const detailBox = info.details.length && info.progress
+      ? detailBoxBelowProgress(
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped'),
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Progress'),
+      )
+      : undefined;
+    const detailAt = detailBox
+      ? `class="placed-box" style="${placedBoxStyle(detailBox)}`
+      : at(detailWidget);
     this.selectionPanel.innerHTML = `
       <div ${at('ObjectName')}"><div class="object-name">${info.name}</div></div>
       <div ${at('ObjectImage')}"><div class="portrait" style="background-image:${info.icon ?? 'none'}"></div></div>
@@ -2019,7 +2063,7 @@ export class Hud {
       <div ${at('HPProgress')}"><div class="hp-bar"><div class="hp-fill" style="width:${(fraction * 100).toFixed(1)}%;${info.hpColor ? `background:${info.hpColor}` : ''}"></div></div></div>
       <div ${at('ObjectHealth')}"><div class="object-hp">${hpText}</div></div>` : ''}
       ${info.ownerLabel ? `<div ${at('ObjectOwnerNameCulture')}">${ownerHtml}</div>` : ''}
-      ${info.details.length ? `<div ${at(detailWidget)}"><div class="object-detail">${info.details.join(' · ')}</div></div>` : ''}
+      ${info.details.length ? `<div ${detailAt}"><div class="object-detail${detailBox ? ' below-progress' : ''}">${info.details.join(' · ')}</div></div>` : ''}
       ${info.stats?.length ? `<div ${at('ObjectStats')}"><div class="object-stats">${info.stats.map(stat => `
         <div class="stat" title="${stat.title}"><span class="stat-icon" style="background-image:${this.ui ? `url('${this.ui.base}${stat.icon}')` : 'none'}"></span><span class="stat-value">${stat.value}</span></div>`).join('')}</div></div>` : ''}
       ${info.progress ? `
@@ -2321,9 +2365,9 @@ export class Hud {
     rows.filter(row => row.team === undefined).forEach(row => renderRow(row, panel));
   }
 
-  private setResourceText(element: HTMLElement, text: string): void {
+  private setResourceText(element: HTMLElement, text: string, size?: number): void {
     const style = this.sdfStyles.get(element)!;
-    this.sdfLabels.set(element, text, style.size, style.outline, style.color, style.treatment);
+    this.sdfLabels.set(element, text, size ?? style.size, style.outline, style.color, style.treatment);
   }
 
   updateResources(state: ReadonlyGameState, player: PlayerId, status?: ResourceStatus): void {
@@ -2396,7 +2440,16 @@ export class Hud {
     }
     const text = this.root.querySelector<HTMLElement>('[data-age-text]');
     const advancing = activeAgeAdvance(state, player);
-    if (text) this.setResourceText(text, formatAgeBannerText(state, player, status.ageName));
+    if (text) {
+      // #440: the 29-31 char advancing banners are wider than the AgeBar at
+      // the AgeTextLabel's own 44 pt and clip at both ends, so the PointSize
+      // is fitted to the bar's own width with clear margins either side.
+      const banner = formatAgeBannerText(state, player, status.ageName);
+      const base = this.sdfStyles.get(text)?.size ?? AGE_BANNER_POINT_SIZE;
+      this.setResourceText(text, banner, fittedAgeBannerPointSize(
+        banner, this.ui?.sdfFont,
+        widgetBox(this.ui?.layouts.resourcepanel, 'Background', 'AgeBar')?.width, base));
+    }
     const ageBar = this.root.querySelector<HTMLElement>('.age-bar');
     if (ageBar) {
       ageBar.classList.toggle('age-advancing', advancing !== undefined);
