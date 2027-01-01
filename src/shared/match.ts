@@ -8,7 +8,13 @@ import { observe } from '../sim/observe';
 import { assertSeatInvariant, isOccupied, occupiedSeats, playerFor } from '../sim/army-teams';
 import { synchronizationHash } from './checksum';
 import type { Command, GameMode, GameState, PlayerId } from '../sim/types';
-import { DEFAULT_GAME_SPEED, type HostMessage, type MatchSettings } from './protocol';
+import {
+  DEFAULT_GAME_SPEED,
+  TICK_HISTORY_LIMIT,
+  type HostMessage,
+  type MatchSettings,
+  type TickHostMessage,
+} from './protocol';
 import type { MatchSetup } from '../match-setup';
 import type { LiveController } from './live-controller';
 
@@ -35,6 +41,12 @@ export class SharedMatch {
   readonly liveController?: LiveController;
   private aiRoles: ReadonlyMap<PlayerId, CoopAiRole> = new Map();
   private pending: { player: PlayerId; command: Command; reject: (reason: string) => void }[] = [];
+  // Bounded rolling ring buffer of recent authoritative ticks for tiny command-log catch-up (#443).
+  private readonly history: (TickHostMessage | undefined)[] = new Array(TICK_HISTORY_LIMIT);
+  private historyHead = 0;
+  private historyCount = 0;
+  private historyGeneration = -1;
+
   constructor(public state: GameState, public setup?: MatchSetup, live?: LiveController | LiveControllerMap) {
     this.liveControllers = normalizeLiveControllers(live);
     this.liveController = this.liveControllers[2];
@@ -52,6 +64,55 @@ export class SharedMatch {
       ...assignTeamRoles(this.state, 1),
       ...assignTeamRoles(this.state, 2),
     ]);
+  }
+
+  /** Reset the rolling tick catch-up ring buffer (called on restart or state handover). */
+  clearHistory(): void {
+    this.history.fill(undefined);
+    this.historyHead = 0;
+    this.historyCount = 0;
+    this.historyGeneration = this.settings.generation;
+  }
+
+  /** Number of recent ticks currently retained for command-log catch-up. */
+  get historyLength(): number {
+    return this.historyCount;
+  }
+
+  /**
+   * Return the exact contiguous authoritative ticks `(fromTick, currentTick]`
+   * if the rolling ring buffer covers them for `generation`, or `undefined`
+   * when a snapshot resync is required.
+   */
+  ticksSince(fromTick: number, generation: number): TickHostMessage[] | undefined {
+    if (generation !== this.settings.generation) return undefined;
+    if (!Number.isInteger(fromTick) || fromTick < 0 || fromTick > this.state.tick) return undefined;
+    if (fromTick === this.state.tick) return [];
+    const needed = this.state.tick - fromTick;
+    if (needed > this.historyCount || this.historyGeneration !== generation) return undefined;
+    const out = new Array<TickHostMessage>(needed);
+    let idx = (this.historyHead - needed + TICK_HISTORY_LIMIT) % TICK_HISTORY_LIMIT;
+    for (let i = 0; i < needed; i++) {
+      const entry = this.history[idx];
+      if (!entry || entry.tick !== fromTick + 1 + i || entry.settings.generation !== generation) {
+        return undefined;
+      }
+      out[i] = entry;
+      idx = (idx + 1) % TICK_HISTORY_LIMIT;
+    }
+    return out;
+  }
+
+  private recordTick(message: TickHostMessage): void {
+    if (this.historyGeneration !== message.settings.generation) {
+      this.history.fill(undefined);
+      this.historyHead = 0;
+      this.historyCount = 0;
+      this.historyGeneration = message.settings.generation;
+    }
+    this.history[this.historyHead] = message;
+    this.historyHead = (this.historyHead + 1) % TICK_HISTORY_LIMIT;
+    if (this.historyCount < TICK_HISTORY_LIMIT) this.historyCount++;
   }
 
   controlledSeats(): (1 | 2)[] {
@@ -74,7 +135,7 @@ export class SharedMatch {
     return { type: 'snapshot', state: this.state, settings: this.settings, setup: this.setup };
   }
 
-  advance(): HostMessage {
+  advance(): TickHostMessage {
     const commands: Command[] = [];
     for (const entry of this.pending.splice(0)) {
       const result = applyCommand(this.state, entry.command);
@@ -114,10 +175,16 @@ export class SharedMatch {
       }
     }
     stepGame(this.state);
-    return {
-      type: 'tick', tick: this.state.tick, commands, settings: this.settings,
+    // Snapshot settings per tick so later pause/speed mutations never rewrite history entries.
+    const message: TickHostMessage = {
+      type: 'tick',
+      tick: this.state.tick,
+      commands,
+      settings: { ...this.settings },
       hash: this.state.tick % 100 === 0 ? synchronizationHash(this.state) : undefined,
     };
+    this.recordTick(message);
+    return message;
   }
 
   restart(seed: number, map: string, civilizations = { 1: playerFor(this.state, 1).civilization, 2: playerFor(this.state, 2).civilization },
@@ -134,6 +201,7 @@ export class SharedMatch {
     this.refreshRoles();
     this.pending = [];
     this.settings = { ...this.settings, paused: false, generation: this.settings.generation + 1 };
+    this.clearHistory();
   }
 
   /** Launch a validated 2–5 seat co-op campaign or 3v2/2v3 battle account in shared lockstep. */
@@ -157,5 +225,6 @@ export class SharedMatch {
     this.refreshRoles();
     this.pending = [];
     this.settings = { ...this.settings, paused: false, generation: this.settings.generation + 1 };
+    this.clearHistory();
   }
 }

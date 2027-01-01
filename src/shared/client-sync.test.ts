@@ -60,7 +60,7 @@ it('keeps matching JSON-wire command playback free of mismatch evidence', async 
   expect(client.stats.resyncs).toBe(0);
   expect(client.stats.lastChecksumMismatch).toBeUndefined();
   expect(synchronizationHash(client.state)).toBe(synchronizationHash(host));
-  expect(socket.sent).toEqual([{ type: 'join', version: SHARED_VERSION }, { type: 'ready' }]);
+  expect(socket.sent).toEqual([{ type: 'join', version: SHARED_VERSION, lean: true }, { type: 'ready' }]);
 });
 
 it('declines a malformed reset before replacing or acknowledging the current world', async () => {

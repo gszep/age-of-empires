@@ -223,7 +223,7 @@ describe('shared multiplayer lockstep pacing and ready gate (#375)', () => {
       const connected = client.connect();
       const socket = MockSocket.current;
       socket.onopen?.();
-      expect(socket.sent).toEqual([{ type: 'join', version: SHARED_VERSION, flowControl: true }]);
+      expect(socket.sent).toEqual([{ type: 'join', version: SHARED_VERSION, lean: true, flowControl: true }]);
 
       const settings = { paused: false, speed: 2, generation: 0 };
       socket.receive({ type: 'snapshot', state: host, settings });

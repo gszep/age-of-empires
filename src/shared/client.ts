@@ -1,9 +1,18 @@
 import { applyCommand, stepGame, type CommandResult } from '../sim/game';
 import { resolveTributeTransfers, type TributeTransfer } from '../sim/market';
 import { synchronizationHash } from './checksum';
-import { isAnimal, isUnit } from '../sim/data';
+import { isAnimal, isUnit, type GameRules } from '../sim/data';
 import type { Command, Entity, GameState, PlayerId, Point, Projectile } from '../sim/types';
-import { ACK_INTERVAL_TICKS, maxClientLeadTicks, SHARED_VERSION, type HostMessage, type MatchSettings, type SharedLiveSeatStatus } from './protocol';
+import {
+  ACK_INTERVAL_TICKS,
+  maxClientLeadTicks,
+  rulesTagOf,
+  SHARED_VERSION,
+  unpackBitArray,
+  type HostMessage,
+  type MatchSettings,
+  type SharedLiveSeatStatus,
+} from './protocol';
 import type { ChatAudience, ChatWire } from './chat';
 import { humanSeatsForLive } from '../launch-game';
 import { TickPlayback } from './playback';
@@ -111,11 +120,13 @@ export class SharedClient {
   private lastAckedTick = 0;
   private readyForInitialTicks = false;
   private pendingReady = false;
+  private cachedRules?: GameRules;
+  private cachedRulesTag?: string;
   private previousEntities = new Map<number, Point>();
   private previousProjectiles = new Map<number, Point>();
   private renderAlpha = 1;
   readonly stats = {
-    checks: 0, resyncs: 0, snapshots: 0, lastReason: '',
+    checks: 0, resyncs: 0, snapshots: 0, catchups: 0, lastReason: '',
     lastChecksumMismatch: undefined as ChecksumMismatch | undefined,
     maxQueuedTicks: 0, maxStepMs: 0, maxHashMs: 0,
     ticksApplied: 0, totalStepMs: 0, totalHashMs: 0,
@@ -145,6 +156,9 @@ export class SharedClient {
   }
 
   get pendingTicks(): number { return this.playback.pendingTicks; }
+
+  /** Current adaptive jitter buffer delay target in milliseconds. */
+  get playbackDelayMs(): number { return this.playback.targetDelayMs; }
 
   beginRender(now: number): void { this.renderAlpha = this.playback.alpha(now); }
 
@@ -257,6 +271,10 @@ export class SharedClient {
   }
 
   async connect(resume?: GameState, setup?: MatchSetup): Promise<void> {
+    if (resume?.rules) {
+      this.cachedRules = resume.rules;
+      this.cachedRulesTag = rulesTagOf(resume.rules);
+    }
     return new Promise(resolve => {
       const open = () => {
         if (this.closed) return;
@@ -266,15 +284,69 @@ export class SharedClient {
         else url.searchParams.set('player', String(this.player));
         const socket = this.socket = new WebSocket(url);
         socket.onopen = () => {
+          const resumeFrom = this.state && this.settings ? {
+            tick: this.state.tick,
+            generation: this.settings.generation,
+            matchSeed: this.state.matchSeed,
+            width: this.state.width,
+            height: this.state.height,
+          } : undefined;
           const payload = this.spectator
-            ? { type: 'join', version: SHARED_VERSION }
-            : { type: 'join', version: SHARED_VERSION, ...(this.flowControl ? { flowControl: true } : {}), resume, setup };
+            ? {
+                type: 'join',
+                version: SHARED_VERSION,
+                lean: true,
+                ...(this.cachedRulesTag ? { rulesTag: this.cachedRulesTag } : {}),
+                ...(resumeFrom ? { resumeFrom } : {}),
+              }
+            : {
+                type: 'join',
+                version: SHARED_VERSION,
+                lean: true,
+                ...(this.flowControl ? { flowControl: true } : {}),
+                ...(this.cachedRulesTag ? { rulesTag: this.cachedRulesTag } : {}),
+                ...(resumeFrom ? { resumeFrom } : {}),
+                resume,
+                setup,
+              };
           socket.send(JSON.stringify(payload));
           resume = undefined;
         };
         socket.onmessage = event => {
           const message = JSON.parse(event.data) as HostMessage;
           if (message.type === 'snapshot') {
+            if (message.rulesOmitted) {
+              if (!this.cachedRules) { this.resync('missing local rules', { forceFull: true }); return; }
+              message.state.rules = this.cachedRules;
+            }
+            if (message.staticMapOmitted) {
+              if (!this.state || this.state.width !== message.state.width || this.state.height !== message.state.height
+                || this.state.matchSeed !== message.state.matchSeed) {
+                this.resync('missing local map', { forceFull: true });
+                return;
+              }
+              message.state.terrain = this.state.terrain;
+              message.state.elevation = this.state.elevation;
+              if (this.state.landIds !== undefined) message.state.landIds = this.state.landIds;
+            }
+            if (message.packedVisibility) {
+              const vis = message.state.visibility as Record<string, Record<string, unknown> | undefined>;
+              for (const [seat, packed] of Object.entries(message.packedVisibility)) {
+                const pv = vis?.[seat];
+                if (!pv || !Number.isInteger(packed.length) || packed.length < 0) {
+                  this.onNotice?.('Invalid packed visibility in snapshot');
+                  socket.close();
+                  return;
+                }
+                const restored: Record<string, unknown> = {};
+                if (packed.explored !== undefined) restored.explored = unpackBitArray(packed.explored, packed.length);
+                if (packed.visible !== undefined) restored.visible = unpackBitArray(packed.visible, packed.length);
+                for (const key of Object.keys(pv)) {
+                  if (key !== 'explored' && key !== 'visible') restored[key] = pv[key];
+                }
+                vis[seat] = restored;
+              }
+            }
             try { assertSeatInvariant(message.state, false); }
             catch { this.onNotice?.('Invalid seat reference in snapshot'); socket.close(); return; }
             if (!validGameMode(message.state.mode)) { this.onNotice?.('Invalid game mode in snapshot'); socket.close(); return; }
@@ -288,10 +360,14 @@ export class SharedClient {
               || this.state.width !== message.state.width || this.state.height !== message.state.height
               || this.state.matchSeed !== message.state.matchSeed
               || (this.state.mode ?? 'random-map') !== (message.state.mode ?? 'random-map')
-              || this.state.terrain.some((tile, index) => tile !== message.state.terrain[index])
-              || this.state.elevation.some((level, index) => level !== message.state.elevation[index]);
+              || (!message.staticMapOmitted && (
+                this.state.terrain.some((tile, index) => tile !== message.state.terrain[index])
+                || this.state.elevation.some((level, index) => level !== message.state.elevation[index])
+              ));
             this.clearPlayback();
             this.state = message.state;
+            this.cachedRules = message.state.rules;
+            if (message.rulesTag) this.cachedRulesTag = message.rulesTag;
             this.setup = validMatchSetup(message.setup) ? message.setup : undefined;
             this.receivedTick = this.state.tick;
             this.lastAckedTick = this.state.tick;
@@ -315,9 +391,52 @@ export class SharedClient {
             this.onNotice?.(`Connected as ${roleLabel}${this.settings.paused ? ' — match paused (F3)' : ''}`);
             this.scheduleLiveStatusRefresh();
             resolve();
+          } else if (message.type === 'catchup') {
+            if (!this.state || !this.settings || message.generation !== this.settings.generation
+              || message.fromTick !== this.state.tick || !Array.isArray(message.ticks)) {
+              this.resync('catchup mismatch', { forceFull: true });
+              return;
+            }
+            let expected = this.state.tick;
+            for (const entry of message.ticks) {
+              if (entry.type !== 'tick' || entry.tick !== expected + 1 || entry.settings.generation !== message.generation) {
+                this.resync('invalid catchup sequence', { forceFull: true });
+                return;
+              }
+              expected = entry.tick;
+            }
+            this.clearPlayback();
+            this.receivedTick = this.state.tick;
+            this.lastAckedTick = this.state.tick;
+            const now = performance.now();
+            for (const entry of message.ticks) {
+              this.receivedTick = entry.tick;
+              this.playback.enqueue(entry, now);
+            }
+            this.stats.maxQueuedTicks = Math.max(this.stats.maxQueuedTicks, this.pendingTicks);
+            this.settings = message.settings;
+            this.connected = true;
+            this.syncing = false;
+            this.stats.catchups++;
+            if (!this.flowControl) {
+              socket.send(JSON.stringify({ type: 'ready' }));
+            } else if (this.readyForInitialTicks) {
+              socket.send(JSON.stringify({ type: 'ready', tick: this.state.tick }));
+            } else {
+              this.pendingReady = true;
+            }
+            this.onSettings?.(this.settings);
+            if (message.ticks.length > 0) this.schedulePump(0);
+            const roleLabel = this.spectator ? 'spectator' : `player ${this.player}`;
+            this.onNotice?.(`Connected as ${roleLabel}${this.settings.paused ? ' — match paused (F3)' : ''}`);
+            this.scheduleLiveStatusRefresh();
+            resolve();
           } else if ((message.type === 'tick' || message.type === 'settings') && !this.syncing) {
             if (message.type === 'tick') {
-              if (message.tick !== this.receivedTick + 1 || message.settings.generation !== this.settings.generation) { this.resync('tick gap'); return; }
+              if (message.tick !== this.receivedTick + 1 || message.settings.generation !== this.settings.generation) {
+                this.resync('tick gap', { allowCatchup: message.settings.generation === this.settings.generation });
+                return;
+              }
               this.receivedTick = message.tick;
             }
             this.playback.enqueue(message, performance.now());
@@ -346,14 +465,21 @@ export class SharedClient {
     });
   }
 
-  private resync(reason: string): void {
+  private resync(reason: string, options?: { allowCatchup?: boolean; forceFull?: boolean }): void {
     this.syncing = true;
     this.clearPlayback();
     this.stats.resyncs++;
     this.stats.lastReason = reason;
     console.warn(`[shared] resync: ${reason}`);
     this.onNotice?.('Synchronizing match…');
-    this.socket?.send(JSON.stringify({ type: 'resync' }));
+    const payload: Record<string, unknown> = { type: 'resync' };
+    if (options?.forceFull) {
+      payload.forceFull = true;
+    } else if (options?.allowCatchup && this.state && this.settings) {
+      payload.fromTick = this.state.tick;
+      payload.generation = this.settings.generation;
+    }
+    this.socket?.send(JSON.stringify(payload));
   }
 
   requestResync(): void {

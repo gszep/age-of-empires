@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Plugin } from 'vite';
-import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS } from '../sim/data';
+import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS, type GameRules } from '../sim/data';
 import { humanSeatsForLive, launchHumanGame, LaunchError } from '../launch-game';
 import { launchSeed, MAX_MAP_SEED, validGameMode, validMatchSetup } from '../match-setup';
 import { validateBattleAccount, type BattleAccountSpec } from '../sim/battle-account';
@@ -16,14 +16,29 @@ import { assertSeatInvariant, playerFor, sameSide, teamOfSeat } from '../sim/arm
 import { FlareRateLimiter, validateFlareCoords } from './flare';
 import { validateCommand } from '../protocol/validate';
 import { observe, describeObservation } from '../sim/observe';
-import type { PlayerId } from '../sim/types';
+import type { GameState, PlayerId } from '../sim/types';
 import { SharedMatch, type LiveControllerMap } from './match';
 import { CHAT_PER_SECOND, ChatRateWindow, chatAudienceOf, chatDeliveredTo, sanitizeChatText, type ChatWire } from './chat';
-import { CLIENT_READY_TIMEOUT_MS, CLIENT_STALL_TIMEOUT_MS, maxClientLeadTicks, SHARED_CHECKPOINT_VERSION, SHARED_SPEEDS, SHARED_VERSION, type HostMessage, type SharedLiveSeatStatus } from './protocol';
+import {
+  CLIENT_READY_TIMEOUT_MS,
+  CLIENT_STALL_TIMEOUT_MS,
+  maxClientLeadTicks,
+  packBitArray,
+  rulesTagOf,
+  SHARED_CHECKPOINT_VERSION,
+  SHARED_SPEEDS,
+  SHARED_VERSION,
+  type HostMessage,
+  type PackedSeatVisibility,
+  type SharedLiveSeatStatus,
+} from './protocol';
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
 import { LiveController, type LiveControllerOptions, type LiveControllerStatus } from './live-controller';
 import { LiveAiMindStore } from './live-mind';
+
+/** Periodic autosave cadence during active play (ms). Lifecycle transitions and pauses save promptly. */
+export const PERIODIC_SAVE_INTERVAL_MS = 60_000;
 
 /** EX_CONFIG: retrying cannot repair a saved match; leave it for its owner. */
 export class SharedCheckpointError extends Error {
@@ -67,6 +82,212 @@ interface PlayerFlowState {
   blockedSince: number | null;
 }
 
+interface PeerSyncState {
+  lean: boolean;
+  hasRules: boolean;
+  generation: number;
+  matchSeed: number;
+  width: number;
+  height: number;
+  hasMapGeometry: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Fast cached JSON serialization for immutable rules, static grids, and bitsets (#443)
+// ---------------------------------------------------------------------------
+interface CachedStaticArrayJson {
+  readonly length: number;
+  readonly s0: unknown;
+  readonly s1: unknown;
+  readonly sm: unknown;
+  readonly sl: unknown;
+  readonly json: string;
+}
+const staticArrayJsonCache = new WeakMap<unknown[], CachedStaticArrayJson>();
+let bitJsonScratch = Buffer.allocUnsafe(0);
+
+function cachedStaticArrayJson(arr: unknown[]): string {
+  const len = arr.length;
+  if (len <= 256) return JSON.stringify(arr);
+  const mid = len >> 1;
+  const last = len - 1;
+  const cached = staticArrayJsonCache.get(arr);
+  if (cached !== undefined && cached.length === len
+    && cached.s0 === arr[0] && cached.s1 === arr[1]
+    && cached.sm === arr[mid] && cached.sl === arr[last]) {
+    return cached.json;
+  }
+  const json = JSON.stringify(arr);
+  staticArrayJsonCache.set(arr, {
+    length: len, s0: arr[0], s1: arr[1], sm: arr[mid], sl: arr[last], json,
+  });
+  return json;
+}
+
+function fastBitArrayJson(arr: readonly unknown[]): string | undefined {
+  const n = arr.length;
+  if (n === 0) return '[]';
+  const need = n * 2 + 1;
+  if (bitJsonScratch.length < need) bitJsonScratch = Buffer.allocUnsafe(need);
+  const buf = bitJsonScratch;
+  const v0 = arr[0];
+  if (v0 !== 0 && v0 !== 1) return undefined;
+  buf[0] = 91; // '['
+  buf[1] = 48 + v0;
+  let p = 2;
+  for (let i = 1; i < n; i++) {
+    const v = arr[i];
+    if (v !== 0 && v !== 1) return undefined;
+    buf[p++] = 44; // ','
+    buf[p++] = 48 + v;
+  }
+  buf[p++] = 93; // ']'
+  return buf.toString('latin1', 0, p);
+}
+
+export interface StateSerializeOptions {
+  omitRules?: boolean;
+  omitStaticMap?: boolean;
+  packVisibility?: boolean;
+}
+
+/**
+ * Serialize `GameState` preserving exact `Object.keys` order while reusing
+ * pre-serialized `rulesJson`, WeakMap-cached static grid JSON (`terrain`,
+ * `elevation`, `landIds`), and fast bit-array / packed-bitset encoders.
+ * When all options are false, output is byte-for-byte identical to `JSON.stringify(state)`.
+ */
+export function serializeStateJson(
+  state: GameState,
+  rulesRef: GameRules,
+  rulesJson: string,
+  options: StateSerializeOptions = {},
+): { stateJson: string; packedVisibility?: Record<string, PackedSeatVisibility> } {
+  const { omitRules = false, omitStaticMap = false, packVisibility = false } = options;
+  const rec = state as unknown as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  const parts: string[] = ['{'];
+  let first = true;
+  let packedVisibility: Record<string, PackedSeatVisibility> | undefined;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const val = rec[key];
+    if (val === undefined) continue;
+    if (key === 'rules') {
+      if (omitRules) continue;
+      if (!first) parts.push(',');
+      first = false;
+      parts.push('"rules":', val === rulesRef ? rulesJson : JSON.stringify(val));
+      continue;
+    }
+    if ((key === 'terrain' || key === 'elevation' || key === 'landIds') && Array.isArray(val)) {
+      if (omitStaticMap) continue;
+      if (!first) parts.push(',');
+      first = false;
+      parts.push(JSON.stringify(key), ':', cachedStaticArrayJson(val));
+      continue;
+    }
+    if (key === 'visibility' && val !== null && typeof val === 'object' && !Array.isArray(val)) {
+      if (!first) parts.push(',');
+      first = false;
+      parts.push('"visibility":{');
+      const visRec = val as Record<string, unknown>;
+      const seatKeys = Object.keys(visRec);
+      let firstSeat = true;
+      for (let si = 0; si < seatKeys.length; si++) {
+        const sk = seatKeys[si];
+        const pv = visRec[sk];
+        if (pv === undefined) continue;
+        if (!firstSeat) parts.push(',');
+        firstSeat = false;
+        parts.push(JSON.stringify(sk), ':');
+        if (pv === null || typeof pv !== 'object' || Array.isArray(pv)) {
+          parts.push(JSON.stringify(pv));
+          continue;
+        }
+        parts.push('{');
+        const pvRec = pv as Record<string, unknown>;
+        const pvKeys = Object.keys(pvRec);
+        let firstPv = true;
+        for (let pi = 0; pi < pvKeys.length; pi++) {
+          const pk = pvKeys[pi];
+          const pval = pvRec[pk];
+          if (pval === undefined) continue;
+          if ((pk === 'explored' || pk === 'visible') && Array.isArray(pval)) {
+            if (packVisibility) {
+              const packed = packBitArray(pval);
+              if (packed !== undefined) {
+                packedVisibility ??= {};
+                const seatPacked = packedVisibility[sk] ?? (packedVisibility[sk] = { length: pval.length });
+                if (pk === 'explored') seatPacked.explored = packed;
+                else seatPacked.visible = packed;
+                continue;
+              }
+            } else {
+              const fast = fastBitArrayJson(pval);
+              if (fast !== undefined) {
+                if (!firstPv) parts.push(',');
+                firstPv = false;
+                parts.push(pk === 'explored' ? '"explored":' : '"visible":', fast);
+                continue;
+              }
+            }
+          }
+          if (!firstPv) parts.push(',');
+          firstPv = false;
+          parts.push(JSON.stringify(pk), ':', JSON.stringify(pval));
+        }
+        parts.push('}');
+      }
+      parts.push('}');
+      continue;
+    }
+    if (!first) parts.push(',');
+    first = false;
+    parts.push(JSON.stringify(key), ':', JSON.stringify(val));
+  }
+  parts.push('}');
+  return { stateJson: parts.join(''), packedVisibility };
+}
+
+export interface SnapshotWireOptions {
+  lean?: boolean;
+  omitRules?: boolean;
+  omitStaticMap?: boolean;
+}
+
+/** Serialize a `snapshot` wire packet with optional lean omissions (#443). */
+export function serializeSnapshotWire(
+  match: SharedMatch,
+  rulesRef: GameRules,
+  rulesJson: string,
+  rulesTag: string,
+  options: SnapshotWireOptions = {},
+): string {
+  const lean = options.lean === true;
+  const omitRules = lean && options.omitRules === true;
+  const omitStaticMap = lean && options.omitStaticMap === true;
+  const { stateJson, packedVisibility } = serializeStateJson(match.state, rulesRef, rulesJson, {
+    omitRules,
+    omitStaticMap,
+    packVisibility: lean,
+  });
+  const parts: string[] = [
+    '{"type":"snapshot","state":', stateJson,
+    ',"settings":', JSON.stringify(match.settings),
+  ];
+  if (match.setup !== undefined) parts.push(',"setup":', JSON.stringify(match.setup));
+  if (lean) {
+    if (omitRules) parts.push(',"rulesOmitted":true');
+    else parts.push(',"rulesTag":', JSON.stringify(rulesTag));
+    if (omitStaticMap) parts.push(',"staticMapOmitted":true');
+    if (packedVisibility) parts.push(',"packedVisibility":', JSON.stringify(packedVisibility));
+  }
+  parts.push('}');
+  return parts.join('');
+}
+
 export function sharedMatchPlugin(
   root: string,
   checkpointPath = resolve(root, '.local/shared-match.json'),
@@ -80,7 +301,9 @@ export function sharedMatchPlugin(
     configureServer(server) {
       const manifest = resolve(root, 'public/imported/aoe2/manifest.json');
       const rules = existsSync(manifest) ? rulesFromManifest(JSON.parse(readFileSync(manifest, 'utf8'))) : FALLBACK_RULES;
-      const rulesHash = createHash('sha256').update(JSON.stringify(rules)).digest('hex');
+      const rulesJson = JSON.stringify(rules);
+      const rulesHash = createHash('sha256').update(rulesJson).digest('hex');
+      const rulesTag = rulesTagOf(rules, rulesJson);
       const checkpoint = checkpointPath;
       const explicitSeats = liveControllerOptions?.seats;
       const seatOptions: Partial<Record<1 | 2, SharedLiveSeatOptions>> = explicitSeats
@@ -170,6 +393,7 @@ export function sharedMatchPlugin(
       // no place in the tick stream, the checkpoint or any hash.
       const chatWindows = new Map<WebSocket, ChatRateWindow>();
       const spectators = new Set<WebSocket>();
+      const peerSync = new Map<WebSocket, PeerSyncState>();
       const allViewers = () => [...players.keys(), ...spectators];
       const hasActiveViewers = () => players.size > 0 || (dualAgents && spectators.size > 0);
       const updateLiveActivity = () => {
@@ -213,25 +437,71 @@ export function sharedMatchPlugin(
         }
         return blocked;
       };
+      const sendSnapshot = (socket: WebSocket) => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const peer = peerSync.get(socket);
+        const lean = peer?.lean === true;
+        const omitRules = lean && peer.hasRules;
+        const sameMap = lean && peer.hasMapGeometry
+          && peer.generation === match.settings.generation
+          && peer.matchSeed === match.state.matchSeed
+          && peer.width === match.state.width
+          && peer.height === match.state.height;
+        const data = serializeSnapshotWire(match, rules, rulesJson, rulesTag, {
+          lean,
+          omitRules,
+          omitStaticMap: sameMap,
+        });
+        snapshotBytes.set(socket, Buffer.byteLength(data));
+        const flow = flowStates.get(socket);
+        if (flow) {
+          flow.ackedTick = match.state.tick;
+          flow.awaitingReadySince = performance.now();
+          flow.blockedSince = null;
+        }
+        if (peer) {
+          peer.hasRules = true;
+          peer.hasMapGeometry = true;
+          peer.generation = match.settings.generation;
+          peer.matchSeed = match.state.matchSeed;
+          peer.width = match.state.width;
+          peer.height = match.state.height;
+        }
+        socket.send(data, { compress: true });
+      };
+      const trySendCatchup = (socket: WebSocket, fromTick: number, generation: number): boolean => {
+        if (socket.readyState !== WebSocket.OPEN) return false;
+        const ticks = match.ticksSince(fromTick, generation);
+        if (ticks === undefined) return false;
+        const packet: HostMessage = {
+          type: 'catchup',
+          generation,
+          fromTick,
+          ticks,
+          settings: { ...match.settings },
+        };
+        const data = JSON.stringify(packet);
+        const flow = flowStates.get(socket);
+        if (flow) {
+          flow.ackedTick = fromTick;
+          flow.awaitingReadySince = performance.now();
+          flow.blockedSince = null;
+        }
+        socket.send(data, { compress: Buffer.byteLength(data) >= 1024 });
+        return true;
+      };
       const send = (socket: WebSocket, message: HostMessage) => {
         if (socket.readyState !== WebSocket.OPEN) return;
-        const data = JSON.stringify(message);
-        // A surveyed-map snapshot can exceed the ordinary tick-backlog budget.
-        // Keep its allowance until the browser acknowledges receiving it.
         if (message.type === 'snapshot') {
-          snapshotBytes.set(socket, Buffer.byteLength(data));
-          const flow = flowStates.get(socket);
-          if (flow) {
-            flow.ackedTick = message.state.tick;
-            flow.awaitingReadySince = performance.now();
-            flow.blockedSince = null;
-          }
+          sendSnapshot(socket);
+          return;
         }
-        socket.send(data, { compress: message.type === 'snapshot' });
+        const data = JSON.stringify(message);
+        socket.send(data, { compress: false });
       };
       const broadcast = (message: HostMessage) => {
         if (message.type === 'snapshot') {
-          for (const socket of allViewers()) send(socket, message);
+          for (const socket of allViewers()) sendSnapshot(socket);
           return;
         }
         const data = JSON.stringify(message);
@@ -252,9 +522,23 @@ export function sharedMatchPlugin(
       let lastSavedPaused: boolean | undefined;
       let lastSavedSpeed: number | undefined;
       let asyncSaveInFlight = false;
+      let periodicSaveScheduled = false;
       const checkpointPayload = () => {
-        const { rules: _rules, ...state } = match.state;
-        return JSON.stringify({ version: SHARED_CHECKPOINT_VERSION, rulesHash, state, settings: match.settings, humanTwo: match.humanTwo, setup: match.setup });
+        const { stateJson } = serializeStateJson(match.state, rules, rulesJson, {
+          omitRules: true,
+          omitStaticMap: false,
+          packVisibility: false,
+        });
+        const parts: string[] = [
+          '{"version":', String(SHARED_CHECKPOINT_VERSION),
+          ',"rulesHash":', JSON.stringify(rulesHash),
+          ',"state":', stateJson,
+          ',"settings":', JSON.stringify(match.settings),
+          ',"humanTwo":', JSON.stringify(match.humanTwo),
+        ];
+        if (match.setup !== undefined) parts.push(',"setup":', JSON.stringify(match.setup));
+        parts.push('}');
+        return parts.join('');
       };
       const markSaved = () => {
         lastSavedTick = match.state.tick;
@@ -277,16 +561,23 @@ export function sharedMatchPlugin(
         markSaved();
       };
       const savePeriodic = () => {
-        if (pristine || asyncSaveInFlight || !checkpointDirty()) return;
-        asyncSaveInFlight = true;
-        const payload = checkpointPayload();
-        markSaved();
-        const tmp = `${checkpoint}.async.tmp`;
-        void mkdir(resolve(root, '.local'), { recursive: true })
-          .then(() => writeFile(tmp, payload))
-          .then(() => rename(tmp, checkpoint))
-          .catch(() => { lastSavedTick = -1; })
-          .finally(() => { asyncSaveInFlight = false; });
+        if (pristine || asyncSaveInFlight || periodicSaveScheduled || !checkpointDirty()) return;
+        periodicSaveScheduled = true;
+        // Defer off active tick/timer bursts onto the next check phase so
+        // checkpoint assembly never blocks an in-flight tick broadcast (#443).
+        setImmediate(() => {
+          periodicSaveScheduled = false;
+          if (pristine || asyncSaveInFlight || !checkpointDirty()) return;
+          asyncSaveInFlight = true;
+          const payload = checkpointPayload();
+          markSaved();
+          const tmp = `${checkpoint}.async.tmp`;
+          void mkdir(resolve(root, '.local'), { recursive: true })
+            .then(() => writeFile(tmp, payload))
+            .then(() => rename(tmp, checkpoint))
+            .catch(() => { lastSavedTick = -1; })
+            .finally(() => { asyncSaveInFlight = false; });
+        });
       };
       const seatStatusFor = (seat: 1 | 2): SharedLiveSeatStatus | undefined => {
         const info = seatOptions[seat]?.seat;
@@ -301,6 +592,58 @@ export function sharedMatchPlugin(
           requestsUsed: info.requestsUsed(),
           requestLimit: info.requestLimit,
         };
+      };
+      const initPeerSync = (ws: WebSocket, message: Record<string, unknown>, resumeRulesMatched: boolean): { peer: PeerSyncState; caughtUp: boolean } => {
+        const lean = message.lean === true;
+        const hasRules = lean && (message.rulesTag === rulesTag || resumeRulesMatched);
+        const peer: PeerSyncState = {
+          lean,
+          hasRules,
+          generation: -1,
+          matchSeed: -1,
+          width: -1,
+          height: -1,
+          hasMapGeometry: false,
+        };
+        peerSync.set(ws, peer);
+        const resumeFrom = message.resumeFrom as Record<string, unknown> | undefined;
+        if (lean && resumeFrom && typeof resumeFrom === 'object'
+          && Number.isInteger(resumeFrom.generation)
+          && Number.isInteger(resumeFrom.matchSeed)
+          && Number.isInteger(resumeFrom.width)
+          && Number.isInteger(resumeFrom.height)) {
+          const sameMap = resumeFrom.generation === match.settings.generation
+            && resumeFrom.matchSeed === match.state.matchSeed
+            && resumeFrom.width === match.state.width
+            && resumeFrom.height === match.state.height;
+          if (sameMap) {
+            peer.hasMapGeometry = true;
+            peer.generation = match.settings.generation;
+            peer.matchSeed = match.state.matchSeed;
+            peer.width = match.state.width;
+            peer.height = match.state.height;
+            if (hasRules && Number.isInteger(resumeFrom.tick)
+              && trySendCatchup(ws, resumeFrom.tick as number, resumeFrom.generation as number)) {
+              return { peer, caughtUp: true };
+            }
+          }
+        }
+        return { peer, caughtUp: false };
+      };
+      const handleResync = (ws: WebSocket, message: Record<string, unknown>) => {
+        const peer = peerSync.get(ws);
+        if (peer?.lean) {
+          if (message.forceFull === true) {
+            peer.hasRules = false;
+            peer.hasMapGeometry = false;
+          } else if (Number.isInteger(message.fromTick) && Number.isInteger(message.generation)
+            && trySendCatchup(ws, message.fromTick as number, message.generation as number)) {
+            sendLiveFailure(ws);
+            return;
+          }
+        }
+        sendSnapshot(ws);
+        sendLiveFailure(ws);
       };
       server.middlewares.use('/__match/config', (_req, res) => {
         res.setHeader('Content-Type', 'application/json');
@@ -432,21 +775,24 @@ export function sharedMatchPlugin(
                   if (dualAgents) pristine = false;
                   spectators.add(ws);
                   updateLiveActivity();
-                  send(ws, match.snapshot());
+                  const { caughtUp } = initPeerSync(ws, message, false);
+                  if (!caughtUp) sendSnapshot(ws);
                   sendLiveFailure(ws);
                   if (dualAgents) save();
                   return;
                 }
                 if (!spectators.has(ws)) return;
                 if (message.type === 'ready') { snapshotBytes.delete(ws); return; }
-                if (message.type === 'resync') { send(ws, match.snapshot()); sendLiveFailure(ws); return; }
+                if (message.type === 'resync') { handleResync(ws, message); return; }
                 if (message.type === 'command') { error('Spectators cannot issue commands'); return; }
                 if (message.type === 'settings') {
                   if (!dualAgents) { error('Spectators cannot change match settings'); return; }
+                  const wasPaused = match.settings.paused;
                   if (typeof message.paused === 'boolean') match.settings.paused = message.paused;
                   if (Number.isInteger(message.speed) && message.speed >= 0 && message.speed < SHARED_SPEEDS.length) match.settings.speed = message.speed;
                   updateLiveActivity();
                   broadcast({ type: 'settings', settings: match.settings });
+                  if (!wasPaused && match.settings.paused) savePeriodic();
                   if (message.paused === false) sendLiveFailure(ws);
                   return;
                 }
@@ -486,6 +832,7 @@ export function sharedMatchPlugin(
                 if (pristine && player === 1 && profile2 && resume && resume.players?.[2]?.civilization !== profile2) {
                   error('Live player 2 requires Britons'); return;
                 }
+                let resumeRulesMatched = false;
                 if (pristine && player === 1 && resume && Number.isInteger(resume.tick)
                   && Array.isArray(resume.entities) && resume.players && resume.visibility
                   && createHash('sha256').update(JSON.stringify(resume.rules)).digest('hex') === rulesHash) {
@@ -493,6 +840,8 @@ export function sharedMatchPlugin(
                   catch { error('Invalid seat reference in resume'); return; }
                   match.state = { ...resume, rules };
                   match.setup = validMatchSetup(message.setup) ? message.setup : undefined;
+                  match.clearHistory();
+                  resumeRulesMatched = true;
                 }
                 pristine = false;
                 players.set(ws, player);
@@ -506,7 +855,8 @@ export function sharedMatchPlugin(
                 }
                 if (player === 2) match.humanTwo = true;
                 updateLiveActivity();
-                send(ws, match.snapshot());
+                const { caughtUp } = initPeerSync(ws, message, resumeRulesMatched);
+                if (!caughtUp) sendSnapshot(ws);
                 sendLiveFailure(ws);
                 save();
                 return;
@@ -536,7 +886,7 @@ export function sharedMatchPlugin(
                 }
                 return;
               }
-              if (message.type === 'resync') { send(ws, match.snapshot()); sendLiveFailure(ws); return; }
+              if (message.type === 'resync') { handleResync(ws, message); return; }
               if (message.type === 'command') {
                 if (!validateCommand(message.command)) { error('Invalid command'); return; }
                 match.enqueue(player, message.command, error);
@@ -565,10 +915,12 @@ export function sharedMatchPlugin(
                     send(peer, { type: 'chat', chat });
                 }
               } else if (message.type === 'settings') {
+                const wasPaused = match.settings.paused;
                 if (typeof message.paused === 'boolean') match.settings.paused = message.paused;
                 if (Number.isInteger(message.speed) && message.speed >= 0 && message.speed < SHARED_SPEEDS.length) match.settings.speed = message.speed;
                 updateLiveActivity();
                 broadcast({ type: 'settings', settings: match.settings });
+                if (!wasPaused && match.settings.paused) savePeriodic();
                 if (message.paused === false) sendLiveFailure(ws);
               } else if (message.type === 'restart' && player === 1) {
                 if (!validMatchSetup(message)) { error('Invalid map or seed'); return; }
@@ -610,6 +962,7 @@ export function sharedMatchPlugin(
             } catch (cause) { error(cause instanceof LaunchError ? cause.message : 'Invalid match message'); }
           });
           ws.on('close', () => {
+            peerSync.delete(ws);
             if (spectators.has(ws)) {
               spectators.delete(ws);
               snapshotBytes.delete(ws);
@@ -676,10 +1029,11 @@ export function sharedMatchPlugin(
         }
         updateLiveActivity();
       }, 16);
-      // Periodic autosave runs every 15 s asynchronously and skips unchanged
-      // paused states so large 5-seat checkpoints never stall the tick loop (#423).
-      // Lifecycle transitions (join, close, restart, shutdown) still save synchronously.
-      const saver = setInterval(savePeriodic, 15_000);
+      // Periodic autosave runs every 60 s off the tick timer via setImmediate +
+      // async I/O (and immediately when paused) so large 5-seat checkpoints
+      // never stall active ticks (#423, #443). Lifecycle transitions and
+      // shutdown still perform an atomic synchronous save().
+      const saver = setInterval(savePeriodic, PERIODIC_SAVE_INTERVAL_MS);
       cleanup = () => {
         clearInterval(timer);
         clearInterval(saver);
@@ -689,6 +1043,7 @@ export function sharedMatchPlugin(
         for (const socket of sockets.clients) socket.terminate();
         players.clear();
         spectators.clear();
+        peerSync.clear();
         chatWindows.clear();
         snapshotBytes.clear();
         flowStates.clear();

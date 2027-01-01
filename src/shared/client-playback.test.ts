@@ -4,6 +4,7 @@ import type { Command } from '../sim/types';
 import { TICK_SECONDS } from '../sim/data';
 import { SharedClient } from './client';
 import { synchronizationHash } from './checksum';
+import { PLAYBACK_BUDGET_MS, PLAYBACK_DELAY_MS } from './playback';
 import { SHARED_SPEEDS, type HostMessage, type MatchSettings } from './protocol';
 
 /** Real SharedClient scheduler, fake browser task queue. Socket arrivals keep
@@ -80,7 +81,7 @@ async function stream(cost: number) {
   const applied: { tick: number; at: number; settings: MatchSettings }[] = [];
   client.onSettings = value => {
     applied.push({ tick: client.state.tick, at: clock.now, settings: value });
-    clock.now += cost; // Included in drain's budget, even at exactly 4 ms.
+    clock.now += cost; // Included in drain's budget.
   };
   function sendTick(at: number, speed = 2): void {
     const commands: Command[] = host.tick % 25 === 0 ? [
@@ -151,37 +152,38 @@ for (const cost of [0, 1, 4]) {
       run.verify();
       const latency = run.latencies(burstAt + 1500, burstAt + 2900);
       expect(latency.length).toBeGreaterThan(40);
-      expect(Math.max(...latency)).toBeLessThanOrEqual(100 + 2 * interval(2) + cost);
-      expect(Math.min(...latency)).toBeGreaterThanOrEqual(100 - interval(2));
+      expect(Math.max(...latency)).toBeLessThanOrEqual(PLAYBACK_DELAY_MS + 2 * interval(2) + cost);
+      expect(Math.min(...latency)).toBeGreaterThanOrEqual(PLAYBACK_DELAY_MS - interval(2));
       expect(heartbeats).toBe(Math.floor((burstAt + 3000) / 16));
-      expect(maxHeartbeatGap).toBeLessThanOrEqual(16 + cost);
+      const maxBatchMs = cost === 0 ? 0 : Math.ceil(PLAYBACK_BUDGET_MS / cost) * cost;
+      expect(maxHeartbeatGap).toBeLessThanOrEqual(16 + maxBatchMs);
       console.info(JSON.stringify({ scenario: initial ? 'snapshot' : 'mid-stream', cost,
         steadyLatencyMs: [Math.min(...latency), Math.max(...latency)], maxHeartbeatGap }));
     });
   }
 }
 
-it('retains a healthy 100ms buffer at 10x, including many settings messages', async () => {
+it('retains a healthy low-latency buffer at 10x, including many settings messages', async () => {
   const run = await stream(0);
   for (let at = 0; at <= 300; at += 5) {
     run.sendTick(at, 5);
     run.sendSettings(at, 5);
   }
-  run.clock.run(99);
+  run.clock.run(PLAYBACK_DELAY_MS - 1);
   expect(run.applied).toEqual([]);
-  expect(run.client.pendingTicks).toBe(20);
+  expect(run.client.pendingTicks).toBe(Math.floor(PLAYBACK_DELAY_MS / 5));
   run.clock.run(1000);
   run.verify();
-  for (const latency of run.latencies(0, 300)) expect(latency).toBeCloseTo(100, 6);
+  for (const latency of run.latencies(0, 300)) expect(latency).toBeCloseTo(PLAYBACK_DELAY_MS, 6);
 });
 
-it('absorbs normal arrival jitter at 1.7x without accelerating the healthy timeline', async () => {
+it('absorbs normal LAN arrival jitter at 1.7x without accelerating the healthy timeline', async () => {
   const run = await stream(4);
   for (let i = 0; i < 40; i++) run.sendTick(i * interval(2) + (i % 3) * 7);
   run.clock.run(2000);
   run.verify();
   for (let i = 0; i < run.applied.length; i++) {
-    expect(run.applied[i].at).toBeCloseTo(100 + i * interval(2), 6);
+    expect(run.applied[i].at).toBeCloseTo(PLAYBACK_DELAY_MS + i * interval(2), 6);
   }
 });
 
@@ -202,6 +204,6 @@ it('recovers an event-loop stall, speed transitions and pause/resume without cha
   expect(run.client.pendingTicks).toBe(0);
   run.clock.run(6000);
   run.verify();
-  for (const latency of run.latencies(4000, 5200)) expect(latency).toBeCloseTo(100, 6);
-  expect(Math.max(...run.latencies(1600, 1900))).toBeLessThanOrEqual(100 + 2 * interval(2) + 4);
+  for (const latency of run.latencies(4000, 5200)) expect(latency).toBeCloseTo(PLAYBACK_DELAY_MS, 6);
+  expect(Math.max(...run.latencies(1600, 1900))).toBeLessThanOrEqual(PLAYBACK_DELAY_MS + 2 * interval(2) + 4);
 });
