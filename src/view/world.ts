@@ -694,6 +694,107 @@ export function createFootprint(half: number | { x: number; y: number }): THREE.
   return mesh;
 }
 
+interface FootprintTerrainCache {
+  state: ReadonlyGameState;
+  elevation: ReadonlyGameState['elevation'];
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  samples: { x: number; y: number; height: number }[];
+}
+
+/**
+ * Reshape a placement footprint quad, optionally draping its tile grid onto
+ * sloped terrain (`buildMode === 'farm'`) so the legality diamond hugs the
+ * same N-W-S / N-S-E ground triangles as `createTerrainPatch` instead of
+ * floating off downhill corners.
+ */
+export function updateFootprint(
+  mesh: THREE.Mesh,
+  half: number | { x: number; y: number },
+  terrain?: { state: ReadonlyGameState; position: { x: number; y: number } },
+): void {
+  const extent = typeof half === 'number' ? { x: half, y: half } : half;
+  const shape = `${extent.x},${extent.y}`;
+  const cached = mesh.userData.footprintTerrain as FootprintTerrainCache | undefined;
+  const positions: number[] = [];
+
+  if (terrain) {
+    const { state, position } = terrain;
+    const origin = worldToIso(position.x, position.y);
+    mesh.position.set(origin.x, origin.y, 0);
+    if (mesh.userData.footprintShape === shape && cached?.state === state
+      && cached.elevation === state.elevation && cached.width === state.width && cached.height === state.height
+      && cached.x === position.x && cached.y === position.y
+      && cached.samples.every(p => interpolatedElevationAt(state, p.x, p.y) === p.height)) return;
+
+    const axisCuts = (lo: number, hi: number): number[] => {
+      if (hi <= lo) return [lo];
+      const cuts = [lo];
+      for (let k = Math.floor(lo) + 1; k < hi - 1e-6; k++) {
+        if (k - cuts[cuts.length - 1] > 1e-6) cuts.push(k);
+      }
+      cuts.push(hi);
+      return cuts;
+    };
+    const xs = axisCuts(position.x - extent.x, position.x + extent.x);
+    const ys = axisCuts(position.y - extent.y, position.y + extent.y);
+    const sampleMap = new Map<string, { x: number; y: number; height: number }>();
+    const project = (wx: number, wy: number) => {
+      const key = `${wx},${wy}`;
+      let entry = sampleMap.get(key);
+      if (!entry) {
+        entry = { x: wx, y: wy, height: interpolatedElevationAt(state, wx, wy) };
+        sampleMap.set(key, entry);
+      }
+      const iso = worldToIso(wx - position.x, wy - position.y);
+      return { x: iso.x, y: iso.y + entry.height * ELEVATION_PIXELS };
+    };
+    for (let yi = 0; yi + 1 < ys.length; yi++) {
+      for (let xi = 0; xi + 1 < xs.length; xi++) {
+        const c0 = project(xs[xi], ys[yi]);
+        const c1 = project(xs[xi + 1], ys[yi]);
+        const c2 = project(xs[xi + 1], ys[yi + 1]);
+        const c3 = project(xs[xi], ys[yi + 1]);
+        for (const p of [c0, c1, c2, c0, c2, c3]) positions.push(p.x, p.y, 0);
+      }
+    }
+    if (!positions.length) {
+      const p = project(position.x, position.y);
+      for (let i = 0; i < 6; i++) positions.push(p.x, p.y, 0);
+    }
+    mesh.userData.footprintTerrain = {
+      state, elevation: state.elevation, width: state.width, height: state.height,
+      x: position.x, y: position.y, samples: [...sampleMap.values()],
+    } satisfies FootprintTerrainCache;
+  } else {
+    if (mesh.userData.footprintShape === shape && !cached) return;
+    delete mesh.userData.footprintTerrain;
+    const corners = [
+      worldToIso(-extent.x, -extent.y),
+      worldToIso(extent.x, -extent.y),
+      worldToIso(extent.x, extent.y),
+      worldToIso(-extent.x, extent.y),
+    ];
+    for (const [a, b, c] of [[0, 1, 2], [0, 2, 3]] as const) {
+      for (const index of [a, b, c]) positions.push(corners[index].x, corners[index].y, 0);
+    }
+  }
+
+  mesh.userData.footprintShape = shape;
+  let attr = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  if (attr.count * 3 !== positions.length) {
+    mesh.geometry.dispose();
+    attr = new THREE.Float32BufferAttribute(positions, 3);
+    mesh.geometry.setAttribute('position', attr);
+  } else {
+    (attr.array as Float32Array).set(positions);
+    attr.needsUpdate = true;
+  }
+  mesh.geometry.computeBoundingSphere();
+}
+
 /**
  * AoE2 marks a selected entity on the ground by its DAT obstruction shape:
  * a round ring under a unit, or an outline box under a building, resource or
@@ -787,20 +888,33 @@ function outlineGroundSamples(
     { x: position.x + half.x, y: position.y + half.y },
     { x: position.x - half.x, y: position.y + half.y },
   ];
+  const cutEpsilon = 1e-6;
   const samples: OutlineTerrainCache['samples'] = [];
   for (let i = 0; i < corners.length; i++) {
     const a = corners[i], b = corners[(i + 1) % corners.length];
     const horizontal = a.y === b.y;
     const start = horizontal ? a.x : a.y, end = horizontal ? b.x : b.y;
-    if (start === end) continue;
+    if (Math.abs(end - start) <= cutEpsilon) continue;
     const fixed = horizontal ? a.y : a.x;
     const lo = Math.min(start, end), hi = Math.max(start, end);
-    const cuts = new Set([start]);
-    // On grid-aligned farms the diagonal intersections coincide with tile edges.
+    const rawCuts = [start];
+    // On grid-aligned farms the diagonal intersections coincide with tile edges;
+    // ignore cuts within cutEpsilon of endpoints or each other so near-integer
+    // interpolated positions never emit sub-epsilon sliver edges.
     for (const offset of [0, fixed - Math.floor(fixed)]) {
-      for (let k = Math.floor(lo - offset) + 1; k + offset < hi; k++) cuts.add(k + offset);
+      for (let k = Math.floor(lo - offset) + 1; k + offset < hi - cutEpsilon; k++) {
+        const candidate = k + offset;
+        if (candidate > lo + cutEpsilon) rawCuts.push(candidate);
+      }
     }
-    for (const value of [...cuts].sort((a, b) => start < end ? a - b : b - a)) {
+    rawCuts.sort((u, v) => start < end ? u - v : v - u);
+    const deduped: number[] = [];
+    for (const value of rawCuts) {
+      if (!deduped.length || Math.abs(value - deduped[deduped.length - 1]) > cutEpsilon) {
+        deduped.push(value);
+      }
+    }
+    for (const value of deduped) {
       const x = horizontal ? value : fixed, y = horizontal ? fixed : value;
       samples.push({ x, y, height: interpolatedElevationAt(state, x, y) });
     }
@@ -820,16 +934,19 @@ function insetGroundOutline(points: { x: number; y: number }[], width: number) {
   const edges = points.map((a, i) => {
     const b = points[(i + 1) % points.length];
     const dx = b.x - a.x, dy = b.y - a.y;
-    const scale = sign * width / (Math.hypot(dx, dy) || 1);
-    return { x: a.x - dy * scale, y: a.y + dx * scale, dx, dy };
+    const len = Math.hypot(dx, dy);
+    const ux = len > 1e-9 ? dx / len : 0;
+    const uy = len > 1e-9 ? dy / len : 0;
+    return { x: a.x - uy * sign * width, y: a.y + ux * sign * width, ux, uy };
   });
   return edges.map((out, i) => {
     const into = edges[(i + edges.length - 1) % edges.length];
-    const det = into.dx * out.dy - into.dy * out.dx;
+    // Unit-vector cross product sin(theta): scale-invariant across short tile-corner cuts.
+    const det = into.ux * out.uy - into.uy * out.ux;
     // Collinear tile-edge breaks (or a collapsed corner) need no intersection.
-    if (Math.abs(det) < 1e-6) return { x: out.x, y: out.y };
-    const t = ((out.x - into.x) * out.dy - (out.y - into.y) * out.dx) / det;
-    return { x: into.x + t * into.dx, y: into.y + t * into.dy };
+    if (Math.abs(det) < 1e-4) return { x: out.x, y: out.y };
+    const s = ((out.x - into.x) * out.uy - (out.y - into.y) * out.ux) / det;
+    return { x: into.x + s * into.ux, y: into.y + s * into.uy };
   });
 }
 

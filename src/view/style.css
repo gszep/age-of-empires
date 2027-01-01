@@ -33,10 +33,11 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #hud .panel { position: absolute; pointer-events: auto; background-repeat: no-repeat; background-size: 100% 100%; }
 #hud button { pointer-events: auto; cursor: pointer; border: 0; background-color: transparent; color: inherit; font-family: inherit; }
 
-/* Top strip: resource panel top-left, menu panel top-right (widgetui geometry). */
+/* Top strip: resource panel top-left, menu panel top-right (widgetui geometry).
+   blanktoppanel.json ViewPort height is 52 reference px (vs blankbottompanel's 73). */
 #topbar-strip {
   top: 0; left: 0; right: 0;
-  height: calc(73px * var(--ui-scale));
+  height: calc(52px * var(--ui-scale));
   background-repeat: repeat-x; background-size: auto 100%;
   pointer-events: none;
 }
@@ -128,6 +129,17 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   display: inline-block;
 }
 .resource-value { font-size: calc(34px * var(--text-scale)); color: var(--text-white); text-shadow: 0 0 3px #000; }
+@keyframes pop-housed-pulse {
+  0%, 100% { filter: drop-shadow(0 0 4px rgba(255, 110, 64, 0.85)); color: #ffb36b; }
+  50% { filter: drop-shadow(0 0 8px rgba(255, 64, 48, 0.95)); color: #ff6b57; }
+}
+.resource-value.pop-housed {
+  color: #ff8e5e;
+  animation: pop-housed-pulse 1.35s ease-in-out infinite;
+}
+.resource-slot.pop-housed .resource-icon {
+  animation: pop-housed-pulse 1.35s ease-in-out infinite;
+}
 /* The real text remains selectable/readable to assistive technology. The canvas
    is decorative and does not inherit browser font emboldening/text shadows. */
 .sdf-label { text-shadow: none !important; }
@@ -139,25 +151,39 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   margin-left: calc(60px * var(--ui-scale)); margin-top: calc(8px * var(--ui-scale));
   background-size: 100% 100%;
 }
-/* Placed by resourcepanel.json's own boxes (issue #65). */
+.idle-villager:disabled { cursor: default; }
+.idle-villager:not(:disabled):hover { filter: brightness(1.12); }
+.idle-villager:not(:disabled):active { filter: brightness(0.9); }
+/* Placed by resourcepanel.json's own boxes (issue #65).
+   Workers is 60x32 at (16,55) inside each 84x84 icon (bottom 87 > 84, TextAnchor TopRight);
+   centring vertically with a 3px right inset places digits at cy=71, right=73 inside the frame. */
 #resource-panel.placed { display: block; padding: 0; }
 #resource-panel.placed .resource-slot { position: absolute; display: block; }
 #resource-panel.placed .resource-icon { position: absolute; inset: 0; width: 100%; height: 100%; }
 #resource-panel.placed .resource-value { position: absolute; white-space: nowrap; display: flex; align-items: center; }
 #resource-panel.placed .workers {
-  position: absolute; display: flex; align-items: flex-end; justify-content: flex-end;
+  position: absolute; display: flex; align-items: center; justify-content: flex-end;
+  padding-right: calc(3px * var(--ui-scale));
   font-size: calc(32px * var(--text-scale)); line-height: 1; color: var(--text-white);
   text-shadow: 0.05em 0 0 #000, -0.05em 0 0 #000, 0 0.05em 0 #000, 0 -0.05em 0 #000;
 }
 #resource-panel.placed .idle-villager { position: absolute; margin: 0; }
-#resource-panel.placed .idle-count { z-index: 1; pointer-events: none; align-items: center; justify-content: center; }
-#resource-panel.placed .age-shield { position: absolute; background-size: 100% 100%; background-repeat: no-repeat; }
-#resource-panel.placed .age-bar { position: absolute; overflow: hidden; }
+#resource-panel.placed .idle-count { z-index: 1; pointer-events: none; padding-right: 0; align-items: center; justify-content: center; }
+/* AgeUp (1129.5..1270.5) overlaps AgeBar's left edge (1250..1628); layer shield above fill. */
+#resource-panel.placed .age-shield { position: absolute; z-index: 2; background-size: 100% 100%; background-repeat: no-repeat; }
+#resource-panel.placed .age-bar { position: absolute; z-index: 1; overflow: hidden; }
+#resource-panel.placed .age-bar.age-advancing {
+  outline: 1px solid rgba(255, 217, 102, 0.85);
+  box-shadow: 0 0 8px rgba(255, 204, 80, 0.45);
+}
 #resource-panel.placed .age-fill { position: absolute; left: 0; top: 0; height: 100%; width: 0; background-size: auto 100%; background-repeat: no-repeat; }
+#resource-panel.placed .age-bar.age-advancing .age-fill {
+  background-color: rgba(214, 168, 56, 0.42);
+}
 #resource-panel.placed .age-text {
   position: absolute; inset: 0; display: flex; align-items: flex-end; justify-content: center;
   font-size: calc(44px * var(--text-scale)); line-height: 1; color: var(--text-white);
-  text-shadow: 0.05em 0 0 #000, -0.05em 0 0 #000, 0 0.05em 0 #000, 0 -0.05em 0 #000; padding-bottom: calc(4px * var(--ui-scale));
+  text-shadow: 0.05em 0 0 #000, -0.05em 0 0 #000, 0 0.05em 0 #000, 0 -0.05em 0 #000; padding-bottom: calc(1px * var(--ui-scale));
 }
 #resource-panel:not(.placed) .workers, #resource-panel:not(.placed) .age-shield, #resource-panel:not(.placed) .age-bar { display: none; }
 
@@ -169,6 +195,8 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 .menu-button { width: calc(64px * var(--ui-scale)); height: calc(64px * var(--ui-scale)); background-size: 100% 100%; }
 .menu-button:disabled { cursor: default; }
+.menu-button:not(:disabled):hover { filter: brightness(1.15); }
+.menu-button:not(:disabled):active { filter: brightness(0.88); }
 #hud:not(.fallback) #menu-panel { display: block; padding: 0; }
 #hud.fallback #menu-panel .menu-button:disabled { display: none; }
 
@@ -221,10 +249,67 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   font-variant-numeric: tabular-nums;
   pointer-events: none;
 }
+.command-button[data-bell-active="true"] {
+  outline: calc(3px * var(--ui-scale)) solid #ffb833;
+  box-shadow: 0 0 calc(10px * var(--ui-scale)) rgba(255, 196, 64, 0.72), inset 0 0 calc(8px * var(--ui-scale)) rgba(255, 217, 102, 0.4);
+}
+.command-button .town-bell-badge {
+  position: absolute; top: 4%; left: 5%;
+  padding: 1px 3px; border-radius: 2px;
+  background: rgba(180, 92, 12, 0.92);
+  border: 1px solid #ffe082;
+  color: #fff8dc;
+  font-size: max(7px, calc(15px * var(--text-scale)));
+  font-weight: bold; line-height: 1; letter-spacing: 0.03em;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+}
+.command-button[data-guard-badge="confirm"] {
+  outline: calc(3px * var(--ui-scale)) solid #ff6b5b;
+  box-shadow: 0 0 calc(10px * var(--ui-scale)) rgba(255, 92, 74, 0.72);
+}
+.command-button[data-guard-badge="armed"] {
+  outline: calc(3px * var(--ui-scale)) solid #ffd966;
+  box-shadow: 0 0 calc(10px * var(--ui-scale)) rgba(255, 217, 102, 0.65);
+}
+.command-button .command-guard-badge {
+  position: absolute; top: 4%; left: 5%;
+  padding: 1px 3px; border-radius: 2px;
+  background: rgba(36, 26, 14, 0.92);
+  border: 1px solid #ffd966;
+  color: #fff4d2;
+  font-size: max(7px, calc(15px * var(--text-scale)));
+  font-weight: bold; line-height: 1; letter-spacing: 0.03em;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+}
+.command-button[data-guard-badge="confirm"] .command-guard-badge {
+  background: rgba(145, 32, 24, 0.94);
+  border-color: #ff9f92;
+  color: #fff2ef;
+}
 .command-button .hotkey {
-  position: absolute; right: 8%; bottom: 4%;
-  font-size: calc(26px * var(--text-scale));
-  color: #ffe9a8; text-shadow: 0 0 3px #000;
+  position: absolute; right: 7%; bottom: 5%;
+  font-size: max(9px, calc(30px * var(--text-scale)));
+  line-height: 1; font-weight: bold; pointer-events: none;
+  color: #ffe9a8; text-shadow: 0 1px 2px #000, 1px 0 1px #000, -1px 0 1px #000, 0 -1px 1px #000;
+}
+.command-button .market-badge {
+  position: absolute; inset: 5% 6% auto 6%;
+  display: flex; flex-direction: column; align-items: flex-start;
+  pointer-events: none; line-height: 1.02; font-variant-numeric: tabular-nums;
+}
+.command-button .market-side {
+  font-size: max(8px, calc(17px * var(--text-scale)));
+  font-weight: bold; letter-spacing: 0.03em;
+  color: #e9dfc7; text-shadow: 0 1px 2px #000, 0 0 3px #000;
+}
+.command-button .market-badge[data-side="buy"] .market-side { color: #9fe8a8; }
+.command-button .market-badge[data-side="sell"] .market-side { color: #ffe082; }
+.command-button .market-price {
+  font-size: max(10px, calc(26px * var(--text-scale)));
+  font-weight: bold; color: #ffd966;
+  text-shadow: 0 1px 2px #000, 0 0 4px #000;
 }
 
 /* #392: in-game command help panel anchored left above the bottom HUD. */
@@ -234,7 +319,8 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   pointer-events: none;
   max-width: min(440px, calc(100vw - 20px));
   max-height: calc(100vh - 20px);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 10px 13px;
   background: rgba(12, 10, 7, 0.92);
   border: 1px solid rgba(178, 146, 84, 0.78);
@@ -257,8 +343,8 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 .command-tooltip-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  column-gap: 10px;
+  align-items: center;
+  column-gap: 8px;
   row-gap: 4px;
 }
 .command-tooltip-title {
@@ -266,21 +352,44 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   font-size: 1.06em;
   color: #faf1dc;
 }
+.command-tooltip-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(214, 194, 142, 0.45);
+  background: rgba(255, 233, 168, 0.12);
+  color: #ffe9a8;
+  font-family: inherit;
+  font-weight: bold;
+  font-size: 0.84em;
+  line-height: 1.15;
+}
 .command-tooltip-costs {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-weight: bold;
-  font-size: 0.96em;
+  font-size: 0.95em;
 }
 .command-tooltip-cost {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(255, 244, 214, 0.07);
+  border: 1px solid rgba(178, 146, 84, 0.32);
   color: #f3ead2;
+  font-variant-numeric: tabular-nums;
 }
-.command-tooltip-cost.short { color: #f48f7e; }
+.command-tooltip-cost.short {
+  color: #ff6b6b;
+  background: rgba(220, 38, 38, 0.18);
+  border-color: rgba(248, 113, 113, 0.65);
+}
 .command-tooltip-icon {
   display: inline-block;
   width: 1.12em;
@@ -321,6 +430,12 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   color: #e9dfc7;
 }
 .command-tooltip-paragraph { overflow-wrap: anywhere; }
+.command-tooltip-bonuses {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: #f4d685;
+}
 .command-tooltip-upgrades {
   color: #b5a78b;
   font-style: italic;
@@ -390,6 +505,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 #selection-panel.placed .object-detail { justify-content: flex-end; text-align: right; }
 .portrait {
+  position: relative;
   width: calc(120px * var(--ui-scale)); height: calc(120px * var(--ui-scale));
   background-size: cover; background-color: rgba(0, 0, 0, 0.35);
   border: calc(2px * var(--ui-scale)) solid #6f5b34;
@@ -430,6 +546,8 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 
 .map-button { position: absolute; background-size: 100% 100%; background-repeat: no-repeat; }
 .map-button:disabled { filter: grayscale(0.7) brightness(0.7); cursor: default; }
+.map-button:not(:disabled):hover { filter: brightness(1.15); }
+.map-button:not(:disabled):active { filter: brightness(0.88); }
 .map-button[data-map="flare"].active { filter: brightness(1.3); outline: calc(3px * var(--ui-scale)) solid #ffd966; border-radius: 50%; }
 #hud.fallback .map-button { display: none; }
 /* Score panel: rows stacked upward from 20 in and 30 up of (3840, 1800). */
@@ -476,6 +594,80 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 
 /* Messages and dialogs. */
+#match-clock {
+  position: absolute;
+  top: calc(120px * var(--ui-scale));
+  right: calc(20px * var(--ui-scale));
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: calc(4px * var(--ui-scale));
+  padding: calc(10px * var(--ui-scale)) calc(18px * var(--ui-scale));
+  background: rgba(14, 11, 7, 0.84);
+  border: 1px solid rgba(196, 164, 92, 0.55);
+  border-radius: 4px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+#match-clock[hidden] { display: none; }
+#match-clock.paused { border-color: rgba(255, 217, 102, 0.9); }
+.match-clock-time {
+  font-size: calc(40px * var(--text-scale));
+  line-height: 1.05;
+  color: #ffe9a8;
+  text-shadow: 0 0 3px #000;
+}
+.match-clock-speed {
+  font-size: calc(28px * var(--text-scale));
+  line-height: 1.05;
+  color: #d8c79b;
+  text-shadow: 0 0 2px #000;
+}
+.match-clock-detail {
+  font-size: calc(26px * var(--text-scale));
+  line-height: 1.1;
+  color: var(--text-white);
+  text-shadow: 0 0 2px #000;
+}
+
+#pause-banner {
+  position: absolute;
+  top: calc(92px * var(--ui-scale));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: calc(18px * var(--ui-scale));
+  padding: calc(12px * var(--ui-scale)) calc(26px * var(--ui-scale));
+  background: rgba(18, 13, 8, 0.92);
+  border: calc(2px * var(--ui-scale)) solid #d8b85a;
+  border-radius: 4px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.72);
+  pointer-events: auto;
+}
+#pause-banner[hidden] { display: none; }
+.pause-banner-text {
+  font-size: calc(38px * var(--text-scale));
+  line-height: 1.15;
+  color: #ffe28a;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 3px #000;
+  white-space: nowrap;
+}
+#hud .pause-banner-resume {
+  padding: calc(6px * var(--ui-scale)) calc(16px * var(--ui-scale));
+  font-size: calc(28px * var(--text-scale));
+  color: #f7ecd0;
+  background: linear-gradient(#5c4928, #3b2e19);
+  border: 1px solid #b8984c;
+  border-radius: 3px;
+}
+#hud .pause-banner-resume:hover { filter: brightness(1.18); }
+#hud .pause-banner-resume:active { filter: brightness(0.9); }
+
 #game-message {
   position: absolute; left: 50%; top: 18%;
   transform: translateX(-50%);
@@ -606,7 +798,32 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   color: var(--ui-Red, red); font: bold calc(34px * var(--ui-scale)) 'AoE2 body', 'Times New Roman', serif;
   white-space: nowrap; isolation: isolate; text-shadow: 1px 1px 1px #000;
 }
-#production-warning[hidden], #global-production[hidden] { display: none; }
+#production-warning[hidden], #global-production[hidden], #event-feed[hidden] { display: none; }
+#event-feed {
+  position: absolute;
+  left: calc(20px * var(--ui-scale));
+  bottom: calc(440px * var(--ui-scale));
+  max-width: min(420px, 36vw);
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--ui-scale));
+  pointer-events: none;
+  z-index: 2;
+}
+.event-feed-row {
+  padding: calc(7px * var(--ui-scale)) calc(14px * var(--ui-scale));
+  font-size: calc(28px * var(--text-scale));
+  line-height: 1.25;
+  color: #f7ecd0;
+  background: rgba(14, 11, 7, 0.84);
+  border-left: 3px solid #c9a64c;
+  border-radius: 3px;
+  text-shadow: 0 1px 2px #000;
+}
+.event-feed-age-up { border-left-color: #f5cc5b; color: #ffe9a8; }
+.event-feed-research { border-left-color: #62b870; color: #dcf5df; }
+.event-feed-wonder { border-left-color: #e6a832; color: #ffe18c; }
+.event-feed-defeat { border-left-color: #d65548; color: #ffd0cb; }
 #population-flash { position: absolute; pointer-events: none; z-index: 1; animation: population-warning 1s steps(2, end) infinite; }
 #population-flash[hidden], #hud.fallback #population-flash { display: none; }
 #hud.fallback .production-blocked { background: yellow; }
@@ -762,6 +979,37 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 .member-hp-fill { display: block; height: 100%; background: var(--ui-LifeBarHealthy, #46c02c); }
 
+/* AoE2:DE-style control-group number badge (1..9) on selection portraits. */
+.control-group-badge {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  min-width: calc(26px * var(--ui-scale));
+  height: calc(26px * var(--ui-scale));
+  padding: 0 calc(5px * var(--ui-scale));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(22px * var(--text-scale));
+  font-weight: bold;
+  line-height: 1;
+  color: #ffe9a8;
+  background: rgba(14, 11, 7, 0.86);
+  border: 1px solid rgba(214, 182, 92, 0.75);
+  border-radius: 2px;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+  z-index: 1;
+  font-variant-numeric: tabular-nums;
+}
+.portrait > .control-group-badge {
+  top: calc(4px * var(--ui-scale));
+  left: calc(4px * var(--ui-scale));
+  min-width: calc(32px * var(--ui-scale));
+  height: calc(32px * var(--ui-scale));
+  font-size: calc(28px * var(--text-scale));
+}
+
 /* #349: the native in-game pause menu (dialogingamemenu.xaml) — dialog2
    nine-slice frame, one ButtonLarge stack, close cross top-right. Dimensions
    are the XAML's own design units on the 3840x2160 canvas, routed through
@@ -808,8 +1056,133 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #hud .native-button:disabled { background-image: var(--native-button-disable); cursor: default; }
 #hud .native-button:disabled span { background: none; color: #dedede; filter: none; }
 
+/* Inline AoE2-style Resign confirmation & Save Replay footer in #menu-dialog. */
+#menu-dialog .menu-stack[hidden],
+#menu-dialog .resign-confirm[hidden] { display: none; }
+#menu-dialog .resign-confirm {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(20px * var(--ui-scale));
+  padding: calc(28px * var(--ui-scale)) calc(24px * var(--ui-scale));
+  text-align: center;
+}
+#menu-dialog .resign-confirm-text {
+  font-size: calc(38px * var(--text-scale));
+  color: #ffe9a8;
+  text-shadow: 0 1px 3px #000;
+}
+#menu-dialog .resign-confirm-actions {
+  display: flex;
+  gap: calc(16px * var(--ui-scale));
+  justify-content: center;
+}
+#menu-dialog .resign-confirm-actions button,
+#menu-dialog .menu-export-bar button {
+  padding: calc(10px * var(--ui-scale)) calc(22px * var(--ui-scale));
+  font-size: calc(30px * var(--text-scale));
+  color: #f7ecd0;
+  background: linear-gradient(#5c4928, #3b2e19);
+  border: 1px solid #b8984c;
+  border-radius: 3px;
+}
+#menu-dialog .resign-confirm-actions [data-resign="confirm"] {
+  background: linear-gradient(#7a2924, #4c1714);
+  border-color: #d06b60;
+}
+#menu-dialog .resign-confirm-actions button:hover,
+#menu-dialog .menu-export-bar button:hover { filter: brightness(1.16); }
+#menu-dialog .menu-export-bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  margin-top: calc(12px * var(--ui-scale));
+}
+
 /* The separate lab setup surface (#349): the old dialog palette, clearly its
    own dialog, holding the #map-setup form and replay loading. */
+/* AoE2:DE Quick Controls & Hotkeys Reference Modal (F1). */
+#hotkey-guide-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(920px, 92vw);
+  max-height: 86vh;
+  padding: 18px 22px;
+  overflow-y: auto;
+  background: rgba(20, 15, 10, 0.96);
+  color: #f3ead2;
+  border: 2px solid #9f8344;
+  border-radius: 6px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.78);
+  pointer-events: auto;
+}
+#hotkey-guide-dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
+.hotkey-guide-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid rgba(196, 164, 92, 0.45);
+}
+#hotkey-guide-title { font-size: 20px; color: #ffe28a; margin: 0; }
+#hud .hotkey-guide-close {
+  width: 30px;
+  height: 30px;
+  font-size: 20px;
+  line-height: 1;
+  color: #f3ead2;
+  background: rgba(92, 73, 40, 0.75);
+  border: 1px solid #b8984c;
+  border-radius: 3px;
+}
+#hud .hotkey-guide-close:hover { filter: brightness(1.18); }
+.hotkey-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 16px;
+}
+.hotkey-guide-section {
+  background: rgba(34, 26, 17, 0.72);
+  border: 1px solid rgba(159, 131, 68, 0.35);
+  border-radius: 4px;
+  padding: 10px 12px;
+}
+.hotkey-guide-heading {
+  font-size: 14px;
+  color: #ffd966;
+  margin: 0 0 8px 0;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.hotkey-guide-list { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.hotkey-guide-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 13px; }
+.hotkey-guide-row dt { flex: none; }
+.hotkey-guide-key {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #ffe9a8;
+  background: rgba(12, 9, 6, 0.88);
+  border: 1px solid rgba(214, 182, 92, 0.6);
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.hotkey-guide-action { margin: 0; color: #e8dcbc; text-align: right; line-height: 1.25; }
+.hotkey-guide-footer {
+  margin-top: 14px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(196, 164, 92, 0.3);
+  font-size: 12px;
+  color: #bfb08a;
+  text-align: center;
+}
+
 #lab-dialog { max-width: 94vw; max-height: 92vh; overflow-y: auto; }
 #lab-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 .lab-note { font-size: calc(28px * var(--text-scale)); color: #cfc39a; margin-bottom: calc(16px * var(--ui-scale)); }
@@ -899,4 +1272,198 @@ body:has(#start-screen:not(.hidden)) canvas.battlefield { visibility: hidden; }
 
 @media (max-width: 900px) {
   #start-screen { --ui-scale: 0.24 !important; }
+}
+
+/* Post-game match statistics table & copyable seed/replay badge */
+#end-dialog .end-summary {
+  width: 100%;
+  max-width: min(92vw, 760px);
+  margin: 8px auto 12px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  border: 1px solid #9d7d47;
+  border-radius: 3px;
+  background: rgba(24, 16, 11, 0.88);
+  color: #f3e4c3;
+  font-size: 12px;
+}
+
+#end-dialog .end-summary[hidden] {
+  display: none;
+}
+
+.postgame-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(157, 125, 71, 0.45);
+}
+
+.postgame-seed-badge {
+  color: #dec07c;
+  font-weight: bold;
+  letter-spacing: 0.02em;
+}
+
+.postgame-copy {
+  padding: 3px 10px;
+  border: 1px solid #b59254;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #6e3322, #4d2014);
+  color: #f7e7c5;
+  font: inherit;
+  font-size: 11px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.postgame-copy:hover {
+  border-color: #e4c682;
+  background: linear-gradient(180deg, #863f2a, #5f2718);
+}
+
+.postgame-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.postgame-table th {
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(181, 146, 84, 0.55);
+  color: #d7be8c;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.postgame-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid rgba(157, 125, 71, 0.22);
+  white-space: nowrap;
+}
+
+.postgame-table tr[data-winner="true"] td {
+  background: rgba(181, 146, 84, 0.16);
+  color: #fff2cf;
+  font-weight: bold;
+}
+
+.postgame-table tr[data-defeated="true"] td {
+  opacity: 0.65;
+}
+
+/* Floating replay & spectator playback toolbar (hidden during live matches). */
+#replay-toolbar[hidden] { display: none !important; }
+#replay-toolbar {
+  position: fixed;
+  bottom: clamp(138px, 16.5vh, 200px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px;
+  background: rgba(16, 13, 10, 0.92);
+  border: 1px solid #b4924c;
+  border-radius: 5px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.72);
+  color: #f4ebd2;
+  font: 600 12px/1.2 Georgia, serif;
+  user-select: none;
+}
+.replay-badge {
+  padding: 2px 6px;
+  background: rgba(180, 146, 76, 0.22);
+  border: 1px solid rgba(217, 179, 98, 0.6);
+  border-radius: 3px;
+  color: #f0d078;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.replay-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 4px;
+  border-left: 1px solid rgba(180, 146, 76, 0.35);
+}
+.replay-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  background: rgba(38, 30, 20, 0.9);
+  border: 1px solid rgba(180, 146, 76, 0.55);
+  border-radius: 3px;
+  color: #efe3c2;
+  font: 600 11px/1.2 Georgia, serif;
+  cursor: pointer;
+}
+.replay-btn:hover:not(:disabled) {
+  background: rgba(74, 57, 34, 0.95);
+  border-color: #e4c274;
+}
+.replay-btn.active {
+  background: linear-gradient(180deg, #6b5126, #433114);
+  border-color: #f2cf7c;
+  color: #fff6d6;
+}
+.replay-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.replay-seat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.65);
+}
+.replay-progress-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 6px;
+  border-left: 1px solid rgba(180, 146, 76, 0.35);
+}
+.replay-progress {
+  width: 88px;
+  height: 7px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(180, 146, 76, 0.5);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.replay-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, #c89b3c, #f0d078);
+}
+.replay-readout {
+  color: #e9dec0;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.replay-readout.desync {
+  color: #ff6b6b;
+}
+
+/* Subtle AoE2:DE idle-villager attention highlight vs calm zero-idle state
+   (preserves exact owned resourcepanel.json Idle & IdleWorkers box geometry). */
+.idle-villager.idle-calm {
+  opacity: 0.78;
+}
+.idle-villager.idle-alert {
+  filter: drop-shadow(0 0 5px rgba(255, 210, 96, 0.65));
+}
+.idle-count.idle-alert {
+  color: #ffe89c;
 }

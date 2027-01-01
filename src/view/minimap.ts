@@ -161,6 +161,8 @@ export class Minimap {
   private context: CanvasRenderingContext2D;
   /** Flares dropped on the map: where, and when they were lit (ms). */
   private flares: { x: number; y: number; at: number }[] = [];
+  /** Under-attack combat pings: pulsing red/white rings on the minimap. */
+  private attackAlerts: { x: number; y: number; at: number; town: boolean }[] = [];
 
   /**
    * Terrain and fog, one pixel per tile on an axis-aligned buffer. Drawing a
@@ -500,13 +502,64 @@ export class Minimap {
       ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
       ctx.stroke();
     }
+
+    // Combat under-attack alerts: pulsing red outer ring + white inner highlight.
+    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
+    for (const ping of this.attackAlerts) {
+      const age = (now - ping.at) / ATTACK_ALERT_MS;
+      const alpha = Math.max(0, 1 - age);
+      const pulse = 0.5 + 0.5 * Math.sin(age * Math.PI * 10);
+      const p = this.toCanvas(state, ping.x, ping.y);
+      const outer = (ping.town ? 4 : 3) + (ping.town ? 8 : 6) * pulse;
+      const inner = Math.max(1.5, outer - 2.2);
+      ctx.strokeStyle = `rgba(255, 48, 48, ${alpha.toFixed(2)})`;
+      ctx.lineWidth = ping.town ? 2.5 : 2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, outer, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.9).toFixed(2)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, inner, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
 
   /** Drop a flare at a world point; it shows for `FLARE_MS`. */
   flare(x: number, y: number): void {
     this.flares.push({ x, y, at: performance.now() });
   }
+
+  /** Emit a pulsing red/white under-attack ring at a world point. Coalesces
+   * near-duplicate pings within 3 tiles and 500ms so volleys stay readable. */
+  alert(x: number, y: number, town = false, now = performance.now()): void {
+    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
+    const existing = this.attackAlerts.find(
+      ping => now - ping.at < 500 && Math.hypot(ping.x - x, ping.y - y) <= 3,
+    );
+    if (existing) {
+      existing.at = now;
+      if (town) existing.town = true;
+      return;
+    }
+    if (this.attackAlerts.length >= 16) this.attackAlerts.shift();
+    this.attackAlerts.push({ x, y, at: now, town });
+  }
+
+  /** Active (non-expired) under-attack pings for inspection/tests. */
+  activeAlerts(now = performance.now()): readonly { x: number; y: number; at: number; town: boolean }[] {
+    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
+    return this.attackAlerts;
+  }
+
+  /** Clear all transient flares and combat alert rings (e.g. on match reset). */
+  clearAlerts(): void {
+    this.flares = [];
+    this.attackAlerts = [];
+  }
 }
 
 /** How long a flare stays lit. Not in the owned files; a few seconds, as played. */
 const FLARE_MS = 4000;
+/** How long an under-attack minimap ring pulses (presentation-only). */
+export const ATTACK_ALERT_MS = 5000;

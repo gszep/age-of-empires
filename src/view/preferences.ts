@@ -1,5 +1,6 @@
 /** Local presentation preferences never enter authoritative game state. */
 import { DEFAULT_GAME_SPEED } from '../shared/protocol';
+import { safeReadStorage, safeWriteStorage } from './speed-controls';
 export const HOTKEY_PROFILES = ['definitive', 'classic', 'high definition', 'left handed'] as const;
 export const UI_PALETTES = ['default', 'deuteranopia', 'protanopia', 'tritanopia'] as const;
 export interface Preferences {
@@ -25,11 +26,14 @@ export function normalizePreferences(value: unknown): Preferences {
 }
 
 export function loadPreferences(): Preferences {
-  try { return normalizePreferences(JSON.parse(localStorage.getItem(PREFERENCES_KEY) ?? 'null')); }
-  catch { return { ...DEFAULT_PREFERENCES }; }
+  try {
+    const raw = safeReadStorage(PREFERENCES_KEY);
+    return normalizePreferences(raw ? JSON.parse(raw) : null);
+  } catch {
+    return { ...DEFAULT_PREFERENCES };
+  }
 }
 
 export function savePreferences(preferences: Preferences): void {
-  try { localStorage.setItem(PREFERENCES_KEY, JSON.stringify(normalizePreferences(preferences))); }
-  catch { /* preferences remain usable when browser storage is unavailable */ }
+  safeWriteStorage(PREFERENCES_KEY, JSON.stringify(normalizePreferences(preferences)));
 }

@@ -124,8 +124,17 @@ export class StartScreen {
   private returnEntry!: HTMLButtonElement;
   private onResize = (): void => this.applyScale();
   /** Review finding 3: an ordinary overlay div has no native focus trap, so
-   * Tab wraps inside the screen instead of leaking to the covered HUD. */
+   * Tab wraps inside the screen instead of leaking to the covered HUD. Also
+   * handle Escape to return to a live match behind the screen (#349). */
   private trapFocus = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') {
+      if (!this.returnEntry.hidden) {
+        event.preventDefault();
+        this.callbacks.onSound('button_ui');
+        this.callbacks.onReturnToMatch();
+      }
+      return;
+    }
     if (event.key !== 'Tab') return;
     const focusable = Array.from(this.element.querySelectorAll<HTMLElement>('button:not(:disabled):not([hidden])'))
       .filter(button => button.offsetParent !== null);

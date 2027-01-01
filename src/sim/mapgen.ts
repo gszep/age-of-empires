@@ -1219,10 +1219,22 @@ export function generateMap(
   const landIds = new Array<number>(ctx.width * ctx.height).fill(0);
   const start = starts[0];
   const reserved = new Uint8Array(ctx.width * ctx.height);
+  // A survey board's open water is real geography, and its object pass is the
+  // one place an animal can be dealt onto it (#328): a sheep floating in the
+  // Thames can never walk out, row 7 does not list the water. The bitmap is
+  // taken once the ground is final, after the beach sweep below, and consulted
+  // for both sides of a dealt pair -- a baked board is deliberately
+  // unmirrored, so the reflection of a land tile can be river. Grown boards
+  // keep their own deal: Islands reserves everything off the island, and a
+  // grass board's ponds sit outside every opening band the fauna scan.
+  let surveyWater: Uint8Array | undefined;
   const freeBoth = (x: number, y: number): boolean => {
     if (reserved[y * ctx.width + x]) return false;
     const here = tileCentre(x, y);
-    return ctx.free(here) && ctx.free(mirror(here));
+    const other = mirror(here);
+    if (surveyWater && (surveyWater[y * ctx.width + x]
+      || surveyWater[Math.floor(other.y) * ctx.width + Math.floor(other.x)])) return false;
+    return ctx.free(here) && ctx.free(other);
   };
 
   /** Pop seed tiles from a candidate order, keeping them `separation` apart. */
@@ -1605,6 +1617,16 @@ export function generateMap(
     if (terrain[tile] !== TERRAIN_BEACH) continue;
     mask[tile] = 0;
     reserved[tile] = 1;
+  }
+  // The survey's own water: like the beach it takes no object, and unlike the
+  // beach the engine never paints it for us -- the baked ground stays as it
+  // was surveyed (#328). Grown boards deal their water themselves and keep
+  // their own reservation rules, so this stays scoped to the baked ground.
+  if (descriptor.baked) {
+    surveyWater = new Uint8Array(terrain.length);
+    for (let tile = 0; tile < terrain.length; tile++) {
+      if (isOpenWater(terrain[tile])) surveyWater[tile] = 1;
+    }
   }
   // Removing trees for a pond's beach can open a diagonal squeeze. Close
   // its dry corner, never plant on the beach itself.

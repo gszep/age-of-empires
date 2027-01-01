@@ -4,8 +4,8 @@ import { createGame } from '../sim/game';
 import type { GameState, Point } from '../sim/types';
 import { worldToIso } from './iso';
 import {
-  ELEVATION_PIXELS, SELECTION_OUTLINE_WIDTH, createSelectionOutline,
-  elevatedWorldToIso, resolveSelectionMarker, updateSelectionOutline,
+  ELEVATION_PIXELS, SELECTION_OUTLINE_WIDTH, createFootprint, createSelectionOutline,
+  elevatedWorldToIso, resolveSelectionMarker, updateFootprint, updateSelectionOutline,
 } from './world';
 
 // Same six elevation blocks as the reported Ysgramor plots, without owned data.
@@ -218,5 +218,45 @@ describe('farm selection outline on draped ground (#404)', () => {
       }
     }
     expectBand(mesh, perimeter(position).map(p => groundCorner(state, p)));
+  });
+
+  it('deduplicates sub-epsilon near-integer cuts so interpolated positions keep clean miters without sliver edges', () => {
+    const state = terrain(), mesh = createSelectionOutline(0xffffff);
+    for (const delta of [1e-9, -1e-9, 5e-7, -5e-7]) {
+      const position = { x: 15.5 + delta, y: 63.5 - delta };
+      updateSelectionOutline(mesh, half, { state, position });
+      expectBand(mesh, perimeter(position).map(p => elevatedWorldToIso(state, p.x, p.y)));
+    }
+  });
+
+  it('drapes placement footprints onto sloped farm ground and resets cleanly for flat buildings', () => {
+    const state = terrain();
+    const footprint = createFootprint(half);
+    const position = { x: 15.5, y: 63.5 };
+    updateFootprint(footprint, half, { state, position });
+    const pts = vertices(footprint);
+    expect(pts).toHaveLength(9 * 6);
+    // Every triangle corner of the 3x3 draped footprint lands on the exact sloped terrain surface.
+    const tileCorners = new Set<string>();
+    for (let ty = 62; ty <= 65; ty++) {
+      for (let tx = 14; tx <= 17; tx++) {
+        const g = groundCorner(state, { x: tx, y: ty });
+        tileCorners.add(`${g.x.toFixed(3)},${g.y.toFixed(3)}`);
+      }
+    }
+    for (const p of pts) {
+      expect(p.z).toBe(0);
+      expect(tileCorners.has(`${p.x.toFixed(3)},${p.y.toFixed(3)}`)).toBe(true);
+    }
+
+    // Cache hit reuses exact buffer version on unchanged sloped state.
+    const attr = footprint.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const ver = attr.version;
+    updateFootprint(footprint, half, { state, position: { ...position } });
+    expect((footprint.geometry.getAttribute('position') as THREE.BufferAttribute).version).toBe(ver);
+
+    // Switching back to a non-farm building restores the 2-triangle flat footprint quad.
+    updateFootprint(footprint, { x: 1, y: 1 });
+    expect(footprint.geometry.getAttribute('position').count).toBe(6);
   });
 });

@@ -21,20 +21,101 @@ export interface TechTreeLayout {
 }
 export type TreeStatus = 'disabled' | 'unsupported' | 'researched' | 'available' | 'locked';
 export interface TreeNodeModel extends TechTreeNode { name: string; help: string; status: TreeStatus; simKey?: string; category: 'Units' | 'Buildings' | 'Techs' }
-export interface TechTreeModel { civilization: string; nodes: TreeNodeModel[] }
+export interface CivSummary {
+  civKey: string;
+  name: string;
+  bonuses: string[];
+  teamBonus: string;
+  uniqueUnits: string[];
+  uniqueTechs: string[];
+}
+export interface TechTreeModel {
+  civilization: string;
+  civKey?: string;
+  /** Player's current unlocked age (0=Dark..3=Imperial) when viewing own civ; undefined in static comparison mode. */
+  currentAge?: number;
+  /** True when viewing another civ for static comparison (strictly fog-safe: never shows enemy research). */
+  comparing?: boolean;
+  /** Optional list of switchable civs (e.g. Britons / Inca) for the comparison bar. */
+  availableCivs?: { key: string; label: string; isOwn: boolean }[];
+  civSummary?: CivSummary;
+  nodes: TreeNodeModel[];
+}
+
+const KNOWN_CIV_SUMMARIES: Readonly<Record<string, Omit<CivSummary, 'civKey'>>> = {
+  britons: {
+    name: 'Britons',
+    bonuses: [
+      'Town Centers cost -50% wood starting in Castle Age',
+      'Foot archers (except Skirmishers) +1 range in Castle Age, +1 in Imperial Age (+2 total)',
+      'Shepherds work 25% faster',
+    ],
+    teamBonus: 'Archery Ranges work 10% faster',
+    uniqueUnits: ['Longbowman'],
+    uniqueTechs: ['Yeomen (+1 foot archer range, +2 tower attack)', 'Warwolf (Trebuchets deal blast damage, 100% accuracy vs units)'],
+  },
+  inca: {
+    name: 'Inca',
+    bonuses: [
+      'Start with a free Llama',
+      'Villagers benefit from Blacksmith infantry upgrades starting in Castle Age',
+      'Houses support 10 population',
+      'Buildings cost -15% stone',
+      'Military units cost -10/-15/-20/-25% food per Age',
+    ],
+    teamBonus: 'Start with a free Llama',
+    uniqueUnits: ['Kamayuk', 'Slinger'],
+    uniqueTechs: ['Andean Sling (Skirmishers & Slingers have no minimum range, +1 attack)', 'Fabric Shields (Kamayuks, Slingers & Eagles +1/+2 armor)'],
+  },
+};
+
+/**
+ * Derive a concise, DAT-backed civilization summary for the Tech Tree header
+ * (Britons, Inca, or any loaded civilization profile).
+ */
+export function civTechTreeSummary(civKey: string, state: GameState, owner: PlayerId): CivSummary {
+  const normalized = civKey.toLowerCase();
+  const base = KNOWN_CIV_SUMMARIES[normalized];
+  const civRules = state.rules.civilizations?.[normalized]
+    ?? (state.players[owner]?.civilization === normalized ? rulesForPlayer(state, owner) : undefined);
+  const displayName = civRules?.civilization.displayName ?? civRules?.civilization.name ?? base?.name ?? civKey;
+  if (base) {
+    return { civKey: normalized, ...base, name: displayName };
+  }
+  const uniqueTechs = Object.values(civRules?.technologies ?? {})
+    .filter(t => t.requiresAge >= 2 && (t.researchedAt === 'castle'))
+    .map(t => t.name)
+    .slice(0, 2);
+  return {
+    civKey: normalized,
+    name: displayName,
+    bonuses: [],
+    teamBonus: '',
+    uniqueUnits: [],
+    uniqueTechs,
+  };
+}
 
 /** Read-only tree availability, not a promise that a command is payable or has
  * a producer. Use the same sim gates as the command grid, never native static
- * ResearchedCompleted as a player's research history. IDs are typed namespaces. */
+ * ResearchedCompleted as a player's research history. IDs are typed namespaces.
+ * When `compareCiv` differs from `state.players[owner].civilization`, returns
+ * a strictly fog-safe static comparison model (never reading enemy research). */
 export function techTreeModel(tree: TechTreeData, state: GameState, owner: PlayerId,
-  strings: Record<string, string> = {}): TechTreeModel {
-  const rules = rulesForPlayer(state, owner), player = state.players[owner];
+  strings: Record<string, string> = {}, compareCiv?: string, availableCivKeys?: readonly string[]): TechTreeModel {
+  const ownCiv = state.players[owner].civilization;
+  const targetCiv = compareCiv ?? ownCiv;
+  const comparing = targetCiv !== ownCiv;
+  const rules = comparing
+    ? (state.rules.civilizations?.[targetCiv] ?? rulesForPlayer(state, owner))
+    : rulesForPlayer(state, owner);
+  const player = state.players[owner];
   const techs = Object.entries(rules.technologies);
   const buildings = Object.entries(rules.buildings), units = Object.entries(rules.units);
-  const buildable = new Set([...buildMenu(rules, player.age, 'economic', player.researched),
+  const buildable = comparing ? new Set<BuildingKind>() : new Set([...buildMenu(rules, player.age, 'economic', player.researched),
     ...buildMenu(rules, player.age, 'military', player.researched)]
     .filter(kind => buildingPrerequisitesMet(state, owner, kind)));
-  const trainable = new Map(buildings.map(([key, rule]) => [rule.datId,
+  const trainable = comparing ? new Map<number, Set<UnitKind>>() : new Map(buildings.map(([key, rule]) => [rule.datId,
     new Set(trainableUnitsAt(state, owner, key as BuildingKind))]));
   const ready = (key: string) => {
     const tech = rules.technologies[key];
@@ -43,7 +124,22 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       && (tech.requiredTechCount !== undefined || player.age >= tech.requiresAge)
       && technologyRequirementsMet(state, owner, tech);
   };
-  return { civilization: rules.civilization.displayName ?? rules.civilization.name,
+  const availableCivs = availableCivKeys?.length
+    ? availableCivKeys.map(key => ({
+      key,
+      label: state.rules.civilizations?.[key]?.civilization.displayName
+        ?? KNOWN_CIV_SUMMARIES[key]?.name
+        ?? key.charAt(0).toUpperCase() + key.slice(1),
+      isOwn: key === ownCiv,
+    }))
+    : undefined;
+  return {
+    civilization: rules.civilization.displayName ?? rules.civilization.name,
+    civKey: targetCiv,
+    currentAge: comparing ? undefined : player.age,
+    comparing,
+    availableCivs,
+    civSummary: civTechTreeSummary(targetCiv, state, owner),
     nodes: tree.nodes.map(node => {
       const techNode = node.useType === 'Tech', buildingNode = node.useType === 'Building';
       const entityId = node.simId ?? node.nodeId;
@@ -56,6 +152,7 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       let status: TreeStatus = 'locked';
       if (node.nodeStatus === 'NotAvailable') status = 'disabled';
       else if (!simKey) status = 'unsupported';
+      else if (comparing) status = 'available';
       else if (node.simId !== undefined && (player.age < node.ageId - 1
         || (!buildingNode && !technologyRequirementsMet(state, owner, {
           requiredTechs: node.prerequisites.filter(p => p.type === 'Tech').map(p => p.id),
@@ -67,7 +164,8 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
       return { ...node, name: plainHelp(strings[node.nameStringId] ?? node.name ?? String(node.nodeId)).replace(/\n/g, ' '),
         help: strings[node.helpStringId] ?? node.help ?? '', simKey, status,
         category: techNode ? 'Techs' : buildingNode ? 'Buildings' : 'Units' };
-    }) };
+    }),
+  };
 }
 
 /** Native false keeps a building in an existing column. Prefer the source's
@@ -107,34 +205,60 @@ export class TechTreeDialog {
   readonly element: HTMLDialogElement;
   private previousFocus?: HTMLElement;
   private buttons: HTMLButtonElement[] = [];
+  private ageRows: HTMLTableRowElement[] = [];
   private nodes: TreeNodeModel[] = [];
   private preview: HTMLElement;
   private selected = -1;
+  private activeCivKey?: string;
+  onSelectCiv?: (civKey: string) => void;
   constructor(root: HTMLElement, private ui: UiAssets | undefined,
     private icon: (category: TreeNodeModel['category'], index: number) => string | undefined,
     private sound: () => void = () => {}) {
     const dialog = this.element = document.createElement('dialog');
     dialog.id = 'techtree-dialog'; dialog.setAttribute('aria-labelledby', 'techtree-title');
-    dialog.innerHTML = `<header><h2 id="techtree-title"></h2><button data-techtree-close></button></header>
-      <p class="techtree-legend">Available in tree ≠ ready to pay/train. Costs, producers and queues still apply. Grey: civilization-disabled; dashed: unsupported; green: researched.</p>
-      <div class="techtree-scroll"><table><thead></thead><tbody></tbody></table></div>
-      <section class="techtree-preview" aria-label="Node details"></section>`;
+    const headerEl = document.createElement('header');
+    const h2 = document.createElement('h2'); h2.id = 'techtree-title';
+    const switcher = document.createElement('div'); switcher.className = 'techtree-civ-switcher'; switcher.setAttribute('role', 'tablist'); switcher.setAttribute('aria-label', 'Compare civilization');
+    const close = document.createElement('button'); close.setAttribute('data-techtree-close', '');
+    headerEl.append(h2, switcher, close);
+    const summaryEl = document.createElement('div'); summaryEl.className = 'techtree-civ-summary';
+    const legend = document.createElement('p'); legend.className = 'techtree-legend';
+    legend.textContent = 'Available in tree ≠ ready to pay/train. Costs, producers and queues still apply. Grey: civilization-disabled; dashed: unsupported; green ✓: researched.';
+    const scroll = document.createElement('div'); scroll.className = 'techtree-scroll';
+    const table = document.createElement('table');
+    table.append(document.createElement('thead'), document.createElement('tbody'));
+    scroll.append(table);
+    const preview = document.createElement('section'); preview.className = 'techtree-preview'; preview.setAttribute('aria-label', 'Node details');
+    dialog.append(headerEl, summaryEl, legend, scroll, preview);
     const layout = ui?.techTreeLayout;
     if (layout) dialog.style.aspectRatio = `${layout.width} / ${layout.height}`;
-    const close = dialog.querySelector<HTMLButtonElement>('[data-techtree-close]')!;
+    const closeBtn = dialog.querySelector<HTMLButtonElement>('[data-techtree-close]') ?? close;
     close.textContent = layout?.close ?? 'Back';
-    close.addEventListener('click', () => { this.sound(); this.close(); });
+    closeBtn.textContent = layout?.close ?? 'Back';
+    closeBtn.addEventListener('click', () => { this.sound(); this.close(); });
     dialog.addEventListener('cancel', event => { event.preventDefault(); this.close(); });
-    dialog.addEventListener('keydown', event => event.stopPropagation());
-    this.preview = dialog.querySelector('.techtree-preview')!;
+    dialog.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'F2') {
+        event.preventDefault();
+        this.sound();
+        this.close();
+      }
+    });
+    this.preview = preview;
     root.append(dialog);
   }
   get open(): boolean { return this.element.open; }
+  get viewedCiv(): string | undefined { return this.activeCivKey; }
   show(model: TechTreeModel): void {
-    if (this.open) { this.update(model); return; }
-    this.previousFocus = document.activeElement as HTMLElement;
-    this.element.querySelector('h2')!.textContent = `${this.ui?.techTreeLayout?.title ?? 'Technology Tree'} — ${model.civilization}`;
-    this.nodes = model.nodes; this.buttons = []; this.selected = -1;
+    const civChanged = this.activeCivKey !== model.civKey;
+    if (this.open && !civChanged) { this.update(model); return; }
+    if (!this.open) this.previousFocus = document.activeElement as HTMLElement;
+    this.activeCivKey = model.civKey;
+    this.element.querySelector('h2')!.textContent = `${this.ui?.techTreeLayout?.title ?? 'Technology Tree'} — ${model.civilization}${model.comparing ? ' (Compare)' : ''}`;
+    this.renderCivSwitcher(model);
+    this.renderCivSummary(model);
+    this.nodes = model.nodes; this.buttons = []; this.ageRows = []; this.selected = -1;
     this.preview.textContent = 'Hover, focus or click a node for its original description.';
     const head = this.element.querySelector('thead')!, body = this.element.querySelector('tbody')!;
     head.replaceChildren(); body.replaceChildren();
@@ -152,6 +276,7 @@ export class TechTreeDialog {
       label.style.minWidth = `${(this.ui!.techTreeLayout!.ageWidth / this.ui!.techTreeLayout!.width) * 100}vw`;
       tr.style.height = `${row.height / this.ui!.techTreeLayout!.height * 65}vh`;
       tr.append(label);
+      this.ageRows[age] = tr;
       for (const column of columns) {
         const td = document.createElement('td'), group = document.createElement('div');
         td.dataset.column = String(column.id);
@@ -170,10 +295,60 @@ export class TechTreeDialog {
       }
       body.append(tr);
     }
-    this.update(model); this.element.showModal();
+    this.update(model);
+    if (!this.open) this.element.showModal();
+  }
+  private renderCivSwitcher(model: TechTreeModel): void {
+    const switcher = this.element.querySelector<HTMLElement>('.techtree-civ-switcher');
+    if (!switcher) return;
+    switcher.replaceChildren();
+    if (!model.availableCivs || model.availableCivs.length < 2) return;
+    for (const civ of model.availableCivs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'techtree-civ-tab';
+      btn.dataset.civTab = civ.key;
+      btn.dataset.active = String(civ.key === model.civKey);
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', String(civ.key === model.civKey));
+      btn.textContent = civ.isOwn ? `${civ.label} (You)` : civ.label;
+      btn.addEventListener('click', () => {
+        if (civ.key === this.activeCivKey) return;
+        this.sound();
+        this.onSelectCiv?.(civ.key);
+      });
+      switcher.append(btn);
+    }
+  }
+  private renderCivSummary(model: TechTreeModel): void {
+    const container = this.element.querySelector<HTMLElement>('.techtree-civ-summary');
+    if (!container) return;
+    container.replaceChildren();
+    const summary = model.civSummary;
+    if (!summary) return;
+    const line = (label: string, text: string) => {
+      if (!text) return;
+      const span = document.createElement('span');
+      span.className = 'techtree-summary-item';
+      span.textContent = `${label}: ${text}`;
+      container.append(span);
+    };
+    if (summary.uniqueUnits.length) line('Unique Units', summary.uniqueUnits.join(', '));
+    if (summary.uniqueTechs.length) line('Unique Techs', summary.uniqueTechs.join(' · '));
+    if (summary.teamBonus) line('Team Bonus', summary.teamBonus);
+    if (summary.bonuses.length) line('Bonuses', summary.bonuses.join(' · '));
   }
   update(model: TechTreeModel): void {
+    if (model.civKey !== undefined && this.activeCivKey !== undefined && model.civKey !== this.activeCivKey) {
+      this.show(model);
+      return;
+    }
     this.nodes = model.nodes;
+    for (const [age, tr] of this.ageRows.entries()) {
+      if (!tr) continue;
+      tr.dataset.ageUnlocked = model.currentAge !== undefined && age <= model.currentAge ? 'true' : 'false';
+      tr.dataset.ageCurrent = model.currentAge !== undefined && age === model.currentAge ? 'true' : 'false';
+    }
     for (const [i, node] of model.nodes.entries()) {
       const button = this.buttons[i]; if (!button) continue;
       button.dataset.status = node.status;

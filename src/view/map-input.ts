@@ -48,12 +48,21 @@ export function wireMinimapPointer(canvas: HTMLCanvasElement, handlers: MinimapP
     }
     // An armed flare takes the click instead of the camera; whether the
     // drop is accepted — and the arm spent — is the handler's call.
-    if (event.button === 0 && handlers.flare(point)) return;
+    if (handlers.flare(point)) return;
     handlers.navigate(point);
+    // Only the primary (left) button arms a continuous minimap drag.
+    if (event.button !== 0) return;
     const move = (moveEvent: PointerEvent) => handlers.navigate(minimapCanvasPoint(canvas, moveEvent.clientX, moveEvent.clientY));
-    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
+    const end = () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', end);
+      removeEventListener('pointercancel', end);
+      removeEventListener('blur', end);
+    };
     addEventListener('pointermove', move);
-    addEventListener('pointerup', up);
+    addEventListener('pointerup', end);
+    addEventListener('pointercancel', end);
+    addEventListener('blur', end);
   });
 }
 

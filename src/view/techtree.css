@@ -17,8 +17,17 @@
 .techtree-name { min-width: 0; overflow-wrap: break-word; hyphens: auto; white-space: normal; }
 #hud .techtree-node[data-status="disabled"] { filter: grayscale(1); opacity: .5; text-decoration: line-through; }
 #hud .techtree-node[data-status="unsupported"] { border-style: dashed; opacity: .65; }
-#hud .techtree-node[data-status="researched"] { border-color: #397239; background: #c5dfb1; }
+#hud .techtree-node[data-status="researched"] { position: relative; border-color: #397239; background: #c5dfb1; }
+#hud .techtree-node[data-status="researched"]::after { content: '✓'; position: absolute; top: 1px; right: 3px; font-size: 11px; font-weight: bold; color: #225422; pointer-events: none; }
 #hud .techtree-node[data-status="available"] { border-color: #26799e; }
+.techtree-scroll tbody tr[data-age-unlocked="true"] th { background: #dfd0a8; color: #2e4a1f; border-left: 4px solid #397239; }
+.techtree-scroll tbody tr[data-age-current="true"] th { background: #d6c38d; border-left: 4px solid #9c6b17; }
+.techtree-civ-switcher { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#hud .techtree-civ-tab { padding: 4px 12px; font-size: 13px; border: 1px solid #776345; background: #f3e8cf; border-radius: 3px; }
+#hud .techtree-civ-tab[data-active="true"] { background: #776345; color: #fff6dc; font-weight: bold; }
+.techtree-civ-summary { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 10px; background: #f3e8cf; border: 1px solid #baa782; border-radius: 3px; font-size: 12px; line-height: 1.35; }
+.techtree-civ-summary:empty { display: none; }
+.techtree-summary-item { color: rgb(57,28,27); }
 .techtree-node:focus-visible, .techtree-node:hover { outline: 2px solid #572d20; outline-offset: 1px; }
 .techtree-preview { white-space: pre-line; overflow: auto; height: 120px; flex-shrink: 0; border-top: 1px solid #776345; padding-top: 8px; font-size: 14px; }
 #hud.fallback #menu-panel .menu-button[data-command="techtree"]:disabled { display: block; width: auto; padding: 0 8px; border: 1px solid #776345; opacity: .6; }

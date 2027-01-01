@@ -1,16 +1,24 @@
 import type { AudioAssets } from './assets';
 import { seedFrom } from '../sim/random';
+import {
+  AudioChannelMixer,
+  applySafeElementVolume,
+  clampUnitGain,
+  computeLinearFadeGain,
+  type MixerChannel,
+} from './audio-mixer';
 
 export type AudioChannel = 'ui' | 'voice' | 'world' | 'ambient';
+export type PlayerMixerChannel = Exclude<MixerChannel, 'music'>;
 
 /** Bounded browser playback, independent of simulation and its random stream.
  * Only the referenced file is loaded. There is no eager audio-depot decode.
  */
 export class AudioPlayer {
+  readonly mixer = new AudioChannelMixer();
   private sequence = new Map<string, number>();
   private active = new Map<HTMLAudioElement, AudioChannel>();
   private unlocked = false;
-  private volume = 1;
   private baseVolumes = new WeakMap<HTMLAudioElement, number>();
   private pending = new Map<HTMLAudioElement, ReturnType<typeof setTimeout>>();
   private fades = new Map<HTMLAudioElement, { start: number; seconds: number }>();
@@ -22,16 +30,40 @@ export class AudioPlayer {
 
   unlock(): void { this.unlocked = true; }
 
+  get muted(): boolean { return this.mixer.muted; }
+
   setVolume(volume: number): void {
-    this.volume = Math.max(0, Math.min(1, volume));
-    for (const element of this.active.keys()) this.gain(element);
+    this.mixer.setMaster(volume);
+    this.refreshActiveGains();
+  }
+
+  setChannelVolume(channel: PlayerMixerChannel, volume: number): void {
+    this.mixer.setChannel(channel, volume);
+    this.refreshActiveGains();
+  }
+
+  getChannelVolume(channel: PlayerMixerChannel): number {
+    return this.mixer.channelGain(channel);
+  }
+
+  setMuted(muted: boolean): boolean {
+    const next = this.mixer.setMuted(muted);
+    this.refreshActiveGains();
+    return next;
+  }
+
+  toggleMute(): boolean {
+    const next = this.mixer.toggleMute();
+    this.refreshActiveGains();
+    return next;
   }
 
   play(alias: string, channel: AudioChannel = 'ui', volume = 1): void {
     const assets = this.assets();
     const cue = assets?.audio[alias];
     const files = cue?.files;
-    if (!this.unlocked || !files?.length || document.hidden || this.volume === 0) return;
+    const baseVolume = clampUnitGain(volume, 0);
+    if (!this.unlocked || !files?.length || document.hidden || this.mixer.effectivePlaybackGain(channel) === 0 || baseVolume === 0) return;
     if (channel === 'voice') this.stop('voice');
     const sequence = this.sequence.get(alias) ?? 0;
     this.sequence.set(alias, sequence + 1);
@@ -54,15 +86,15 @@ export class AudioPlayer {
       const delay = Math.max(0, ranged(layer.delaySeconds, layer.delayRange, 3));
       const fade = Math.max(0, ranged(layer.fadeSeconds, layer.fadeRange, 4));
       const element = new Audio(`${assets!.base}${source.file}`);
-      this.baseVolumes.set(element, Math.max(0, Math.min(1, volume)));
-      if (fade > 0) this.fades.set(element, { start: Infinity, seconds: fade });
-      element.volume = fade > 0 ? 0 : (this.baseVolumes.get(element) ?? 1) * this.volume;
+      this.baseVolumes.set(element, baseVolume);
       this.active.set(element, channel); // delayed layers reserve capacity too
+      if (fade > 0) this.fades.set(element, { start: Infinity, seconds: fade });
+      applySafeElementVolume(element, fade > 0 ? 0 : this.mixer.effectiveElementVolume(channel, baseVolume, 1));
       element.onended = element.onerror = () => this.release(element);
       const start = () => {
         this.pending.delete(element);
         if (!this.active.has(element)) return;
-        if (document.hidden || this.volume === 0) { this.release(element); return; }
+        if (document.hidden || this.mixer.effectivePlaybackGain(channel) === 0) { this.release(element); return; }
         void element.play().then(() => {
           if (fade <= 0 || !this.active.has(element)) return;
           this.fades.set(element, { start: performance.now(), seconds: fade });
@@ -111,10 +143,15 @@ export class AudioPlayer {
     if (!this.fades.size && this.fadeFrame !== undefined) { cancelAnimationFrame(this.fadeFrame); this.fadeFrame = undefined; }
   }
 
+  private refreshActiveGains(): void {
+    for (const element of this.active.keys()) this.gain(element);
+  }
+
   private gain(element: HTMLAudioElement): void {
+    const channel = this.active.get(element) ?? 'ui';
     const fade = this.fades.get(element);
-    const fraction = fade ? Math.max(0, Math.min(1, (performance.now() - fade.start) / (fade.seconds * 1000))) : 1;
-    element.volume = (this.baseVolumes.get(element) ?? 1) * this.volume * fraction;
+    const fraction = fade ? computeLinearFadeGain(performance.now() - fade.start, fade.seconds * 1000) : 1;
+    applySafeElementVolume(element, this.mixer.effectiveElementVolume(channel, this.baseVolumes.get(element) ?? 1, fraction));
   }
 
   private advanceFades(): void {

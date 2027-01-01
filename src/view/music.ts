@@ -1,4 +1,5 @@
 import type { AudioAssets } from './assets';
+import { applySafeElementVolume, clampUnitGain } from './audio-mixer';
 
 /** One streaming browser element at a time. Pausing/hidden tabs preserve the
  * playhead; a new match releases it and starts the owned numbered playlist.
@@ -13,6 +14,8 @@ export class MusicPlayer {
   private failed = new Set<string>();
   private playlistKey = '';
   private volume = 0.35;
+  private lastNonZeroVolume = 0.35;
+  private isMuted = false;
 
   constructor(private assets: () => AudioAssets | undefined) {}
 
@@ -29,9 +32,28 @@ export class MusicPlayer {
     this.reconcile();
   }
 
+  get muted(): boolean { return this.isMuted; }
+
+  get effectiveVolume(): number { return this.isMuted ? 0 : this.volume; }
+
   setVolume(volume: number): void {
-    this.volume = Math.max(0, Math.min(1, volume));
-    if (this.element) this.element.volume = this.volume;
+    this.volume = clampUnitGain(volume, 0);
+    if (this.volume > 0) this.lastNonZeroVolume = this.volume;
+    if (this.element) applySafeElementVolume(this.element, this.effectiveVolume);
+  }
+
+  setMuted(muted: boolean): boolean {
+    const wasMuted = this.isMuted;
+    this.isMuted = Boolean(muted);
+    if (wasMuted && !this.isMuted && this.volume === 0) {
+      this.volume = this.lastNonZeroVolume;
+    }
+    if (this.element) applySafeElementVolume(this.element, this.effectiveVolume);
+    return this.isMuted;
+  }
+
+  toggleMute(): boolean {
+    return this.setMuted(!this.isMuted);
   }
 
   reset(): void {
@@ -61,7 +83,7 @@ export class MusicPlayer {
       if (!source || this.failed.has(alias)) return;
       const element = new Audio(`${assets!.base}${source.file}`);
       element.preload = 'metadata';
-      element.volume = this.volume;
+      applySafeElementVolume(element, this.effectiveVolume);
       this.element = element;
       const next = (failed: boolean) => {
         if (this.element !== element) return;

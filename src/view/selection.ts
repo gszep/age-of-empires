@@ -303,3 +303,68 @@ export function sameKindOnScreen(
   // since and it is a pixel outside.
   return same.some(entity => entity.id === target.id) ? same : [target, ...same];
 }
+
+export interface MarqueeSelectOptions {
+  /** Alt+box-drag: villagers and economic units only (AoE2:DE standard). */
+  altKey?: boolean;
+  /** Ctrl+box-drag: military units only (empty if only villagers are inside). */
+  ctrlKey?: boolean;
+  /** Shift+box-drag: add matched units to the current selection (never mixing buildings). */
+  shiftKey?: boolean;
+  /** Current selection IDs when `shiftKey` is held. */
+  currentIds?: readonly number[];
+}
+
+const ECONOMIC_UNIT_KINDS = new Set<string>(['villager', 'trade-cart', 'trade-cog', 'fishing-ship']);
+
+export function isEconomicUnit(entity: Pick<Entity, 'kind'>): boolean {
+  return ECONOMIC_UNIT_KINDS.has(entity.kind);
+}
+
+export function isMilitaryUnit(entity: Pick<Entity, 'kind'>): boolean {
+  return isUnit(entity.kind) && !isEconomicUnit(entity) && !isAnimal(entity.kind) && entity.kind !== 'king';
+}
+
+/**
+ * Authentic AoE2:DE marquee box-selection priority and modifier filtering:
+ * - Default box over mixed military + villagers selects military only.
+ * - Default box over villagers/eco only selects villagers/eco.
+ * - `Alt`+box (or `Ctrl+Shift`+box as a Linux WM-safe alias) selects villagers/economic units only.
+ * - `Ctrl`+box selects military units only (empty if only eco inside).
+ * - `Shift`+box appends matched units to existing owned selected units
+ *   without mixing buildings into a mobile unit selection.
+ */
+export function marqueeSelectEntities(
+  entities: readonly Entity[],
+  player: PlayerId,
+  inBox: (entity: Entity) => boolean,
+  options: MarqueeSelectOptions = {},
+): number[] {
+  const candidates = entities.filter(e => !e.dead && e.owner === player && isUnit(e.kind) && inBox(e));
+  const military = candidates.filter(isMilitaryUnit);
+  const economic = candidates.filter(isEconomicUnit);
+  const other = candidates.filter(e => !isMilitaryUnit(e) && !isEconomicUnit(e));
+
+  const ctrl = Boolean(options.ctrlKey);
+  const alt = Boolean(options.altKey);
+  const shift = Boolean(options.shiftKey);
+  const ecoOnly = (alt && !ctrl) || (ctrl && shift && !alt);
+  const militaryOnly = ctrl && !alt && !shift;
+
+  let picked: Entity[];
+  if (militaryOnly) picked = military;
+  else if (ecoOnly) picked = economic;
+  else picked = military.length ? military : economic.length ? economic : other;
+
+  const pickedIds = picked.map(e => e.id);
+  const additive = shift && !ctrl;
+  if (!additive) return pickedIds;
+  if (!pickedIds.length) return [...(options.currentIds ?? [])];
+
+  const byId = new Map(entities.map(e => [e.id, e]));
+  const existingUnits = (options.currentIds ?? []).filter(id => {
+    const existing = byId.get(id);
+    return existing !== undefined && !existing.dead && existing.owner === player && isUnit(existing.kind);
+  });
+  return [...new Set([...existingUnits, ...pickedIds])];
+}

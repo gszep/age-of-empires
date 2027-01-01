@@ -12,6 +12,12 @@ import { hasGarrisonFlag } from '../sim/garrison';
 import { corpseAgeSeconds, swingSeconds } from '../sim/game';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
 import { isDepletedFarm } from './fallow-farms';
+import {
+  buildingDamageTier,
+  constructionFrameIndex,
+  constructionStage,
+  fallbackBuildingDamageTint,
+} from './damage-fx';
 import { contourLayerOrder, groundLayerOrder, projectileLayerOrder, rallyLayerOrder, spriteLayerOrder } from './render-order';
 import { worldToIso, isoDepth, TILE_H } from './iso';
 import type { Entity, GameState, Point, Projectile, ReadonlyGameState, DeepReadonly } from '../sim/types';
@@ -62,6 +68,7 @@ export interface EntityView {
   patch?: THREE.Mesh;
   patchSlot?: string;
   patchOrigin?: string;
+  patchTerrainSignature?: string;
   shadow: Piece;
   body: Piece;
   /** Contour drawn in the owner's colour while a building hides the unit. */
@@ -1371,6 +1378,50 @@ function applyPatchTint(patch: THREE.Mesh, tint: number): void {
   for (const entry of materials) (entry as THREE.MeshBasicMaterial).color.setHex(tint);
 }
 
+/**
+ * Apply translucent legality tint and renderOrder to a building placement ghost
+ * terrain patch (`buildMode === 'farm'`), supporting multi-material patches
+ * whose feather ring spans more than one receiving terrain blend family.
+ */
+export function styleGhostPatch(patch: THREE.Mesh, tint: number, opacity = 0.55, renderOrder = 5950): void {
+  const materials = Array.isArray(patch.material) ? patch.material : [patch.material];
+  for (const entry of materials) {
+    const mat = entry as THREE.MeshBasicMaterial;
+    mat.opacity = opacity;
+    mat.color.set(tint);
+  }
+  patch.renderOrder = renderOrder;
+}
+
+/** Local terrain + elevation fingerprint for the farm patch & its 1-tile feather ring. */
+function farmPatchTerrainSignature(
+  state: ReadonlyGameState,
+  at: { x: number; y: number },
+  half: number,
+  hasBlends: boolean,
+): string {
+  const tiles = Math.max(1, Math.round(half * 2));
+  const ring = hasBlends ? 1 : 0;
+  const minX = Math.floor(at.x) - ring - 1;
+  const maxX = Math.ceil(at.x) + tiles + ring;
+  const minY = Math.floor(at.y) - ring - 1;
+  const maxY = Math.ceil(at.y) + tiles + ring;
+  let hash = ((state.width * 73856093) ^ (state.height * 19349663) ^ (hasBlends ? 0x9e3779b9 : 0)) >>> 0;
+  for (let ty = minY; ty <= maxY; ty++) {
+    for (let tx = minX; tx <= maxX; tx++) {
+      if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) {
+        hash = (Math.imul(hash ^ 0x7fff, 16777619)) >>> 0;
+        continue;
+      }
+      const idx = ty * state.width + tx;
+      const t = state.terrain[idx] ?? 0;
+      const e = Math.round((state.elevation?.[idx] ?? 0) * 1024);
+      hash = (Math.imul(hash ^ ((t << 16) ^ e), 16777619)) >>> 0;
+    }
+  }
+  return `${state.width}x${state.height}:${hash}`;
+}
+
 /** Farms swap between the construction stages, grown crops and spent fallow plots. */
 function updateFarmView(
   view: EntityView, assets: ContentAssets | undefined, state: ReadonlyGameState, entity: Entity,
@@ -1379,9 +1430,10 @@ function updateFarmView(
   const slot = farmTerrainSlot(entity, assets?.terrain);
   const at = { x: entity.position.x - entity.radius, y: entity.position.y - entity.radius };
   const origin = `${at.x},${at.y}`;
-  // Placement previews move between receiving terrain families. Rebuild their
-  // patch at the new origin rather than retaining the previous location's UVs.
-  if (view.patchSlot !== slot || view.patchOrigin !== origin) {
+  const terrainSig = farmPatchTerrainSignature(state, at, entity.radius, Boolean(assets?.blends));
+  // Placement previews move between receiving terrain families, and map/terrain/elevation
+  // updates change corner lifts or blend masks. Rebuild whenever slot, origin or local terrain changes.
+  if (view.patchSlot !== slot || view.patchOrigin !== origin || view.patchTerrainSignature !== terrainSig) {
     if (view.patch) {
       view.group.remove(view.patch);
       view.patch.geometry.dispose();
@@ -1395,6 +1447,7 @@ function updateFarmView(
     view.patch = createTerrainPatch(assets, slot, entity.radius, at, state);
     view.patchSlot = slot;
     view.patchOrigin = origin;
+    view.patchTerrainSignature = terrainSig;
     if (view.patch) view.group.add(view.patch);
   }
   if (!view.patch) return;
@@ -1593,7 +1646,21 @@ export function updateEntityView(
     const iso = elevatedWorldToIso(state, position.x, position.y);
     view.body.mesh.position.set(iso.x, iso.y + view.body.mesh.scale.y / 2, 0);
     view.body.mesh.renderOrder = spriteLayerOrder(depth);
-    (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = entity.dead ? 0.4 : 1;
+    const fallbackMaterial = view.body.mesh.material as THREE.MeshBasicMaterial;
+    if (isBuilding(entity.kind)) {
+      const baseColor = PLAYER_COLORS[entity.owner] ?? 0xffffff;
+      if (entity.dead) {
+        fallbackMaterial.opacity = 0.4;
+      } else if (entity.buildProgress !== undefined) {
+        fallbackMaterial.opacity = 0.55 + 0.3 * constructionStage(entity.buildProgress).fraction;
+        fallbackMaterial.color.set(baseColor);
+      } else {
+        fallbackMaterial.opacity = 1;
+        fallbackMaterial.color.set(fallbackBuildingDamageTint(buildingDamageTier(entity), baseColor));
+      }
+    } else {
+      fallbackMaterial.opacity = entity.dead ? 0.4 : 1;
+    }
     return;
   }
 
@@ -1759,10 +1826,7 @@ export function updateEntityView(
     // Ahead of the variation rule: a foundation's frames are the stages of
     // going up, and the palisade's three of them would otherwise read as
     // three different foundations.
-    frameIndex = Math.min(
-      atlas.framesInFile - 1,
-      Math.floor((entity.buildProgress ?? 0) * atlas.framesInFile),
-    );
+    frameIndex = constructionFrameIndex(entity.buildProgress, atlas.framesInFile);
   } else if (entity.kind === 'resource' && animation.frameSeconds > 0) {
     // A fish is the one node that moves: ninety frames on the DAT's clock,
     // each school started at its own frame so the sea does not swim in step.

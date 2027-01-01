@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { formatOwnerCultureLabel } from './view/hud';
+import { formatOwnerCultureLabel, selectionStatsForEntity } from './view/hud';
 import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
@@ -7,7 +7,7 @@ import { observe } from './sim/observe';
 import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
 import { connectSharedMatch } from './shared/client';
-import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type AttackValue, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
+import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { MAPS } from './sim/mapgen';
 import { isTileVisible } from './sim/visibility';
 import { checksumState } from './sim/checksum';
@@ -17,7 +17,20 @@ import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, Un
 import { hasSeat, hostileTarget, visibilityFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
-import { contextTargets, pickTarget, rallyFlagPosition, sameKindOnScreen, spriteHitBoxes, type ClickTarget } from './view/selection';
+import { contextTargets, marqueeSelectEntities, pickTarget, rallyFlagPosition, spriteHitBoxes, type ClickTarget } from './view/selection';
+import { RallyOverlay, buildTownBellButton, buildUngarrisonTooltip } from './view/rally-overlay';
+import {
+  doubleClickSelectIds,
+  evaluateDoubleClick,
+  singleClickSelectIds,
+  type ClickMemory,
+} from './view/unit-selection';
+import {
+  cycleIdleMilitary,
+  cycleOwnedBuilding,
+  matchGotoTownCenterHotkey,
+  matchIdleMilitaryHotkey,
+} from './view/building-cycle';
 import { clearSession, loadSession, loadSessionSetup, saveSession } from './dev-session';
 import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import { matchOver, TREASON_GOLD } from './sim/regicide';
@@ -25,9 +38,21 @@ import { loadAudioAssets, loadContentAssets, loadUiAssets } from './view/assets'
 import { worldToIso, isoToWorld, snapPlacement, wallLine, TILE_W, TILE_H } from './view/iso';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity } from './sim/rules';
 import { researchSecondsFor } from './sim/technologies';
-import { COMMODITIES, marketQuote, tributeFee, type Commodity } from './sim/market';
+import { type Commodity } from './sim/market';
+import { buildMarketCommandButtons, formatMarketRatesSummary } from './view/market-panel';
 import { diplomacyModel } from './view/diplomacy';
 import { SEAT_DOT_COLORS } from './view/minimap';
+import {
+  ReplayControls,
+  advanceReplayTicks,
+  firstOccupiedReplaySeat,
+  occupiedReplaySeats,
+  type ReplayPov,
+} from './view/replay-controls';
+import {
+  MINIMAP_FILTER_LABELS,
+  matchMinimapHotkey,
+} from './view/minimap-modes';
 import { techTreeModel } from './view/techtree';
 import { objectivesAvailable, objectivesModel } from './view/objectives';
 import { civilizationRules } from './sim/civilizations';
@@ -48,6 +73,23 @@ import {
   resolveCommandBinding,
   unitStopSlotButton,
 } from './view/command-grid';
+import { isMilitaryStanceUnit, stanceCommandButtons, stanceForCommandId, type MilitaryStance } from './view/stance-hud';
+import {
+  ControlGroups,
+  controlGroupDigit,
+  cycleEntities,
+  cycleTownCenters,
+  isIdleMilitary,
+  isIdleVillager,
+} from './view/control-groups';
+import {
+  REPAIR_ARMED_NOTICE,
+  SafeDeleteGuard,
+  buildDeleteCommandButton,
+  buildRepairCommandButtons,
+  formatSafeDeleteWarning,
+  isCriticalCompletedBuilding,
+} from './view/safe-delete';
 import {
   buildingHelpStats,
   costEntriesFor,
@@ -59,15 +101,21 @@ import {
   researchCommandsForSelection,
   unitHelpStats,
 } from './view/command-help';
+import { formatUnitBonusSummary } from './view/unit-bonuses';
 import type { ConfirmationResult, ProductionItem, ResourceStatus, ScoreRow } from './view/hud';
+import { downloadReplayRecord } from './view/replay-export';
+import { formatQueueItemStatus } from './view/queue-progress';
 import { costLabel, displayName as nameFrom, plainHelp } from './view/names';
 import { contextCursor, cursorCss } from './view/cursors';
-import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, type EntityView } from './view/sprites';
-import { createBattlefieldScene, createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
+import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, styleGhostPatch, type EntityView } from './view/sprites';
+import { createBattlefieldScene, createGround, createFog, createFootprint, updateFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
+import { evaluatePlacementGhost, evaluateWallDragPreview } from './view/build-ghost';
 import { createScatter, fillScatter } from './view/scatter';
 import { buildingShadowPass } from './view/building-shadows';
-import { createCueWatcher, defeatedSeats, matchOutcome, pollCues } from './view/cues';
+import { createCueWatcher, createWorldAlertWatcher, defeatedSeats, formatWorldAlert, matchOutcome, pollCues, pollWorldAlerts } from './view/cues';
+import { MatchEventFeedTracker } from './view/event-feed';
 import { ConstructionCues } from './view/construction-cues';
+import { buildingDamageTier, buildingDamageTierLabel, constructionStage } from './view/damage-fx';
 import { AudioPlayer } from './view/audio';
 import { MusicPlayer } from './view/music';
 import { EffectPlayer } from './view/effects';
@@ -80,16 +128,33 @@ import {
   resolveSpectatorPerspective,
   type SpectatorPerspective,
 } from './view/spectator';
-import { worldSoundVolume } from './view/world-sounds';
+import { isAmbientTileAudible, isEntityAudible, resolveUnitSoundAlias, resolveWorldSoundAlias, worldSoundVolume, WorldSounds, type SoundPose } from './view/world-sounds';
+import { carryStatForSelection, formatCarryReadout } from './view/carry-display';
+import { resolveOrderFlashIntent, TargetFlashTracker } from './view/target-flash';
 import { createBuildMenuController } from './view/build-menu';
+import { resolveBuildCancel, resolveBuildPlacement, shouldQueueBuildOrder } from './view/build-placement';
 import { dispatchPointerOrders, type PointerOrderMode } from './view/move-feedback';
+import {
+  eligibleProducersForUnit,
+  pickBalancedProducer,
+  planMultiBuildingRallyCommands,
+} from './view/multi-produce';
 import { createArmedIntentController, handleBuildModeRightClick, minimapOrderTarget } from './view/map-input';
+import { cameraBoundsForMap, clampCameraCenter, dragPanCamera, stepKeyboardPan, zoomCameraAtCursor } from './view/camera-controls';
 import { detectEffectTriggers, type ViewSnapshot } from './view/effect-triggers';
 import { loadPreferences, normalizePreferences, savePreferences, type Preferences } from './view/preferences';
+import { clampSpeedIndex, parseSpeedDelta, stepGameSpeed } from './view/speed-controls';
 import { hotkeyLabel, matchesHotkey } from './view/hotkeys';
-import { WorldSounds, type SoundPose } from './view/world-sounds';
 import { FallowFarmTracker, fallowFarmEntity, isDepletedFarm } from './view/fallow-farms';
+import { BATCH_TRAIN_COUNT, planTrainBatch } from './view/shift-train';
+import { matchBuildingHotkey, selectAllOwnedBuildings } from './view/select-all-buildings';
+import { resolveGlobalQueueCancel } from './view/global-queue';
+import { WaypointOverlay } from './view/waypoint-flags';
+import { StatusBarOverlay } from './view/hpbar-garrison';
 import { Hud, civilizationSelection, matchScoreRows, type CommandButton, type SelectionInfo } from './view/hud';
+import { applySelectionMemberClick, countResourceWorkers } from './view/eco-counters';
+import { buildPostGameSummary } from './view/post-game';
+import { attachScoreBreakdownTooltips } from './view/score-breakdown';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
 
 /**
@@ -101,9 +166,9 @@ import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start
  */
 const view = {
   pollCues,
-  createGround, createFog, createFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker,
+  createGround, createFog, createFootprint, updateFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker,
   createEntityView, updateEntityView, refreshEntityTextures, dimFogSnapshot, createProjectileView, updateProjectileView,
-  createFlagView, updateFlagView, updateOcclusion, entityKey, gateBoxKey, portraitIconId, Hud,
+  createFlagView, updateFlagView, updateOcclusion, entityKey, gateBoxKey, portraitIconId, styleGhostPatch, Hud,
 };
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -233,15 +298,23 @@ let presentationRebuilds = 0;
 let cursorStamp = '';
 const isSpectatorMode = (): boolean => Boolean(replay || shared?.spectator);
 const canControlMatchSettings = (): boolean => !shared || !shared.spectator || shared.canControlPlayback;
+let recordedCommands: { tick: number; command: Parameters<typeof applyLocalCommand>[1] }[] = [];
+let recordedChecksums: { tick: number; hash: string }[] = [{ tick: game.tick, hash: checksumState(game) }];
 const applyCommand: typeof applyLocalCommand = (state, command) => {
   if (isSpectatorMode()) return { ok: false, reason: SPECTATOR_READ_ONLY_REASON };
   const result = shared ? shared.command(command) : applyLocalCommand(state, command);
+  if (result.ok && !shared && !replay) {
+    recordedCommands.push({ tick: state.tick, command });
+  }
   cursorStamp = ''; // commands may change hover meaning even while paused
   return result;
 };
 if (restored) console.info(`[dev] resumed match at tick ${restored.tick}; menu restart starts a new one`);
 let selectedIds: number[] = [];
+const controlGroups = new ControlGroups();
+const unitStanceState = new Map<number, MilitaryStance>();
 let buildMode: BuildingKind | undefined;
+let buildChainCount = 0;
 const buildMenuState = createBuildMenuController({
   getPage: () => buildPage,
   setPage: next => { buildPage = next; },
@@ -252,10 +325,13 @@ function selectEntities(ids: number[]): void {
   selectedIds = ids;
   garrisonActors = [];
   wallStart = undefined;
+  buildChainCount = 0;
+  safeDeleteGuard.reset();
   buildMenuState.onSelectionChanged();
 }
 /** The villager's Repair button is down: the next click names what to mend. */
 let repairMode = false;
+const safeDeleteGuard = new SafeDeleteGuard();
 let groundAttackers: number[] = [];
 let attackMoveMode: 'attack-move' | 'patrol' | undefined;
 let attackMoveActors: number[] = [];
@@ -309,8 +385,12 @@ const GAME_SPEEDS: { label: string; multiplier: number }[] = [
   { label: 'Fast-forward 5x', multiplier: 5 },
   { label: 'Fast-forward 10x', multiplier: 10 },
 ];
-let speedIndex = preferences.speed;
-const gameSpeed = (): number => GAME_SPEEDS[speedIndex].multiplier;
+let speedIndex = clampSpeedIndex(preferences.speed, GAME_SPEEDS.length);
+let replaySpeedMultiplier: number | undefined;
+const gameSpeed = (): number =>
+  replay && replaySpeedMultiplier !== undefined
+    ? replaySpeedMultiplier
+    : GAME_SPEEDS[clampSpeedIndex(speedIndex, GAME_SPEEDS.length)].multiplier;
 let aiClock = 0;
 
 interface ReplayState {
@@ -349,12 +429,17 @@ function startReplay(raw: unknown): boolean {
   // A record from before civilisations were written down replays as whatever
   // the content is for, which is what it was played as.
   game = next;
+  localPlayer = firstOccupiedReplaySeat(game);
+  revealMap = false;
+  replaySpeedMultiplier = undefined;
   resetFeedbackEffects();
   activeSetup = { map: record.map ?? 'arabia', seed: record.seed, mode: record.mode, civilizations: record.civilizations,
     ...(record.populationLimit !== undefined ? { populationLimit: record.populationLimit } : {}),
     ...(record.wonderVictory ? { wonderVictory: true } : {}) };
   setupKnown = true;
   cameraCenter = homeCamera(game);
+  controlGroups.clear();
+  unitStanceState.clear();
   selectEntities([]);
   repairMode = false;
   groundAttackers = [];
@@ -370,7 +455,7 @@ function startReplay(raw: unknown): boolean {
     record,
     commands: [...record.commands],
     checksums: replayChecksums,
-    lastTick: record.checksums.at(-1)?.tick ?? 0,
+    lastTick: Math.max(record.checksums.at(-1)?.tick ?? 0, record.commands.at(-1)?.tick ?? 0),
     verified: 0,
     failed: false,
   };
@@ -415,10 +500,18 @@ scene.add(fog.mesh);
 // View-only transient effects (cosmetic feedback, never touches game state)
 const effectPlayer = new EffectPlayer(game.seed, assets);
 scene.add(effectPlayer.group);
+const waypointOverlay = new WaypointOverlay();
+scene.add(waypointOverlay.group);
+const statusBarOverlay = new StatusBarOverlay();
+let statusBarViewer: PlayerId | undefined;
+scene.add(statusBarOverlay.group);
+const rallyOverlay = new RallyOverlay();
+scene.add(rallyOverlay.group);
 let effectSnapshot: ViewSnapshot | undefined;
 function resetFeedbackEffects(): void {
   effectSnapshot = undefined;
   effectPlayer.reset(game.seed);
+  rallyOverlay.clear();
 }
 
 const views = new Map<string, EntityView>();
@@ -491,9 +584,7 @@ function selectionMarker(entity: Entity): { shape: 'round' | 'square'; half: { x
  * the closed runtime), so both are approximated and recorded in
  * `docs/ledger.md`. Timed on the game clock like every other view animation.
  */
-const ORDER_FLASH_PERIOD_SECONDS = 0.2;
-const ORDER_FLASH_TOTAL_SECONDS = 1.2;
-let orderFlash: { entityId: number; startedAt: number } | undefined;
+const targetFlashes = new TargetFlashTracker();
 
 /**
  * Placement preview: the building's own art where it will stand, over the tile
@@ -526,9 +617,10 @@ function playSound(alias: string): void {
 function playUnitSound(unit: Entity, cue: 'select' | 'train' | 'move' | 'attack' | 'construction'): void {
   // Her own voice: the skin that draws a villager speaks for her too.
   const variant = cue === 'train' ? unit.kind : chooseAnimation(game, unit).key;
-  const alias = `${artKey(assets, unit, variant, game.matchSeed ?? 0)}-${cue}`;
-  const base = `${artKey(assets, unit, unit.kind, game.matchSeed ?? 0)}-${cue}`;
-  audioPlayer.play(audioAssets?.audio[alias] ? alias : base, cue === 'construction' ? 'ui' : 'voice');
+  const variantKey = artKey(assets, unit, variant, game.matchSeed ?? 0);
+  const baseKey = artKey(assets, unit, unit.kind, game.matchSeed ?? 0);
+  const resolved = resolveUnitSoundAlias(audioAssets, variantKey, baseKey, unit.kind, cue);
+  if (resolved) audioPlayer.play(resolved, cue === 'construction' ? 'ui' : 'voice');
 }
 
 /** One voice for a selection or an order, from the first owned unit in it. */
@@ -653,7 +745,7 @@ function createHud(): Hud {
     },
     onMinimapNavigate: canvasPoint => {
       const world = hud.minimap.fromCanvas(game, canvasPoint.x, canvasPoint.y);
-      cameraCenter = elevatedWorldToIso(game, world.x, world.y);
+      cameraCenter = clampCameraCenter(elevatedWorldToIso(game, world.x, world.y), cameraBoundsForMap(game.width, game.height));
     },
     // A right press on the minimap is one ground order for the selected owned
     // units (#391): never an entity pick, building order or camera move.
@@ -676,13 +768,37 @@ function createHud(): Hud {
     // command modes so only one intent is ever armed (#391 review).
     onFlareArmed: armed => armedInputs.onFlareArmed(armed),
     onSelectIdleVillager: () => selectIdleVillager(),
+    onConfirmDeleteKey: shiftKey => {
+      if (shiftKey || safeDeleteGuard.confirmWithinWindow(performance.now())) return true;
+      const critical = ownSelected().filter(isCriticalCompletedBuilding);
+      if (!critical.length) return true;
+      hud.showMessage(formatSafeDeleteWarning(critical, displayName));
+      return false;
+    },
     onWonderFocus: id => {
       const e = game.entities.find(e => e.id === id && e.kind === 'wonder' && !e.dead);
       if (e) cameraCenter = elevatedWorldToIso(game, e.position.x, e.position.y);
     },
-    onSelectMember: id => {
-      if (game.entities.some(e => e.id === id && !e.dead)) selectEntities([id]);
+    onSelectMember: (id, modifiers) => {
+      const next = applySelectionMemberClick(selectedIds, game.entities, id, modifiers);
+      selectEntities(next);
       hud.setSelection(selectionInfo());
+    },
+    onFocusProducer: id => {
+      const producer = game.entities.find(e => e.id === id && !e.dead);
+      if (!producer) return;
+      selectEntities([producer.id]);
+      cameraCenter = elevatedWorldToIso(game, producer.position.x, producer.position.y);
+      hud.setSelection(selectionInfo());
+    },
+    onCancelGlobalProduction: (producerId, kind) => {
+      if (replay) return;
+      const command = resolveGlobalQueueCancel(game, localPlayer, producerId, kind);
+      if (!command) return;
+      const result = applyCommand(game, command);
+      if (!result.ok) reject(result.reason);
+      hud.setSelection(selectionInfo());
+      hud.updateProduction(productionItems());
     },
     onCancelTraining: (buildingId, index) => {
       if (isSpectatorMode()) return;
@@ -709,7 +825,7 @@ function createHud(): Hud {
       if (action === 'resume') setPaused(false);
       if (action === 'restart') {
         if (setupKnown) restart();
-        else { hud.hideEnd(); hud.toggleMenu(true); }
+        else { hud.hideEnd(); hud.openLab(); }
       }
       if (action === 'quit') {
         // A real destination, not a reload (#349 stage 2): the match stays
@@ -721,7 +837,31 @@ function createHud(): Hud {
         selectionBox.style.display = 'none';
         startScreen.open({ liveMatch: true });
       }
+      if (action === 'resign') {
+        if (shared || replay || matchOver(game) || ended) return;
+        setPaused(true);
+        ended = true;
+        hud.setResignEnabled(false, 'the match has already ended');
+        hud.showMessage('You have resigned.');
+        hud.showEnd('defeat', !!game.armies);
+      }
     },
+    onExportReplay: () => {
+      if (game.armies || shared || replay) {
+        hud.showMessage('Replay export is only available in 2-seat solo matches.');
+        return;
+      }
+      const exported = downloadReplayRecord({
+        seed: activeSetup.seed,
+        map: activeSetup.map,
+        state: game,
+        commands: recordedCommands,
+        checksums: recordedChecksums,
+        rulesOrigin: assets ? 'imported' : 'fallback',
+      });
+      hud.showMessage(`Saved replay: ${exported.filename}`);
+    },
+    onResumePause: () => { if (paused) setPaused(false); },
     onReplayFile: record => {
       // Review finding 2: a replay loaded from the start screen's setup
       // surface must take over the page — successful loads leave the start
@@ -756,6 +896,15 @@ function createHud(): Hud {
   created.setQuitToStart(quitToStartAvailable(shared !== undefined),
     'the shared match keeps running for the other player');
   created.setLiveAiEnabled(Boolean(shared?.liveSeat?.mind));
+  created.techtree.onSelectCiv = civKey => {
+    const tree = uiAssets?.techTrees?.[civKey];
+    if (tree && uiAssets?.techTreeLayout) {
+      created.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings, civKey, Object.keys(uiAssets.techTrees!)));
+    }
+  };
+  created.setResignEnabled(!shared && !replay && !matchOver(game) && !ended,
+    shared ? 'shared multiplayer resign is not yet available' : 'resign is unavailable in this mode');
+  created.setExportReplayEnabled(!game.armies && !shared && !replay);
   return created;
 }
 
@@ -789,6 +938,7 @@ function configureMapMenu(target: Hud): void {
 const startBoot = startScreenBoot(pageParams, restored !== undefined, shared !== undefined);
 let matchEngaged = !startBoot.show || startBoot.liveMatch;
 if (matchEngaged && setupKnown && !shared && !restored) saveMapPreference(activeSetup);
+let ended = false;
 let hud = createHud();
 const startScreen = new StartScreen(app, uiAssets, {
   onSinglePlayer: () => hud.openLab(),
@@ -805,12 +955,113 @@ if (startBoot.show) {
   startScreen.open({ liveMatch: startBoot.liveMatch });
 }
 
+function syncReplayControls(): void {
+  if (!replay) {
+    replayControls.reset();
+    return;
+  }
+  replayControls.update({
+    active: true,
+    blocked: startScreen.shown || hud.menuOpen || hud.modalOpen,
+    paused,
+    speed: gameSpeed(),
+    tick: game.tick,
+    totalTicks: replay.lastTick,
+    pov: revealMap ? 'all' : localPlayer,
+    seats: occupiedReplaySeats(game, seat => playerColorHex(assets, seat) ?? SEAT_DOT_COLORS[seat]),
+    verified: replay.verified,
+    totalChecksums: replay.checksums.size,
+    failed: replay.failed,
+  });
+}
+
+function setReplayPov(pov: ReplayPov): void {
+  if (!replay) return;
+  if (pov === 'all') {
+    revealMap = true;
+    fog.mesh.visible = false;
+  } else if (hasSeat(game.players, pov)) {
+    revealMap = false;
+    if (localPlayer !== pov) {
+      localPlayer = pov;
+      visibilityFor(game, localPlayer);
+      hud.minimap.player = localPlayer;
+      scene.remove(fog.mesh);
+      disposeObject(fog.mesh);
+      fog.dispose();
+      fog = view.createFog(game, localPlayer);
+      scene.add(fog.mesh);
+      shownAge = game.players[localPlayer].age;
+      knownOwnUnits = new Set();
+      fallowFarms.reset();
+      cueWatcher = createCueWatcher();
+      constructionCues = new ConstructionCues();
+      worldSounds = new WorldSounds();
+      herdableCues = new HerdableCues();
+      selectEntities([]);
+    }
+    fog.mesh.visible = true;
+    fog.update(game);
+  }
+  hud.updateResources(game, localPlayer, resourceStatus());
+  hud.setCommands(currentCommands());
+  hud.setSelection(selectionInfo());
+  syncReplayControls();
+}
+
+const replayControls = new ReplayControls(app, {
+  onTogglePause: () => {
+    if (!replay) return;
+    setPaused(!paused);
+    syncReplayControls();
+  },
+  onSetSpeed: multiplier => {
+    if (!replay) return;
+    replaySpeedMultiplier = multiplier;
+    syncReplayControls();
+  },
+  onStepForward: ticks => {
+    if (!replay) return;
+    const outcome = advanceReplayTicks({
+      game,
+      commands: replay.commands,
+      checksums: replay.checksums,
+      lastTick: replay.lastTick,
+      steps: ticks,
+      verified: replay.verified,
+      failed: replay.failed,
+      apply: applyLocalCommand,
+      step: stepGame,
+      checksum: checksumState,
+      isOver: matchOver,
+    });
+    replay.verified = outcome.verified;
+    replay.failed = outcome.failed;
+    if (outcome.desyncTick !== undefined) hud.showMessage(`Replay desync at tick ${outcome.desyncTick}`);
+    if (outcome.completedJustNow) hud.showMessage(`Replay verified: ${replay.verified} checksums match`);
+    accumulator = 0;
+    hudClock = 1;
+    syncReplayControls();
+  },
+  onSelectPov: pov => setReplayPov(pov),
+  onLoadReplayRecord: record => {
+    if (startReplay(record)) {
+      hud.toggleMenu(false);
+      startScreen.close();
+      syncReplayControls();
+    }
+  },
+  onError: message => hud.showPopup(message),
+  onSound: alias => playSound(alias),
+});
+
 function setPreferredSpeed(speed: number): void {
   if (!canControlMatchSettings()) { hud.showMessage('Spectators cannot change match settings'); return; }
   preferences = { ...preferences, speed };
   savePreferences(preferences);
   if (shared) shared.send({ type: 'settings', speed });
   else speedIndex = speed;
+  syncClockAndPauseHud();
 }
 
 function applyPreferences(value: Preferences): void {
@@ -827,16 +1078,42 @@ function applyPreferences(value: Preferences): void {
   hud.updateScore(scoreRows());
 }
 
+function matchClockSnapshot() {
+  const player = game.players[localPlayer];
+  const setting = GAME_SPEEDS[speedIndex] ?? GAME_SPEEDS[0];
+  return {
+    elapsedSeconds: gameTimeSeconds(game),
+    speedMultiplier: setting.multiplier,
+    speedLabel: setting.label,
+    ageLabel: AGE_NAMES[player?.age ?? 0] ?? 'Dark Age',
+    population: player?.population ?? 0,
+    populationCap: player?.populationCap ?? 0,
+    paused,
+    shared: !!shared,
+  };
+}
+
+function syncClockAndPauseHud(): void {
+  hud.updatePauseBanner(paused, !!shared, matchOver(game));
+  hud.updateMatchClock(matchClockSnapshot());
+}
+
 function setPaused(value: boolean): void {
   if (!canControlMatchSettings()) { hud.showMessage('Spectators cannot change match settings'); return; }
   if (shared) shared.send({ type: 'settings', paused: value });
   else paused = value;
+  syncClockAndPauseHud();
 }
 
 if (shared) {
   paused = shared.settings.paused;
   speedIndex = shared.settings.speed;
-  shared.onSettings = settings => { paused = settings.paused; speedIndex = settings.speed; };
+  syncClockAndPauseHud();
+  shared.onSettings = settings => {
+    paused = settings.paused;
+    speedIndex = settings.speed;
+    syncClockAndPauseHud();
+  };
   shared.onNotice = notice => hud.showMessage(notice);
   shared.onLiveSeats = () => {
     const rows = scoreRows();
@@ -881,7 +1158,7 @@ async function installDevelopmentDebug(): Promise<void> {
     cameraCenter: () => cameraCenter,
     zoom: () => zoom,
     selectedIds: () => selectedIds,
-    flashTarget: () => orderFlash?.entityId,
+    flashTarget: () => targetFlashes.latestEntityId(),
     apply: command => applyCommand(game, command),
     select: ids => { selectEntities(ids); },
     lookAt: point => { cameraCenter = elevatedWorldToIso(game, point.x, point.y); },
@@ -917,6 +1194,7 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
     localPlayer = 1;
     revealMap = false;
     spectatorPerspective = 1;
+    replaySpeedMultiplier = undefined;
   }
   clearSession();
   activeSetup = next.setup;
@@ -933,25 +1211,40 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
 function resetMatchView(): void {
   resetFeedbackEffects();
   hud.toggleMenu(false);
+  hud.minimap.clearAlerts();
+  waypointOverlay.clear();
+  statusBarOverlay.clear();
   cameraCenter = homeCamera(game);
+  controlGroups.clear();
+  unitStanceState.clear();
   selectEntities([]);
   armedInputs.clear(true);
   clearGroundOrderRings();
-  orderFlash = undefined;
+  targetFlashes.reset();
   aiClock = 0;
   accumulator = 0;
   ended = false;
+  recordedCommands = [];
+  recordedChecksums = [{ tick: game.tick, hash: checksumState(game) }];
+  hud.setResignEnabled(!shared && !replay,
+    shared ? 'shared multiplayer resign is not yet available' : 'resign is unavailable in this mode');
+  hud.setExportReplayEnabled(!game.armies && !shared && !replay);
   announcedDefeats = new Set(defeatedSeats(game));
   shownAge = game.players[localPlayer].age;
   knownOwnUnits = new Set();
   fallowFarms.reset();
   cueWatcher = createCueWatcher();
+  worldAlertWatcher = createWorldAlertWatcher();
+  eventFeed.reset();
+  hud.updateEventFeed([]);
   constructionCues = new ConstructionCues();
   worldSounds = new WorldSounds();
   herdableCues = new HerdableCues();
   audioPlayer.reset();
   musicPlayer.reset();
+  replayControls.reset();
   rebuildPresentation();
+  syncReplayControls();
 }
 
 const ownSelected = (): Entity[] =>
@@ -960,27 +1253,33 @@ const ownSelected = (): Entity[] =>
 const loadedTransport = (e: Entity): boolean =>
   !!e.garrison?.length && isUnit(e.kind) && !!unitRulesForEntity(game, e).transportCapacity;
 
-function selectIdleVillager(): void {
-  const idle = game.entities.filter(e => e.owner === localPlayer && e.kind === 'villager' && !e.dead && e.order.kind === 'idle');
-  if (!idle.length) { hud.showMessage('No idle villagers'); return; }
-  const current = idle.findIndex(e => selectedIds.includes(e.id));
-  const next = idle[(current + 1) % idle.length];
-  selectEntities([next.id]);
-  const position = renderPosition(next);
+function selectIdleVillager(selectAll = false): void {
+  const idle = game.entities.filter(e => isIdleVillager(e, localPlayer));
+  const result = cycleEntities(idle, selectedIds, selectAll);
+  if (!result) { hud.showMessage('No idle villagers'); return; }
+  selectEntities(result.ids);
+  const position = renderPosition(result.focus);
   cameraCenter = elevatedWorldToIso(game, position.x, position.y);
   // Spawn idle pointer effect above the villager (if manifest has it)
-  if (assets?.particles?.['idlepointer']) {
+  if (!selectAll && assets?.particles?.['idlepointer']) {
     effectPlayer.spawn('idlepointer', position, gameTimeSeconds(game), performance.now() / 1000,
-      { entityId: next.id, once: true, offsetY: 60 });
+      { entityId: result.focus.id, once: true, offsetY: 60 });
   }
 }
 
-/** How many a Shift-click on a train button asks for, as the reference does. */
-const BATCH_TRAIN_COUNT = 5;
+function selectIdleMilitary(selectAll = false): void {
+  const idle = game.entities.filter(e => isIdleMilitary(e, localPlayer));
+  const result = cycleEntities(idle, selectedIds, selectAll);
+  if (!result) { hud.showMessage('No idle military'); return; }
+  selectEntities(result.ids);
+  const position = renderPosition(result.focus);
+  cameraCenter = elevatedWorldToIso(game, position.x, position.y);
+}
 
 const armedInputs = createArmedIntentController({
   clearCommands: () => {
     buildMenuState.clearMode();
+    buildChainCount = 0;
     wallStart = undefined;
     repairMode = false;
     groundAttackers = [];
@@ -1004,8 +1303,11 @@ function runUiCommand(id: string, shift = false): void {
     return;
   }
   if (id === 'techtree') {
-    const tree = uiAssets?.techTrees?.[game.players[localPlayer].civilization];
-    if (tree && uiAssets?.techTreeLayout) hud.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings));
+    const ownCiv = game.players[localPlayer].civilization;
+    const tree = uiAssets?.techTrees?.[ownCiv];
+    if (tree && uiAssets?.techTreeLayout) {
+      hud.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings, ownCiv, Object.keys(uiAssets.techTrees!)));
+    }
     return;
   }
   if (id === 'market-tribute' || id === 'diplomacy') {
@@ -1024,7 +1326,13 @@ function runUiCommand(id: string, shift = false): void {
     if (market) {
       const result = applyCommand(game, { kind: 'exchange', player: localPlayer, marketId: market.id,
         side: side as 'buy' | 'sell', resource: resource as Commodity, amount: shift ? 500 : 100 });
-      if (!result.ok) reject(result.reason);
+      if (!result.ok) {
+        reject(result.reason);
+      } else {
+        hud.updateResources(game, localPlayer, resourceStatus());
+        hud.setCommands(currentCommands());
+        hud.setSelection(selectionInfo());
+      }
     }
     return;
   }
@@ -1072,16 +1380,17 @@ function runUiCommand(id: string, shift = false): void {
   }
   if (id.startsWith('train-')) {
     const unit = id.slice('train-'.length) as UnitKind;
-    const building = selection.find(e => isBuilding(e.kind) && e.buildProgress === undefined
-      && trainableUnitsAt(game, localPlayer, e.kind as BuildingKind).includes(unit));
-    if (!building) return;
     // Shift asks for five, or as many of the five as the queue and the price
-    // allow (issue #76): each goes through the same command a
-    // single click sends, and the first refusal ends the batch. The refusal
-    // is only news when nothing at all was queued.
-    const wanted = shift ? BATCH_TRAIN_COUNT : 1;
-    for (let queued = 0; queued < wanted; queued++) {
-      const result = applyCommand(game, { kind: 'train', player: localPlayer, buildingId: building.id, unit });
+    // allow (issue #76), balanced across all selected eligible buildings: each
+    // goes through the same standard `train` command, and pre-checking prevents
+    // error spam in both solo and shared multiplayer.
+    const plan = planTrainBatch(game, localPlayer, selection, unit, shift ? BATCH_TRAIN_COUNT : 1);
+    if (!plan.commands.length) {
+      if (plan.refusal) reject(plan.refusal);
+      return;
+    }
+    for (let queued = 0; queued < plan.commands.length; queued++) {
+      const result = applyCommand(game, plan.commands[queued]);
       if (!result.ok) {
         if (queued === 0) reject(result.reason);
         return;
@@ -1182,12 +1491,55 @@ function runUiCommand(id: string, shift = false): void {
   if (id === 'page-economic') { buildMenuState.openPage('economic'); return; }
   if (id === 'page-military') { buildMenuState.openPage('military'); return; }
   if (id === 'page-back') { buildMenuState.closePage(); return; }
+  const stanceChoice = stanceForCommandId(id);
+  if (stanceChoice) {
+    if (replay) return;
+    for (const unit of ownSelected()) {
+      if (!unit.dead && isMilitaryStanceUnit(unit.kind)) {
+        unitStanceState.set(unit.id, stanceChoice.stance);
+      }
+    }
+    hud.setCommands(currentCommands());
+    return;
+  }
   if (id === 'cancel') {
     const cancellingBuild = buildMode !== undefined;
     armedInputs.clear(true);
     if (cancellingBuild) buildMenuState.cancelBuildMode();
   }
-  if (id === 'repair') { armedInputs.armCommand(() => { repairMode = true; }); return; }
+  if (id === 'repair') {
+    if (repairMode) {
+      armedInputs.clear(true);
+      hud.setCommands(currentCommands());
+      hud.setSelection(selectionInfo());
+      return;
+    }
+    armedInputs.armCommand(() => { repairMode = true; });
+    hud.showMessage(REPAIR_ARMED_NOTICE);
+    hud.setCommands(currentCommands());
+    hud.setSelection(selectionInfo());
+    return;
+  }
+  if (id === 'delete') {
+    const decision = safeDeleteGuard.evaluate(selection, localPlayer, {
+      shiftKey: shift,
+      nowMs: performance.now(),
+      nameOf: displayName,
+    });
+    if (decision.action === 'arm') {
+      hud.showMessage(decision.warning);
+      hud.setCommands(currentCommands());
+      return;
+    }
+    if (decision.action === 'execute' && decision.entityIds.length) {
+      applyCommand(game, { kind: 'delete', player: localPlayer, entityIds: decision.entityIds });
+      selectedIds = selectedIds.filter(sel => !decision.entityIds.includes(sel));
+      buildMenuState.onSelectionPruned(ownSelected().some(e => e.kind === 'villager'));
+      hud.setCommands(currentCommands());
+      hud.setSelection(selectionInfo());
+    }
+    return;
+  }
 }
 
 /** Screen pixel -> world tile point under the current camera. */
@@ -1239,8 +1591,7 @@ renderer.domElement.addEventListener('contextmenu', event => event.preventDefaul
  * browser's own `dblclick`, which a canvas that captures the pointer does not
  * reliably produce.
  */
-const DOUBLE_CLICK_MS = 350;
-let lastClick: { id: number; at: number } | undefined;
+let lastClick: ClickMemory | undefined;
 /** A building placed one tile at a time along a dragged line, as AoE2 walls are. */
 const isWall = isWallKind;
 let wallStart: Point | undefined;
@@ -1270,9 +1621,17 @@ function placeBuilding(kind: BuildingKind, targets: Point[], queue = false): boo
   let accepted = false;
   for (let i = 0; i < targets.length; i++) {
     const target = targets[i];
+    const orientation = orientationOf(kind, target);
+    // Pre-check legality locally so shared-mode clicks on an illegal site also
+    // surface the concrete refusal toast instead of silently firing an attack ack.
+    const check = evaluatePlacementGhost(game, localPlayer, kind, target, orientation, displayName);
+    if (!check.legal && i === 0) {
+      failure ??= check.reason;
+      continue;
+    }
     const result = applyCommand(game, {
       kind: 'build', player: localPlayer, builderIds: builders, building: kind, target,
-      orientation: orientationOf(kind, target),
+      orientation,
       // Shift-placing falls in behind what the builders are already doing
       // (#406); every later segment of one wall drag queues behind the first.
       ...((queue || i > 0) ? { queue: true } : {}),
@@ -1285,7 +1644,13 @@ function placeBuilding(kind: BuildingKind, targets: Point[], queue = false): boo
   return accepted;
 }
 
+let middlePanLast: Point | undefined;
 renderer.domElement.addEventListener('pointerdown', event => {
+  if (event.button === 1) {
+    event.preventDefault();
+    middlePanLast = { x: event.clientX, y: event.clientY };
+    return;
+  }
   // An armed flare takes the next left click on the map too, not only the
   // minimap (#389) — and never also selects, drags or orders. An off-board
   // click does nothing and keeps it armed for the next valid click.
@@ -1333,7 +1698,11 @@ renderer.domElement.addEventListener('pointerdown', event => {
     if (event.button === 0) {
       const result = applyCommand(game, { kind: 'attack-ground', player: localPlayer,
         entityIds: groundAttackers.filter(id => ownSelected().some(e => e.id === id)), target: point });
-      if (!result.ok) reject(result.reason); else acknowledge('attack');
+      if (!result.ok) reject(result.reason);
+      else {
+        acknowledge('attack');
+        targetFlashes.trigger({ orderKind: 'attack-ground', point, startedAt: gameTimeSeconds(game) });
+      }
     }
     groundAttackers = []; return;
   }
@@ -1356,10 +1725,13 @@ renderer.domElement.addEventListener('pointerdown', event => {
   }
   if (event.button === 0) {
     if (unloadShips.length && !isSpectatorMode()) {
+      let unloaded = false;
       for (const id of unloadShips) {
         const result = applyCommand(game, { kind: 'ungarrison', player: localPlayer, buildingId: id, target: point });
         if (!result.ok) reject(result.reason);
+        else unloaded = true;
       }
+      if (unloaded) targetFlashes.trigger({ orderKind: 'unload', point, startedAt: gameTimeSeconds(game) });
       unloadShips = [];
       return;
     }
@@ -1370,9 +1742,16 @@ renderer.domElement.addEventListener('pointerdown', event => {
     }
     if (buildMode && !isSpectatorMode()) {
       // Commit exactly where the preview showed it, not the raw cursor point.
-      const accepted = placeBuilding(buildMode, [placementTarget()], event.shiftKey);
-      // Keep build mode and page active if Shift is held; otherwise return to root on accepted placement.
-      buildMenuState.onPlacementCommitted(accepted, event.shiftKey);
+      const queue = shouldQueueBuildOrder(event.shiftKey, buildChainCount);
+      const accepted = placeBuilding(buildMode, [placementTarget()], queue);
+      const canPlaceAnother = !buildingLimitReached(game, localPlayer, buildMode);
+      const next = resolveBuildPlacement(
+        { mode: buildMode, page: buildPage, chainCount: buildChainCount },
+        { accepted, shiftKey: event.shiftKey, canPlaceAnother },
+      );
+      buildMode = next.mode;
+      buildPage = next.page;
+      buildChainCount = next.chainCount;
       return;
     }
     if (repairMode && !isSpectatorMode()) {
@@ -1388,7 +1767,13 @@ renderer.domElement.addEventListener('pointerdown', event => {
     // behind whatever the builders are already doing.
     if (!isSpectatorMode() && handleBuildModeRightClick(event.shiftKey, {
       isBuildArmed: () => buildMode !== undefined,
-      cancelBuildMode: () => { buildMenuState.cancelBuildMode(); wallStart = undefined; },
+      cancelBuildMode: () => {
+        const cancelled = resolveBuildCancel();
+        buildMode = cancelled.mode;
+        buildPage = cancelled.page;
+        buildChainCount = cancelled.chainCount;
+        wallStart = undefined;
+      },
       issueQueuedContextOrder: () => contextOrder(point, { queue: true, boardRam: event.altKey }),
     })) return;
     contextOrder(point, { queue: event.shiftKey, boardRam: event.altKey });
@@ -1401,6 +1786,12 @@ renderer.domElement.addEventListener('pointerenter', () => { pointerOnCanvas = t
 renderer.domElement.addEventListener('pointerleave', () => { pointerOnCanvas = false; cursorStamp = ''; });
 addEventListener('pointermove', event => {
   cursorPoint = { x: event.clientX, y: event.clientY };
+  if (middlePanLast) {
+    const next = { x: event.clientX, y: event.clientY };
+    cameraCenter = dragPanCamera(cameraCenter, middlePanLast, next, zoom, cameraBoundsForMap(game.width, game.height));
+    middlePanLast = next;
+    return;
+  }
   if (event.target === renderer.domElement || dragStart) {
     pointerWorld = screenToWorld(event.clientX, event.clientY);
   }
@@ -1416,10 +1807,17 @@ addEventListener('pointermove', event => {
 addEventListener('pointerup', event => {
   if (event.button === 0 && wallStart && buildMode) {
     const end = screenToWorld(event.clientX, event.clientY);
-    const accepted = placeBuilding(buildMode, wallLine(wallStart, end, playerRules().buildings[buildMode].radius), event.shiftKey);
+    const queue = shouldQueueBuildOrder(event.shiftKey, buildChainCount);
+    const accepted = placeBuilding(buildMode, wallLine(wallStart, end, playerRules().buildings[buildMode].radius), queue);
     wallStart = undefined;
-    // Keep build mode and page active if Shift is held; otherwise return to root on accepted placement.
-    buildMenuState.onPlacementCommitted(accepted, event.shiftKey);
+    const canPlaceAnother = !buildingLimitReached(game, localPlayer, buildMode);
+    const next = resolveBuildPlacement(
+      { mode: buildMode, page: buildPage, chainCount: buildChainCount },
+      { accepted, shiftKey: event.shiftKey, canPlaceAnother },
+    );
+    buildMode = next.mode;
+    buildPage = next.page;
+    buildChainCount = next.chainCount;
     return;
   }
   if (event.button !== 0 || !dragStart) return;
@@ -1434,28 +1832,59 @@ addEventListener('pointerup', event => {
     const maxX = Math.max(a.x, b.x, c.x, d.x);
     const minY = Math.min(a.y, b.y, c.y, d.y);
     const maxY = Math.max(a.y, b.y, c.y, d.y);
-    const units = game.entities.filter(e => {
-      if (e.dead || e.owner !== localPlayer || !isUnit(e.kind)) return false;
-      const at = renderPosition(e);
-      return at.x >= minX && at.x <= maxX && at.y >= minY && at.y <= maxY;
-    });
-    if (units.length) selectEntities(units.map(e => e.id));
+    const ids = marqueeSelectEntities(
+      game.entities,
+      localPlayer,
+      e => {
+        const at = renderPosition(e);
+        return at.x >= minX && at.x <= maxX && at.y >= minY && at.y <= maxY;
+      },
+      {
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey || event.metaKey,
+        shiftKey: event.shiftKey,
+        currentIds: selectedIds,
+      },
+    );
+    if (ids.length) selectEntities(ids);
   } else {
     const target = pickEntity(screenToWorld(event.clientX, event.clientY), 'selection');
-    // The same thing clicked twice quickly takes every one of its kind that
-    // can be seen, which is AoE2's rule and issue #6's request.
-    const now = performance.now();
-    const again = target && lastClick && lastClick.id === target.id
-      && now - lastClick.at <= DOUBLE_CLICK_MS;
-    lastClick = target ? { id: target.id, at: now } : undefined;
-    if (target && again && !event.shiftKey) {
-      selectEntities(sameKindOnScreen(game.entities.map(renderEntity), target, localPlayer, isOnScreen).map(e => e.id));
-    } else if (target && target.owner === localPlayer) {
-      selectEntities(event.shiftKey ? [...new Set([...selectedIds, target.id])] : [target.id]);
-    } else if (target) {
-      selectEntities([target.id]);
-    } else if (!event.shiftKey) {
-      selectEntities([]);
+    // The same unit (or same logical unit class under the cursor) clicked twice
+    // quickly takes every on-screen owned living unit of that class, unifying
+    // male/female/task villagers and packed/unpacked siege, supporting Shift
+    // additive selection without mixing buildings, and capping at 60 closest-first.
+    const rulesLookup = (owner: PlayerId | 0) => (owner === 0 ? game.rules : playerRules(owner));
+    const clickState = evaluateDoubleClick(
+      lastClick,
+      target,
+      localPlayer,
+      performance.now(),
+      event.clientX,
+      event.clientY,
+      rulesLookup,
+    );
+    lastClick = clickState.nextLastClick;
+    if (target && clickState.isDoubleClick) {
+      selectEntities(doubleClickSelectIds({
+        entities: game.entities,
+        target,
+        player: localPlayer,
+        onScreen: point => isOnScreen(point),
+        positionOf: entity => renderPosition(entity as Entity),
+        rulesForOwner: rulesLookup,
+        shiftKey: event.shiftKey,
+        currentSelectedIds: selectedIds,
+      }));
+    } else {
+      const nextSelection = singleClickSelectIds({
+        entities: game.entities,
+        target,
+        player: localPlayer,
+        rulesForOwner: rulesLookup,
+        shiftKey: event.shiftKey,
+        currentSelectedIds: selectedIds,
+      });
+      if (nextSelection !== undefined) selectEntities(nextSelection);
     }
   }
   dragStart = undefined;
@@ -1467,6 +1896,17 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
   const selection = ownSelected();
   // A minimap right press (#391) never picks an entity or inherits Alt.
   const target = mode.groundOnly ? undefined : pickEntity(point);
+  const multiRallies = planMultiBuildingRallyCommands(game, localPlayer, selectedIds, point, target, mode);
+  if (multiRallies.length) {
+    for (const cmd of multiRallies) {
+      const result = applyCommand(game, cmd);
+      if (!result.ok) { reject(result.reason); return; }
+    }
+    hud.showMessage('Rally point set');
+    playSound('gatherpoint_set');
+    return;
+  }
+  const flashIntent = resolveOrderFlashIntent(game, localPlayer, selection, point, target, mode);
   const outcomes = dispatchPointerOrders(game, localPlayer, selection, point, target, mode, applyCommand);
   if (!outcomes.length) {
     if (mode.repair) reject('nothing to repair there');
@@ -1486,7 +1926,9 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
     && target.buildProgress === undefined && !selection.some(e => isRepairable(game, e, target))));
   if (selection.some(e => isUnit(e.kind))) acknowledge(isMove ? 'move' : 'attack');
   else hud.showMessage(hostile ? 'Target set' : 'Target cleared');
-  if (hostile) orderFlash = { entityId: target!.id, startedAt: gameTimeSeconds(game) };
+  if (flashIntent) {
+    targetFlashes.trigger({ ...flashIntent, startedAt: gameTimeSeconds(game) });
+  }
   // Spawn move marker for successful move orders (cosmetic feedback only)
   if (groundMove) {
     effectPlayer.spawn('move', point, gameTimeSeconds(game), performance.now() / 1000);
@@ -1516,7 +1958,8 @@ function updateContextCursor(): void {
   const target = pointerOnCanvas && selection.length ? pickEntity(point) : undefined;
   const name = pointerOnCanvas && (groundAttackers.length || attackMoveMode !== undefined) ? 'attack' : pointerOnCanvas ? contextCursor(game, localPlayer, selection, point, target,
     { build: !!buildMode, repair: repairMode, unload: !!unloadShips.length,
-      rally: !!gatherPointBuildings.length, replay: readOnly, boardRam }) : 'default';
+      rally: !!gatherPointBuildings.length, replay: readOnly, boardRam,
+      attackGround: groundAttackers.length > 0 }) : 'default';
   const css = cursorCss(uiAssets, name);
   if (renderer.domElement.style.cursor !== css) renderer.domElement.style.cursor = css;
 }
@@ -1527,6 +1970,9 @@ function updateContextCursor(): void {
  */
 const fallowFarms = new FallowFarmTracker();
 let cueWatcher = createCueWatcher();
+let worldAlertWatcher = createWorldAlertWatcher();
+let worldAlertViewer: PlayerId | undefined;
+const eventFeed = new MatchEventFeedTracker();
 let constructionCues = new ConstructionCues();
 let worldSounds = new WorldSounds();
 let knownOwnUnits = new Set<number>();
@@ -1551,6 +1997,15 @@ const heldKeys = new Set<string>();
 addEventListener('keydown', event => {
   if (hud.modalOpen || startScreen.shown) return;
   const key = event.key;
+  if (hud.menuOpen) {
+    // While the modal pause menu is open, only Escape/F10 dismiss it; never
+    // leak Delete, F3/F4, camera arrows, or unit hotkeys to the battlefield (#349).
+    if (key === 'Escape' || key === 'F10') {
+      hud.toggleMenu(false);
+      event.preventDefault();
+    }
+    return;
+  }
   if (event.target instanceof HTMLElement && event.target.closest('input, select, textarea, [contenteditable="true"]')) {
     if (key === 'Escape' || key === 'F10') {
       hud.toggleMenu(false); event.target.blur(); event.preventDefault();
@@ -1560,12 +2015,36 @@ addEventListener('keydown', event => {
   if (key.startsWith('Arrow')) { heldKeys.add(key); event.preventDefault(); return; }
   if (key === 'Alt') heldKeys.add(key);
   if (key === 'Escape') {
+    if (buildMode !== undefined) {
+      const cancelled = resolveBuildCancel();
+      buildMode = cancelled.mode;
+      buildPage = cancelled.page;
+      buildChainCount = cancelled.chainCount;
+      wallStart = undefined;
+      event.preventDefault();
+      return;
+    }
     // Escape clears every armed intent at once — the command modes and the
     // flare — so no hidden armed command survives to take the next click
     // (#391 review); with nothing armed it keeps managing the menu.
     if (armedInputs.escape()) { event.preventDefault(); return; }
+    if (hud.resignConfirmOpen) { hud.cancelResignConfirm(); event.preventDefault(); return; }
     if (hud.menuOpen) hud.toggleMenu(false);
     else hud.toggleMenu(true);
+    return;
+  }
+  if (key === 'F1') {
+    hud.hotkeyGuide.toggle();
+    event.preventDefault();
+    return;
+  }
+  if (key === 'F2') {
+    const ownCiv = game.players[localPlayer].civilization;
+    const tree = uiAssets?.techTrees?.[ownCiv];
+    if (tree && uiAssets?.techTreeLayout) {
+      hud.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings, ownCiv, Object.keys(uiAssets.techTrees!)));
+      event.preventDefault();
+    }
     return;
   }
   if (key === 'F3') { setPaused(!paused); event.preventDefault(); return; }
@@ -1588,42 +2067,64 @@ addEventListener('keydown', event => {
     hud.showMessage(result.ok ? 'Resource cheat (debug): +1000 food, wood, gold and stone' : `Resource cheat refused: ${result.reason}`);
     return;
   }
-  // AoE2's own speed keys. `=` and `_` come along because `+` and `-` are the
-  // shifted faces of those keys on most layouts, and the numpad sends the
-  // signs directly. Ctrl and Cmd are left alone: that is the browser's zoom.
-  if (!event.ctrlKey && !event.metaKey && ['+', '=', '-', '_'].includes(key)) {
-    const faster = key === '+' || key === '=';
-    const next = Math.max(0, Math.min(GAME_SPEEDS.length - 1, speedIndex + (faster ? 1 : -1)));
-    const setting = GAME_SPEEDS[next];
-    if (next !== speedIndex) {
-      setPreferredSpeed(next);
-      hud.showMessage(`Game speed: ${setting.label}`);
+  const minimapHotkey = matchMinimapHotkey(event, selectedHotkeys());
+  if (minimapHotkey) {
+    if (minimapHotkey.kind === 'set-filter') {
+      const next = hud.setMinimapFilter(minimapHotkey.filter);
+      playSound('button_ui');
+      hud.showMessage(`Mini-map mode: ${MINIMAP_FILTER_LABELS[next]}`);
+    } else if (minimapHotkey.kind === 'cycle-filter') {
+      const next = hud.cycleMinimapFilter(minimapHotkey.reverse);
+      playSound('button_ui');
+      hud.showMessage(`Mini-map mode: ${MINIMAP_FILTER_LABELS[next]}`);
     } else {
-      hud.showMessage(faster
-        ? `Game speed: ${setting.label} (fastest)`
-        : `Game speed: ${setting.label} (slowest)`);
+      const armed = hud.toggleFlare();
+      armedInputs.onFlareArmed(armed);
+      playSound('button_ui');
     }
     event.preventDefault();
     return;
   }
+  // AoE2's own speed keys (`+`/`=`/`NumpadAdd`, `-`/`_`/`NumpadSubtract`).
+  // Ctrl, Cmd, and Alt are left alone so browser zoom stays intact.
+  const speedDelta = parseSpeedDelta(event);
+  if (speedDelta !== 0) {
+    const stepped = stepGameSpeed(speedIndex, speedDelta, GAME_SPEEDS, {
+      sharedLocked: shared !== undefined && localPlayer !== 1,
+    });
+    if (stepped.changed) setPreferredSpeed(stepped.nextIndex);
+    hud.showMessage(stepped.message);
+    event.preventDefault();
+    return;
+  }
   if (key === 'F10') { hud.toggleMenu(); event.preventDefault(); return; }
+  if (key === 'F11') {
+    hud.toggleClock();
+    syncClockAndPauseHud();
+    event.preventDefault();
+    return;
+  }
   if (key === 'Delete') {
     if (isSpectatorMode()) { event.preventDefault(); return; }
     // The reference's Delete: destroy what you have selected, of your own.
-    // Nothing comes back, so it asks first — and only about what it can
-    // actually destroy, since the selection may hold somebody else's.
+    // Completed critical buildings (Town Center, Castle, Wonder) require a
+    // second Delete press within 2.5s (or Shift+Delete immediate bypass);
+    // unfinished foundations and ordinary units/buildings delete on one press.
     const mine = game.entities.filter(e =>
       selectedIds.includes(e.id) && e.owner === localPlayer && !e.dead);
-    // What is asked about is the DAT's own list, not "buildings": its
-    // `hero_mode` bit 32 is set on the town center, watch tower, monastery,
-    // castle and wonder and on nothing else, so a house or a barracks goes on
-    // the keypress as a soldier does (issue #47).
     const asked = mine.filter(e =>
-      isBuilding(e.kind) ? buildingRulesForEntity(game, e).confirmDelete
+      isBuilding(e.kind)
+        ? e.buildProgress === undefined && buildingRulesForEntity(game, e).confirmDelete
         : isUnit(e.kind) && unitRulesForEntity(game, e).confirmDelete);
+    const decision = safeDeleteGuard.evaluate(mine, localPlayer, {
+      shiftKey: event.shiftKey,
+      nowMs: performance.now(),
+      nameOf: displayName,
+    });
     const match = game;
     const player = localPlayer;
     const remove = (result: ConfirmationResult): void => {
+      safeDeleteGuard.reset();
       if (result === 'aborted' || game !== match || localPlayer !== player) return;
       const doomed = result === 'yes' ? mine : mine.filter(e => !asked.includes(e));
       if (doomed.length) {
@@ -1631,92 +2132,173 @@ addEventListener('keydown', event => {
         selectedIds = selectedIds.filter(id => !doomed.some(e => e.id === id));
         buildMenuState.onSelectionPruned(ownSelected().some(e => e.kind === 'villager'));
       }
+      hud.setCommands(currentCommands());
+      hud.setSelection(selectionInfo());
     };
-    if (asked.length) {
+    if (event.shiftKey || (decision.action === 'execute' && decision.reason === 'confirmed')) {
+      remove('yes');
+    } else if (asked.length) {
+      if (decision.action === 'arm') hud.showMessage(decision.warning);
       heldKeys.clear();
       const question = asked.length === 1
         ? messages.confirmDelete ?? 'Are you sure you want to delete this unit?'
         : messages.confirmDeleteMany ?? 'Are you sure you want to delete these units?';
       void hud.confirmDelete(question,
         messages.yes, messages.no).then(remove);
-    } else remove('yes');
+    } else {
+      remove('yes');
+    }
     event.preventDefault();
     return;
   }
-  if (matchesHotkey(event, selectedHotkeys()?.names.NEXT_IDLE_VILLAGER ?? { key: '.' })) { selectIdleVillager(); return; }
-  // Ctrl+<key> walks the buildings of a kind one at a time; Ctrl+Shift+<key>
-  // takes the lot. Both the letters and the modifiers come from the
-  // reference's own `hotkeys.json` through the UI import, so "Ctrl+Shift+B is
-  // your barracks" is true of the reference rather than of whoever typed it.
+  // Space: "Go to Last Notification" (jump camera to the last attack/farm alert).
+  // Only consumed when there is an alert to jump to, so Space still reaches a
+  // focused command button otherwise.
+  if (!hud.menuOpen && !paused && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    && (event.code === 'Space' || key === ' ') && cueWatcher.lastAlert) {
+    cameraCenter = elevatedWorldToIso(game, cueWatcher.lastAlert.x, cueWatcher.lastAlert.y);
+    event.preventDefault();
+    return;
+  }
+  // Control groups (1..9): Ctrl+N assign, Shift+N append, N select, double-tap N center camera.
+  const groupDigit = controlGroupDigit(event);
+  if (groupDigit !== undefined) {
+    event.preventDefault();
+    if (event.ctrlKey || event.metaKey) {
+      const members = controlGroups.assign(groupDigit, ownSelected().map(e => e.id), game.entities, localPlayer);
+      hud.showMessage(members.length
+        ? `Control group ${groupDigit} assigned (${members.length})`
+        : `Control group ${groupDigit} cleared`);
+      return;
+    }
+    if (event.shiftKey) {
+      const members = controlGroups.append(groupDigit, ownSelected().map(e => e.id), game.entities, localPlayer);
+      if (members.length) hud.showMessage(`Control group ${groupDigit} (${members.length})`);
+      return;
+    }
+    const recalled = controlGroups.recall(groupDigit, game.entities, localPlayer, performance.now(), renderPosition);
+    if (recalled.ids.length) {
+      selectEntities(recalled.ids);
+      if (recalled.center && recalled.centroid) {
+        cameraCenter = elevatedWorldToIso(game, recalled.centroid.x, recalled.centroid.y);
+      }
+    }
+    return;
+  }
+  if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+    && (event.code === 'Period' || key === '.' || key === '>')) {
+    event.preventDefault();
+    selectIdleVillager(true);
+    return;
+  }
+  if (matchesHotkey(event, selectedHotkeys()?.names.NEXT_IDLE_VILLAGER ?? { key: '.' })) {
+    event.preventDefault();
+    selectIdleVillager(false);
+    return;
+  }
+  const idleMilitaryMatch = matchIdleMilitaryHotkey(event, selectedHotkeys());
+  if (idleMilitaryMatch) {
+    const target = cycleIdleMilitary(game, localPlayer, selectedIds, {
+      selectAll: idleMilitaryMatch.selectAll,
+      positionOf: entity => renderPosition(entity as Entity),
+    });
+    if (!target) {
+      hud.showMessage('No idle military units');
+    } else {
+      selectEntities(target.ids);
+      if (!idleMilitaryMatch.selectAll) {
+        cameraCenter = elevatedWorldToIso(game, target.position.x, target.position.y);
+        if (assets?.particles?.['idlepointer']) {
+          effectPlayer.spawn('idlepointer', target.position, gameTimeSeconds(game), performance.now() / 1000,
+            { entityId: target.id, once: true, offsetY: 60 });
+        }
+      }
+    }
+    event.preventDefault();
+    return;
+  }
+  // Ctrl+<key> walks the buildings of a kind one at a time (and centers);
+  // Ctrl+Shift+<key> selects all completed buildings of that kind without moving
+  // the camera. Uses imported hotkeys.json when present, with DE fallbacks in
+  // open-content mode.
   {
     const bindings = selectedHotkeys() ?? uiAssets?.hotkeys;
-    const kind = Object.entries(event.shiftKey ? bindings?.selectAll ?? {} : bindings?.goto ?? {})
-      .find(([, binding]) => matchesHotkey(event, binding))?.[0];
-    if (kind) {
-      const mine = game.entities.filter(e =>
-        e.owner === localPlayer && e.kind === kind && !e.dead && e.buildProgress === undefined);
-      if (mine.length) {
-        if (event.shiftKey) {
-          selectEntities(mine.map(e => e.id));
-        } else {
-          // Cycle: the one after whichever of them is selected now.
-          const at = mine.findIndex(e => selectedIds.includes(e.id));
-          const next = mine[(at + 1) % mine.length];
+    const matched = matchBuildingHotkey(event, bindings);
+    if (matched) {
+      if (matched.selectAll) {
+        const ids = selectAllOwnedBuildings(game, localPlayer, matched.kind);
+        if (ids.length) selectEntities(ids);
+        else reject(`no ${displayName(matched.kind)} of yours`);
+      } else {
+        const next = cycleOwnedBuilding(game, localPlayer, matched.kind, selectedIds);
+        if (next) {
           selectEntities([next.id]);
           cameraCenter = elevatedWorldToIso(game, next.position.x, next.position.y);
+        } else {
+          reject(`no ${displayName(matched.kind)} of yours`);
         }
-      } else {
-        reject(`no ${displayName(kind)} of yours`);
       }
       event.preventDefault();
       return;
     }
   }
-  if (!selectedHotkeys() && (key === 'h' || key === 'H')) {
-    const tc = game.entities.find(e => e.owner === localPlayer && e.kind === 'town-center' && !e.dead);
-    if (tc) {
-      selectEntities([tc.id]);
-      cameraCenter = elevatedWorldToIso(game, tc.position.x, tc.position.y);
+  if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && (key === 'h' || key === 'H')) {
+    const result = cycleTownCenters(game.entities, localPlayer, selectedIds, true);
+    if (result) {
+      selectEntities(result.ids);
+      cameraCenter = elevatedWorldToIso(game, result.focus.position.x, result.focus.position.y);
     }
+    event.preventDefault();
     return;
   }
   const commands = currentCommands();
   const match = matchEnabledCommandHotkey(commands, event);
-  if (match) { event.preventDefault(); runUiCommand(match.id, event.shiftKey); }
+  if (match) { event.preventDefault(); runUiCommand(match.id, event.shiftKey); return; }
+  if (matchGotoTownCenterHotkey(event, selectedHotkeys())) {
+    const nextTc = cycleOwnedBuilding(game, localPlayer, 'town-center', selectedIds);
+    if (nextTc) {
+      selectEntities([nextTc.id]);
+      cameraCenter = elevatedWorldToIso(game, nextTc.position.x, nextTc.position.y);
+    } else {
+      reject(`no ${displayName('town-center')} of yours`);
+    }
+    event.preventDefault();
+  }
 });
 addEventListener('keyup', event => heldKeys.delete(event.key));
 // A keyup that never arrives is a camera that never stops: alt-tabbing or
 // clicking away mid-scroll takes the release to another window, and the map
 // then pans on its own until the same arrow is pressed again (issue #31).
 // Losing focus releases everything held.
-addEventListener('blur', () => heldKeys.clear());
+addEventListener('blur', () => { heldKeys.clear(); middlePanLast = undefined; });
+addEventListener('pointercancel', () => { middlePanLast = undefined; });
+addEventListener('pointerup', event => {
+  if (event.button === 1) middlePanLast = undefined;
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') heldKeys.clear();
+  if (document.visibilityState === 'hidden') { heldKeys.clear(); middlePanLast = undefined; }
 });
 addEventListener('wheel', event => {
   // #349 stage 2: the start screen owns the wheel while it is up — its own
   // scrolling — and must not zoom the covered match (review finding 3). The
   // setup dialog inside #hud keeps its existing exclusion.
   if (startScreen.shown || hud.modalOpen || (event.target as HTMLElement).closest('#hud, #start-screen')) return;
-  zoom = Math.max(0.4, Math.min(2, zoom * (event.deltaY > 0 ? 0.9 : 1.1)));
+  const next = zoomCameraAtCursor(
+    cameraCenter,
+    zoom,
+    event.deltaY,
+    { x: event.clientX, y: event.clientY },
+    { width: innerWidth, height: innerHeight },
+    cameraBoundsForMap(game.width, game.height),
+  );
+  cameraCenter = next.center;
+  zoom = next.zoom;
 }, { passive: true });
 
 function panCamera(dt: number): void {
   // Keys held before opening an overlay must not keep moving its background.
   if (startScreen.shown || hud.modalOpen) { heldKeys.clear(); return; }
-  const speed = 900 * dt / zoom;
-  let dx = 0;
-  let dy = 0;
-  if (heldKeys.has('ArrowLeft')) dx -= 1;
-  if (heldKeys.has('ArrowRight')) dx += 1;
-  if (heldKeys.has('ArrowUp')) dy += 1;
-  if (heldKeys.has('ArrowDown')) dy -= 1;
-  cameraCenter.x += dx * speed;
-  cameraCenter.y += dy * speed;
-  const bounds = worldToIso(game.width, game.height);
-  const limitX = Math.abs((game.width + game.height) * TILE_W / 4);
-  cameraCenter.x = Math.max(-limitX, Math.min(limitX, cameraCenter.x));
-  cameraCenter.y = Math.max(bounds.y - TILE_H, Math.min(TILE_H * 2, cameraCenter.y));
+  cameraCenter = stepKeyboardPan(cameraCenter, heldKeys, dt, zoom, cameraBoundsForMap(game.width, game.height));
 }
 
 // ---------------------------------------------------------------------------
@@ -1731,23 +2313,29 @@ function currentCommands(): CommandButton[] {
   const selectedMarket = selection.find(e => e.kind === 'market' && e.buildProgress === undefined);
   if (garrisonActors.length) {
     return [{ id: 'cancel', label: 'Cancel garrison', hotkey: 'escape', enabled: true,
+      tooltip: { title: 'Cancel Garrison', body: ['Exit garrison targeting mode without issuing an order.'] },
       active: true, icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel }];
   }
   if (gatherPointBuildings.length || groundAttackers.length || attackMoveMode !== undefined) {
-    return [{ id: 'cancel', label: messages.cancel ?? 'Cancel', hotkey: 'escape', enabled: true,
+    const cancelTitle = messages.cancel ?? 'Cancel';
+    return [{ id: 'cancel', label: cancelTitle, hotkey: 'escape', enabled: true,
+      tooltip: { title: cancelTitle, body: ['Exit the active targeting mode without issuing an order.'] },
       active: true, icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel }];
   }
   if (buildMode) {
     return [{
       id: 'cancel', label: 'Cancel placement', hotkey: 'escape', enabled: true, active: true,
+      tooltip: { title: 'Cancel Placement', body: ['Cancel the pending building placement.'] },
       icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel,
     }];
   }
   if (repairMode) {
-    return [{
-      id: 'cancel', label: 'Cancel repair', hotkey: 'escape', enabled: true, active: true,
-      icon: hud.actionIcon(ACTION_ICON.cancel), slot: GRID_SLOT.cancel,
-    }];
+    return buildRepairCommandButtons(game, localPlayer, selection, true, {
+      repairSlot: GRID_SLOT.repair,
+      cancelSlot: GRID_SLOT.cancel,
+      repairIcon: hud.actionIcon(ACTION_ICON.repair),
+      cancelIcon: hud.actionIcon(ACTION_ICON.cancel),
+    });
   }
   if (selection.some(e => e.kind === 'villager')) {
     if (!buildPage) {
@@ -1755,25 +2343,27 @@ function currentCommands(): CommandButton[] {
       // clicked, which is what selecting a villager shows (issue #25).
       buttons.push({
         id: 'page-economic', label: 'Build economic buildings', icon: hud.actionIcon(ACTION_ICON.buildEconomic),
+        tooltip: { title: 'Economic Buildings', body: ['Open the construction menu for houses, farms, and resource drop-off buildings.'] },
         slot: GRID_SLOT.buildEconomic, enabled: true,
       });
       buttons.push({
         id: 'page-military', label: 'Build military buildings', icon: hud.actionIcon(ACTION_ICON.buildMilitary),
+        tooltip: { title: 'Military Buildings', body: ['Open the construction menu for military production and defensive buildings.'] },
         slot: GRID_SLOT.buildMilitary, enabled: true,
       });
       // The reference's third cell (issue #74): the next click names what
       // to mend, as a right-click on it would.
-      buttons.push({
-        id: 'repair', label: 'Repair', icon: hud.actionIcon(ACTION_ICON.repair),
-        slot: GRID_SLOT.repair, enabled: true,
-      });
+      buttons.push(...buildRepairCommandButtons(game, localPlayer, selection, false, {
+        repairSlot: GRID_SLOT.repair,
+        repairIcon: hud.actionIcon(ACTION_ICON.repair),
+      }));
     } else {
       for (const kind of buildMenu(rules, player.age, buildPage, player.researched)) {
         const building = buildingRulesFor(game, localPlayer, kind);
         if (!civHas(game, localPlayer, 'buildings', building.availabilityId ?? building.datId)) continue;
         if (buildingLimitReached(game, localPlayer, kind)) continue;
         const title = createLabel(kind, 'Build');
-        const parsed = parseHelpMarkup(importedEntity(kind)?.text?.help, title, building.cost);
+        const parsed = parseHelpMarkup(importedEntity(kind)?.text?.help, title, building.cost, building.popSupport);
         const evaluation = evaluateBuildCommand(game, localPlayer, kind, displayName);
         buttons.push({
           id: `build-${kind}`,
@@ -1796,6 +2386,7 @@ function currentCommands(): CommandButton[] {
       }
       buttons.push({
         id: 'page-back', label: 'Back', hotkey: 'escape', enabled: true, icon: hud.actionIcon(ACTION_ICON.cancel),
+        tooltip: { title: 'Back', body: ['Return to the villager command page.'] },
         slot: GRID_SLOT.cancel,
       });
     }
@@ -1852,48 +2443,64 @@ function currentCommands(): CommandButton[] {
   if (engines.length) {
     const packing = engines.some(e => e.packingTicks !== undefined);
     const anyPacked = engines.some(e => !e.unpacked);
+    const title = anyPacked ? 'Unpack' : 'Pack';
+    const body = anyPacked
+      ? 'Set up the siege engine to fire at long range.'
+      : 'Fold up the siege engine so it can move.';
     buttons.push({
       id: anyPacked ? 'unpack' : 'pack',
       label: anyPacked ? 'Unpack (set up to shoot)' : 'Pack (fold up to move)',
+      tooltip: anyPacked
+        ? { title: 'Unpack Trebuchet', body: ['Assemble the Trebuchet so it can fire at long-range targets.'] }
+        : { title: 'Pack Trebuchet', body: ['Pack the Trebuchet into a mobile wagon so it can move.'] },
       icon: hud.actionIcon(anyPacked ? ACTION_ICON.unpack : ACTION_ICON.pack),
       slot: anyPacked ? GRID_SLOT.unpack : GRID_SLOT.pack,
       hotkey: 'p',
       enabled: !packing,
     });
   }
+  const bellCenters = selection.filter(e => e.kind === 'town-center' && e.buildProgress === undefined);
+  const townBellActive = bellCenters.some(e => Boolean(e.townBell));
   // A building with somebody inside offers the reference's "Ungarrison All
   // Units" (`buttons.json`: action78, zero-based sequence9, icon2).
   if (selection.some(e => e.garrison?.length || e.relics?.length)) {
     const buildingGarrison = selection.some(e => isBuilding(e.kind) && (e.garrison?.length || e.relics?.length));
+    const hasRam = selection.some(e => !!e.garrison?.length && isRamCarrier(game, e));
+    const hasTransport = selection.some(loadedTransport);
+    const hasMonk = selection.some(e => e.kind === 'monk' && !!e.relics?.length);
     const native = uiAssets?.commandButtons?.['78'];
     const choice = ramUngarrisonChoice({
-      ram: selection.some(e => !!e.garrison?.length && isRamCarrier(game, e)),
-      transport: selection.some(loadedTransport),
-      monk: selection.some(e => e.kind === 'monk' && !!e.relics?.length),
+      ram: hasRam,
+      transport: hasTransport,
+      monk: hasMonk,
       buildingGarrison,
       carrier: selection.some(e => isUnit(e.kind) && !!e.garrison?.length),
     }, { nativeSlot: native?.slot, nativeName: native?.name, unloadLabel: messages.unload });
     if (choice) {
       ungarrisonActionId = choice.actionId;
+      const ungarrisonTip = buildUngarrisonTooltip(choice, {
+        transport: hasTransport,
+        monk: hasMonk,
+        ram: hasRam,
+        townBellActive,
+      });
       buttons.push({
         id: 'ungarrison', label: choice.label,
+        help: ungarrisonTip.body?.join(' '),
+        tooltip: ungarrisonTip,
         icon: hud.actionIcon(choice.building ? native?.iconId ?? ACTION_ICON.ungarrison : ACTION_ICON.ungarrison),
         slot: choice.slot, enabled: true,
       });
     }
   }
-  const bellCenters = selection.filter(e => e.kind === 'town-center' && e.buildProgress === undefined);
   if (bellCenters.length) {
-    const ringing = bellCenters.every(e => e.townBell);
-    const native = uiAssets?.commandButtons?.[ringing ? '165' : '163'];
-    const title = ringing ? messages.backToWork ?? 'Back to work' : messages.townBell ?? 'Ring town bell';
-    const rawHelp = ringing ? messages.backToWorkHelp : messages.townBellHelp;
-    const parsed = parseHelpMarkup(rawHelp, title);
-    buttons.push({ id: 'town-bell', slot: native?.slot ?? 15, enabled: true,
-      label: title,
-      help: rawHelp,
-      tooltip: { title, body: parsed.body.length ? parsed.body : undefined },
-      icon: hud.actionIcon(native?.iconId ?? (ringing ? 61 : 49)) });
+    const allRinging = bellCenters.every(e => Boolean(e.townBell));
+    const native = uiAssets?.commandButtons?.[allRinging ? '165' : '163'];
+    buttons.push(buildTownBellButton(bellCenters, {
+      slot: native?.slot ?? 15,
+      icon: hud.actionIcon(native?.iconId ?? (allRinging ? 61 : 49)),
+      messages,
+    }));
   }
   // Every completed production building offers the units the rules train there.
   const producer = selection.find(e => isBuilding(e.kind) && e.buildProgress === undefined
@@ -1910,7 +2517,7 @@ function currentCommands(): CommandButton[] {
       const unitRules = unitRulesFor(game, localPlayer, kind);
       const title = createLabel(kind, 'Train');
       const parsed = parseHelpMarkup(importedEntity(kind)?.text?.help, title, unitRules.cost);
-      const canQueue = queuedCount(producer) < TRAINING_QUEUE_LIMIT;
+      const canQueue = pickBalancedProducer(game, localPlayer, selectedIds, kind) !== undefined;
       buttons.push({
         id: `train-${kind}`,
         label: `${title} (${costLabel(unitRules.cost)})`,
@@ -1922,6 +2529,7 @@ function currentCommands(): CommandButton[] {
           statusLines: canQueue ? undefined : ['Training queue is full'],
           body: parsed.body.length ? parsed.body : undefined,
           upgrades: parsed.upgrades.length ? parsed.upgrades : undefined,
+          bonuses: formatUnitBonusSummary(unitRules),
           stats: unitHelpStats(unitRules),
         },
         slot: trainingAt(unitRules, producer.kind)?.button,
@@ -1938,30 +2546,27 @@ function currentCommands(): CommandButton[] {
   const producing = selection.find(e => isBuilding(e.kind) && (e.training || e.trainingQueue?.length));
   if (producing) {
     const waiting = producing.trainingQueue?.length ?? 0;
+    const cancelLabel = waiting
+      ? `Cancel last of ${waiting + 1} queued (refund)`
+      : `Cancel ${displayName(producing.training!.kind)} (refund)`;
     buttons.push({
       id: 'cancel-train',
-      label: waiting
-        ? `Cancel last of ${waiting + 1} queued (refund)`
-        : `Cancel ${displayName(producing.training!.kind)} (refund)`,
+      label: cancelLabel,
+      tooltip: {
+        title: waiting ? 'Cancel Queued Unit' : `Cancel ${displayName(producing.training!.kind)}`,
+        body: ['Stop training the last queued unit at this building and refund its full resource cost.'],
+      },
       hotkey: 'escape',
       slot: GRID_SLOT.cancel,
       enabled: true,
     });
   }
   if (selectedMarket) {
-    for (const [i, resource] of COMMODITIES.entries()) for (const side of ['sell', 'buy'] as const) {
-      const gold = marketQuote(game, localPlayer, resource, side).gold;
-      const name = `${side}${resource[0].toUpperCase()}${resource.slice(1)}`;
-      const title = `${messages[name] ?? `${side} ${resource}`} (100: ${gold} gold)`;
-      const rawHelp = messages[`${name}Help`]?.replace('%d', String(gold));
-      const parsed = parseHelpMarkup(rawHelp, title);
-      buttons.push({ id: `exchange-${side}-${resource}`, slot: (side === 'sell' ? 7 : 12) + i,
-        enabled: true, label: title,
-        help: rawHelp ? plainHelp(rawHelp) : undefined,
-        tooltip: { title, body: parsed.body.length ? parsed.body : undefined } });
-    }
-    buttons.push({ id: 'market-tribute', slot: 5, enabled: true,
-      label: (messages.payTribute ?? 'Pay Tribute (cost %d%%)').replace('%d', String(tributeFee(game, localPlayer, 100))).replace('%%', '%') });
+    buttons.push(...buildMarketCommandButtons(game, localPlayer, {
+      messages,
+      resourceIcon: resource => hud.materialIcon(`Resource${resource[0].toUpperCase()}${resource[0] ? resource.slice(1) : ''}`),
+      tributeIcon: hud.materialIcon('TributeGold'),
+    }));
   }
   // Technologies the selected building researches, in the DAT's own order.
   if (game.mode === 'regicide' && selection.some(e => e.kind === 'castle' && e.buildProgress === undefined)) {
@@ -2008,6 +2613,27 @@ function currentCommands(): CommandButton[] {
       addIcon: farmIcon,
       toggleIcon: hud.actionIcon(on ? ACTION_ICON.reseedOn : ACTION_ICON.reseedOff),
     }));
+  }
+  // Military stance buttons (slots 11..14) with active-highlight & tooltips.
+  if (!buildPage) {
+    const stanceIcons: Record<MilitaryStance, number> = {
+      aggressive: 69,
+      defensive: 70,
+      'stand-ground': 71,
+      'no-attack': 72,
+    };
+    buttons.push(...stanceCommandButtons(selection, {
+      overrides: unitStanceState,
+      enabled: !replay,
+      iconFor: stance => hud.actionIcon(stanceIcons[stance]),
+    }));
+  }
+  if (!replay && !buildPage && selection.length) {
+    const deleteBtn = buildDeleteCommandButton(selection, localPlayer, {
+      armed: safeDeleteGuard.isArmedFor(selection, localPlayer, performance.now()),
+      nameOf: displayName,
+    });
+    if (deleteBtn) buttons.push(deleteBtn);
   }
   // Keep native/DAT cells while resolving the active profile's binding.
   // Only unmapped Definitive extension commands fall back to grid letters;
@@ -2074,16 +2700,7 @@ const trainableAt = (building: BuildingKind): UnitKind[] => {
  */
 function resourceStatus(): ResourceStatus {
   const rules = playerRules();
-  const workers = { wood: 0, food: 0, gold: 0, stone: 0 };
-  let idle = 0;
-  let villagers = 0;
-  for (const entity of game.entities) {
-    if (entity.owner !== localPlayer || entity.dead || entity.kind !== 'villager') continue;
-    villagers += 1;
-    const resource = entity.carrying?.kind ?? gatherTargetResource(game, entity);
-    if (resource) workers[resource] += 1;
-    else if (entity.order.kind === 'idle') idle += 1;
-  }
+  const { workers, villagers, idle } = countResourceWorkers(game, localPlayer);
   const age = game.players[localPlayer].age;
   const imported = assets?.ages[age];
   // `eras.json` names the shield `ShieldDarkAge`; the material table spells
@@ -2102,48 +2719,12 @@ function resourceStatus(): ResourceStatus {
 }
 
 /**
- * The stat row beside the portrait, as the reference shows it: attack (the
- * positive class-4 amount, else class-3 -- the DAT's own `displayed_attack`), armour
- * as melee/pierce (classes 4 and 3), range when there is one, and what a
- * villager is carrying. Read through research, so Forging shows as +1.
+ * The stat row beside the portrait, as the reference shows it. Read through the
+ * owner's research, so a Briton's age range and paid upgrades show as they are
+ * now; the one shared implementation lives beside the panel that draws it.
  */
 function selectionStats(entity: Entity): SelectionInfo['stats'] {
-  if (entity.kind === 'resource' || isCarcass(entity)) return undefined;
-  const icons = 'textures/ingame/staticons/';
-  const stats: NonNullable<SelectionInfo['stats']> = [];
-  // Scorpions retain a zero melee attack for rams' negative melee armour;
-  // their displayed attack and icon are nevertheless the pierce attack.
-  const attacksOf = (attacks: AttackValue[]) => attacks.find(a => a.class === 4 && a.amount > 0) ?? attacks.find(a => a.class === 3);
-  const armourOf = (armors: AttackValue[], cls: number) => armors.find(a => a.class === cls)?.amount ?? 0;
-  if (isUnit(entity.kind)) {
-    const unit = unitRulesForEntity(game, entity);
-    if (entity.owner === localPlayer) {
-      const capacity = unit.transportCapacity ?? unit.infantryCapacity;
-      if (capacity && capacity > 0) {
-        stats.push({ icon: `${icons}${unit.transportCapacity ? 'transport' : 'garrison'}.png`, value: `${garrisonCount(entity)}/${capacity}`, title: 'Garrison' });
-      }
-    }
-    const attacks = entity.unpacked && unit.unpacked ? unit.unpacked.attacks : unit.attacks;
-    const attack = attacksOf(attacks);
-    if (attack && attack.amount > 0) stats.push({ icon: `${icons}${attack.class === 3 ? 'pierceAttack' : 'damage'}.png`, value: String(attack.amount), title: 'Attack' });
-    stats.push({ icon: `${icons}armor.png`, value: `${armourOf(unit.armors, 4)}/${armourOf(unit.armors, 3)}`, title: 'Armor (melee/pierce)' });
-    const range = entity.unpacked && unit.unpacked ? unit.unpacked.range : unit.range;
-    if (range) stats.push({ icon: `${icons}range.png`, value: String(range), title: 'Range' });
-    if (entity.carrying) stats.push({ icon: `${icons}${entity.carrying.kind}.png`, value: String(entity.carrying.amount), title: 'Carrying' });
-  } else if (isBuilding(entity.kind)) {
-    const building = buildingRulesForEntity(game, entity);
-    const used = garrisonCount(entity);
-    const capacity = entity.owner === localPlayer && entity.buildProgress === undefined && ((building.garrison?.types ?? 0) > 0 || used > 0)
-      ? building.garrison?.capacity : undefined;
-    if (capacity && capacity > 0) stats.push({ icon: `${icons}garrison.png`, value: `${used}/${capacity}`, title: 'Garrison' });
-    if (building.attack) {
-      const attack = attacksOf(building.attack.attacks);
-      if (attack?.amount) stats.push({ icon: `${icons}pierceAttack.png`, value: String(attack.amount), title: 'Attack' });
-    }
-    stats.push({ icon: `${icons}armor.png`, value: `${armourOf(building.armors, 4)}/${armourOf(building.armors, 3)}`, title: 'Armor (melee/pierce)' });
-    if (building.attack) stats.push({ icon: `${icons}range.png`, value: String(building.attack.range), title: 'Range' });
-  }
-  return stats;
+  return selectionStatsForEntity(game, entity, localPlayer);
 }
 
 /** The reference's name for a player's colour ("Blue", "Red"), as `UIColors.json` keys it. */
@@ -2154,7 +2735,7 @@ function playerColorName(player: PlayerId): string | undefined {
 
 /** Solo's computer keeps its civilization-specific, seed-selected name (#67). */
 function scoreRows(): ScoreRow[] {
-  return matchScoreRows(game, localPlayer, player => {
+  const rows = matchScoreRows(game, localPlayer, player => {
     const civ = playerRules(player).civilization;
     const icon = civ.internalName ?? civ.displayName;
     const fallback = playerColorHex(assets, player) ?? SEAT_DOT_COLORS[player];
@@ -2174,6 +2755,10 @@ function scoreRows(): ScoreRow[] {
       textColor: hud.textColor(playerColorName(player), fallback),
       civIcon: assets && icon ? `${icon}Icon` : undefined,
     };
+  });
+  return attachScoreBreakdownTooltips(game, localPlayer, rows, {
+    revealAll: Boolean(replay && revealMap),
+    defeatedTemplate: messages.playerDefeated,
   });
 }
 
@@ -2259,6 +2844,7 @@ function selectionInfo(): SelectionInfo | undefined {
       maxHp: member.maxHp,
       hpColor: preferences.palette !== 'default' && member.owner !== 0
         ? hud.uiColor(playerColorName(member.owner), 'HealthBar') : undefined,
+      controlGroup: member.owner === localPlayer ? controlGroups.groupOf(member.id) : undefined,
     }))
     : undefined;
   if (entity.amount !== undefined) details.push(`${Math.floor(entity.amount)} ${entity.resourceKind}`);
@@ -2269,42 +2855,57 @@ function selectionInfo(): SelectionInfo | undefined {
       : buildingRulesForEntity(game, entity)?.garrison?.capacity;
     details.push(`${garrisonCount(entity)}${capacity ? `/${capacity}` : ''} garrisoned`);
   }
-  if (entity.carrying) details.push(`Carrying ${entity.carrying.amount} ${entity.carrying.kind}`);
+  const carryDetail = formatCarryReadout(game, entity, localPlayer, {
+    revealAll: Boolean(replay && revealMap),
+  });
+  if (carryDetail) details.push(carryDetail);
+  if (entity.owner === localPlayer && selection.length === 1 && entity.kind === 'market' && entity.buildProgress === undefined) {
+    details.push(formatMarketRatesSummary(game, localPlayer));
+  }
+  if (entity.owner === localPlayer && entity.kind === 'town-center' && entity.townBell) {
+    details.push('Town Bell active');
+  }
+  if (repairMode && entity.owner === localPlayer && selection.some(e => e.kind === 'villager')) {
+    details.push('Repair mode armed');
+  }
   if (entity.owner === localPlayer && entity.order.kind === 'auto-scout') details.push('Auto-scouting');
-  if (entity.owner === localPlayer && entity.relics?.length) details.push(`Relics: ${entity.relics.length}`);
+  if (entity.owner === localPlayer && isBuilding(entity.kind) && entity.relics?.length) details.push(`Relics: ${entity.relics.length}`);
   if (entity.owner === localPlayer && entity.kind === 'monk') details.push(`Faith: ${Math.floor(entity.faith ?? 100)}%`);
   if (entity.owner === localPlayer && isUnit(entity.kind)) {
     const unit = unitRulesForEntity(game, entity);
     const charge = unit.alternateAttack ?? (unit.fireCharge?.type === 6 ? unit.fireCharge : undefined);
     if (charge && charge.maximum > 0) details.push(`Charge: ${Math.floor(100 * (entity.charge ?? charge.maximum) / charge.maximum)}%`);
   }
+  const damageDetail = buildingDamageTierLabel(buildingDamageTier(entity));
+  if (damageDetail) details.push(damageDetail);
   const ownerRow = entity.owner !== 0 ? scoreRows().find(row => row.number === entity.owner) : undefined;
   const ownerLabel = formatOwnerCultureLabel(ownerRow?.name, rules.civilization.displayName ?? rules.civilization.name);
   const ownerColor = ownerRow?.textColor;
   let progress: SelectionInfo['progress'];
   if (entity.buildProgress !== undefined) {
-    progress = { label: 'Building', fraction: entity.buildProgress };
-  } else if (entity.researching) {
+    const stage = constructionStage(entity.buildProgress);
+    progress = { label: stage.hudLabel, fraction: stage.fraction };
+  } else if (entity.owner === localPlayer && entity.researching) {
     const tech = rules.technologies[entity.researching.tech as TechKey];
-    const total = Math.max(1, researchSecondsFor(game, entity.owner as PlayerId, entity.researching.tech) / TICK_SECONDS);
-    const fraction = Math.max(0, Math.min(1, 1 - entity.researching.remainingTicks / total));
+    const totalSeconds = researchSecondsFor(game, entity.owner as PlayerId, entity.researching.tech);
+    const status = formatQueueItemStatus(entity.researching, totalSeconds);
     progress = {
-      label: `${messages.researching ?? 'Researching'} ${Math.floor(fraction * 100)}%`,
+      label: `${messages.researching ?? 'Researching'} ${status.label}`,
       name: tech.name,
-      fraction,
+      fraction: status.fraction,
     };
-  } else if (entity.training) {
+  } else if (entity.owner === localPlayer && entity.training) {
     const unit = unitRulesFor(game, entity.owner, entity.training.kind);
-    const total = (trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds) / TICK_SECONDS;
-    const fraction = Math.max(0, Math.min(1, 1 - entity.training.remainingTicks / total));
+    const totalSeconds = trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds;
+    const status = formatQueueItemStatus(entity.training, totalSeconds);
     progress = {
       label: entity.training.remainingTicks <= 0
         ? game.players[localPlayer].population >= populationLimitFor(game, localPlayer)
           ? messages.productionHoused ?? 'Population limit reached.'
           : messages.needMoreHouses ?? 'You need to build more houses.'
-        : `${messages.creating ?? 'Creating'} ${Math.floor(fraction * 100)}%`,
+        : `${messages.creating ?? 'Creating'} ${status.label}`,
       name: displayName(entity.training.kind),
-      fraction,
+      fraction: status.fraction,
     };
   }
   const reseedQueued = entity.owner === localPlayer && entity.buildProgress === undefined
@@ -2341,6 +2942,7 @@ function selectionInfo(): SelectionInfo | undefined {
       ? hud.uiColor(playerColorName(entity.owner), 'HealthBar') : undefined,
     stats: selectionStats(entity),
     icon: entity.kind !== 'resource' ? hud.iconFor(category, iconIndex, entity.owner) : undefined,
+    controlGroup: entity.owner === localPlayer ? controlGroups.groupOf(entity.id) : undefined,
     // A carcass shows no health: the DAT's corpse unit has none, and what a
     // player wants off it is the food still on it, which `details` carries.
     ...(isCarcass(entity) ? {} : { hp: entity.hp, maxHp: entity.maxHp }),
@@ -2412,20 +3014,20 @@ function syncScene(time: number): void {
     view.updateEntityView(entityView, assets, game, entity, time, undefined, sample, motionTime);
     buildingShadows?.include(entityView);
     if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
-      && isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
+      && isEntityAudible(game, localPlayer, entity)) {
       soundPoses.set(entity.id, entityView.soundPose);
     }
   }
   for (const cue of worldSounds.poll(soundPoses)) {
     const pose = soundPoses.get(cue.id)!;
-    const prefix = pose.key.match(/^civilizations\/[^/]+\//)?.[0] ?? '';
-    audioPlayer.play(`${prefix}events/${cue.event}`, 'world', worldSoundVolume(pose));
+    const resolved = resolveWorldSoundAlias(audioAssets, pose.key, cue.event);
+    if (resolved) audioPlayer.play(resolved, 'world', worldSoundVolume(pose));
   }
   const center = isoToWorld(cameraCenter.x, cameraCenter.y);
   const terrainId = game.terrain[Math.floor(center.y) * game.width + Math.floor(center.x)];
   const ambientEvent = Object.values(assets?.terrain ?? {}).find(slot => slot.terrainId === terrainId)?.soundEvent;
   audioPlayer.ambient(!paused && !document.hidden && ambientEvent
-    && isTileVisible(game, localPlayer, center.x, center.y) ? `terrain/${ambientEvent}` : undefined,
+    && isAmbientTileAudible(game, localPlayer, center.x, center.y) ? `terrain/${ambientEvent}` : undefined,
   performance.now() / 1000);
   // Remembered entities render as whole, dimmed static snapshots. Ground fog
   // sits beneath bodies, so it cannot cut through their crowns and roofs.
@@ -2473,6 +3075,13 @@ function syncScene(time: number): void {
     ) * ELEVATION_PIXELS);
     buildingShadows?.include(flagView);
   }
+  waypointOverlay.update(game, localPlayer, selectedIds, renderPosition, revealMap);
+  rallyOverlay.update(game, localPlayer, selectedIds, {
+    assets,
+    reveal: revealMap,
+    livePosition: target => renderPosition(target as Entity),
+    playerColor: owner => hud.uiColor(playerColorName(owner), 'Icons', playerColorHex(assets, owner) ?? SEAT_DOT_COLORS[owner]),
+  });
 
   // Keep simulation timing/progress separate from the visual launch anchor.
   // Shared playback can drain at 2x. Finish the launch within its shortest
@@ -2566,6 +3175,16 @@ function syncScene(time: number): void {
     if (cue === 'under_attack_town') hud.showMessage('Your town is under attack!');
     if (cue === 'farm_depleted') hud.showMessage('Farm depleted.');
   }
+  for (const alert of cueWatcher.pendingAlerts) {
+    if (alert.kind === 'under_attack' || alert.kind === 'under_attack_town') {
+      hud.minimap.alert(alert.x, alert.y, alert.kind === 'under_attack_town');
+    }
+  }
+  // A perspective switch must not turn the previous viewer's buildings into "lost" ones.
+  if (worldAlertViewer !== localPlayer) { worldAlertWatcher = createWorldAlertWatcher(); worldAlertViewer = localPlayer; }
+  for (const alert of pollWorldAlerts(worldAlertWatcher, game, localPlayer, gameTimeSeconds(game))) {
+    hud.showMessage(formatWorldAlert(alert, displayName));
+  }
   if (cuesStarted) {
     for (const key of game.players[localPlayer].researched.slice(researchedBefore)) {
       const tech = playerRules(localPlayer).technologies[key as TechKey];
@@ -2584,21 +3203,27 @@ function syncScene(time: number): void {
   // outlines on the ground under buildings and resources (`selectionMarker`).
   let ringsUsed = 0;
   let outlinesUsed = 0;
-  const drawMarker = (entity: Entity): void => {
+  const drawGroundRing = (iso: Point, radiusTiles: number, color: number, opacity: number): void => {
+    if (ringsUsed === ringPool.length) {
+      const ring = view.createSelectionRing(SELECTION_COLOR);
+      ring.renderOrder = 950;
+      ringPool.push(ring);
+      selectionRings.add(ring);
+    }
+    const ring = ringPool[ringsUsed++];
+    ring.visible = true;
+    const mat = ring.material as THREE.MeshBasicMaterial;
+    mat.color.setHex(color);
+    mat.opacity = opacity;
+    view.updateSelectionRing(ring, radiusTiles);
+    ring.position.set(iso.x, iso.y, 0);
+  };
+  const drawMarker = (entity: Entity, color = SELECTION_COLOR, opacity = 1, radiusScale = 1): void => {
     const marker = selectionMarker(entity);
     const position = renderPosition(entity);
     const iso = elevatedWorldToIso(game, position.x, position.y);
     if (marker.shape === 'round') {
-      if (ringsUsed === ringPool.length) {
-        const ring = view.createSelectionRing(SELECTION_COLOR);
-        ring.renderOrder = 950;
-        ringPool.push(ring);
-        selectionRings.add(ring);
-      }
-      const ring = ringPool[ringsUsed++];
-      ring.visible = true;
-      view.updateSelectionRing(ring, Math.max(marker.half.x, marker.half.y));
-      ring.position.set(iso.x, iso.y, 0);
+      drawGroundRing(iso, Math.max(marker.half.x, marker.half.y) * radiusScale, color, opacity);
     } else {
       if (outlinesUsed === outlinePool.length) {
         const outline = view.createSelectionOutline(SELECTION_COLOR);
@@ -2608,7 +3233,13 @@ function syncScene(time: number): void {
       }
       const outline = outlinePool[outlinesUsed++];
       outline.visible = true;
-      view.updateSelectionOutline(outline, marker.half, entity.kind === 'farm' ? { state: game, position } : undefined);
+      const mat = outline.material as THREE.MeshBasicMaterial;
+      mat.color.setHex(color);
+      mat.opacity = opacity;
+      const scaledHalf = radiusScale === 1
+        ? marker.half
+        : { x: marker.half.x * radiusScale, y: marker.half.y * radiusScale };
+      view.updateSelectionOutline(outline, scaledHalf, entity.kind === 'farm' ? { state: game, position } : undefined);
       if (entity.kind !== 'farm') outline.position.set(iso.x, iso.y, 0);
     }
   };
@@ -2637,12 +3268,19 @@ function syncScene(time: number): void {
     groundOrderRings = kept;
   }
 
-  // The last order's clicked target blinks its marker (see `orderFlash`).
-  if (orderFlash) {
-    const elapsed = time - orderFlash.startedAt;
-    const entity = game.entities.find(e => e.id === orderFlash!.entityId && (!e.dead || isCarcass(e)));
-    if (elapsed >= ORDER_FLASH_TOTAL_SECONDS || !entity) orderFlash = undefined;
-    else if (Math.floor(elapsed / ORDER_FLASH_PERIOD_SECONDS) % 2 === 0) drawMarker(entity);
+  // AoE2:DE color-coded target-order confirmation pulses (Attack crimson,
+  // Gather/Drop gold, Garrison/Repair cyan, Move green shrinking ring).
+  for (const flash of targetFlashes.sample(game, localPlayer, time, {
+    revealAll: revealMap,
+    positionOf: entity => renderPosition(entity as Entity),
+  })) {
+    if (!flash.visible) continue;
+    if (flash.entityId !== undefined) {
+      const entity = game.entities.find(e => e.id === flash.entityId);
+      if (entity) drawMarker(entity, flash.color, flash.opacity, flash.radiusScale);
+    } else {
+      drawGroundRing(flash.iso, flash.radiusTiles, flash.color, flash.opacity);
+    }
   }
   for (let index = ringsUsed; index < ringPool.length; index++) ringPool[index].visible = false;
   for (let index = outlinesUsed; index < outlinePool.length; index++) outlinePool[index].visible = false;
@@ -2661,12 +3299,10 @@ function syncScene(time: number): void {
       scene.add(ghostView.group);
     }
     const target = placementTarget();
-    const legal = !buildingLimitReached(game, localPlayer, buildMode)
-      && placementLegal(game, buildMode, target, orientationOf(buildMode, target), localPlayer).ok;
-    const tint = legal ? 0x7fff9e : 0xff5f5f;
-    const iso = elevatedWorldToIso(game, target.x, target.y);
+    const { tint } = evaluatePlacementGhost(game, localPlayer, buildMode, target, orientationOf(buildMode, target), displayName);
     ghostFootprint!.visible = true;
-    ghostFootprint!.position.set(iso.x, iso.y, 0);
+    // One draping helper for every ghost: vertices carry the terrain relief (#345 farm, #406 all).
+    view.updateFootprint(ghostFootprint!, shape, { state: game, position: target });
     (ghostFootprint!.material as THREE.MeshBasicMaterial).color.set(tint);
 
     // Draw the real building translucent and tinted, so its silhouette shows
@@ -2685,15 +3321,16 @@ function syncScene(time: number): void {
       mesh.renderOrder = 6000;
     }
     if (ghostView!.patch) {
-      const material = ghostView!.patch.material as THREE.MeshBasicMaterial;
-      material.opacity = 0.55;
-      material.color.set(tint);
-      ghostView!.patch.renderOrder = 5950;
+      view.styleGhostPatch(ghostView!.patch, tint, 0.55, 5950);
     }
   } else if (ghostKind) {
     disposeGhost();
   }
   updateWallPreview();
+  // A perspective switch (spectator P1/P2/Reveal All) must not carry the previous
+  // viewer's bars or garrison pips across.
+  if (statusBarViewer !== localPlayer) { statusBarOverlay.clear(); statusBarViewer = localPlayer; }
+  statusBarOverlay.update(game, localPlayer, selectedIds, renderPosition, revealMap);
   updateContextCursor();
 }
 
@@ -2713,14 +3350,15 @@ function updateWallPreview(): void {
     wallGhosts.push(mesh);
     scene.add(mesh);
   }
+  const statuses = buildMode && tiles.length
+    ? evaluateWallDragPreview(game, localPlayer, buildMode, tiles)
+    : [];
   for (const [index, mesh] of wallGhosts.entries()) {
-    const tile = tiles[index];
-    mesh.visible = tile !== undefined;
-    if (!tile) continue;
-    const iso = elevatedWorldToIso(game, tile.x, tile.y);
-    mesh.position.set(iso.x, iso.y, 0);
-    const legal = placementLegal(game, buildMode!, tile, 'x', localPlayer).ok;
-    (mesh.material as THREE.MeshBasicMaterial).color.set(legal ? 0x7fff9e : 0xff5f5f);
+    const entry = statuses[index];
+    mesh.visible = entry !== undefined;
+    if (!entry) continue;
+    view.updateFootprint(mesh, rules.buildings['palisade-wall'].radius, { state: game, position: entry.tile });
+    (mesh.material as THREE.MeshBasicMaterial).color.set(entry.tint);
   }
 }
 
@@ -2754,7 +3392,6 @@ addEventListener('visibilitychange', () => { if (document.visibilityState === 'h
 let previous = performance.now();
 let accumulator = 0;
 let hudClock = 0;
-let ended = false;
 let announcedDefeats = new Set(defeatedSeats(game));
 let shownAge = game.players[localPlayer].age;
 
@@ -2773,11 +3410,12 @@ function presentMatchProgress(rows: ScoreRow[], reopen = false): void {
   hud.diplomacy.close();
   hud.techtree.close();
   hud.objectives.close();
+  hud.hotkeyGuide.close();
   if (!game.armies && outcome === 'draw') {
     hud.showPopup(`${(messages.gameOver ?? 'Game over.').split('.')[0]}.\n${game.wonderDraw ? 'Draw: both Wonder countdowns expired together.' : 'Draw: both Kings were lost in the same tick.'}`);
   } else {
     if (!ended && game.winner) hud.showDefeat(rows.find(row => row.number !== game.winner)!);
-    hud.showEnd(outcome, !!game.armies);
+    hud.showEnd(outcome, !!game.armies, buildPostGameSummary(game, activeSetup));
   }
   ended = true;
 }
@@ -2801,22 +3439,26 @@ renderer.setAnimationLoop(now => {
     while (accumulator >= TICK_SECONDS) {
       if (replay) {
         if (game.tick >= replay.lastTick) { accumulator = 0; break; }
-        while (replay.commands.length && replay.commands[0].tick === game.tick) {
-          applyLocalCommand(game, replay.commands.shift()!.command);
-        }
-        stepGame(game);
-        const expected = replay.checksums.get(game.tick);
-        if (expected !== undefined && !replay.failed) {
-          if (checksumState(game) === expected) {
-            replay.verified++;
-          } else {
-            replay.failed = true;
-            hud.showMessage(`Replay desync at tick ${game.tick}`);
-          }
-        }
-        if (game.tick === replay.lastTick && !replay.failed) {
-          hud.showMessage(`Replay verified: ${replay.verified} checksums match`);
-        }
+        // Replay playback applies recorded commands directly: it must bypass
+        // the spectator read-only guard in applyCommand (replay IS spectator
+        // mode) and must not record commands for a new replay.
+        const outcome = advanceReplayTicks({
+          game,
+          commands: replay.commands,
+          checksums: replay.checksums,
+          lastTick: replay.lastTick,
+          steps: 1,
+          verified: replay.verified,
+          failed: replay.failed,
+          apply: applyLocalCommand,
+          step: stepGame,
+          checksum: checksumState,
+          isOver: matchOver,
+        });
+        replay.verified = outcome.verified;
+        replay.failed = outcome.failed;
+        if (outcome.desyncTick !== undefined) hud.showMessage(`Replay desync at tick ${outcome.desyncTick}`);
+        if (outcome.completedJustNow) hud.showMessage(`Replay verified: ${replay.verified} checksums match`);
       } else {
         stepGame(game);
         aiClock += TICK_SECONDS;
@@ -2855,18 +3497,24 @@ renderer.setAnimationLoop(now => {
     const rows = scoreRows();
     const names = seatNames(rows);
     if (hud.diplomacy.open) hud.diplomacy.update(diplomacyModel(game, localPlayer, rows, isSpectatorMode()));
-    const tree = uiAssets?.techTrees?.[game.players[localPlayer].civilization];
-    const treeButton = hud.root.querySelector<HTMLButtonElement>('[data-command="techtree"]')!;
-    treeButton.disabled = !tree || !uiAssets?.techTreeLayout;
-    treeButton.title = treeButton.disabled ? 'Technology tree — requires imported owned tech-tree data' : 'Technology Tree';
-    if (hud.techtree.open && tree) hud.techtree.update(techTreeModel(tree, game, localPlayer, uiAssets?.techTreeStrings));
-    const objectivesButton = hud.root.querySelector<HTMLButtonElement>('[data-command="objectives"]')!;
-    objectivesButton.disabled = !objectivesAvailable(uiAssets);
-    objectivesButton.title = objectivesButton.disabled ? 'Objectives — requires imported owned definitions' : uiAssets!.objectivesStrings!['10910'];
+    const ownCiv = game.players[localPlayer].civilization;
+    const viewedCiv = hud.techtree.open && hud.techtree.viewedCiv ? hud.techtree.viewedCiv : ownCiv;
+    const tree = uiAssets?.techTrees?.[viewedCiv] ?? uiAssets?.techTrees?.[ownCiv];
+    const treeEnabled = Boolean(uiAssets?.techTrees?.[ownCiv] && uiAssets?.techTreeLayout);
+    hud.setMenuButtonEnabled('techtree', treeEnabled,
+      treeEnabled ? 'Technology Tree (F2)' : 'Technology tree — requires imported owned tech-tree data');
+    if (hud.techtree.open && tree) {
+      hud.techtree.update(techTreeModel(tree, game, localPlayer, uiAssets?.techTreeStrings, viewedCiv, Object.keys(uiAssets!.techTrees!)));
+    }
+    const objectivesEnabled = objectivesAvailable(uiAssets);
+    hud.setMenuButtonEnabled('objectives', objectivesEnabled,
+      objectivesEnabled ? uiAssets!.objectivesStrings!['10910'] : 'Objectives — requires imported owned definitions');
     if (hud.objectives.open) hud.objectives.update(objectivesModel(game, localPlayer, uiAssets?.objectivesStrings, names));
     hud.updateProduction(productionItems());
     hud.updateScore(rows);
     updateSpectatorHud(rows);
+    syncClockAndPauseHud();
+    hud.updateEventFeed(eventFeed.poll(game, localPlayer, now, names));
     hud.wonders.update(game, localPlayer, names);
     hud.setCommands(currentCommands());
     hud.setSelection(selectionInfo());
@@ -2874,6 +3522,7 @@ renderer.setAnimationLoop(now => {
       w: innerWidth / zoom / TILE_W * 1.2,
       h: innerHeight / zoom / TILE_H * 0.9,
     }, assets, revealMap);
+    syncReplayControls();
     presentMatchProgress(rows);
   }
 
@@ -2970,6 +3619,7 @@ if (import.meta.hot) {
         view.createGround = world.createGround;
         view.createFog = world.createFog;
         view.createFootprint = world.createFootprint;
+        view.updateFootprint = world.updateFootprint;
       }
       if (sprites) {
         view.createEntityView = sprites.createEntityView;
@@ -2983,6 +3633,7 @@ if (import.meta.hot) {
         view.updateOcclusion = sprites.updateOcclusion;
         view.entityKey = sprites.entityKey;
         view.portraitIconId = sprites.portraitIconId;
+        view.styleGhostPatch = sprites.styleGhostPatch;
       }
       if (sprites) view.pollCues = (await import('./view/cues')).pollCues;
       if (hudModule) view.Hud = hudModule.Hud;

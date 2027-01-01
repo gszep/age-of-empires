@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createGame } from '../sim/game';
 import type { UiAssets } from './assets';
 import {
   Hud,
   condensePendingProductionItems,
   idleBadgeBox,
+  menuTechtreeMaterial,
+  minimapDiamondBox,
   type ProductionItem,
 } from './hud';
 import { widgetBox } from './layout';
@@ -208,7 +211,8 @@ describe('global production queue condensing (#411)', () => {
     expect(row2Buttons[0].classList.contains('pending')).toBe(true);
     expect(row2Buttons[0].dataset.producer).toBe('10');
     expect(row2Buttons[0].dataset.kind).toBe('villager');
-    expect(row2Buttons[0].title).toBe('Villager');
+    expect(row2Buttons[0].title).toBe('Villager (×3) — Click to select building · Right-click to cancel');
+    expect(row2Buttons[0].getAttribute('aria-label')).toBe('Villager');
     expect(row2Buttons[0].querySelector('.production-count')!.textContent).toBe('3');
 
     // Clicking the condensed row-2 button still dispatches producer selection cleanly.
@@ -247,10 +251,12 @@ describe('global production queue condensing (#411)', () => {
     // Row 2 has two condensed icons: Villager (3) and Archer (2).
     const row2 = rows[1].querySelectorAll('.production-item');
     expect(row2).toHaveLength(2);
-    expect(row2[0].title).toBe('Villager');
+    expect(row2[0].title).toBe('Villager (×3) — Click to select building · Right-click to cancel');
+    expect(row2[0].getAttribute('aria-label')).toBe('Villager');
     expect(row2[0].querySelector('.production-count')!.textContent).toBe('3');
     expect(row2[0].dataset.producer).toBe('10');
-    expect(row2[1].title).toBe('Archer');
+    expect(row2[1].title).toBe('Archer (×2) — Click to select building · Right-click to cancel');
+    expect(row2[1].getAttribute('aria-label')).toBe('Archer');
     expect(row2[1].querySelector('.production-count')!.textContent).toBe('2');
     expect(row2[1].dataset.producer).toBe('20');
 
@@ -455,11 +461,244 @@ describe('Mill farm reseed queue command badge and selection queue portrait (#34
     expect(trainingActive.hidden).toBe(true);
     const reseedTile = trainingQueue.querySelector('.reseed-portrait')!;
     expect(reseedTile.querySelector('.queue-count')?.textContent).toBe('5');
-    expect(reseedTile.title).toContain('Farm (5)');
+    // Re-baselined onto the queue-progress polish's uniform 100%-refund tooltip.
+    expect(reseedTile.title).toBe('Farm ×5 — click to cancel (100% refund)');
 
     const click = new Event('click');
     Object.defineProperty(click, 'shiftKey', { value: true });
     reseedTile.dispatchEvent(click);
     expect(cancelledReseeds).toEqual([{ buildingId: 42, shift: true }]);
+  });
+});
+
+describe('HUD polish: topbar height, minimap diamond inset, idle button state, menu buttons, and flare art', () => {
+  it('insets minimapDiamondBox strictly inside Civ*MapPanel wooden bezel while scaling proportionally', () => {
+    const mapView = { left: 112, top: 16, width: 720, height: 400 };
+    const diamond = minimapDiamondBox(mapView)!;
+    expect(diamond).toEqual({ left: 134.5, top: 36, width: 690, height: 372 });
+    expect(diamond.left + diamond.width / 2).toBeCloseTo(479.5, 5);
+    expect(diamond.top + diamond.height / 2).toBeCloseTo(222.0, 5);
+    // Fits strictly inside both WEST (133..826 x 33..408) and ANDE (132..828 x 35..409) inner diamond cutouts.
+    expect(diamond.left).toBeGreaterThan(133);
+    expect(diamond.left + diamond.width).toBeLessThan(826);
+    expect(diamond.top).toBeGreaterThan(35);
+    expect(diamond.top + diamond.height).toBeLessThanOrEqual(408);
+
+    expect(minimapDiamondBox(undefined)).toBeUndefined();
+    expect(minimapDiamondBox({ left: 0, top: 0, width: 0, height: 400 })).toEqual({ left: 0, top: 0, width: 0, height: 400 });
+  });
+
+  it('places #topbar-strip at 52px, #bottombar-strip at 73px, and #minimap-canvas at minimapDiamondBox in placeFromWidgets', () => {
+    vi.stubGlobal('document', { createElement: (tag: string) => new DomNode(tag) });
+    const root = new DomNode('div');
+    const topStrip = new DomNode('div');
+    topStrip.id = 'topbar-strip';
+    const bottomStrip = new DomNode('div');
+    bottomStrip.id = 'bottombar-strip';
+    const mapPanel = new DomNode('div');
+    mapPanel.id = 'map-panel';
+    const minimapCanvas = new DomNode('canvas');
+    minimapCanvas.id = 'minimap-canvas';
+    mapPanel.append(minimapCanvas);
+    root.append(topStrip, bottomStrip, mapPanel);
+
+    const ui: UiAssets = {
+      base: '/imported/aoe2/ui/',
+      layouts: {
+        blanktoppanel: { viewPort: { xorigin: 1920, yorigin: 0, width: 3840, height: 52 }, widgets: [] },
+        blankbottompanel: { viewPort: { xorigin: 1920, yorigin: 2160, width: 3840, height: 73 }, widgets: [] },
+        mappanel: {
+          viewPort: { xorigin: 3839, yorigin: 2159, width: 1940, height: 413 },
+          widgets: [{
+            Name: 'Background',
+            ViewPort: { xorigin: 1080, yorigin: 0, width: 860, height: 413, alignment: 'TopLeft' },
+            ChildWidgets: [{
+              Name: 'MapView',
+              ViewPort: { xorigin: 472, yorigin: 216, width: 720, height: 400, alignment: 'CentreCentre' },
+            }],
+          }],
+        },
+      },
+      materials: {},
+      icons: { Units: {}, Buildings: {}, Techs: {} },
+    };
+
+    const fakeHud = Object.create(Hud.prototype) as Hud;
+    Object.assign(fakeHud as unknown as Record<string, unknown>, {
+      ui,
+      root,
+      civilizationName: 'Britons',
+      updateMinimapButtons: () => {},
+    });
+
+    (fakeHud as unknown as { placeFromWidgets(): void }).placeFromWidgets();
+
+    expect(topStrip.style.height).toBe('calc(52px * var(--ui-scale))');
+    expect(bottomStrip.style.height).toBe('calc(73px * var(--ui-scale))');
+    expect(minimapCanvas.style).toMatchObject({
+      position: 'absolute',
+      left: 'calc(134.5px * var(--ui-scale))',
+      top: 'calc(36px * var(--ui-scale))',
+      width: 'calc(690px * var(--ui-scale))',
+      height: 'calc(372px * var(--ui-scale))',
+    });
+  });
+
+  it('toggles .idle-villager attention state (idle-alert vs idle-calm) in updateResources', () => {
+    vi.stubGlobal('innerWidth', 1920);
+    vi.stubGlobal('innerHeight', 1080);
+    vi.stubGlobal('devicePixelRatio', 1);
+    const root = new DomNode('div');
+    const resourceValues: Record<string, DomNode> = {};
+    for (const r of ['wood', 'food', 'gold', 'stone', 'population']) {
+      const val = new DomNode('span');
+      val.dataset.value = r;
+      resourceValues[r] = val;
+      root.append(val);
+    }
+    for (const w of ['wood', 'food', 'gold', 'stone', 'villagers', 'idle']) {
+      const count = new DomNode('span');
+      count.dataset.workers = w;
+      root.append(count);
+    }
+    const idleButton = new DomNode('button');
+    idleButton.className = 'idle-villager';
+    const ageShield = new DomNode('div');
+    ageShield.dataset.ageShield = '';
+    const ageText = new DomNode('div');
+    ageText.dataset.ageText = '';
+    const ageFill = new DomNode('div');
+    ageFill.className = 'age-fill';
+    root.append(idleButton, ageShield, ageText, ageFill);
+
+    const ui: UiAssets = {
+      base: '/imported/aoe2/ui/',
+      layouts: {},
+      materials: {
+        IdleVillagerNormal: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/idle-normal.png' },
+        IdleVillagerDisabled: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/idle-disabled.png' },
+        'ButtonsShieldDark-AgeNormal': { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/dark-age.png' },
+      },
+      icons: { Units: {}, Buildings: {}, Techs: {} },
+    };
+
+    const sdfStyles = new Map<unknown, unknown>();
+    for (const el of [...Object.values(resourceValues), ageText]) {
+      sdfStyles.set(el, { size: 34, outline: 0.025, treatment: { threshold: 0.5, edgeScale: 1 } });
+    }
+
+    const fakeHud = Object.create(Hud.prototype) as Hud;
+    Object.assign(fakeHud as unknown as Record<string, unknown>, {
+      ui,
+      root,
+      resourceValues,
+      sdfStyles,
+      sdfLabels: {
+        resize: () => {},
+        set: (el: DomNode, text: string) => { el.textContent = text; },
+      },
+    });
+
+    const state = createGame(352);
+    // 3 idle villagers: attention highlight, enabled, count "3"
+    fakeHud.updateResources(state, 1, {
+      workers: { wood: 0, food: 0, gold: 0, stone: 0 },
+      villagers: 3,
+      idle: 3,
+      ageName: 'Dark Age',
+      ageShield: 'ButtonsShieldDark-AgeNormal',
+      ageProgress: 0,
+    });
+    expect(idleButton.disabled).toBe(false);
+    expect(idleButton.classList.contains('idle-alert')).toBe(true);
+    expect(idleButton.classList.contains('idle-calm')).toBe(false);
+    expect(root.querySelector('[data-workers="idle"]')!.textContent).toBe('3');
+    expect(idleButton.title).toContain('3 idle villagers');
+
+    // 0 idle villagers (all 3 chopping wood): calm dimmed state, blank count,
+    // still clickable (re-baselined onto the idle-banners attention contract).
+    fakeHud.updateResources(state, 1, {
+      workers: { wood: 3, food: 0, gold: 0, stone: 0 },
+      villagers: 3,
+      idle: 0,
+      ageName: 'Dark Age',
+      ageShield: 'ButtonsShieldDark-AgeNormal',
+      ageProgress: 0.45,
+    });
+    expect(idleButton.disabled).toBe(false);
+    expect(idleButton.classList.contains('idle-alert')).toBe(false);
+    expect(idleButton.classList.contains('idle-calm')).toBe(true);
+    expect(root.querySelector('[data-workers="idle"]')!.textContent).toBe('');
+    expect(root.querySelector('[data-workers="wood"]')!.textContent).toBe('3');
+    expect(ageFill.style.width).toBe('45.0%');
+  });
+
+  it('syncs menu button Normal/Disabled textures, civilization crests (Britons vs Incas), and flare button active texture', () => {
+    const ui: UiAssets = {
+      base: '/imported/aoe2/ui/',
+      layouts: {},
+      materials: {
+        IconsMenuTechtreeBritons: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/techtree-britons.png' },
+        IncasIcon: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/civ-incas.png' },
+        MenuObjectivesDisabled: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/objectives-disabled.png' },
+        MenuObjectivesNormal: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/objectives-normal.png' },
+        MinimapFlareNormal: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/flare-normal.png' },
+        MinimapFlareActive: { type: 'Atlas', blend: 'InverseAlpha', texture: 'icons/flare-active.png' },
+      },
+      icons: { Units: {}, Buildings: {}, Techs: {} },
+    };
+
+    expect(menuTechtreeMaterial(ui, 'Britons')).toBe('IconsMenuTechtreeBritons');
+    expect(menuTechtreeMaterial(ui, 'Incas')).toBe('IncasIcon');
+    expect(menuTechtreeMaterial(ui, 'UnknownCiv')).toBe('IconsMenuTechtreeBritons');
+
+    const root = new DomNode('div');
+    const menuPanel = new DomNode('div');
+    menuPanel.id = 'menu-panel';
+    const techBtn = new DomNode('button');
+    techBtn.className = 'menu-button';
+    techBtn.dataset.icon = 'techtree';
+    techBtn.disabled = true;
+    const objBtn = new DomNode('button');
+    objBtn.className = 'menu-button';
+    objBtn.dataset.icon = 'objectives';
+    objBtn.disabled = true;
+    menuPanel.append(techBtn, objBtn);
+
+    const flareBtn = new DomNode('button');
+    flareBtn.className = 'map-button active';
+    flareBtn.dataset.map = 'flare';
+    flareBtn.style.backgroundImage = "url('/imported/aoe2/ui/icons/flare-active.png')";
+    root.append(menuPanel, flareBtn);
+
+    const fakeHud = Object.create(Hud.prototype) as Hud;
+    Object.assign(fakeHud as unknown as Record<string, unknown>, {
+      ui,
+      root,
+      civilizationName: 'Britons',
+      flareArm: true,
+    });
+
+    (fakeHud as unknown as { syncMenuButtons(): void }).syncMenuButtons();
+    expect(techBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/techtree-britons.png')");
+    expect(objBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/objectives-disabled.png')");
+
+    // Enabling objectives updates both disabled=false, title, AND MenuObjectivesNormal texture.
+    fakeHud.setMenuButtonEnabled('objectives', true, 'Objectives');
+    expect(objBtn.disabled).toBe(false);
+    expect(objBtn.title).toBe('Objectives');
+    expect(objBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/objectives-normal.png')");
+
+    // Switching civilization to Incas updates the techtree crest to IncasIcon.
+    (fakeHud as unknown as { civilizationName: string }).civilizationName = 'Incas';
+    fakeHud.setMenuButtonEnabled('techtree', true, 'Technology Tree');
+    expect(techBtn.disabled).toBe(false);
+    expect(techBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/civ-incas.png')");
+
+    // consumeFlare() clears both .active and restores MinimapFlareNormal artwork.
+    expect(fakeHud.consumeFlare()).toBe(true);
+    expect(flareBtn.classList.contains('active')).toBe(false);
+    expect(flareBtn.style.backgroundImage).toBe("url('/imported/aoe2/ui/icons/flare-normal.png')");
+    expect(fakeHud.consumeFlare()).toBe(false);
   });
 });

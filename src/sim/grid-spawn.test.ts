@@ -79,7 +79,7 @@ describe('grid-locked load placement only (#325 owner clarification)', () => {
       expect(units.length).toBe(mode === 'regicide' ? 24 : 8);
       for (const e of units) clear(s, e);
       // Load-time landmark units must be legal; mapgen animals are checked
-      // separately (Windsor deals some onto water in both policies).
+      // separately, on land since #328 closed the survey-water deal.
       for (const e of s.entities.filter(e => e.owner === 0 && isUnit(e.kind))) {
         if (['sheep', 'deer', 'boar'].includes(e.kind)) centre(e); else clear(s, e);
       }

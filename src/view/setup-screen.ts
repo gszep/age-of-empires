@@ -44,6 +44,7 @@ export class SetupScreen {
   /** A canceled file picker rides the dialog's close-watcher chain and fires
    * `cancel` at this dialog; that is not the user asking it to close. */
   pickerOpen = false;
+  private previousFocus?: HTMLElement;
 
   constructor(parent: HTMLElement, private sound: () => void) {
     const dialog = document.createElement('dialog');
@@ -112,8 +113,18 @@ export class SetupScreen {
       this.close();
     });
     // Only swallow game keys while the dialog is actually open: a closed
-    // <dialog> is still an ancestor in the DOM (#349).
-    dialog.addEventListener('keydown', event => { if (dialog.open) event.stopPropagation(); });
+    // <dialog> is still an ancestor in the DOM (#349). F10 dismisses it cleanly.
+    dialog.addEventListener('keydown', event => {
+      if (!dialog.open) return;
+      if (event.key === 'F10') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.sound();
+        this.close();
+        return;
+      }
+      event.stopPropagation();
+    });
     dialog.querySelector('[data-lab-close]')!.addEventListener('click', () => {
       this.sound();
       this.close();
@@ -122,13 +133,23 @@ export class SetupScreen {
   }
 
   open(): void {
-    if (!this.element.open) this.element.showModal();
+    if (!this.element.open) {
+      const active = document.activeElement as HTMLElement | null;
+      this.previousFocus = active && active !== document.body ? active : undefined;
+      this.element.showModal();
+    }
     this.element.querySelector<HTMLButtonElement>('[data-lab-close]')!.focus();
   }
 
   close(): void {
     if (this.element.open) this.element.close();
-    if (this.element.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+    const target = this.previousFocus;
+    this.previousFocus = undefined;
+    if (target && target.isConnected && !target.hidden && !(target as HTMLButtonElement).disabled) {
+      target.focus();
+    } else if (this.element.contains(document.activeElement)) {
+      (document.activeElement as HTMLElement).blur();
+    }
   }
 
   get shown(): boolean {

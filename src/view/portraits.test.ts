@@ -251,6 +251,7 @@ describe('female and task-specific villager HUD portraits (#407)', () => {
     const selectionPanel = {
       innerHTML: '',
       querySelectorAll: () => [] as HTMLElement[],
+      querySelector: () => null,
     };
     const panelWrapper = {
       style: { display: '' },

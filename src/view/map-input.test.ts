@@ -106,7 +106,7 @@ describe('left presses keep the shipped camera behaviour', () => {
     expect(flare).toHaveBeenCalledWith({ x: 60, y: 65 }); // asked first, unarmed
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledWith({ x: 60, y: 65 });
-    expect(window.armed()).toEqual(['pointermove', 'pointerup']);
+    expect(window.armed()).toEqual(['pointermove', 'pointerup', 'pointercancel', 'blur']);
     window.fire('pointermove', { clientX: 250, clientY: 20 });
     expect(navigate).toHaveBeenLastCalledWith({ x: 120, y: 0 });
     window.fire('pointerup', {});
@@ -115,11 +115,27 @@ describe('left presses keep the shipped camera behaviour', () => {
     expect(navigate).toHaveBeenCalledTimes(2); // the drag had already ended
   });
 
+  it('cleans up drag listeners on pointercancel and blur', () => {
+    const { canvas, window, navigate } = fresh();
+    canvas.press('pointerdown', { button: 0, clientX: 130, clientY: 150 });
+    window.fire('pointercancel', {});
+    expect(window.armed()).toEqual([]);
+    window.fire('pointermove', { clientX: 250, clientY: 20 });
+    expect(navigate).toHaveBeenCalledTimes(1);
+
+    canvas.press('pointerdown', { button: 0, clientX: 130, clientY: 150 });
+    window.fire('blur', {});
+    expect(window.armed()).toEqual([]);
+    window.fire('pointermove', { clientX: 250, clientY: 20 });
+    expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
   it('still navigates for the middle button, which is no order button', () => {
-    const { canvas, order, navigate } = fresh();
+    const { canvas, window, order, navigate } = fresh();
     canvas.press('pointerdown', { button: 1, clientX: 130, clientY: 150 });
     expect(order).not.toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith({ x: 60, y: 65 });
+    expect(window.armed()).toEqual([]); // only left button arms continuous drag
   });
 });
 

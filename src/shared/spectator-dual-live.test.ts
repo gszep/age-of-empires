@@ -437,9 +437,10 @@ describe('agents=2 dual-seat OpenCode wiring and spectator mode (#352)', () => {
     const mainSource = readFileSync(join(import.meta.dirname, '../main.ts'), 'utf8');
     expect(mainSource).toContain('const isSpectatorMode = (): boolean => Boolean(replay || shared?.spectator);');
     expect(mainSource).toContain('if (isSpectatorMode()) return { ok: false, reason: SPECTATOR_READ_ONLY_REASON };');
-    // Preserve the exact applyCommand line expected by smoke probes while replay steps call applyLocalCommand directly.
+    // Preserve the exact applyCommand line expected by smoke probes while replay steps pass applyLocalCommand directly.
     expect(mainSource).toContain('const result = shared ? shared.command(command) : applyLocalCommand(state, command);');
-    expect(mainSource).toContain('applyLocalCommand(game, replay.commands.shift()!.command);');
+    expect(mainSource).toContain('const outcome = advanceReplayTicks({');
+    expect(mainSource).toContain('apply: applyLocalCommand,');
     expect(mainSource).toContain('function setSpectatorPerspective(next: SpectatorPerspective): void');
     expect(mainSource).toContain('onSpectatorPerspective: perspective => setSpectatorPerspective(perspective),');
   });

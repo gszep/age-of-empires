@@ -11,12 +11,23 @@ import { buildingRulesForEntity, unitRulesForEntity } from '../sim/rules';
 import { materialUrl, iconUrl, ownedIconUrl, type ImportedHotkey, type PlayerColors, type UiAssets } from './assets';
 import { placeCommands } from './command-grid';
 import { CommandTooltip, formatCommandAriaLabel, type CommandHelp, type CommandHelpStatKind } from './command-help';
+import { formatGlobalQueueTitle } from './global-queue';
 import { widgetBox } from './layout';
 import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
 import { SetupScreen } from './setup-screen';
 import { launchSeed } from '../match-setup';
 import { Minimap, SEAT_DOT_COLORS, type MinimapColorMode, type MinimapFilter } from './minimap';
+import {
+  MINIMAP_COLOR_LABELS,
+  MINIMAP_COLOR_MATERIALS,
+  MINIMAP_FILTER_LABELS,
+  MINIMAP_FILTER_MATERIALS,
+  cycleMinimapColorMode,
+  cycleMinimapFilter,
+  formatMinimapColorTitle,
+  formatMinimapFilterTitle,
+} from './minimap-modes';
 import { wireMinimapPointer } from './map-input';
 import { DiplomacyDialog, scoreTeamTotals, type TributeDraft } from './diplomacy';
 import { TechTreeDialog } from './techtree';
@@ -24,15 +35,29 @@ import './techtree.css';
 import './objectives.css';
 import { ObjectivesDialog } from './objectives';
 import { AiMindDrawer } from './ai-mind';
+import { selectionMemberTooltip, type SelectionMemberModifiers } from './eco-counters';
+import { renderPostGameSummary, type PostGameSummary } from './post-game';
 import { OptionsDialog } from './options';
 import type { Preferences } from './preferences';
 import { POPULATION_LIMITS } from '../sim/population';
 import { WONDER_YEARS } from '../sim/wonder';
 import { AGE_SDF_TREATMENT, COUNTER_SDF_TREATMENT, SDFLabels, type SDFTreatment, type Tint } from './sdf-text';
+import { carryStatForSelection } from './carry-display';
 import { WonderPanel } from './wonder';
+import { attachControlGroupBadge } from './control-groups';
+import { formatMatchClockDisplay, formatPauseBanner, type MatchClockSnapshot } from './match-clock';
+import { formatAttackStatTitle } from './unit-bonuses';
+import { renderEventFeed, type MilestoneEvent } from './event-feed';
+import { HotkeyGuideDialog } from './hotkey-guide';
+import { EcoHealthTracker } from './eco-health';
+import { activeAgeAdvance, formatAgeBannerText, formatAgeBannerTooltip } from './age-indicator';
+import { formatQueueCancelTooltip } from './queue-progress';
+import { resourceSlotTooltips } from './eco-tooltips';
+import { describeIdleHudBanners } from './idle-banners';
 import type { GameState, PlayerId, Point, ReadonlyGameState, ResourceKind } from '../sim/types';
 import { seatValue, occupiedSeats, armySeat } from '../sim/army-teams';
 import { calculateScore } from '../sim/score';
+import type { MarketPriceBadge } from './market-panel';
 import type { MatchOutcome } from './cues';
 import { parseSpectatorPerspective, type SpectatorHeaderModel, type SpectatorPerspective } from './spectator';
 
@@ -72,6 +97,8 @@ export interface ScoreRow {
   defeated?: boolean;
   /** The seat is the viewer's own (#374). */
   own?: boolean;
+  /** Optional fog-safe hover tooltip (`Military · Economy · Tech · Society` for own/allies, public total for enemies). */
+  scoreTooltip?: string;
 }
 
 /** One pass over occupied seats for the score panel, diplomacy and notices.
@@ -144,13 +171,21 @@ export interface CommandButton {
   icon?: string; // css background url
   /** Optional numeric badge drawn on the button (e.g. Mill pre-paid farm reseed queue #345). */
   count?: number;
+  /** Live Buy/Sell gold price badge rendered on Market trade buttons. */
+  marketBadge?: MarketPriceBadge;
   enabled: boolean;
   active?: boolean;
+  /** Pure-DOM active indicator badge for ringing Town Bell on a selected TC. */
+  bellActive?: boolean;
+  /** Optional pure-DOM status pill (e.g. `ARMED` on Repair or `CONFIRM` on Delete). */
+  guardBadge?: string;
 }
 
 export interface SelectionInfo {
   name: string;
   icon?: string;
+  /** Optional control-group number (`1`..`9`) rendered as a badge on the portrait. */
+  controlGroup?: number;
   /** Top-right owner and civilization label (`PlayerName (Civilization)`), in player colour (#416). */
   ownerLabel?: string;
   ownerColor?: string;
@@ -181,7 +216,7 @@ export interface SelectionInfo {
    * group as a grid of portraits rather than the first of them, and each is
    * clickable to single out that unit (issue #6).
    */
-  members?: { id: number; name: string; icon?: string; hp: number; maxHp: number; hpColor?: string }[];
+  members?: { id: number; name: string; icon?: string; hp: number; maxHp: number; hpColor?: string; controlGroup?: number }[];
 }
 
 export interface HudCallbacks {
@@ -194,7 +229,11 @@ export interface HudCallbacks {
   onCancelCommand?(id: string, shift?: boolean): void;
   onTribute?(draft: TributeDraft, recipient: PlayerId): { ok: boolean; reason?: string };
   /** A portrait in the group grid was clicked: select that one entity. */
-  onSelectMember(id: number): void;
+  onSelectMember(id: number, modifiers?: SelectionMemberModifiers): void;
+  /** A tile in the global production queue was double-clicked: select and focus camera. */
+  onFocusProducer?(id: number): void;
+  /** A tile in the global production queue was right-clicked: cancel latest queued item of that kind. */
+  onCancelGlobalProduction?(producerId: number, kind?: string): void;
   onCancelTraining(buildingId: number, index: number): void;
   onCancelResearch?(buildingId: number, index: number): void;
   onCancelReseed?(buildingId: number, shift?: boolean): void;
@@ -214,7 +253,13 @@ export interface HudCallbacks {
    * (#391). Never navigates, drags or opens a context menu. */
   onMinimapOrder(point: Point, queue: boolean): void;
   onSelectIdleVillager(): void;
-  onMenu(action: 'resume' | 'restart' | 'pause' | 'quit'): void;
+  /** Return true when a second Delete press inside #confirm-dialog is within the 2.5s guard window. */
+  onConfirmDeleteKey?(shiftKey: boolean): boolean;
+  onMenu(action: 'resume' | 'restart' | 'pause' | 'quit' | 'resign'): void;
+  /** Clicking the pause banner's Resume control resumes a paused match. */
+  onResumePause?(): void;
+  /** Export the current match recording as a downloadable `.json` replay. */
+  onExportReplay?(): void;
   onReplayFile(record: unknown): void;
   onSound(alias: string): void;
   onStartMatch(setup: import('../match-setup').MatchSetup): boolean;
@@ -278,12 +323,17 @@ export function selectionStatsForEntity(
     const attacks = entity.unpacked && unit.unpacked ? unit.unpacked.attacks : unit.attacks;
     const attack = attacksOf(attacks);
     if (attack && attack.amount > 0) {
-      stats.push({ icon: `${icons}${attack.class === 3 ? 'pierceAttack' : 'damage'}.png`, value: String(attack.amount), title: 'Attack' });
+      stats.push({
+        icon: `${icons}${attack.class === 3 ? 'pierceAttack' : 'damage'}.png`,
+        value: String(attack.amount),
+        title: formatAttackStatTitle(attacks),
+      });
     }
     stats.push({ icon: `${icons}armor.png`, value: `${armourOf(unit.armors, 4)}/${armourOf(unit.armors, 3)}`, title: 'Armor (melee/pierce)' });
     const range = entity.unpacked && unit.unpacked ? unit.unpacked.range : unit.range;
     if (range) stats.push({ icon: `${icons}range.png`, value: String(range), title: 'Range' });
-    if (entity.carrying) stats.push({ icon: `${icons}${entity.carrying.kind}.png`, value: String(entity.carrying.amount), title: 'Carrying' });
+    const carryStat = carryStatForSelection(state, entity, viewer);
+    if (carryStat) stats.push(carryStat);
   } else if (isBuilding(entity.kind)) {
     const building = buildingRulesForEntity(state, entity);
     const used = garrisonCount(entity);
@@ -342,6 +392,7 @@ export class Hud {
   objectives: ObjectivesDialog;
   options: OptionsDialog;
   aiMind: AiMindDrawer;
+  hotkeyGuide: HotkeyGuideDialog;
   private palette = 'default';
   private commandGrid!: HTMLElement;
   private commandTooltip!: CommandTooltip;
@@ -357,8 +408,20 @@ export class Hud {
   private defeatTimer?: number;
   private stopEmbers?: () => void;
   private productionSignature = '';
+  private lastEventFeedSignature = '';
+  private ecoHealth = new EcoHealthTracker();
   private resolveConfirmation?: (result: ConfirmationResult) => void;
   private menuDialog!: HTMLElement;
+  private previousMenuFocus?: HTMLElement;
+  private trapMenuFocus = (event: KeyboardEvent): void => {
+    if (!this.menuOpen || event.key !== 'Tab') return;
+    const focusable = Array.from(this.menuDialog.querySelectorAll<HTMLElement>('button:not(:disabled):not([hidden])'));
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable.at(-1)!;
+    if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  };
   /** The separate setup surface (#349): owns the #lab-dialog DOM and its
    * open/close mechanics; behaviour stays wired here. */
   private setup!: SetupScreen;
@@ -372,6 +435,10 @@ export class Hud {
   private flareArm = false;
   /** Whether the score panel is up; the player-stats ribbon toggles it. */
   private scoresShown = true;
+  /** Whether the classic AoE2:DE F11 match clock & speed HUD is visible. */
+  private clockShown = false;
+  private lastClockSignature = '';
+  private lastPauseSignature = '';
   private onResize = (): void => this.applyScale();
 
   /** The imported palette, so a portrait can wear its owner's colour. */
@@ -423,6 +490,7 @@ export class Hud {
       () => this.callbacks.onSound('button_ui'));
     this.objectives = new ObjectivesDialog(this.root, ui, () => this.callbacks.onSound('button_ui'));
     this.aiMind = new AiMindDrawer(this.root, undefined, () => this.callbacks.onSound('button_ui'));
+    this.hotkeyGuide = new HotkeyGuideDialog(this.root, () => this.callbacks.onSound('button_ui'));
     const canvas = this.root.querySelector<HTMLCanvasElement>('#minimap-canvas')!;
     this.minimap = new Minimap(canvas);
     this.minimap.playerColor = owner => this.uiColor(this.colorName(owner), 'MiniMap');
@@ -498,11 +566,13 @@ export class Hud {
     this.techtree.close();
     this.objectives.close();
     this.aiMind.destroy();
+    this.hotkeyGuide.close();
     this.resolveConfirmation?.('aborted');
     for (const timer of this.messageTimers.values()) window.clearTimeout(timer);
     window.clearTimeout(this.defeatTimer);
     this.closePopup();
     this.hideEnd();
+    this.menuDialog?.removeEventListener('keydown', this.trapMenuFocus);
     removeEventListener('resize', this.onResize);
     this.root.remove();
   }
@@ -512,40 +582,122 @@ export class Hud {
     return url ? `url('${url}')` : 'none';
   }
 
+  /** Sync top-right menu button Normal/Disabled materials and the active civ's tech-tree crest. */
+  private syncMenuButtons(): void {
+    const menuPanel = this.root.querySelector<HTMLElement>('#menu-panel');
+    if (!menuPanel) return;
+    const menuArt: Record<string, string> = {
+      techtree: menuTechtreeMaterial(this.ui, this.civilizationName),
+      objectives: 'MenuObjectives',
+      chat: 'MenuChat',
+      diplomacy: 'MenuDiplomacy',
+      settings: 'MenuSettings',
+      menu: 'MenuMenu',
+    };
+    for (const button of menuPanel.querySelectorAll<HTMLButtonElement>('.menu-button')) {
+      const icon = button.dataset.icon;
+      const base = icon ? menuArt[icon] : undefined;
+      if (!base) continue;
+      const state = icon === 'techtree' ? '' : (button.disabled ? 'Disabled' : 'Normal');
+      button.style.backgroundImage = this.texture(base + state);
+    }
+  }
+
+  /** Enable or disable a `#menu-panel` button while keeping its Normal/Disabled artwork in sync. */
+  setMenuButtonEnabled(
+    icon: 'techtree' | 'objectives' | 'chat' | 'diplomacy' | 'settings' | 'menu',
+    enabled: boolean,
+    title?: string,
+  ): void {
+    const button = this.root.querySelector<HTMLElement>('#menu-panel')
+      ?.querySelector<HTMLButtonElement>(`[data-icon="${icon}"]`);
+    if (!button) return;
+    const changed = button.disabled === enabled;
+    button.disabled = !enabled;
+    if (title !== undefined) button.title = title;
+    if (changed || icon === 'techtree') this.syncMenuButtons();
+  }
+
   private updateMinimapButtons(): void {
     // Material names from widgetui/materials.json, not the PNG stem names.
     // Short English labels transcribe help40048/40049; older publications
     // missing any cycling icon must not silently turn owned controls blank.
-    const colors: Record<MinimapColorMode, [string, string]> = {
-      color: ['MinimapColorFullNormal', 'Full Terrain'],
-      grayscale: ['MinimapColorGreyscaleNormal', 'Simple Terrain'],
-      noterrain: ['MinimapColorNoTeraNormal', 'No Terrain'],
-    };
-    const filters: Record<MinimapFilter, [string, string]> = {
-      all: ['MinimapFilterAllNormal', 'Normal'],
-      military: ['MinimapFilterMilitaryNormal', 'Combat'],
-      economy: ['MinimapFilterEconomyNormal', 'Economic'],
-    };
-    for (const [key, entries, current] of [
-      ['color', colors, this.minimap?.colorMode ?? 'color'],
-      ['filter', filters, this.minimap?.filter ?? 'all'],
-    ] as const) {
-      const button = this.root.querySelector<HTMLButtonElement>(`[data-map="${key}"]`)!;
-      const [material, label] = (entries as Record<string, [string, string]>)[current];
-      const missing = !!this.ui && Object.values(entries).some(([name]) => !materialUrl(this.ui, name));
-      button.disabled = missing;
-      button.dataset.mode = current;
-      button.title = `Mini-map ${key === 'color' ? 'terrain' : 'mode'}: ${label}`
-        + (missing ? ' — requires reimporting owned minimap mode icons' : ' (click to cycle)');
-      button.setAttribute('aria-label', button.title);
-      button.style.backgroundImage = this.texture(material);
+    const currentColor = this.minimap?.colorMode ?? 'color';
+    const currentFilter = this.minimap?.filter ?? 'all';
+
+    const colorButton = this.root.querySelector<HTMLButtonElement>('[data-map="color"]');
+    if (colorButton) {
+      const missing = !!this.ui && Object.values(MINIMAP_COLOR_MATERIALS).some(m => !materialUrl(this.ui, m.normal));
+      const mats = MINIMAP_COLOR_MATERIALS[currentColor];
+      const active = currentColor !== 'color';
+      const chosen = active && materialUrl(this.ui, mats.active) ? mats.active : mats.normal;
+      colorButton.disabled = missing;
+      colorButton.dataset.mode = currentColor;
+      colorButton.classList.toggle('active', active);
+      colorButton.title = formatMinimapColorTitle(currentColor, missing);
+      colorButton.setAttribute('aria-label', colorButton.title);
+      colorButton.style.backgroundImage = this.texture(chosen);
       if (!this.ui) {
-        button.textContent = label;
-        // Open text controls occupy the empty bottom corners of the diamond.
-        Object.assign(button.style, { display: 'block', bottom: '0', fontSize: '12px',
-          [key === 'color' ? 'left' : 'right']: '0' });
+        colorButton.textContent = MINIMAP_COLOR_LABELS[currentColor];
+        Object.assign(colorButton.style, { display: 'block', bottom: '0', fontSize: '12px', left: '0' });
       }
     }
+
+    const filterButton = this.root.querySelector<HTMLButtonElement>('[data-map="filter"]');
+    if (filterButton) {
+      const missing = !!this.ui && Object.values(MINIMAP_FILTER_MATERIALS).some(m => !materialUrl(this.ui, m.normal));
+      const mats = MINIMAP_FILTER_MATERIALS[currentFilter];
+      const active = currentFilter !== 'all';
+      const chosen = active && materialUrl(this.ui, mats.active) ? mats.active : mats.normal;
+      filterButton.disabled = missing;
+      filterButton.dataset.mode = currentFilter;
+      filterButton.classList.toggle('active', active);
+      filterButton.title = formatMinimapFilterTitle(currentFilter, missing);
+      filterButton.setAttribute('aria-label', filterButton.title);
+      filterButton.style.backgroundImage = this.texture(chosen);
+      if (!this.ui) {
+        filterButton.textContent = MINIMAP_FILTER_LABELS[currentFilter];
+        Object.assign(filterButton.style, { display: 'block', bottom: '0', fontSize: '12px', right: '0' });
+      }
+    }
+  }
+
+  /** Set the minimap entity filter directly (`'all'` / `'military'` / `'economy'`) and sync HUD controls. */
+  setMinimapFilter(filter: MinimapFilter): MinimapFilter {
+    this.minimap.filter = filter;
+    this.updateMinimapButtons();
+    return filter;
+  }
+
+  /** Cycle the minimap entity filter forward (`Normal -> Combat -> Economic`) or backward (`reverse = true`). */
+  cycleMinimapFilter(reverse = false): MinimapFilter {
+    return this.setMinimapFilter(cycleMinimapFilter(this.minimap.filter, reverse));
+  }
+
+  /** Set the minimap terrain colour mode directly (`'color'` / `'grayscale'` / `'noterrain'`) and sync HUD controls. */
+  setMinimapColorMode(mode: MinimapColorMode): MinimapColorMode {
+    this.minimap.colorMode = mode;
+    this.updateMinimapButtons();
+    return mode;
+  }
+
+  /** Cycle the minimap terrain colour mode forward or backward (`reverse = true`). */
+  cycleMinimapColorMode(reverse = false): MinimapColorMode {
+    return this.setMinimapColorMode(cycleMinimapColorMode(this.minimap.colorMode, reverse));
+  }
+
+  /** Toggle or explicitly set the minimap flare arm and sync its button icon/class. */
+  toggleFlare(force?: boolean): boolean {
+    this.flareArm = force ?? !this.flareArm;
+    const button = this.root.querySelector<HTMLElement>('[data-map="flare"]');
+    if (button) {
+      button.classList.toggle('active', this.flareArm);
+      const wanted = this.flareArm ? 'MinimapFlareActive' : 'MinimapFlareNormal';
+      if (!this.ui || materialUrl(this.ui, wanted)) {
+        button.style.backgroundImage = this.texture(wanted);
+      }
+    }
+    return this.flareArm;
   }
 
   private build(): void {
@@ -608,8 +760,18 @@ export class Hud {
         <button class="map-button" data-widget="ButtonFilter" data-map="filter" title="Minimap display filter: All"></button>
       </div>
       <div id="score-panel"></div>
+      <div id="match-clock" hidden role="status" aria-label="Match clock and speed">
+        <span class="match-clock-time" data-clock-time>00:00:00</span>
+        <span class="match-clock-speed" data-clock-speed>1.7x</span>
+        <span class="match-clock-detail" data-clock-detail></span>
+      </div>
+      <div id="pause-banner" hidden role="status" aria-live="polite">
+        <span class="pause-banner-text" data-pause-text>Game Paused (F3 to resume)</span>
+        <button type="button" class="pause-banner-resume" data-pause-resume title="Resume match (F3)">Resume</button>
+      </div>
       <div id="game-message"><div class="message-lines" role="log" aria-live="polite" aria-relevant="additions"></div></div>
       <div id="global-production" aria-label="Global production queue"></div>
+      <div id="event-feed" hidden role="log" aria-live="polite" aria-label="Match milestones"></div>
       <div id="production-warning" hidden role="status"><span class="warning-text"></span></div>
       <dialog id="confirm-dialog" aria-labelledby="confirm-message" tabindex="-1">
         <p id="confirm-message"></p>
@@ -639,11 +801,18 @@ export class Hud {
         <div class="end-content">
           <div class="end-title-space"><h2 id="end-title"></h2></div>
           <div class="end-separator"></div>
-          <div class="end-actions"><button data-end="return"></button><button data-end="leave"></button></div>
+          <div class="end-summary" hidden></div>
+          <div class="end-actions"><button data-end="return"></button><button data-end="restart" data-menu="restart"></button><button data-end="leave"></button><button type="button" data-end="save-replay">Save Replay (.json)</button></div>
         </div>
         <canvas class="end-embers" aria-hidden="true"></canvas>
       </dialog>
     `;
+    this.root.querySelector<HTMLButtonElement>('[data-pause-resume]')?.addEventListener('click', event => {
+      event.stopPropagation();
+      this.callbacks.onSound('button_ui');
+      this.callbacks.onResumePause?.();
+    });
+    this.menuDialog = this.root.querySelector('#menu-dialog')!;
     this.buildPauseMenu();
     for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-options]')) {
       button.title = this.strings.options ?? 'Options';
@@ -682,15 +851,7 @@ export class Hud {
     // material is `IconsMenuTechtree<Civ>`, the engine's per-civ substitute
     // for the file's Aztecs placeholder -- and it is what says who you are
     // playing. What has nothing behind it yet wears its Disabled state.
-    const menuArt: Record<string, string> = {
-      techtree: 'IconsMenuTechtreeBritons', objectives: 'MenuObjectives', chat: 'MenuChat',
-      diplomacy: 'MenuDiplomacy', settings: 'MenuSettings', menu: 'MenuMenu',
-    };
-    for (const button of this.root.querySelectorAll<HTMLButtonElement>('#menu-panel .menu-button')) {
-      const base = menuArt[button.dataset.icon!];
-      const state = button.dataset.icon === 'techtree' ? '' : (button.disabled ? 'Disabled' : 'Normal');
-      button.style.backgroundImage = this.texture(base + state);
-    }
+    this.syncMenuButtons();
 
     for (const resource of ['wood', 'food', 'gold', 'stone', 'population']) {
       this.resourceValues[resource] = this.root.querySelector(`[data-value="${resource}"]`)!;
@@ -722,7 +883,7 @@ export class Hud {
     );
     this.selectionPanel = this.root.querySelector('#selection-content')!;
     this.messageBox = this.root.querySelector('#game-message')!;
-    this.menuDialog = this.root.querySelector('#menu-dialog')!;
+    this.menuDialog.addEventListener('keydown', this.trapMenuFocus);
     this.stylePauseMenu();
     // The setup surface: its own module owns the #lab-dialog DOM (#349 stage 2
     // layout); every behaviour below stays wired exactly where it was.
@@ -740,6 +901,11 @@ export class Hud {
       event.stopPropagation();
       if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault(); this.resolveConfirmation?.('yes');
+      } else if (event.key === 'Delete') {
+        event.preventDefault();
+        if (this.callbacks.onConfirmDeleteKey ? this.callbacks.onConfirmDeleteKey(event.shiftKey) : true) {
+          this.resolveConfirmation?.('yes');
+        }
       }
     });
     const popup = this.root.querySelector<HTMLDialogElement>('#popup-dialog')!;
@@ -753,15 +919,32 @@ export class Hud {
       if ((this.endDialog as HTMLDialogElement).open) event.stopPropagation();
     });
     this.endDialog.addEventListener('click', event => {
-      const action = (event.target as HTMLElement).closest<HTMLElement>('[data-end]')?.dataset.end;
-      if (!action) return;
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-end]');
+      const action = button?.dataset.end;
+      if (!action || button?.disabled) return;
       this.callbacks.onSound('button_ui');
+      if (action === 'save-replay') {
+        this.callbacks.onExportReplay?.();
+        return;
+      }
       this.hideEnd();
       if (action === 'leave') this.toggleMenu(true);
+      else if (action === 'restart') this.callbacks.onMenu('restart');
     });
-    this.root.querySelector('#global-production')!.addEventListener('click', event => {
+    const globalProduction = this.root.querySelector('#global-production')!;
+    globalProduction.addEventListener('click', event => {
       const id = (event.target as HTMLElement).closest<HTMLElement>('[data-producer]')?.dataset.producer;
       if (id) this.callbacks.onSelectMember(Number(id));
+    });
+    globalProduction.addEventListener('dblclick', event => {
+      const id = (event.target as HTMLElement).closest<HTMLElement>('[data-producer]')?.dataset.producer;
+      if (id) (this.callbacks.onFocusProducer ?? this.callbacks.onSelectMember)(Number(id));
+    });
+    globalProduction.addEventListener('contextmenu', event => {
+      const tile = (event.target as HTMLElement).closest<HTMLElement>('[data-producer]');
+      if (!tile) return;
+      event.preventDefault();
+      this.callbacks.onCancelGlobalProduction?.(Number(tile.dataset.producer), tile.dataset.kind || undefined);
     });
     const mapForm = this.root.querySelector<HTMLFormElement>('#map-setup')!;
     const seedInput = this.root.querySelector<HTMLInputElement>('#map-seed')!;
@@ -815,9 +998,8 @@ export class Hud {
       else if (command) this.callbacks.onCommand(command, event.shiftKey);
       const map = target.closest<HTMLElement>('[data-map]')?.dataset.map;
       if (map === 'flare') {
-        this.flareArm = !this.flareArm;
-        target.closest<HTMLElement>('[data-map]')!.classList.toggle('active', this.flareArm);
-        this.callbacks.onFlareArmed(this.flareArm);
+        const armed = this.toggleFlare();
+        this.callbacks.onFlareArmed(armed);
         return;
       }
       // The ribbon beside the minimap (`ButtonPlayer`, the player-stats
@@ -832,19 +1014,13 @@ export class Hud {
       }
       // View-local modes; no simulation command/state change.
       if (map === 'color') {
-        const modes: MinimapColorMode[] = ['color', 'grayscale', 'noterrain'];
-        const current = modes.indexOf(this.minimap.colorMode);
-        this.minimap.colorMode = modes[(current + 1) % modes.length];
-        this.updateMinimapButtons();
+        this.cycleMinimapColorMode(false);
         this.callbacks.onSound('button_ui');
         return;
       }
       // Minimap filter cycling
       if (map === 'filter') {
-        const filters: MinimapFilter[] = ['all', 'military', 'economy'];
-        const current = filters.indexOf(this.minimap.filter);
-        this.minimap.filter = filters[(current + 1) % filters.length];
-        this.updateMinimapButtons();
+        this.cycleMinimapFilter(false);
         this.callbacks.onSound('button_ui');
         return;
       }
@@ -858,6 +1034,7 @@ export class Hud {
       // as a working destination (#349 stage 2); its enabled-state is the
       // app's call through setQuitToStart, never a reload.
       else if (menu === 'quit') { this.toggleMenu(false); this.callbacks.onMenu('quit'); }
+      else if (menu === 'resign') { this.openResignConfirm(); }
       else if (menu === 'load-replay') {
         this.setup.pickerOpen = true;
         this.root.querySelector<HTMLInputElement>('#replay-file')!.click();
@@ -882,6 +1059,50 @@ export class Hud {
         this.showPopup('Not a valid replay file');
       }
     });
+    const mapPanel = this.root.querySelector<HTMLElement>('#map-panel')!;
+    mapPanel.addEventListener('contextmenu', event => {
+      const button = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.map-button');
+      if (!button || button.disabled) return;
+      const kind = button.dataset.map;
+      if (kind === 'filter') {
+        event.preventDefault();
+        this.cycleMinimapFilter(true);
+        this.callbacks.onSound('button_ui');
+      } else if (kind === 'color') {
+        event.preventDefault();
+        this.cycleMinimapColorMode(true);
+        this.callbacks.onSound('button_ui');
+      }
+    });
+    for (const button of mapPanel.querySelectorAll<HTMLButtonElement>('.map-button')) {
+      button.addEventListener('pointerenter', () => {
+        if (button.disabled || !this.ui) return;
+        const kind = button.dataset.map;
+        const hover = kind === 'filter'
+          ? MINIMAP_FILTER_MATERIALS[this.minimap?.filter ?? 'all'].hover
+          : kind === 'color'
+            ? MINIMAP_COLOR_MATERIALS[this.minimap?.colorMode ?? 'color'].hover
+            : kind === 'flare'
+              ? 'MinimapFlareHover'
+              : kind === 'players'
+                ? 'MinimapPlayerStatsHover'
+                : undefined;
+        if (hover && materialUrl(this.ui, hover)) {
+          button.style.backgroundImage = this.texture(hover);
+        }
+      });
+      button.addEventListener('pointerleave', () => {
+        if (button.disabled) return;
+        const kind = button.dataset.map;
+        if (kind === 'filter' || kind === 'color') {
+          this.updateMinimapButtons();
+        } else if (kind === 'flare') {
+          this.toggleFlare(this.flareArm);
+        } else if (kind === 'players') {
+          button.style.backgroundImage = this.texture(this.scoresShown ? 'MinimapPlayerStatsActive' : 'MinimapPlayerStatsNormal');
+        }
+      });
+    }
     const minimapCanvas = this.root.querySelector<HTMLCanvasElement>('#minimap-canvas')!;
     // The minimap's pointer rules (#391, #389) live in map-input.ts, where
     // they can be regression-tested without a booted page.
@@ -904,8 +1125,7 @@ export class Hud {
    * it armed. */
   consumeFlare(): boolean {
     if (!this.flareArm) return false;
-    this.flareArm = false;
-    this.root.querySelector('[data-map="flare"]')?.classList.remove('active');
+    this.toggleFlare(false);
     return true;
   }
 
@@ -943,10 +1163,16 @@ export class Hud {
         element.style.height = scaled(box.height);
       }
     };
-    // The minimap's own window in the map panel, and the anchor the command
-    // grid's five-by-three block of buttons hangs off. The grid's 80px cells
-    // and 14px gaps already match the buttons' own 94px stride.
-    place('#minimap-canvas', widgetBox(this.ui?.layouts.mappanel, 'Background', 'MapView'), true);
+    // Top and bottom frame strips (blanktoppanel.json height 52 vs blankbottompanel.json height 73).
+    const topHeight = this.ui?.layouts.blanktoppanel?.viewPort?.height;
+    const topStrip = this.root.querySelector<HTMLElement>('#topbar-strip');
+    if (topStrip && topHeight) topStrip.style.height = `calc(${topHeight}px * var(--ui-scale))`;
+    const bottomHeight = this.ui?.layouts.blankbottompanel?.viewPort?.height;
+    const bottomStrip = this.root.querySelector<HTMLElement>('#bottombar-strip');
+    if (bottomStrip && bottomHeight) bottomStrip.style.height = `calc(${bottomHeight}px * var(--ui-scale))`;
+    // The minimap's inner diamond window inside Civ*MapPanel's wooden bezel,
+    // and the anchor the command grid's five-by-three block of buttons hangs off.
+    place('#minimap-canvas', minimapDiamondBox(widgetBox(this.ui?.layouts.mappanel, 'Background', 'MapView')), true);
     place('#command-grid', widgetBox(this.ui?.layouts.commandpanel, 'BackgroundLeft', 'Buttons'), false);
     // The resource panel's own boxes (resourcepanel.json): each icon 84x84,
     // its `Workers` count inside it, the storage label beside it, the idle
@@ -1086,6 +1312,7 @@ export class Hud {
     for (const [id, suffix] of Object.entries(panels)) {
       this.root.querySelector<HTMLElement>(`#${id}`)!.style.backgroundImage = this.texture(hudStyle + suffix);
     }
+    this.syncMenuButtons();
   }
 
   /**
@@ -1097,16 +1324,93 @@ export class Hud {
     for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-menu="restart"]')) {
       button.disabled = true;
       button.title = MENU_POLICY(reason);
+      button.setAttribute('aria-label', `${button.textContent?.trim() || 'Restart'}: ${button.title}`);
     }
   }
 
   toggleMenu(open?: boolean): void {
-    const wantOpen = open ?? this.menuDialog.classList.contains('hidden');
+    const wasOpen = this.menuOpen;
+    const wantOpen = open ?? !wasOpen;
     if (wantOpen) this.commandTooltip?.hide();
+    if (wantOpen && !wasOpen) {
+      const active = document.activeElement as HTMLElement | null;
+      this.previousMenuFocus = active && active !== document.body ? active : undefined;
+    }
     this.menuDialog.classList.toggle('hidden', !wantOpen);
-    // The lab surface hangs off the pause dialog; a closed pause menu never
-    // leaves it stranded open behind an invisible dialog.
-    if (!wantOpen) this.closeLab();
+    this.cancelResignConfirm();
+    if (wantOpen && !wasOpen) {
+      const target = this.menuDialog.querySelector<HTMLButtonElement>('[data-menu="cancel"]:not(:disabled)')
+        ?? this.menuDialog.querySelector<HTMLButtonElement>('button:not(:disabled):not([hidden])');
+      target?.focus();
+    } else if (!wantOpen && wasOpen) {
+      // The lab surface hangs off the pause dialog; a closed pause menu never
+      // leaves it stranded open behind an invisible dialog.
+      this.closeLab();
+      const target = this.previousMenuFocus;
+      this.previousMenuFocus = undefined;
+      if (target && target.isConnected && !target.hidden && !(target as HTMLButtonElement).disabled) {
+        target.focus();
+      } else if (this.menuDialog.contains(document.activeElement)) {
+        (document.activeElement as HTMLElement).blur();
+      }
+    } else if (!wantOpen) {
+      this.closeLab();
+    }
+  }
+
+  get resignConfirmOpen(): boolean {
+    const box = this.menuDialog.querySelector<HTMLElement>('.resign-confirm');
+    return !!box && !box.hidden;
+  }
+
+  openResignConfirm(): void {
+    const box = this.menuDialog.querySelector<HTMLElement>('.resign-confirm');
+    const stack = this.menuDialog.querySelector<HTMLElement>('.menu-stack');
+    if (!box || !stack) return;
+    stack.hidden = true;
+    box.hidden = false;
+    box.querySelector<HTMLButtonElement>('[data-resign="cancel"]')?.focus();
+  }
+
+  cancelResignConfirm(): void {
+    const box = this.menuDialog.querySelector<HTMLElement>('.resign-confirm');
+    const stack = this.menuDialog.querySelector<HTMLElement>('.menu-stack');
+    if (box) box.hidden = true;
+    if (stack) stack.hidden = false;
+  }
+
+  /**
+   * Enable or disable the pause menu's Resign button (9280) with inline
+   * confirmation so a player can never accidentally 1-click forfeit.
+   */
+  setResignEnabled(enabled: boolean, reason = 'resign is unavailable in this mode'): void {
+    const button = this.menuDialog.querySelector<HTMLButtonElement>('[data-menu="resign"]');
+    if (!button) return;
+    button.disabled = !enabled;
+    button.title = enabled
+      ? 'Resign the current match (asks for confirmation first)'
+      : MENU_POLICY(reason);
+    button.setAttribute('aria-label', `Resign: ${button.title}`);
+  }
+
+  /**
+   * Gate Save Replay (.json) controls to 2-seat solo matches so 3–5 seat army,
+   * shared multiplayer, or replay playback sessions cannot export an invalid
+   * 2-seat MatchRecord.
+   */
+  setExportReplayEnabled(enabled: boolean, reason = 'replay export is only available in 2-seat solo matches'): void {
+    const menuBtn = this.menuDialog.querySelector<HTMLButtonElement>('[data-export-replay]');
+    if (menuBtn) {
+      menuBtn.disabled = !enabled;
+      menuBtn.hidden = !enabled;
+      menuBtn.title = enabled ? 'Download the current match recording as a JSON replay file' : MENU_POLICY(reason);
+    }
+    const endBtn = this.endDialog.querySelector<HTMLButtonElement>('[data-end="save-replay"]');
+    if (endBtn) {
+      endBtn.disabled = !enabled;
+      endBtn.hidden = !enabled;
+      endBtn.title = enabled ? 'Download the current match recording as a JSON replay file' : MENU_POLICY(reason);
+    }
   }
 
   /**
@@ -1181,6 +1485,54 @@ export class Hud {
     close.setAttribute('aria-label', this.strings.close ?? 'Close');
     close.title = close.getAttribute('aria-label')!;
     close.textContent = '×';
+
+    // Pure-DOM inline Resign confirmation panel inside #menu-dialog (outside .menu-stack
+    // so the 11 native XAML slots + lab entry order stays 100% preserved).
+    const confirmBox = document.createElement('div');
+    confirmBox.className = 'resign-confirm';
+    confirmBox.hidden = true;
+    confirmBox.setAttribute('role', 'alertdialog');
+    confirmBox.setAttribute('aria-label', 'Confirm resign');
+    const prompt = document.createElement('p');
+    prompt.className = 'resign-confirm-text';
+    prompt.textContent = 'Are you sure you want to resign?';
+    const actions = document.createElement('div');
+    actions.className = 'resign-confirm-actions';
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.dataset.resign = 'confirm';
+    confirmBtn.textContent = 'Confirm Resign';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.dataset.resign = 'cancel';
+    cancelBtn.textContent = 'Cancel';
+    confirmBtn.addEventListener('click', () => {
+      this.callbacks.onSound('button_ui');
+      this.toggleMenu(false);
+      this.callbacks.onMenu('resign');
+    });
+    cancelBtn.addEventListener('click', () => {
+      this.callbacks.onSound('button_ui');
+      this.cancelResignConfirm();
+    });
+    actions.append(confirmBtn, cancelBtn);
+    confirmBox.append(prompt, actions);
+    this.menuDialog.append(confirmBox);
+
+    // Pure-DOM one-click Save Replay (.json) footer control inside #menu-dialog.
+    const exportBar = document.createElement('div');
+    exportBar.className = 'menu-export-bar';
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.dataset.exportReplay = '';
+    exportBtn.textContent = 'Save Replay (.json)';
+    exportBtn.title = 'Download the current match recording as a JSON replay file';
+    exportBtn.addEventListener('click', () => {
+      this.callbacks.onSound('button_ui');
+      this.callbacks.onExportReplay?.();
+    });
+    exportBar.append(exportBtn);
+    this.menuDialog.append(exportBar);
   }
 
   /**
@@ -1245,6 +1597,7 @@ export class Hud {
 
   get modalOpen(): boolean {
     return this.options.element.open || this.diplomacy.open || this.techtree.open || this.objectives.open
+      || this.hotkeyGuide.open
       || this.confirmationOpen || this.root.querySelector<HTMLDialogElement>('#popup-dialog')!.open || this.endOpen
       || this.labOpen;
   }
@@ -1323,6 +1676,8 @@ export class Hud {
     if (button.statusKind) element.dataset.status = button.statusKind;
     else delete element.dataset.status;
     element.classList.toggle('active', Boolean(button.active));
+    if (button.active !== undefined) element.setAttribute('aria-pressed', String(button.active));
+    else element.removeAttribute('aria-pressed');
     element.style.backgroundImage = button.icon ? `${button.icon}, ${blank}` : blank;
     const existingCount = element.querySelector<HTMLElement>('.command-count');
     if (button.count !== undefined && button.count > 0) {
@@ -1351,6 +1706,60 @@ export class Hud {
       }
     } else if (existingKey) {
       existingKey.remove();
+    }
+    const existingMarket = element.querySelector<HTMLElement>('.market-badge');
+    if (button.marketBadge) {
+      const sideText = button.marketBadge.side === 'buy' ? 'BUY' : 'SELL';
+      const priceText = String(button.marketBadge.gold);
+      if (existingMarket) {
+        existingMarket.dataset.side = button.marketBadge.side;
+        const sideEl = existingMarket.querySelector<HTMLElement>('.market-side');
+        const priceEl = existingMarket.querySelector<HTMLElement>('.market-price');
+        if (sideEl) sideEl.textContent = sideText;
+        if (priceEl) priceEl.textContent = priceText;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'market-badge';
+        badge.dataset.side = button.marketBadge.side;
+        const sideEl = document.createElement('span');
+        sideEl.className = 'market-side';
+        sideEl.textContent = sideText;
+        const priceEl = document.createElement('span');
+        priceEl.className = 'market-price';
+        priceEl.textContent = priceText;
+        badge.append(sideEl, priceEl);
+        element.appendChild(badge);
+      }
+    } else if (existingMarket) {
+      existingMarket.remove();
+    }
+    if (button.bellActive) element.dataset.bellActive = 'true';
+    else delete element.dataset.bellActive;
+    const existingBell = element.querySelector<HTMLElement>('.town-bell-badge');
+    if (button.bellActive) {
+      if (!existingBell) {
+        const badge = document.createElement('span');
+        badge.className = 'town-bell-badge';
+        badge.textContent = 'RINGING';
+        element.appendChild(badge);
+      }
+    } else if (existingBell) {
+      existingBell.remove();
+    }
+    const existingGuard = element.querySelector<HTMLElement>('.command-guard-badge');
+    if (button.guardBadge) {
+      element.dataset.guardBadge = button.guardBadge.toLowerCase();
+      if (existingGuard) {
+        existingGuard.textContent = button.guardBadge;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'command-guard-badge';
+        badge.textContent = button.guardBadge;
+        element.appendChild(badge);
+      }
+    } else {
+      delete element.dataset.guardBadge;
+      if (existingGuard) existingGuard.remove();
     }
   }
 
@@ -1458,7 +1867,7 @@ export class Hud {
         <div class="placed-box" style="${grid}">
         <div class="selection-grid">
           ${info.members.map(member => `
-            <button class="selection-member" data-id="${member.id}" title="${member.name}">
+            <button class="selection-member" data-id="${member.id}" title="${selectionMemberTooltip(member.name)}">
               <span class="member-portrait" style="background-image:${member.icon ?? 'none'}"></span>
               <span class="member-hp"><span class="member-hp-fill" style="width:${
                 (Math.max(0, Math.min(1, member.maxHp > 0 ? member.hp / member.maxHp : 0)) * 100).toFixed(1)
@@ -1467,9 +1876,17 @@ export class Hud {
         </div>
         </div>`;
       for (const button of this.selectionPanel.querySelectorAll<HTMLElement>('.selection-member')) {
-        button.addEventListener('click', () => {
-          const id = Number(button.dataset.id);
-          if (Number.isFinite(id)) this.callbacks.onSelectMember(id);
+        const id = Number(button.dataset.id);
+        const member = info.members.find(m => m.id === id);
+        attachControlGroupBadge(button, member?.controlGroup);
+        button.addEventListener('click', event => {
+          if (Number.isFinite(id)) {
+            this.callbacks.onSelectMember(id, {
+              ctrlKey: event.ctrlKey,
+              metaKey: event.metaKey,
+              shiftKey: event.shiftKey,
+            });
+          }
         });
       }
       return;
@@ -1499,6 +1916,7 @@ export class Hud {
           <div class="progress-label">${info.progress.label}${info.progress.name ? `<br>${info.progress.name}` : ''}</div>
           <div class="progress-bar"><div class="progress-fill" style="width:${(info.progress.fraction * 100).toFixed(1)}%"></div></div>
         </div>` : ''}`;
+      attachControlGroupBadge(this.selectionPanel.querySelector('.portrait'), info.controlGroup);
       return;
     }
     // Each piece where the reference's `Clipped` area puts it: the name above
@@ -1522,6 +1940,7 @@ export class Hud {
         <div ${at('StatusLabel')}"><div class="progress-label${info.progress.name ? ' training-status' : ''}">${info.progress.label}${info.progress.name ? `<br>${info.progress.name}` : ''}</div></div>
         <div ${at('Progress')}"><div class="progress-bar"><div class="progress-fill" style="width:${(info.progress.fraction * 100).toFixed(1)}%"></div></div></div>` : ''}
     `;
+    attachControlGroupBadge(this.selectionPanel.querySelector('.portrait'), info.controlGroup);
   }
 
   private setTrainingQueue(queue: SelectionInfo['trainingQueue'], showActive: boolean): void {
@@ -1562,7 +1981,7 @@ export class Hud {
       button.className = 'production-portrait command-button';
       button.dataset.index = String(index);
       button.dataset.kind = entry.kind;
-      button.title = `${entry.name}${count > 1 || alwaysShowCount ? ` (${count})` : ''}\n${cancelLabel}`;
+      button.title = formatQueueCancelTooltip(entry.name, count);
       button.setAttribute('aria-label', button.title);
       button.style.backgroundImage = entry.icon
         ? `${entry.icon}, ${this.texture('ButtonCmdIconNormal')}` : this.texture('ButtonCmdIconNormal');
@@ -1676,6 +2095,10 @@ export class Hud {
       line.dataset.player = String(row.number);
       line.classList.toggle('defeated', !!row.defeated);
       line.classList.toggle('own', !!row.own);
+      if (row.scoreTooltip) {
+        line.title = row.scoreTooltip;
+        line.setAttribute('aria-label', row.scoreTooltip);
+      }
       const cell = (className: string, text = '') => {
         const span = document.createElement('span');
         span.className = className;
@@ -1713,10 +2136,24 @@ export class Hud {
     const p = seatValue(state.players, player);
     // A DPR change can occur when moving the window between screens, without resize.
     this.sdfLabels.resize(Math.max(0.24, Math.min(innerHeight / 2160, innerWidth / REFERENCE_WIDTH)), devicePixelRatio);
+    const ecoTooltips = resourceSlotTooltips(state, player);
     for (const resource of ['wood', 'food', 'gold', 'stone'] as const) {
       this.setResourceText(this.resourceValues[resource], String(p[resource]));
+      const slot = this.root.querySelector<HTMLElement>(`.resource-slot[data-resource="${resource}"]`);
+      if (slot) slot.title = ecoTooltips[resource];
     }
     this.setResourceText(this.resourceValues.population, `${p.population}/${p.populationCap}`);
+    const eco = (this.ecoHealth ??= new EcoHealthTracker()).update(state, player);
+    const popValueEl = this.resourceValues.population;
+    if (popValueEl) {
+      popValueEl.classList.toggle('pop-housed', eco.housed);
+      popValueEl.title = eco.tooltip;
+      const popSlot = popValueEl.closest<HTMLElement>('.resource-slot');
+      if (popSlot) {
+        popSlot.classList.toggle('pop-housed', eco.housed);
+        popSlot.title = eco.tooltip;
+      }
+    }
     if (!status) return;
     // The reference writes a 0 rather than leaving the corner blank, and
     // under the population icon it writes how many villagers there are.
@@ -1726,17 +2163,37 @@ export class Hud {
     }
     const villagers = this.root.querySelector<HTMLElement>('[data-workers="villagers"]');
     if (villagers) villagers.textContent = String(status.villagers);
+    const idleBanners = describeIdleHudBanners(state, player, status.idle);
     const idle = this.root.querySelector<HTMLElement>('[data-workers="idle"]');
-    if (idle) idle.textContent = status.idle ? String(status.idle) : '';
+    if (idle) {
+      idle.textContent = status.idle ? String(status.idle) : '';
+      idle.classList.toggle('idle-alert', idleBanners.villagers.alert);
+    }
+    const idleButton = this.root.querySelector<HTMLButtonElement>('.idle-villager');
+    if (idleButton) {
+      idleButton.classList.toggle('idle-alert', idleBanners.villagers.alert);
+      idleButton.classList.toggle('idle-calm', idleBanners.villagers.dimmed);
+      idleButton.dataset.idleVillagers = String(idleBanners.villagers.count);
+      idleButton.dataset.idleMilitary = String(idleBanners.military.count);
+      idleButton.title = idleBanners.combinedTooltip;
+      idleButton.setAttribute('aria-label', idleBanners.combinedTooltip);
+    }
     const shield = this.root.querySelector<HTMLElement>('[data-age-shield]');
     if (shield) shield.style.backgroundImage = this.texture(status.ageShield);
     const text = this.root.querySelector<HTMLElement>('[data-age-text]');
-    if (text) this.setResourceText(text, status.ageName);
+    const advancing = activeAgeAdvance(state, player);
+    if (text) this.setResourceText(text, formatAgeBannerText(state, player, status.ageName));
+    const ageBar = this.root.querySelector<HTMLElement>('.age-bar');
+    if (ageBar) {
+      ageBar.classList.toggle('age-advancing', advancing !== undefined);
+      ageBar.title = formatAgeBannerTooltip(state, player);
+    }
     const fill = this.root.querySelector<HTMLElement>('.age-fill');
-    if (fill) fill.style.width = `${(Math.max(0, Math.min(1, status.ageProgress)) * 100).toFixed(1)}%`;
+    const progress = advancing ? advancing.fraction : status.ageProgress;
+    if (fill) fill.style.width = `${(Math.max(0, Math.min(1, progress)) * 100).toFixed(1)}%`;
   }
 
-  showEnd(outcome: MatchOutcome, army: boolean): void {
+  showEnd(outcome: MatchOutcome, army: boolean, summary?: PostGameSummary): void {
     this.commandTooltip?.hide();
     this.resolveConfirmation?.('aborted');
     this.closePopup();
@@ -1748,8 +2205,17 @@ export class Hud {
       ? this.strings.gameDraw ?? 'The match is a draw.'
       : outcome === 'victory'
         ? this.strings.victoryTitle ?? 'You are victorious!' : this.strings.defeatTitle ?? 'You have been defeated!';
+    const summaryEl = this.endDialog.querySelector<HTMLElement>('.end-summary');
+    if (summaryEl) {
+      if (summary) renderPostGameSummary(summaryEl, summary, { onSound: () => this.callbacks.onSound('button_ui') });
+      else { summaryEl.hidden = true; summaryEl.textContent = ''; }
+    }
     buttonText(this.endDialog.querySelector<HTMLElement>('[data-end="return"]')!, this.strings.returnToMap ?? 'Return to Map');
+    const restartBtn = this.endDialog.querySelector<HTMLElement>('[data-end="restart"]');
+    if (restartBtn) buttonText(restartBtn, this.strings.playAgain ?? 'Play Again');
     buttonText(this.endDialog.querySelector<HTMLElement>('[data-end="leave"]')!, this.strings.leaveMap ?? 'Leave Map');
+    const saveReplayBtn = this.endDialog.querySelector<HTMLElement>('[data-end="save-replay"]');
+    if (saveReplayBtn) buttonText(saveReplayBtn, 'Save Replay (.json)');
     if (!this.endOpen) (this.endDialog as HTMLDialogElement).showModal();
     this.endDialog.focus();
     this.stopEmbers?.();
@@ -1787,7 +2253,8 @@ export class Hud {
         const button = document.createElement('button');
         button.dataset.producer = String(item.producer);
         if (item.kind) button.dataset.kind = item.kind;
-        button.title = item.name; button.setAttribute('aria-label', item.name);
+        button.title = formatGlobalQueueTitle(item);
+        button.setAttribute('aria-label', item.name);
         button.className = `production-item${item.blocked ? ' blocked' : ''}${pending ? ' pending' : ''}`;
         if (item.icon) button.style.backgroundImage = item.icon;
         else button.textContent = item.name;
@@ -1815,11 +2282,69 @@ export class Hud {
     return url ? `url('${url}')` : undefined;
   }
 
+  materialIcon(name: string): string | undefined {
+    const url = materialUrl(this.ui, name);
+    return url ? `url('${url}')` : undefined;
+  }
+
   /**
    * A portrait, worn in its owner's colour where the reference's material
    * says so (issue #77): the grid's train and research buttons are the
    * human's, a selected unit's is its owner's.
    */
+  get clockVisible(): boolean {
+    return this.clockShown;
+  }
+
+  /** Toggle (or explicitly set) the F11 match clock + speed HUD under the top-right menu bar. */
+  toggleClock(show?: boolean): boolean {
+    this.clockShown = show ?? !this.clockShown;
+    const panel = this.root.querySelector<HTMLElement>('#match-clock');
+    if (panel) panel.hidden = !this.clockShown;
+    return this.clockShown;
+  }
+
+  /** Refresh the F11 match clock, speed multiplier, and age/population summary. */
+  updateMatchClock(snapshot: MatchClockSnapshot): void {
+    const panel = this.root.querySelector<HTMLElement>('#match-clock');
+    if (!panel) return;
+    panel.hidden = !this.clockShown;
+    const display = formatMatchClockDisplay(snapshot);
+    const sig = `${display.line}|${snapshot.paused ? 1 : 0}`;
+    if (sig === this.lastClockSignature) return;
+    this.lastClockSignature = sig;
+    panel.title = display.title;
+    panel.classList.toggle('paused', snapshot.paused);
+    const timeEl = panel.querySelector<HTMLElement>('[data-clock-time]');
+    const speedEl = panel.querySelector<HTMLElement>('[data-clock-speed]');
+    const detailEl = panel.querySelector<HTMLElement>('[data-clock-detail]');
+    if (timeEl) timeEl.textContent = display.time;
+    if (speedEl) speedEl.textContent = display.speed;
+    if (detailEl) detailEl.textContent = display.detail;
+  }
+
+  /** Show or hide the unmistakable top-center Pause Banner (`F3`). */
+  updatePauseBanner(paused: boolean, shared = false, matchEnded = false): void {
+    const banner = this.root.querySelector<HTMLElement>('#pause-banner');
+    if (!banner) return;
+    const state = formatPauseBanner(paused, shared, matchEnded);
+    const sig = `${state.visible ? 1 : 0}|${state.text}`;
+    if (sig === this.lastPauseSignature) return;
+    this.lastPauseSignature = sig;
+    banner.hidden = !state.visible;
+    const textEl = banner.querySelector<HTMLElement>('[data-pause-text]');
+    if (textEl && state.text) textEl.textContent = state.text;
+  }
+
+  updateEventFeed(entries: readonly MilestoneEvent[]): void {
+    const container = this.root.querySelector<HTMLElement>('#event-feed');
+    if (!container) return;
+    const signature = entries.map(e => `${e.id}:${e.text}`).join('\n');
+    if (signature === this.lastEventFeedSignature) return;
+    this.lastEventFeedSignature = signature;
+    renderEventFeed(container, entries);
+  }
+
   iconFor(category: 'Units' | 'Buildings' | 'Techs', index: number | undefined, owner?: number): string | undefined {
     if (index === undefined) return undefined;
     const url = owner === undefined
@@ -1848,6 +2373,40 @@ export function condensePendingProductionItems(items: readonly ProductionItem[])
     }
   }
   return [...groups.values()];
+}
+
+/**
+ * Resolve the top-right `#menu-panel` tech-tree crest material for `civilizationName`:
+ * prefers `IconsMenuTechtree<Civ>` when imported, then `<Civ>Icon` (e.g. `IncasIcon`),
+ * falling back to `'IconsMenuTechtreeBritons'`.
+ */
+export function menuTechtreeMaterial(ui: UiAssets | undefined, civilizationName: string): string {
+  const shield = `IconsMenuTechtree${civilizationName}`;
+  if (materialUrl(ui, shield)) return shield;
+  const crest = `${civilizationName}Icon`;
+  if (materialUrl(ui, crest)) return crest;
+  return 'IconsMenuTechtreeBritons';
+}
+
+/**
+ * Resolve the inner diamond viewport inside `Civ*MapPanel`'s bevelled wooden/bronze
+ * frame (`860x413`). `mappanel.json`'s `MapView` (`112,16,720x400`, centre `472,216`)
+ * is the outer widget box whose tips extend 20-23 reference px over the four clasps
+ * and wooden bevels; the black interior diamond across all shipped `Civ*MapPanel`
+ * textures (`WEST` `133..826 x 33..408`, `ANDE` `132..828 x 35..409`) and native DE
+ * captures (`islands-coast` `132.3..825.4 x 36.7..409.2`) spans `690x372` centred
+ * at `(479.5, 222.0)` (`left: 134.5, top: 36`), leaving 0 bezel pixels covered.
+ */
+export function minimapDiamondBox(
+  mapViewBox: { left: number; top: number; width: number; height: number } | undefined,
+): { left: number; top: number; width: number; height: number } | undefined {
+  if (!mapViewBox || mapViewBox.width <= 0 || mapViewBox.height <= 0) return mapViewBox;
+  return {
+    left: mapViewBox.left + (22.5 / 720) * mapViewBox.width,
+    top: mapViewBox.top + (20 / 400) * mapViewBox.height,
+    width: (690 / 720) * mapViewBox.width,
+    height: (372 / 400) * mapViewBox.height,
+  };
 }
 
 /**

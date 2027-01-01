@@ -12,7 +12,9 @@ import type { PlayerId } from './types';
  * entity, relic and animal hashes the same before and after. Suites pin both
  * the current defaults (Arabia v5, Black Forest v4, Islands v2), the frozen
  * replay versions (v0-v4, grid-spawn 0), both victory modes, the baked
- * historical boards, and 2/3/4/5-seat army boards. */
+ * historical boards, and 2/3/4/5-seat army boards. Windsor's board alone was
+ * re-dealt by #328 (fauna moved off the surveyed water onto land); every other
+ * suite kept its hash through that change. */
 const GOLDEN: Record<string, readonly string[]> = {
   'arabia-v5': [
     'd4be1088', 'e92d58ae', '18252165', '1e5083b1', 'b56be13e',
@@ -93,7 +95,7 @@ const GOLDEN: Record<string, readonly string[]> = {
     '4a51e2a2', 'd38d6972', 'b3093732',
   ],
   'windsor': [
-    'fa4f0108', '979cc619', 'e2588274',
+    '40e5511d', '09ef62cd', 'abbaca98',
   ],
   'windsor-regicide': [
     '9d65cdb2', '61921a98',

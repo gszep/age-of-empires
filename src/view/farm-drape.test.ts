@@ -6,7 +6,7 @@ import type { ContentAssets } from './assets';
 import { FARM_TILES_PER_SPAN, ELEVATION_PIXELS, createTerrainPatch, elevatedWorldToIso } from './world';
 import { worldToIso } from './iso';
 import {
-  FALLOW_FARM_FALLBACK_TINT, FALLOW_FARM_SLOT, createEntityView, updateEntityView,
+  FALLOW_FARM_FALLBACK_TINT, FALLOW_FARM_SLOT, createEntityView, styleGhostPatch, updateEntityView,
 } from './sprites';
 import { fakeAssets } from './test-helpers/sprite-assets';
 
@@ -345,6 +345,52 @@ describe('farm drape on sloped terrain (#404)', () => {
       expect(statePos.getX(i)).toBe(flatPos.getX(i));
       expect(statePos.getY(i)).toBe(flatPos.getY(i));
       expect(statePos.getZ(i)).toBe(0);
+    }
+  });
+
+  it('invalidates cached farm patches when local elevation or receiving terrain changes and styles multi-material ghost patches', () => {
+    const state = terrainState();
+    const assets = farmAssets({ blends: 'classic' });
+    // Add a second receiving terrain family (road: blendType 5 -> blendModeFor(5, 1) = 6 != family 3)
+    const roadTex = new THREE.DataTexture(new Uint8Array(4 * 4 * 4).fill(200), 4, 4);
+    roadTex.needsUpdate = true;
+    assets.textures.set('g_road', roadTex);
+    assets.terrain.road = {
+      terrainId: 24, blendType: 5, image: 'g_road', texture: 'g_road', name: 'g_road',
+      blendPriority: 120, dimensions: [3, 3], minimapColor: [168, 125, 78],
+    };
+
+    const entity = farmEntity(1, 18.5, 60.5);
+    const view = createEntityView(assets, entity);
+    updateEntityView(view, assets, state, entity, 0);
+    const initialPatch = view.patch!;
+    expectVerticesOnGround(initialPatch, state);
+
+    // Steady-state frame keeps the exact cached patch mesh.
+    updateEntityView(view, assets, state, entity, 0.1);
+    expect(view.patch).toBe(initialPatch);
+
+    // Mutating local elevation under the farm invalidates the cache and re-drapes vertices to the new slope.
+    state.elevation![60 * WIDTH + 18] = 3;
+    updateEntityView(view, assets, state, entity, 0.2);
+    expect(view.patch).not.toBe(initialPatch);
+    expectVerticesOnGround(view.patch!, state);
+
+    // Placing a road tile in the farm's 1-tile feather ring produces a multi-material patch;
+    // styleGhostPatch tints and sets opacity across every material group without throwing.
+    const postSlopePatch = view.patch!;
+    state.terrain[58 * WIDTH + 18] = 24;
+    updateEntityView(view, assets, state, entity, 0.3);
+    expect(view.patch).not.toBe(postSlopePatch);
+    expect(Array.isArray(view.patch!.material)).toBe(true);
+
+    styleGhostPatch(view.patch!, 0x7fff9e, 0.55, 5950);
+    expect(view.patch!.renderOrder).toBe(5950);
+    const mats = view.patch!.material as THREE.MeshBasicMaterial[];
+    expect(mats.length).toBeGreaterThan(1);
+    for (const mat of mats) {
+      expect(mat.opacity).toBeCloseTo(0.55, 5);
+      expect(mat.color.getHex()).toBe(0x7fff9e);
     }
   });
 });

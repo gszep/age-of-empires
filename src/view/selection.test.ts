@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createGame } from '../sim/game';
 import type { Entity, GameState, Point } from '../sim/types';
-import { contextTargets, pickTarget, sameKindOnScreen } from './selection';
+import { contextTargets, marqueeSelectEntities, pickTarget, sameKindOnScreen } from './selection';
 
 /** A camera that can see a square of the map, so "on screen" is decidable. */
 const window = (half: number, at: Point) => (point: Point) =>
@@ -130,5 +130,85 @@ describe('what a double-click takes', () => {
     put(state, 'militia', 1, { x: 51, y: 50 });
     const taken = sameKindOnScreen(state.entities, here, 1, window(10, { x: 200, y: 200 }));
     expect(taken.map(e => e.id)).toContain(here.id);
+  });
+});
+
+describe('AoE2:DE marquee box-select priority and modifiers', () => {
+  const allInBox = () => true;
+
+  it('selects military only over mixed military + villagers + buildings, and villagers when no military are inside', () => {
+    const state = createGame(160);
+    state.entities = [];
+    const militia = put(state, 'militia', 1, { x: 50, y: 50 });
+    const archer = put(state, 'archer', 1, { x: 51, y: 50 });
+    const villager = put(state, 'villager', 1, { x: 52, y: 50 });
+    const house = put(state, 'house', 1, { x: 53, y: 50 });
+    const enemy = put(state, 'militia', 2, { x: 54, y: 50 });
+
+    // Mixed box -> military only (never pulls villagers, buildings, or enemies)
+    expect(marqueeSelectEntities(state.entities, 1, allInBox)).toEqual([militia.id, archer.id]);
+
+    // Eco-only box (excluding military) -> selects villager, still excludes building
+    expect(marqueeSelectEntities(state.entities, 1, e => e.position.x >= 52)).toEqual([villager.id]);
+    expect(house.id).not.toBe(villager.id);
+    expect(enemy.owner).toBe(2);
+  });
+
+  it('supports Alt+box for economic units only and Ctrl+box for military units only', () => {
+    const state = createGame(161);
+    state.entities = [];
+    const militia = put(state, 'militia', 1, { x: 50, y: 50 });
+    const villager = put(state, 'villager', 1, { x: 51, y: 50 });
+    const cart = put(state, 'trade-cart', 1, { x: 52, y: 50 });
+
+    // Alt+box over mixed -> villagers + trade carts only
+    expect(marqueeSelectEntities(state.entities, 1, allInBox, { altKey: true }))
+      .toEqual([villager.id, cart.id]);
+
+    // Alt+box over military only -> empty
+    expect(marqueeSelectEntities(state.entities, 1, e => e.id === militia.id, { altKey: true }))
+      .toEqual([]);
+
+    // Ctrl+box over mixed -> military only
+    expect(marqueeSelectEntities(state.entities, 1, allInBox, { ctrlKey: true }))
+      .toEqual([militia.id]);
+
+    // Ctrl+box over villagers only -> empty (does NOT fall back to villagers)
+    expect(marqueeSelectEntities(state.entities, 1, e => e.id !== militia.id, { ctrlKey: true }))
+      .toEqual([]);
+
+    // Ctrl+Shift+box (Linux WM-safe alias for Alt+box) -> economic units only, does not append currentIds
+    expect(marqueeSelectEntities(state.entities, 1, allInBox, {
+      ctrlKey: true,
+      shiftKey: true,
+      currentIds: [militia.id],
+    })).toEqual([villager.id, cart.id]);
+
+    // Ctrl+Shift+box over military only -> empty (does not retain currentIds)
+    expect(marqueeSelectEntities(state.entities, 1, e => e.id === militia.id, {
+      ctrlKey: true,
+      shiftKey: true,
+      currentIds: [militia.id],
+    })).toEqual([]);
+  });
+
+  it('Shift+box adds matched units to current unit selection without mixing buildings', () => {
+    const state = createGame(162);
+    state.entities = [];
+    const m1 = put(state, 'militia', 1, { x: 40, y: 40 });
+    const m2 = put(state, 'archer', 1, { x: 50, y: 50 });
+    const tc = put(state, 'town-center', 1, { x: 30, y: 30 });
+
+    // Adding m2 to existing unit selection [m1] -> [m1, m2]
+    expect(marqueeSelectEntities(state.entities, 1, e => e.id === m2.id, {
+      shiftKey: true,
+      currentIds: [m1.id],
+    })).toEqual([m1.id, m2.id]);
+
+    // Adding m2 when a building [tc] was selected -> drops building, keeps mobile unit [m2]
+    expect(marqueeSelectEntities(state.entities, 1, e => e.id === m2.id, {
+      shiftKey: true,
+      currentIds: [tc.id],
+    })).toEqual([m2.id]);
   });
 });

@@ -264,11 +264,10 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
 
 ## Before starting, waiting on, or restarting a job
 
-- **A worktree path in a worker prompt does not move its tools.** A Haiku worker
-  used relative patch paths in the coordinator checkout despite an absolute-path
-  assignment. Start an initialization-only child, move its session to the worker
-  tree through the harness, then resume with implementation. Preserve its partial
-  patch before escalating; model choice does not establish filesystem isolation.
+- **Model choice does not establish filesystem isolation.** A Haiku worker used
+  relative patch paths in the coordinator checkout despite an absolute-path
+  assignment; the session-move handshake that relocates a worker's tools is in
+  `AGENTS.md`. Preserve the worker's partial patch before escalating.
 
 - **Parallel workers need a shared canonical registry, not a cwd-relative one.**
   Worktree operations invoked from a linked tree must resolve the primary checkout

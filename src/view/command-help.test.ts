@@ -15,15 +15,18 @@ import {
   evaluateBuildCommand,
   evaluateResearchCommand,
   formatCommandAriaLabel,
+  formatHelpStatValue,
   matchEnabledCommandHotkey,
   parseHelpMarkup,
   researchCommandsForSelection,
+  resourceShortfallLines,
   unitHelpStats,
   type CommandHelp,
   type CommandTooltipItem,
 } from './command-help';
+import { displayName } from './names';
 import { placeCommands } from './command-grid';
-import type { UiAssets } from './assets';
+import type { ImportedEntity, UiAssets } from './assets';
 import { Hud, type CommandButton } from './hud';
 
 const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
@@ -507,6 +510,85 @@ describe('help markup parsing, live stats, and viewport clamping (#392)', () => 
       { width: 360, height: 180 },
       { width: 320, height: 220 },
     )).toEqual({ left: 10, top: 10 });
+
+    // Right-edge & bottom-edge clamping + non-finite fallback guards
+    expect(clampTooltipPosition(
+      { left: 1050, top: 760, width: 300, height: 200 },
+      { width: 380, height: 160 },
+      { width: 1280, height: 800 },
+    )).toEqual({ left: 890, top: 590 });
+    expect(clampTooltipPosition(
+      { left: Number.NaN, top: Number.NaN, width: 0, height: 0 },
+      { width: Number.NaN, height: -10 },
+      { width: 1280, height: 800 },
+    )).toEqual({ left: 10, top: 450 });
+  });
+
+  it('eliminates float tails in stats, cost pills, and shortfall lines while preserving half-tile ranges', () => {
+    expect(formatHelpStatValue(4.000000000000001)).toBe('4');
+    expect(formatHelpStatValue(2.5)).toBe('2.5');
+    expect(formatHelpStatValue(2.4999999999999996)).toBe('2.5');
+    expect(formatHelpStatValue(-0)).toBe('0');
+    expect(formatHelpStatValue(Number.NaN)).toBe('0');
+
+    const state = createGame(392, FALLBACK_RULES);
+    const floatingArcher = structuredClone(unitRulesFor(state, 1, 'archer'));
+    floatingArcher.hp = 30.000000000000004;
+    floatingArcher.range = 2.5;
+    floatingArcher.attacks = [{ class: 3, amount: 4.000000000000001 }];
+    floatingArcher.armors = [{ class: 4, amount: 0 }, { class: 3, amount: 1.0000000000000002 }];
+    expect(unitHelpStats(floatingArcher)).toEqual([
+      { kind: 'hp', label: 'HP', value: '30' },
+      { kind: 'pierceAttack', label: 'Attack', value: '4' },
+      { kind: 'armor', label: 'Melee armor', value: '0' },
+      { kind: 'pierceArmor', label: 'Pierce armor', value: '1' },
+      { kind: 'range', label: 'Range', value: '2.5' },
+    ]);
+
+    const floatingTower = structuredClone(buildingRulesFor(state, 1, 'watch-tower'));
+    floatingTower.hp = 1750.0004999999999;
+    floatingTower.attack = { ...floatingTower.attack!, range: 8.000000000000002, attacks: [{ class: 3, amount: 5.000000000000001 }] };
+    const towerStats = buildingHelpStats(floatingTower);
+    expect(towerStats.find(s => s.kind === 'hp')?.value).toBe('1750');
+    expect(towerStats.find(s => s.kind === 'pierceAttack')?.value).toBe('5');
+    expect(towerStats.find(s => s.kind === 'range')?.value).toBe('8');
+
+    const discountedCost = cost(670.0000000000001, 0, 535.9999999999999);
+    const wallet = { food: 199.99999999999997, wood: 0, gold: 536, stone: 0 };
+    expect(costEntriesFor(discountedCost, wallet)).toEqual([
+      { resource: 'food', amount: 670, available: 200, short: true },
+      { resource: 'gold', amount: 536, available: 536, short: false },
+    ]);
+    expect(resourceShortfallLines(discountedCost, wallet)).toEqual([
+      'Need 470 more food (200/670)',
+    ]);
+  });
+
+  it('cleans owned AoE2 markup quirks (<static_cost>, click.To, duplicated Upgrades:, and parenthetical headings)', () => {
+    expect(parseHelpMarkup(
+      'Research <b>Treason<b> (spy on enemy Kings) (<static_cost=Gold,400>)\\nReveals enemy Kings briefly.',
+      'Research Treason',
+    )).toEqual({
+      body: ['Reveals enemy Kings briefly.'],
+      upgrades: [],
+    });
+
+    expect(parseHelpMarkup(
+      'Sell 100 Food\\nThe price may change with each click.To sell lots of 500, hold SHIFT.',
+      'Sell 100 Food (100: 70 gold)',
+    )).toEqual({
+      body: ['The price may change with each click. To sell lots of 500, hold SHIFT.'],
+      upgrades: [],
+    });
+
+    expect(parseHelpMarkup(
+      'Upgrade to <b>Dragon Ship<b> (<cost>)\\nFires stream of fire.\\n<GREY><i>Upgrades: Upgrades: armor, speed (University).<i><DEFAULT>',
+      'Upgrade to Dragon Ship',
+      cost(0, 300, 250),
+    )).toEqual({
+      body: ['Fires stream of fire.'],
+      upgrades: ['Upgrades: armor, speed (University).'],
+    });
   });
 });
 
@@ -748,6 +830,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
       'command-tooltip-hotkey',
     ]);
     expect(tooltipEl.querySelector('.command-tooltip-title')!.textContent).toBe('Create Archer');
+    expect(tooltipEl.querySelector('.command-tooltip-key')!.textContent).toBe('Q');
     const costChips = tooltipEl.querySelectorAll('.command-tooltip-cost');
     expect(costChips.map(c => [c.getAttribute('aria-label'), c.classList.contains('short')])).toEqual([
       ['25 wood', true],
@@ -1050,5 +1133,124 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
     expect(mainSource)
       .toContain('const missingPrereqs = describeBuildingPrerequisites(game, localPlayer, kind, displayName);');
     expect(mainSource).toContain('if (missingPrereqs.length) { reject(missingPrereqs[0]); return; }');
+  });
+
+  it('resets stale tooltip left/top before measuring in reposition() and omits keycap badge when hotkey is absent', () => {
+    const { panel, tooltipEl, tooltip, addButton } = mountTooltip({ withIcons: true });
+    let measuredLeftBeforeClamp = '';
+    let measuredMaxWidth = '';
+    const origGetRect = tooltipEl.getBoundingClientRect.bind(tooltipEl);
+    tooltipEl.getBoundingClientRect = () => {
+      measuredLeftBeforeClamp = tooltipEl.style.left;
+      measuredMaxWidth = tooltipEl.style.maxWidth;
+      return origGetRect();
+    };
+
+    const marketSell: CommandTooltipItem = {
+      id: 'exchange-sell-food',
+      label: 'Sell 100 Food (100: 70 gold)',
+      enabled: true,
+      tooltip: {
+        title: 'Sell 100 Food (100: 70 gold)',
+        costs: costEntriesFor(cost(100), { food: 40, wood: 100, gold: 50, stone: 0 }),
+        body: ['Click to sell 100 food for gold.'],
+      },
+    };
+    addButton(marketSell, { left: 20, top: 610, width: 40, height: 40 });
+    panel.rect = { left: 1020, top: 590, width: 250, height: 210, right: 1270, bottom: 800 };
+    tooltipEl.style.left = '990px';
+    tooltip.sync(placeCommands([{ ...marketSell, slot: 6 }]));
+    tooltip.showFor('exchange-sell-food');
+
+    expect(measuredLeftBeforeClamp).toBe('0px');
+    expect(measuredMaxWidth).toBe('440px');
+    expect(tooltipEl.style.left).toBe('890px');
+    expect(tooltipEl.querySelector('.command-tooltip-key')).toBeNull();
+    expect(tooltipEl.querySelector('.command-tooltip-hotkey')).toBeNull();
+    const chip = tooltipEl.querySelector('.command-tooltip-cost')!;
+    expect(chip.classList.contains('short')).toBe(true);
+    expect(chip.getAttribute('aria-label')).toBe('100 food');
+  });
+
+  const auditManifestPaths = [
+    'public/imported/aoe2/manifest.json',
+    '/home/gszep/Documents/repos/age-of-empires/public/imported/aoe2/manifest.json',
+  ];
+  const auditManifestPath = auditManifestPaths.find(p => existsSync(p));
+
+  it.skipIf(!auditManifestPath)('produces clean, leak-free tooltips across all Britons and Inca units, buildings, and techs', () => {
+    const manifest = JSON.parse(readFileSync(auditManifestPath!, 'utf8')) as ContentManifest & {
+      entities: Record<string, ImportedEntity | undefined>;
+    };
+    const rules = rulesFromManifest(manifest);
+    const floatTailPattern = /\d+\.\d{3,}/;
+    const rawIdPattern = /\b(?:dat-unit-\d+|Dat Unit \d+|tech-\d+|unit-\d+|building-\d+)\b/;
+
+    for (const civ of ['britons', 'incas'] as const) {
+      const state = createGame(410, rules, { 1: civ, 2: 'britons' });
+      const civRules = state.rules.civilizations?.[civ] ?? state.rules;
+      state.players[1].food = 50;
+      state.players[1].wood = 50;
+      state.players[1].gold = 50;
+      state.players[1].stone = 50;
+
+      for (const [unitKey, unit] of Object.entries(civRules.units)) {
+        if (!unit.trainedAt) continue;
+        const entityText = manifest.entities[unitKey]?.text;
+        const name = displayName(unitKey, entityText?.name);
+        expect(name, `${civ} unit ${unitKey} title`).not.toMatch(rawIdPattern);
+        // Also verify fallback displayName(unitKey) without imported text never leaks raw dat-unit-*
+        expect(displayName(unitKey), `${civ} unit ${unitKey} fallback`).not.toMatch(rawIdPattern);
+        const parsed = parseHelpMarkup(entityText?.help, `Train ${name}`, unit.cost);
+        const stats = unitHelpStats(unit);
+        const costs = costEntriesFor(unit.cost, state.players[1]);
+        for (const text of [name, ...parsed.body, ...parsed.upgrades, ...stats.map(s => s.value)]) {
+          expect(text, `${civ} unit ${unitKey}`).not.toMatch(floatTailPattern);
+          expect(text, `${civ} unit ${unitKey}`).not.toMatch(/<[a-z_/]/i);
+          expect(text, `${civ} unit ${unitKey}`).not.toContain('()');
+        }
+        for (const entry of costs) {
+          expect(Number.isInteger(entry.amount)).toBe(true);
+          expect(entry.short).toBe(state.players[1][entry.resource] < unit.cost[entry.resource]);
+        }
+      }
+
+      for (const [bKey, building] of Object.entries(civRules.buildings)) {
+        if (!building.buildable) continue;
+        const kind = bKey as BuildingKind;
+        const entityText = manifest.entities[bKey]?.text;
+        const name = displayName(bKey, entityText?.name);
+        expect(name, `${civ} building ${bKey} title`).not.toMatch(rawIdPattern);
+        const evalBuild = evaluateBuildCommand(state, 1, kind, k =>
+          displayName(k, manifest.entities[k]?.text?.name));
+        const parsed = parseHelpMarkup(entityText?.help, `Build ${name}`, building.cost);
+        const stats = buildingHelpStats(building);
+        for (const text of [
+          name,
+          ...(evalBuild.statusLines ?? []),
+          ...parsed.body,
+          ...parsed.upgrades,
+          ...stats.map(s => s.value),
+        ]) {
+          expect(text, `${civ} building ${bKey}`).not.toMatch(floatTailPattern);
+          expect(text, `${civ} building ${bKey}`).not.toMatch(rawIdPattern);
+          expect(text, `${civ} building ${bKey}`).not.toMatch(/<[a-z_/]/i);
+          expect(text, `${civ} building ${bKey}`).not.toContain('()');
+        }
+      }
+
+      for (const [tKey, tech] of Object.entries(civRules.technologies)) {
+        const prereqs = describeTechnologyPrerequisites(state, 1, tech, k =>
+          displayName(k, manifest.entities[k]?.text?.name));
+        const parsed = parseHelpMarkup(tech.help, `Research ${tech.name}`, tech.cost);
+        const shortfalls = resourceShortfallLines(tech.cost, state.players[1]);
+        for (const text of [tech.name, ...prereqs, ...shortfalls, ...parsed.body, ...parsed.upgrades]) {
+          expect(text, `${civ} tech ${tKey}`).not.toMatch(floatTailPattern);
+          expect(text, `${civ} tech ${tKey}`).not.toMatch(rawIdPattern);
+          expect(text, `${civ} tech ${tKey}`).not.toMatch(/<[a-z_/]/i);
+          expect(text, `${civ} tech ${tKey}`).not.toContain('()');
+        }
+      }
+    }
   });
 });

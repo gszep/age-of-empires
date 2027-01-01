@@ -55,6 +55,8 @@ export interface CommandHelp {
   body?: string[];
   /** Muted italic upgrade summary lines parsed from existing help text. */
   upgrades?: string[];
+  /** Data-driven tactical attack-bonus line (e.g. "Strong vs: Cavalry (+15)"). */
+  bonuses?: string;
   /** Real live unit/building stats rendered with stat icons. */
   stats?: CommandHelpStat[];
   /** Hotkey text rendered at the bottom of the panel. */
@@ -99,17 +101,29 @@ const KNOWN_FORMAT_TAGS = /<\/?(?:b|i)>|<(?:GREY|DEFAULT)>/gi;
 const STAT_PLACEHOLDER_TAGS = /<(?:hp|attack|armor|piercearmor|range|garrison)>/gi;
 const STATIC_COST_TAG = /<static_cost=([A-Za-z]+),(\d+)>/gi;
 
+export function formatHelpStatValue(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  const rounded = Math.round(value * 100) / 100;
+  return String(Object.is(rounded, -0) ? 0 : rounded);
+}
+
 export function costEntriesFor(
   cost: Cost,
   player?: Pick<PlayerState, ResourceKind>,
 ): CommandHelpCost[] {
   return COST_ORDER
     .filter(resource => cost[resource] > 0)
-    .map(resource => ({
-      resource,
-      amount: cost[resource],
-      ...(player ? { available: player[resource], short: player[resource] < cost[resource] } : {}),
-    }));
+    .map(resource => {
+      const amount = Math.round(cost[resource]);
+      return {
+        resource,
+        amount,
+        ...(player ? {
+          available: Math.max(0, Math.floor(player[resource] + 1e-9)),
+          short: player[resource] < cost[resource],
+        } : {}),
+      };
+    });
 }
 
 export function resourceShortfallLines(
@@ -118,7 +132,12 @@ export function resourceShortfallLines(
 ): string[] {
   const missing = COST_ORDER
     .filter(resource => cost[resource] > 0 && player[resource] < cost[resource])
-    .map(resource => `${cost[resource] - player[resource]} more ${resource} (${player[resource]}/${cost[resource]})`);
+    .map(resource => {
+      const required = Math.round(cost[resource]);
+      const have = Math.max(0, Math.min(required - 1, Math.floor(player[resource] + 1e-9)));
+      const need = Math.max(1, required - have);
+      return `${need} more ${resource} (${have}/${required})`;
+    });
   return missing.length ? [`Need ${missing.join(', ')}`] : [];
 }
 
@@ -127,11 +146,19 @@ export function resourceShortfallLines(
  * without interpreting or injecting HTML. Only AoE2's own formatting and
  * placeholder tokens are stripped; arbitrary text (including `<script>`) is
  * preserved verbatim for safe `.textContent` rendering.
+ *
+ * `populationSupport`, when given, is the live rules' population support for
+ * the thing the help describes. The owned strings hard-code the base count
+ * ("Provides 5 population."), which a civilisation bonus raises -- Inca tech
+ * 495 gives Houses and Settlements +5, so the tooltip must read the supported
+ * ten, not the string's five. Substituting the number keeps the reference's
+ * own sentence shape and stays text-only.
  */
 export function parseHelpMarkup(
   rawHelp: string | undefined,
   title?: string,
   cost?: Cost,
+  populationSupport?: number,
 ): { body: string[]; upgrades: string[] } {
   if (!rawHelp) return { body: [], upgrades: [] };
   const body: string[] = [];
@@ -139,22 +166,30 @@ export function parseHelpMarkup(
   const normalized = rawHelp.replace(/\\n/g, '\n');
   const lines = normalized.split('\n');
   const normalizedTitle = title?.trim().toLowerCase();
+  const baseTitle = normalizedTitle?.replace(/\s*\([^)]*\)\s*$/, '').trim();
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i].trim();
     if (!rawLine) continue;
-    const expanded = rawLine
+    let expanded = rawLine
       .replace(/<cost>/gi, cost ? costLabel(cost) : '')
       .replace(STATIC_COST_TAG, (_, resource: string, amount: string) => `${amount} ${resource.toLowerCase()}`);
+    if (populationSupport !== undefined) {
+      expanded = expanded.replace(/Provides \d+ population/gi, `Provides ${populationSupport} population`);
+    }
     const withoutKnown = expanded
       .replace(STAT_PLACEHOLDER_TAGS, '')
       .replace(KNOWN_FORMAT_TAGS, '')
+      .replace(/([a-z]{2,})\.([A-Z][a-z])/g, '$1. $2')
+      .replace(/^Upgrades:\s+Upgrades:\s*/i, 'Upgrades: ')
       .replace(/[ \t]{2,}/g, ' ')
       .trim();
     if (!withoutKnown) continue;
     if (i === 0) {
       const hasHeadingCost = /<cost>|<static_cost=/i.test(rawLine);
-      const duplicatesTitle = normalizedTitle !== undefined && withoutKnown.toLowerCase() === normalizedTitle;
+      const lowerLine = withoutKnown.toLowerCase();
+      const duplicatesTitle = normalizedTitle !== undefined
+        && (lowerLine === normalizedTitle || (baseTitle !== undefined && baseTitle.length > 0 && lowerLine === baseTitle));
       if (hasHeadingCost || duplicatesTitle) continue;
     }
     if (/<i\b[^>]*>|<i>/i.test(rawLine) || /^Upgrades:/i.test(withoutKnown)) {
@@ -185,20 +220,20 @@ export function unitHelpStats(unit: UnitRules): CommandHelpStat[] {
     stats.push({
       kind: attack.class === 3 ? 'pierceAttack' : 'damage',
       label: 'Attack',
-      value: String(attack.amount),
+      value: formatHelpStatValue(attack.amount),
     });
   }
   stats.push(
-    { kind: 'armor', label: 'Melee armor', value: String(armorValue(unit.armors, 4)) },
-    { kind: 'pierceArmor', label: 'Pierce armor', value: String(armorValue(unit.armors, 3)) },
+    { kind: 'armor', label: 'Melee armor', value: formatHelpStatValue(armorValue(unit.armors, 4)) },
+    { kind: 'pierceArmor', label: 'Pierce armor', value: formatHelpStatValue(armorValue(unit.armors, 3)) },
   );
   const range = unit.range && unit.range > 0 ? unit.range : unit.unpacked?.range;
   if (range && range > 0) {
-    stats.push({ kind: 'range', label: 'Range', value: String(range) });
+    stats.push({ kind: 'range', label: 'Range', value: formatHelpStatValue(range) });
   }
   const garrison = unit.transportCapacity ?? unit.infantryCapacity;
   if (garrison && garrison > 0) {
-    stats.push({ kind: 'garrison', label: 'Garrison', value: String(garrison) });
+    stats.push({ kind: 'garrison', label: 'Garrison', value: String(Math.round(garrison)) });
   }
   return stats;
 }
@@ -212,18 +247,18 @@ export function buildingHelpStats(building: BuildingRules): CommandHelpStat[] {
     stats.push({
       kind: attack.class === 3 ? 'pierceAttack' : 'damage',
       label: 'Attack',
-      value: String(attack.amount),
+      value: formatHelpStatValue(attack.amount),
     });
   }
   stats.push(
-    { kind: 'armor', label: 'Melee armor', value: String(armorValue(building.armors, 4)) },
-    { kind: 'pierceArmor', label: 'Pierce armor', value: String(armorValue(building.armors, 3)) },
+    { kind: 'armor', label: 'Melee armor', value: formatHelpStatValue(armorValue(building.armors, 4)) },
+    { kind: 'pierceArmor', label: 'Pierce armor', value: formatHelpStatValue(armorValue(building.armors, 3)) },
   );
   if (building.attack?.range && building.attack.range > 0) {
-    stats.push({ kind: 'range', label: 'Range', value: String(building.attack.range) });
+    stats.push({ kind: 'range', label: 'Range', value: formatHelpStatValue(building.attack.range) });
   }
   if (building.garrison?.capacity && building.garrison.capacity > 0) {
-    stats.push({ kind: 'garrison', label: 'Garrison', value: String(building.garrison.capacity) });
+    stats.push({ kind: 'garrison', label: 'Garrison', value: String(Math.round(building.garrison.capacity)) });
   }
   return stats;
 }
@@ -723,13 +758,22 @@ export function clampTooltipPosition(
   margin = 10,
   gap = 10,
 ): { left: number; top: number } {
-  const maxLeft = Math.max(margin, viewport.width - tooltipSize.width - margin);
-  const maxTop = Math.max(margin, viewport.height - tooltipSize.height - margin);
-  const desiredLeft = Math.max(margin, anchorRect.left + margin);
-  const desiredTop = anchorRect.top - tooltipSize.height - gap;
+  const safeMargin = Number.isFinite(margin) && margin >= 0 ? margin : 10;
+  const safeGap = Number.isFinite(gap) && gap >= 0 ? gap : 10;
+  const vw = Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : 1280;
+  const vh = Number.isFinite(viewport.height) && viewport.height > 0 ? viewport.height : 800;
+  const tw = Number.isFinite(tooltipSize.width) && tooltipSize.width > 0 ? tooltipSize.width : 360;
+  const th = Number.isFinite(tooltipSize.height) && tooltipSize.height > 0 ? tooltipSize.height : 140;
+  const anchorLeft = Number.isFinite(anchorRect.left) ? anchorRect.left : 0;
+  const anchorTop = Number.isFinite(anchorRect.top) ? anchorRect.top : vh - 200;
+
+  const maxLeft = Math.max(safeMargin, vw - tw - safeMargin);
+  const maxTop = Math.max(safeMargin, vh - th - safeMargin);
+  const desiredLeft = Math.max(safeMargin, anchorLeft + safeMargin);
+  const desiredTop = anchorTop - th - safeGap;
   return {
-    left: Math.round(Math.max(margin, Math.min(maxLeft, desiredLeft))),
-    top: Math.round(Math.max(margin, Math.min(maxTop, desiredTop))),
+    left: Math.round(Math.max(safeMargin, Math.min(maxLeft, desiredLeft))),
+    top: Math.round(Math.max(safeMargin, Math.min(maxTop, desiredTop))),
   };
 }
 
@@ -869,13 +913,19 @@ export class CommandTooltip {
 
   reposition(): void {
     if (this.element.hidden) return;
-    const anchor = this.commandPanel.getBoundingClientRect?.()
-      ?? { left: 0, top: (typeof innerHeight === 'number' ? innerHeight : 800) - 200, width: 330, height: 200 };
-    const box = this.element.getBoundingClientRect?.() ?? { width: 360, height: 140 };
     const viewport = {
       width: typeof innerWidth === 'number' && innerWidth > 0 ? innerWidth : 1280,
       height: typeof innerHeight === 'number' && innerHeight > 0 ? innerHeight : 800,
     };
+    // Reset stale left/top and cap max dimensions before measuring so a previous
+    // right-shifted tooltip never shrink-wraps the newly rendered content.
+    this.element.style.maxWidth = `${Math.max(120, Math.min(440, viewport.width - 20))}px`;
+    this.element.style.maxHeight = `${Math.max(80, viewport.height - 20)}px`;
+    this.element.style.left = '0px';
+    this.element.style.top = '0px';
+    const anchor = this.commandPanel.getBoundingClientRect?.()
+      ?? { left: 0, top: viewport.height - 200, width: 330, height: 200 };
+    const box = this.element.getBoundingClientRect?.() ?? { width: 360, height: 140 };
     const pos = clampTooltipPosition(
       anchor,
       { width: box.width || 360, height: box.height || 140 },
@@ -929,13 +979,20 @@ export class CommandTooltip {
 
     const nodes: HTMLElement[] = [];
 
-    // 1. Header: bold ivory serif label + inline cost with resource icons.
+    // 1. Header: bold ivory serif label, optional keycap badge, + inline cost pills.
     const header = document.createElement('div');
     header.className = 'command-tooltip-header';
     const title = document.createElement('span');
     title.className = 'command-tooltip-title';
     title.textContent = help.title;
     header.append(title);
+
+    if (help.hotkey) {
+      const keycap = document.createElement('kbd');
+      keycap.className = 'command-tooltip-key';
+      keycap.textContent = help.hotkey.toUpperCase();
+      header.append(keycap);
+    }
 
     if (help.costs?.length) {
       const costs = document.createElement('span');
@@ -1005,6 +1062,14 @@ export class CommandTooltip {
         upgrades.append(row);
       }
       nodes.push(upgrades);
+    }
+
+    // 4b. Data-driven tactical attack-bonus matchup line.
+    if (help.bonuses) {
+      const bonuses = document.createElement('div');
+      bonuses.className = 'command-tooltip-bonuses';
+      bonuses.textContent = help.bonuses;
+      nodes.push(bonuses);
     }
 
     // 5. Relevant stat icons and real live values.

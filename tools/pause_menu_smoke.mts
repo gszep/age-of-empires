@@ -60,7 +60,7 @@ try {
   // destination on every solo launch — pinned ?map=/?seed= included — so it
   // is enabled here, with the destination named in its title.
   assert.deepEqual(disabled.map(e => e.menu),
-    ['invitations', 'resign', 'statistics', 'save', 'load', 'spectate', 'chapter'],
+    ['invitations', 'statistics', 'save', 'load', 'spectate', 'chapter'],
     'unsupported native actions stay present and disabled');
   const quit = entries.find(e => e.menu === 'quit')!;
   assert.equal(quit.disabled, false, 'a solo launch can quit to the start screen');

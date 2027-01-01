@@ -49,6 +49,7 @@ export interface UnitStopSlot {
   id: 'stop' | 'auto-scout';
   label: string;
   help?: string;
+  tooltip?: { title: string; body?: string[] };
   slot: number;
   enabled: true;
   icon?: string;
@@ -74,10 +75,13 @@ export function unitStopSlotButton<T extends { order: { kind: string } }>(
   const hasScout = units.some(canScout);
   const allIdle = units.every(unit => unit.order.kind === 'idle');
   if (hasScout && allIdle) {
+    const label = options.autoScoutLabel ?? 'Auto Scout';
+    const help = options.autoScoutHelp ?? 'Automatically explore the map. Stop or any manual order takes over immediately.';
     return {
       id: 'auto-scout',
-      label: options.autoScoutLabel ?? 'Auto Scout',
-      help: options.autoScoutHelp ?? 'Automatically explore the map. Stop or any manual order takes over immediately.',
+      label,
+      help,
+      tooltip: { title: label, body: [help] },
       slot: options.slot,
       enabled: true,
       icon: options.autoScoutIcon,
@@ -86,6 +90,8 @@ export function unitStopSlotButton<T extends { order: { kind: string } }>(
   return {
     id: 'stop',
     label: 'Stop',
+    help: 'Halt the selected units and clear their current orders.',
+    tooltip: { title: 'Stop', body: ['Halt the selected units and clear their current orders.'] },
     slot: options.slot,
     enabled: true,
     icon: options.stopIcon,
@@ -106,10 +112,12 @@ const garrisonIcon = ramGarrisonIcon();
  * clear of the villager build cells (1-3), Stop (10) and Cancel (15). */
 export function ramGarrisonButton(canBoard: boolean, options: { icon?: string } = {}) {
   if (!canBoard) return undefined;
+  const help = 'Click a friendly ram to shelter the selected infantry, foot archers, foot gunners or villagers (or Alt+right-click ram).';
   return {
     id: 'garrison',
     label: 'Garrison',
-    help: 'Click a friendly ram to shelter the selected infantry, foot archers, foot gunners or villagers.',
+    help,
+    tooltip: { title: 'Garrison', body: [help] },
     slot: 4,
     enabled: true,
     icon: options.icon ?? garrisonIcon,

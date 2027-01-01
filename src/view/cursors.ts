@@ -15,9 +15,10 @@ export type ContextCursor = 'default' | 'attack' | 'hunt' | 'chop' | 'mine_gold'
  */
 export function contextCursor(
   state: ReadonlyGameState, player: PlayerId, selection: readonly DeepReadonly<Entity>[], point: Point,
-  target?: DeepReadonly<Entity>, mode: { build?: boolean; repair?: boolean; unload?: boolean; rally?: boolean; replay?: boolean; boardRam?: boolean } = {},
+  target?: DeepReadonly<Entity>, mode: { build?: boolean; repair?: boolean; unload?: boolean; rally?: boolean; replay?: boolean; boardRam?: boolean; attackGround?: boolean } = {},
 ): ContextCursor {
   if (mode.replay) return 'default';
+  if (mode.attackGround) return 'attack';
   if (mode.build) return 'build';
   if (mode.unload) return 'unboard';
   if (mode.rally) return 'flag';

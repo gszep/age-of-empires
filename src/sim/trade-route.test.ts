@@ -102,7 +102,7 @@ describe('co-op allied trade routes (2v1)', () => {
         stepGame(state);
         if (cart.carrying && cart.carrying.amount > 0) {
           const stats = selectionStatsForEntity(state, cart, 1) ?? [];
-          if (stats.some(s => s.title === 'Carrying' && s.icon.endsWith('gold.png') && Number(s.value) > 0)) {
+          if (stats.some(s => s.title.startsWith('Carrying') && s.icon.endsWith('gold.png') && Number(s.value) > 0)) {
             sawCarryStat = true;
           }
         }

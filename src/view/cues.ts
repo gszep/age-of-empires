@@ -12,9 +12,10 @@ import { buildingRulesFor } from '../sim/rules';
 import { isBuilding } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
 import type { TechKey } from '../sim/data';
-import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
+import type { BuildingKind, Entity, GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 import { seatValue, armySeat } from '../sim/army-teams';
 import { matchOver } from '../sim/regicide';
+import { isTileVisible } from '../sim/visibility';
 
 /** How a finished match reads for one seat: a team result is the whole
  * roster's (#374), so an eliminated seat on the winning team still won. */
@@ -43,6 +44,12 @@ export function defeatedSeats(state: Pick<ReadonlyGameState, 'armies'>): PlayerI
 export type Cue =
   | 'under_attack' | 'under_attack_town' | 'pop_capped' | 'farm_depleted'
   | 'age_up' | 'tech_researched' | 'victory' | 'defeat';
+
+export interface AlertLocation {
+  x: number;
+  y: number;
+  kind: 'under_attack' | 'under_attack_town' | 'farm_depleted';
+}
 
 export interface CueWatcher {
   /** Hit points seen last poll, per owned entity. */
@@ -80,6 +87,10 @@ export interface CueWatcher {
    * exactly the moment a player needs telling.
    */
   hitAt: Map<number, number>;
+  /** Presentation-only alert locations emitted during the latest `pollCues` call. */
+  pendingAlerts: AlertLocation[];
+  /** Most recent alert location for `Space` ("Go to Last Notification"). */
+  lastAlert?: AlertLocation;
   started: boolean;
 }
 
@@ -112,6 +123,8 @@ export const createCueWatcher = (): CueWatcher => ({
   ended: false,
   defeated: false,
   hitAt: new Map(),
+  pendingAlerts: [],
+  lastAlert: undefined,
   started: false,
 });
 
@@ -146,6 +159,8 @@ export function pollCues(
   const ground = (at: { x: number; y: number }): string => `${at.x},${at.y}`;
   const hitAt = new Map<number, number>();
   let attacked: 'under_attack' | 'under_attack_town' | undefined;
+  const pendingAlerts: AlertLocation[] = [];
+  let priorityAlert: AlertLocation | undefined;
 
   for (const entity of state.entities) {
     if (entity.owner !== player) continue;
@@ -160,8 +175,16 @@ export function pollCues(
         // meanwhile is its own alert however loud the first one was.
         if (lastHit === undefined || seconds - lastHit >= ALERT_INTERVAL) {
           // A building being hit is the one worth interrupting for.
-          if (isBuilding(entity.kind)) attacked = 'under_attack_town';
+          const kind = isBuilding(entity.kind) ? 'under_attack_town' : 'under_attack';
+          if (kind === 'under_attack_town') attacked = 'under_attack_town';
           else attacked ??= 'under_attack';
+          if (watcher.started) {
+            const loc: AlertLocation = { x: entity.position.x, y: entity.position.y, kind };
+            pendingAlerts.push(loc);
+            if (!priorityAlert || (kind === 'under_attack_town' && priorityAlert.kind !== 'under_attack_town')) {
+              priorityAlert = loc;
+            }
+          }
         }
       } else if (lastHit !== undefined) {
         hitAt.set(entity.id, lastHit);
@@ -199,6 +222,9 @@ export function pollCues(
       || pendingReseedGrounds.has(ground(entry))) entry.since = seconds;
     else if (seconds - entry.since >= RESEED_GRACE) {
       cues.push('farm_depleted');
+      const loc: AlertLocation = { x: entry.x, y: entry.y, kind: 'farm_depleted' };
+      pendingAlerts.push(loc);
+      if (!priorityAlert) priorityAlert = loc;
       fallow.delete(id);
     }
   }
@@ -208,11 +234,17 @@ export function pollCues(
   if (watcher.started && attacked) cues.push(attacked);
 
   if (watcher.started) {
+    let ageUp = false;
+    let techResearched = false;
     for (const key of self.researched.slice(watcher.researched)) {
-      if (!rulesForPlayer(state, player).technologies[key as TechKey]) continue;
-      cues.push(rulesForPlayer(state, player).technologies[key as TechKey]?.grantsAge !== undefined
-        ? 'age_up' : 'tech_researched');
+      const tech = rulesForPlayer(state, player).technologies[key as TechKey];
+      if (!tech) continue;
+      if (tech.grantsAge !== undefined) ageUp = true;
+      else techResearched = true;
     }
+    // Age-up fanfare takes precedence over simultaneous automatic/secondary tech chimes.
+    if (ageUp) cues.push('age_up');
+    else if (techResearched) cues.push('tech_researched');
     const capped = self.populationCap > 0 && self.population >= self.populationCap;
     if (capped && !watcher.capped) cues.push('pop_capped');
     watcher.capped = capped;
@@ -232,9 +264,146 @@ export function pollCues(
   watcher.fallow = fallow;
   // Rebuilt from what is still standing, so the map does not grow without end.
   watcher.hitAt = hitAt;
+  watcher.pendingAlerts = pendingAlerts;
+  if (priorityAlert) watcher.lastAlert = priorityAlert;
   watcher.researched = self.researched.length;
   watcher.defeated = armySeat(state, player)?.defeated === true;
   watcher.ended = matchOver(state);
   watcher.started = true;
   return cues;
+}
+
+/** Non-wood, non-farm natural resources whose depletion is worth alerting on. */
+export type DepletedResourceKind = 'gold' | 'stone' | 'berries';
+
+/** Cooldown (game seconds) per resource kind so adjacent mines/bushes emptying
+ * together produce one clean notice instead of spamming the HUD. */
+export const RESOURCE_DEPLETED_COOLDOWN = 8;
+
+/** Cooldown (game seconds) per building kind so losing a row of houses or walls
+ * produces one clean notice instead of flooding the HUD. */
+export const BUILDING_DESTROYED_COOLDOWN = 5;
+
+export type WorldAlert =
+  | { kind: 'resource_depleted'; resource: DepletedResourceKind; position: { x: number; y: number } }
+  | { kind: 'building_destroyed'; building: BuildingKind; position: { x: number; y: number } };
+
+export interface WorldAlertWatcher {
+  /** Natural resources actively gathered by `player`'s villagers on the last poll. */
+  workedResources: Map<number, { resource: DepletedResourceKind; position: { x: number; y: number } }>;
+  /** Completed non-farm buildings owned by `player` on the last poll. */
+  buildings: Map<number, { building: BuildingKind; position: { x: number; y: number } }>;
+  /** Last alert time (game seconds) per resource kind. */
+  resourceAlertAt: Map<DepletedResourceKind, number>;
+  /** Last alert time (game seconds) per building kind. */
+  buildingAlertAt: Map<BuildingKind, number>;
+  started: boolean;
+}
+
+export const createWorldAlertWatcher = (): WorldAlertWatcher => ({
+  workedResources: new Map(),
+  buildings: new Map(),
+  resourceAlertAt: new Map(),
+  buildingAlertAt: new Map(),
+  started: false,
+});
+
+function depletionResourceKind(entity: Pick<Entity, 'kind' | 'resourceKind' | 'node'>): DepletedResourceKind | undefined {
+  if (entity.kind !== 'resource') return undefined;
+  if (entity.resourceKind === 'gold') return 'gold';
+  if (entity.resourceKind === 'stone') return 'stone';
+  if (entity.resourceKind === 'food' && entity.node === 'berries') return 'berries';
+  return undefined;
+}
+
+/**
+ * Presentation-only, fog-safe watcher for natural resource depletion (gold,
+ * stone, berries actively gathered by `player`'s own villagers) and completed
+ * own non-farm building destruction.
+ *
+ * - First poll records a silent baseline (resumed snapshots never spam).
+ * - Never alerts on enemy-depleted resources or resources in fog.
+ * - Excludes wood (trees empty constantly) and farms (`farm_depleted` handles
+ *   farms with auto-reseed grace).
+ */
+export function pollWorldAlerts(
+  watcher: WorldAlertWatcher,
+  state: ReadonlyGameState,
+  player: PlayerId,
+  seconds: number,
+): WorldAlert[] {
+  const alerts: WorldAlert[] = [];
+  const livingResourceIds = new Set<number>();
+  const gatherTargetIds = new Set<number>();
+  const buildings = new Map<number, { building: BuildingKind; position: { x: number; y: number } }>();
+
+  for (const entity of state.entities) {
+    if (entity.dead) continue;
+    if (entity.kind === 'resource' && (entity.amount ?? 0) > 0) {
+      livingResourceIds.add(entity.id);
+      continue;
+    }
+    if (entity.owner !== player) continue;
+    if (entity.kind === 'villager' && entity.order.kind === 'gather') {
+      gatherTargetIds.add(entity.order.targetId);
+    } else if (isBuilding(entity.kind) && entity.kind !== 'farm' && entity.buildProgress === undefined) {
+      buildings.set(entity.id, { building: entity.kind, position: { ...entity.position } });
+    }
+  }
+
+  const workedResources = new Map<number, { resource: DepletedResourceKind; position: { x: number; y: number } }>();
+  if (gatherTargetIds.size > 0) {
+    for (const entity of state.entities) {
+      if (entity.dead || (entity.amount ?? 0) <= 0 || !gatherTargetIds.has(entity.id)) continue;
+      const resource = depletionResourceKind(entity);
+      if (!resource) continue;
+      workedResources.set(entity.id, { resource, position: { ...entity.position } });
+    }
+  }
+
+  if (watcher.started) {
+    for (const [id, tracked] of watcher.workedResources) {
+      if (livingResourceIds.has(id)) continue;
+      if (!isTileVisible(state as GameState, player, tracked.position.x, tracked.position.y)) continue;
+      const last = watcher.resourceAlertAt.get(tracked.resource);
+      if (last !== undefined && seconds - last < RESOURCE_DEPLETED_COOLDOWN) continue;
+      watcher.resourceAlertAt.set(tracked.resource, seconds);
+      alerts.push({
+        kind: 'resource_depleted',
+        resource: tracked.resource,
+        position: { ...tracked.position },
+      });
+    }
+
+    for (const [id, tracked] of watcher.buildings) {
+      if (buildings.has(id)) continue;
+      const last = watcher.buildingAlertAt.get(tracked.building);
+      if (last !== undefined && seconds - last < BUILDING_DESTROYED_COOLDOWN) continue;
+      watcher.buildingAlertAt.set(tracked.building, seconds);
+      alerts.push({
+        kind: 'building_destroyed',
+        building: tracked.building,
+        position: { ...tracked.position },
+      });
+    }
+  }
+
+  watcher.workedResources = workedResources;
+  watcher.buildings = buildings;
+  watcher.started = true;
+  return alerts;
+}
+
+/** Human-readable HUD message for a `WorldAlert`. */
+export function formatWorldAlert(
+  alert: WorldAlert,
+  displayName: (kind: BuildingKind) => string,
+): string {
+  if (alert.kind === 'resource_depleted') {
+    if (alert.resource === 'gold') return 'Gold mine depleted.';
+    if (alert.resource === 'stone') return 'Stone mine depleted.';
+    return 'Forage bush depleted.';
+  }
+  // A destroyed, deleted or captured building all just disappear from the list.
+  return `Your ${displayName(alert.building)} was lost!`;
 }

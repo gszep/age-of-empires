@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { idleBadgeBox } from './hud';
+import { idleBadgeBox, minimapDiamondBox } from './hud';
 import { widgetBox } from './layout';
 import type { UiAssets, UiLayout } from './assets';
 
@@ -92,5 +92,29 @@ describe('widget geometry', () => {
     const badge = idleBadgeBox(idle, widgetBox(resources, 'Background', 'IdleWorkers'))!;
     expect(idle).toEqual({ left: 1045, top: 22, width: 70, height: 70 });
     expect(badge).toEqual({ left: 1084.5, top: 59, width: 24, height: 24 });
+  });
+
+  it('keeps topbar strip 52px, centered worker digits, and age-shield above age-bar in style.css', () => {
+    const css = readFileSync(STYLE_CSS, 'utf8');
+    const topbar = css.match(/#topbar-strip\s*\{([^}]*)\}/);
+    expect(topbar).not.toBeNull();
+    expect(topbar![1]).toContain('height: calc(52px * var(--ui-scale))');
+
+    const workers = css.match(/#resource-panel\.placed\s+\.workers\s*\{([^}]*)\}/);
+    expect(workers).not.toBeNull();
+    expect(workers![1]).toContain('align-items: center');
+    expect(workers![1]).toContain('padding-right: calc(3px * var(--ui-scale))');
+
+    const shield = css.match(/#resource-panel\.placed\s+\.age-shield\s*\{([^}]*)\}/);
+    const bar = css.match(/#resource-panel\.placed\s+\.age-bar\s*\{([^}]*)\}/);
+    expect(shield![1]).toContain('z-index: 2');
+    expect(bar![1]).toContain('z-index: 1');
+  });
+
+  it.skipIf(!imported)('matches blanktoppanel height 52 vs blankbottompanel 73 and insets minimapDiamondBox inside MapView', () => {
+    expect(imported!.layouts.blanktoppanel?.viewPort?.height).toBe(52);
+    expect(imported!.layouts.blankbottompanel?.viewPort?.height).toBe(73);
+    const mapView = widgetBox(imported!.layouts.mappanel, 'Background', 'MapView')!;
+    expect(minimapDiamondBox(mapView)).toEqual({ left: 134.5, top: 36, width: 690, height: 372 });
   });
 });

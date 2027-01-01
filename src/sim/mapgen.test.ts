@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checksumState } from './checksum';
-import { FALLBACK_RULES } from './data';
+import { FALLBACK_RULES, OPEN_WATER_TERRAINS, groundAllows, isAnimal, restrictionOf } from './data';
 import { createGame, stepGame } from './game';
 import { ARABIA_BIOMES, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER, TERRAIN_WATER_MEDIUM, beachify, isOpenWater } from './mapgen';
 import { random01, seedFrom } from './random';
@@ -470,6 +470,55 @@ describe('the Windsor footprint', () => {
       return checksumState(state);
     };
     expect(play()).toBe(play());
+  });
+});
+
+describe('Windsor deals no fauna onto water (#328)', () => {
+  // Row 7 lists no water and the deer's row 1 no beach either: a sheep, deer
+  // or boar dealt onto the surveyed Thames can never walk out. The object
+  // pass therefore owes every dealt pair land on both sides of the
+  // unmirrored board, at the opening's full counts.
+  const fauna = (state: GameState) => state.entities.filter(e => isAnimal(e.kind));
+  const tileOf = (state: GameState, e: Entity) =>
+    state.terrain[Math.floor(e.position.y) * state.width + Math.floor(e.position.x)];
+  const onWater = (state: GameState, e: Entity) => OPEN_WATER_TERRAINS.has(tileOf(state, e));
+  const expectOnLand = (state: GameState, seed: number) => {
+    for (const animal of fauna(state)) {
+      expect(onWater(state, animal),
+        `${animal.kind} at ${animal.position.x},${animal.position.y} on water, seed ${seed}`).toBe(false);
+      expect(groundAllows(FALLBACK_RULES, restrictionOf(FALLBACK_RULES, animal), tileOf(state, animal)),
+        `${animal.kind} on ground its row refuses, seed ${seed}`).toBe(true);
+    }
+  };
+
+  it('places the full opening deal on land across seeds', () => {
+    for (const seed of [1, 2, 3, 7, 17, 42, 99, 123, 325, 2024]) {
+      const state = createGame(seed, FALLBACK_RULES, undefined, 'windsor');
+      const animals = fauna(state);
+      // Eight sheep, four deer and two boar a side: nothing dropped to keep
+      // the deal clean, nothing doubled to fill a rejected bank tile.
+      expect(animals.filter(e => e.kind === 'sheep').length, `sheep seed ${seed}`).toBe(16);
+      expect(animals.filter(e => e.kind === 'deer').length, `deer seed ${seed}`).toBe(8);
+      expect(animals.filter(e => e.kind === 'boar').length, `boar seed ${seed}`).toBe(4);
+      expectOnLand(state, seed);
+    }
+  });
+
+  it('deals the same clean fauna in regicide', () => {
+    for (const seed of [1, 2, 325]) {
+      expectOnLand(createGame(seed, FALLBACK_RULES, undefined, 'windsor', 'regicide'), seed);
+    }
+  });
+
+  it('keeps every survey board\'s fauna on ground its row admits', () => {
+    // The land check lives in the object pass all three baked boards share;
+    // senlac and painted-proof survey no water at all, so their deal must be
+    // untouched by it.
+    for (const map of ['senlac', 'painted-proof'] as const) {
+      for (const seed of [1, 2, 3]) {
+        expectOnLand(createGame(seed, FALLBACK_RULES, undefined, map), seed);
+      }
+    }
   });
 });
 
