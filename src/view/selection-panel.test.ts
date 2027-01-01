@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { FALLBACK_RULES } from '../sim/data';
 import { applyCommand, createGame, stepGame } from '../sim/game';
 import type { Entity } from '../sim/types';
 import type { UiAssets, UiLayout } from './assets';
+import { widgetBox } from './layout';
 import {
   Hud,
+  detailBoxBelowProgress,
   formatOwnerCultureLabel,
   formatSelectionHp,
   selectionStatsForEntity,
@@ -274,5 +277,72 @@ describe('selection panel formatting and AoE2:DE layout (#415, #416)', () => {
     expect(html).not.toContain('<img');
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt; (Britons)');
     expect(html).toContain('left:calc(790px * var(--ui-scale));top:calc(130px * var(--ui-scale));width:calc(400px * var(--ui-scale));height:calc(40px * var(--ui-scale));"><div class="object-detail">1/6 garrisoned</div>');
+  });
+
+  it('moves the Market rates detail below the progress row while a trade unit is created, clear of Creating % (#437)', () => {
+    const { hud, selectionPanel } = mountSelectionHud(true);
+    // The exact live rates line the playtest showed colliding with 'Creating 63%'.
+    const rates = 'Buy/Sell: Food 130/70 · Wood 130/70 · Stone 169/91';
+    hud.setSelection({
+      name: 'Market',
+      ownerLabel: 'Frazzle (Britons)',
+      ownerColor: '#3b64ff',
+      hp: 1800,
+      maxHp: 1800,
+      details: [rates],
+      progress: { label: 'Creating 63%', name: 'Trade Cart', fraction: 0.63 },
+    });
+    const html = selectionPanel.innerHTML;
+    // The detail takes its own below-progress row, computed from the same
+    // widget geometry the panel places everything else by.
+    const clip = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'Clipped')!;
+    const progress = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'Progress')!;
+    const status = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'StatusLabel')!;
+    const below = detailBoxBelowProgress(clip, progress)!;
+    expect(html).toContain(
+      `style="left:calc(${below.left}px * var(--ui-scale));top:calc(${below.top}px * var(--ui-scale));`
+      + `width:calc(${below.width}px * var(--ui-scale));height:calc(${below.height}px * var(--ui-scale));"`
+      + '><div class="object-detail below-progress">',
+    );
+    expect(html).toContain(`<div class="object-detail below-progress">${rates}</div>`);
+    // Its band is strictly below the StatusLabel band and the first queue row,
+    // so 'Creating 63% / Trade Cart' and the rates line can never share one.
+    expect(below.top).toBeGreaterThanOrEqual(status.top + status.height);
+    expect(below.top).toBeGreaterThanOrEqual(progress.top + progress.height + 4 + 70);
+    // It spans to the Clipped right edge, wide enough that the long line fits
+    // where the 400 px stance box overflowed leftward into the status column.
+    expect(below.left + below.width).toBe(clip.left + clip.width);
+    expect(below.width).toBeGreaterThan(
+      widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'ObjectOwnerStance')!.width,
+    );
+    // The status label keeps its own row, and the stale stance box is not used.
+    expect(html).toContain('<div class="progress-label training-status">Creating 63%<br>Trade Cart</div>');
+    expect(html).not.toContain('left:calc(790px');
+  });
+
+  it('keeps the reference stance placement for details while nothing is in progress', () => {
+    const { hud, selectionPanel } = mountSelectionHud(true);
+    const rates = 'Buy/Sell: Food 130/70 · Wood 130/70 · Stone 169/91';
+    hud.setSelection({
+      name: 'Market',
+      ownerLabel: 'Frazzle (Britons)',
+      ownerColor: '#3b64ff',
+      hp: 1800,
+      maxHp: 1800,
+      details: [rates],
+    });
+    const html = selectionPanel.innerHTML;
+    expect(html).not.toContain('below-progress');
+    // StatusLabel is empty without a progress, so the stance row is collision-free.
+    expect(html).toContain(`<div class="object-detail">${rates}</div>`);
+    expect(html).toContain('left:calc(790px * var(--ui-scale))');
+    expect(html).not.toContain('progress-label');
+  });
+
+  it('insets the placed ObjectHealth number from the parchment left stone border (#437)', () => {
+    const css = readFileSync('src/view/style.css', 'utf8');
+    const rule = css.match(/#selection-panel\.placed\s+\.object-hp\s*\{([^}]*)\}/);
+    expect(rule).not.toBeNull();
+    expect(rule![1]).toContain('padding-left: calc(8px * var(--ui-scale))');
   });
 });

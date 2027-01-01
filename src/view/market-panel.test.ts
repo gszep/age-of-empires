@@ -5,7 +5,9 @@ import { marketQuote } from '../sim/market';
 import type { Entity, GameState } from '../sim/types';
 import { placeCommands } from './command-grid';
 import { matchEnabledCommandHotkey } from './command-help';
-import { Hud } from './hud';
+import { detailBoxBelowProgress, Hud } from './hud';
+import { widgetBox } from './layout';
+import type { UiAssets, UiLayout } from './assets';
 import { playerFor } from '../sim/army-teams';
 import {
   buildMarketCommandButtons,
@@ -174,6 +176,76 @@ function mountCommandGridHud() {
   return { hud, commandGrid };
 }
 
+/** The shipped command-panel geometry numbers (see selection-panel.test.ts):
+ * StatusLabel and Progress are the rows a live training writes into. */
+const COMMAND_PANEL_LAYOUT: UiLayout = {
+  viewPort: { xorigin: 0, yorigin: 0, width: 2404, height: 413 },
+  widgets: [
+    {
+      Name: 'BackgroundRight',
+      ViewPort: { alignment: 'TopRight', xorigin: 0, yorigin: 0, width: 1888, height: 413 },
+      ChildWidgets: [
+        {
+          Name: 'Clipped',
+          ViewPort: { alignment: 'TopLeft', xorigin: 10, yorigin: 70, width: 1300, height: 400 },
+          ChildWidgets: [
+            { Name: 'ObjectName', ViewPort: { alignment: 'CentreLeft', xorigin: 58, yorigin: 44, width: 500, height: 42 } },
+            { Name: 'ObjectImage', ViewPort: { alignment: 'TopLeft', xorigin: 60, yorigin: 60, width: 120, height: 120 } },
+            { Name: 'HPProgress', ViewPort: { alignment: 'TopLeft', xorigin: 62, yorigin: 184, width: 116, height: 10 } },
+            { Name: 'ObjectHealth', ViewPort: { alignment: 'CentreLeft', xorigin: 55, yorigin: 225, width: 200, height: 40 } },
+            { Name: 'ObjectOwnerNameCulture', ViewPort: { alignment: 'CentreLeft', xorigin: 380, yorigin: 44, width: 800, height: 40 } },
+            { Name: 'ObjectOwnerStance', ViewPort: { alignment: 'CentreLeft', xorigin: 780, yorigin: 80, width: 400, height: 40 } },
+            { Name: 'ObjectStats', Anchor: { xorigin: 190, yorigin: 60 } },
+            { Name: 'StatusLabel', ViewPort: { alignment: 'TopLeft', xorigin: 480, yorigin: 60, width: 480, height: 128 } },
+            { Name: 'Progress', ViewPort: { alignment: 'TopLeft', xorigin: 400, yorigin: 135, width: 280, height: 20 } },
+            { Name: 'QueueButtons', Anchor: { xorigin: 0, yorigin: 0 } },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+function mountPlacedSelectionHud() {
+  vi.stubGlobal('document', { createElement: (tag: string) => new CmdDomStub(tag) });
+  const root = new CmdDomStub('div');
+  root.id = 'hud';
+  const panel = new CmdDomStub('div');
+  panel.id = 'selection-panel';
+  const selectionContent = new CmdDomStub('div');
+  selectionContent.id = 'selection-content';
+  const trainingActive = new CmdDomStub('div');
+  trainingActive.id = 'training-active';
+  const trainingQueue = new CmdDomStub('div');
+  trainingQueue.id = 'training-queue';
+  panel.append(selectionContent, trainingActive, trainingQueue);
+  root.append(panel);
+
+  const ui = {
+    base: '/imported/aoe2/ui/',
+    materials: {},
+    icons: { Buildings: {}, Units: {}, Techs: {} },
+    layouts: { commandpanel: COMMAND_PANEL_LAYOUT },
+  } as unknown as UiAssets;
+
+  const hud = Object.create(Hud.prototype) as Hud;
+  Object.assign(hud as unknown as Record<string, unknown>, {
+    root,
+    ui,
+    selectionPanel: selectionContent,
+    lastSelectionIdentity: '',
+    lastQueueSignature: '',
+    commandTooltip: { hide: () => {} },
+    callbacks: {
+      onSound: () => {},
+      onCancelTraining: () => {},
+      onCancelResearch: () => {},
+      onSelectMember: () => {},
+    },
+  });
+  return { hud, selectionContent, ui };
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Shift-500 batch trading', () => {
@@ -307,5 +379,54 @@ describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Sh
     expect(matchEnabledCommandHotkey(buttons1, {
       key: 'X', code: 'KeyX', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false,
     })).toBeUndefined();
+  });
+
+  it('renders the live rates summary below the trade progress row, never across Creating % (#437)', () => {
+    const { state } = marketFixture();
+    const rates = formatMarketRatesSummary(state, 1);
+    expect(rates).toBe('Buy/Sell: Food 130/70 · Wood 130/70 · Stone 169/91');
+
+    const { hud, selectionContent, ui } = mountPlacedSelectionHud();
+    hud.setSelection({
+      name: 'Market',
+      ownerLabel: 'Player 1 (Britons)',
+      ownerColor: '#4da6ff',
+      hp: 1800,
+      maxHp: 1800,
+      details: [rates],
+      progress: { label: 'Creating 63%', name: 'Trade Cart', fraction: 0.63 },
+    });
+
+    const html = selectionContent.innerHTML;
+    // The exact line the playtest showed colliding with 'Creating 63%' now has
+    // its own below-progress row.
+    expect(html).toContain(`<div class="object-detail below-progress">${rates}</div>`);
+    // Placed below the Progress bar and the first queue row, reaching the
+    // Clipped right edge, so it never enters StatusLabel's band.
+    const clip = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'Clipped')!;
+    const progress = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'Progress')!;
+    const status = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'StatusLabel')!;
+    const below = detailBoxBelowProgress(clip, progress)!;
+    expect(below.top).toBeGreaterThanOrEqual(status.top + status.height);
+    expect(below.top).toBeGreaterThanOrEqual(progress.top + progress.height + 4 + 70);
+    expect(below.left + below.width).toBe(clip.left + clip.width);
+    expect(html).toContain('top:calc(301px * var(--ui-scale))');
+    expect(html).toContain('Creating 63%<br>Trade Cart');
+    expect(html).not.toContain('left:calc(790px');
+
+    // Without a live progress the reference stance placement stands (the
+    // StatusLabel row is empty, so no collision there).
+    hud.setSelection({
+      name: 'Market',
+      ownerLabel: 'Player 1 (Britons)',
+      ownerColor: '#4da6ff',
+      hp: 1800,
+      maxHp: 1800,
+      details: [rates],
+    });
+    const idleHtml = selectionContent.innerHTML;
+    expect(idleHtml).not.toContain('below-progress');
+    expect(idleHtml).toContain(`<div class="object-detail">${rates}</div>`);
+    expect(idleHtml).toContain('left:calc(790px * var(--ui-scale))');
   });
 });
