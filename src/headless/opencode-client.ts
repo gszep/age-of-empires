@@ -186,6 +186,13 @@ function textOf(raw: unknown): string {
   return text;
 }
 
+function reasoningOf(raw: unknown): string | undefined {
+  const data = typeof raw === 'object' && raw !== null ? (raw as { data?: unknown }).data : undefined;
+  const reasoning = typeof data === 'object' && data !== null ? (data as { reasoning?: unknown }).reasoning : undefined;
+  if (typeof reasoning !== 'string' || !reasoning) return undefined;
+  return reasoning.length <= MAX_REPLY_TEXT ? reasoning : reasoning.slice(0, MAX_REPLY_TEXT);
+}
+
 export interface OpenCodeCallOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -198,6 +205,8 @@ export interface OpenCodeGenerationOptions extends OpenCodeCallOptions {
    * fulfills or rejects; carries neither its payload nor its error.
    */
   onTransportStart?: (settlement: Promise<void>) => void;
+  /** Optional sanitized model reasoning/thinking observer (#402). */
+  onReasoning?: (reasoning: string) => void;
 }
 
 export async function callTransport<T>(
@@ -290,6 +299,10 @@ export class OpenCodeClient {
       timeoutMs,
       options.signal,
     );
+    const reasoning = reasoningOf(raw);
+    if (reasoning && options.onReasoning) {
+      try { options.onReasoning(reasoning); } catch { /* observer only */ }
+    }
     return textOf(raw);
   }
 }

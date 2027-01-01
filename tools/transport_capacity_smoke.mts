@@ -1,6 +1,6 @@
 /** #251: real boarding clicks and HUD occupancy for loaded rams. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, blockImported } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, blockImported } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { updateVisibility } from '../src/sim/visibility.ts';
@@ -40,7 +40,8 @@ const server = await startServer({ plugins: [{
     assert(code.includes('let paused = false;'));
     return code.replace('let paused = false;', 'let paused = true;');
   },
-}], port: 5277 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage(); await page.setViewport({ width: 1280, height: 800 });
@@ -48,7 +49,7 @@ try {
   const handle = await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
   const errors: string[] = []; page.on('pageerror', e => errors.push(String(e)));
-  await page.goto('http://127.0.0.1:5277/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.removeScriptToEvaluateOnNewDocument(handle.identifier);
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert.equal((await query({ type: 'sim' })).tick, state.tick);

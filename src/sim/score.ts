@@ -3,7 +3,7 @@
 import { isBuilding, isUnit, type Cost } from './data';
 import { buildingRulesForEntity, unitRulesForEntity } from './rules';
 import type { DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState } from './types';
-import { seatValue } from './army-teams';
+import { hasSeat, occupiedSeats, seatRecords, seatValue } from './army-teams';
 
 export interface ScoreBreakdown {
   military: number;
@@ -17,8 +17,11 @@ export interface ScoreBreakdown {
  * ids are sparse and independent of player ids. No extra snapshot state. */
 export function teamScores(state: ReadonlyGameState): Partial<Record<number, number>> {
   const totals: Partial<Record<number, number>> = {};
-  if (state.armies) for (const { id, team } of state.armies.seats) {
-    totals[team] = (totals[team] ?? 0) + calculateScore(state, id).total;
+  if (state.armies) {
+    const scores = calculateAllScores(state);
+    for (const { id, team } of state.armies.seats) {
+      totals[team] = (totals[team] ?? 0) + scores[id].total;
+    }
   }
   return totals;
 }
@@ -47,13 +50,20 @@ export function assetScore(state: ReadonlyGameState, entity: DeepReadonly<Entity
   return cost / 5;
 }
 
+function sumExplored(tiles: readonly number[]): number {
+  let sum = 0;
+  for (let i = 0, n = tiles.length; i < n; i++) sum += tiles[i];
+  return sum;
+}
+
 export function calculateScore(state: ReadonlyGameState, player: PlayerId): ScoreBreakdown {
   const p = seatValue(state.players, player);
   let economy = resourceValue(p) / 10;
   let society = 0;
   let military = p.scoreKilledValue ?? 0;
   const visit = (entities: readonly DeepReadonly<Entity>[]) => {
-    for (const entity of entities) {
+    for (let i = 0, n = entities.length; i < n; i++) {
+      const entity = entities[i];
       if (entity.dead) continue;
       if (entity.owner === player) {
         const value = assetScore(state, entity);
@@ -67,10 +77,51 @@ export function calculateScore(state: ReadonlyGameState, player: PlayerId): Scor
     }
   };
   visit(state.entities);
-  const explored = seatValue(state.visibility, player).explored.reduce((sum, tile) => sum + tile, 0);
+  const explored = sumExplored(seatValue(state.visibility, player).explored);
+  const area = state.width * state.height;
   const technology = (p.scoreSpentOnResearch ?? 0) / 5
-    + (state.width * state.height > 0 ? explored * 1000 / (state.width * state.height) : 0);
+    + (area > 0 ? explored * 1000 / area : 0);
   // Retain fractions internally; only the public total is displayed as an
   // integer. Native rounding remains uncalibrated (see ledger).
   return { military, economy, technology, society, total: Math.floor(military + economy + technology + society) };
+}
+
+/** Single-pass multi-seat scoring (#386): visits the world entity list once in
+ * exact depth-first order so every seat's IEEE-754 accumulator sequence is
+ * bit-for-bit identical to calling `calculateScore(state, seat)` individually. */
+export function calculateAllScores(state: ReadonlyGameState): Record<PlayerId, ScoreBreakdown> {
+  const seats = occupiedSeats(state);
+  const economy: Partial<Record<PlayerId, number>> = {};
+  const society: Partial<Record<PlayerId, number>> = {};
+  const military: Partial<Record<PlayerId, number>> = {};
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i];
+    const p = seatValue(state.players, seat);
+    economy[seat] = resourceValue(p) / 10;
+    society[seat] = 0;
+    military[seat] = p.scoreKilledValue ?? 0;
+  }
+  const visit = (entities: readonly DeepReadonly<Entity>[]) => {
+    for (let i = 0, n = entities.length; i < n; i++) {
+      const entity = entities[i];
+      if (entity.dead) continue;
+      const owner = entity.owner;
+      if (owner !== 0 && hasSeat(state.players, owner)) {
+        const value = assetScore(state, entity);
+        if (entity.scoreConverted) military[owner] = military[owner]! + value;
+        else if (entity.kind === 'castle' || entity.kind === 'wonder') society[owner] = society[owner]! + value;
+        else economy[owner] = economy[owner]! + value;
+      }
+      if (entity.garrison) visit(entity.garrison);
+    }
+  };
+  visit(state.entities);
+  const area = state.width * state.height;
+  return seatRecords(seats, seat => {
+    const p = seatValue(state.players, seat);
+    const exp = sumExplored(seatValue(state.visibility, seat).explored);
+    const tech = (p.scoreSpentOnResearch ?? 0) / 5 + (area > 0 ? exp * 1000 / area : 0);
+    const mil = military[seat]!, eco = economy[seat]!, soc = society[seat]!;
+    return { military: mil, economy: eco, technology: tech, society: soc, total: Math.floor(mil + eco + tech + soc) };
+  });
 }

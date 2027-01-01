@@ -1,6 +1,9 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { actionFor, unresolvedAsks, verifyHarnessReceipt, verifyAgentRouting } from './unattended_preflight.mjs';
+import {
+  actionFor, unresolvedAsks, verifyHarnessReceipt, verifyAgentRouting,
+  verifyInteractiveNativeObserver, STEAM_PROFILE_SAMPLE, STEAM_INSTALL_SAMPLE,
+} from './unattended_preflight.mjs';
 import { harnessFingerprint, harnessInputs } from './harness-safeguards.mjs';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -55,7 +58,9 @@ test('resolved routing rejects expensive fallback, nested delegation and lost so
     id, mode: id === 'orchestrator' ? 'primary' : 'subagent', model: { providerID, id: model },
     permissions: [
       { action: '*', resource: '*', effect: 'allow' },
+      { action: 'external_directory', resource: '*', effect: 'deny' },
       { action: 'edit', resource: '/owned/*', effect: 'deny' },
+      { action: 'edit', resource: '*/steamapps/common/AoE2DE/*', effect: 'deny' },
       { action: 'read', resource: '*.env', effect: 'deny' },
       { action: 'subagent', resource: '*', effect: 'deny' },
       ...(id === 'orchestrator' ? ['worker', 'escalation', 'reviewer'].map(resource => ({ action: 'subagent', resource, effect: 'allow' })) : []),
@@ -72,6 +77,45 @@ test('resolved routing rejects expensive fallback, nested delegation and lost so
   const unsafe = structuredClone(routing);
   unsafe[2].permissions.push({ action: 'edit', resource: '*', effect: 'allow' });
   assert.throws(() => verifyAgentRouting(unsafe, source), /owned sources/);
+  const leakedProfile = structuredClone(routing);
+  leakedProfile[0].permissions.push({ action: 'external_directory', resource: '*Age of Empires 2 DE*', effect: 'allow' });
+  assert.throws(() => verifyAgentRouting(leakedProfile, source), /personal Steam profile/);
+  const askedProfile = structuredClone(routing);
+  askedProfile[0].permissions.push({ action: 'external_directory', resource: '*Age of Empires 2 DE*', effect: 'ask' });
+  assert.throws(() => verifyAgentRouting(askedProfile, source), /unresolved permission prompts/);
+  const delegatesObserver = structuredClone(routing);
+  delegatesObserver[0].permissions.push({ action: 'subagent', resource: 'native-observer', effect: 'allow' });
+  assert.throws(() => verifyAgentRouting(delegatesObserver, source), /native-observer/);
+});
+
+test('interactive native-observer preserves explicit Steam profile consent without blanket access (#385)', () => {
+  const source = '/owned/dat/source.json';
+  const observer = {
+    id: 'native-observer',
+    mode: 'primary',
+    permissions: [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'external_directory', resource: '*', effect: 'deny' },
+      { action: 'edit', resource: '/owned/*', effect: 'deny' },
+      { action: 'edit', resource: '*/steamapps/common/AoE2DE/*', effect: 'deny' },
+      { action: 'subagent', resource: '*', effect: 'deny' },
+      { action: 'external_directory', resource: '*Age of Empires 2 DE/*', effect: 'ask' },
+    ],
+  };
+  verifyInteractiveNativeObserver([observer], source);
+  assert.equal(actionFor(observer.permissions, 'external_directory', STEAM_PROFILE_SAMPLE), 'ask');
+  assert.equal(actionFor(observer.permissions, 'external_directory', STEAM_INSTALL_SAMPLE), 'deny');
+
+  const blanketAllow = structuredClone(observer);
+  blanketAllow.permissions.push({ action: 'external_directory', resource: '*Age of Empires 2 DE/*', effect: 'allow' });
+  assert.throws(() => verifyInteractiveNativeObserver([blanketAllow], source), /ask, never allow/);
+
+  const asSubagent = { ...structuredClone(observer), mode: 'subagent' };
+  assert.throws(() => verifyInteractiveNativeObserver([asSubagent], source), /primary-only/);
+
+  const allowsInstall = structuredClone(observer);
+  allowsInstall.permissions.push({ action: 'external_directory', resource: '*/steamapps/common/AoE2DE/*', effect: 'allow' });
+  assert.throws(() => verifyInteractiveNativeObserver([allowsInstall], source), /Steam game-install/);
 });
 
 test('enforcement evidence expires on guard, plugin, fixture, wait, preflight, config or CLI changes', () => {

@@ -165,7 +165,9 @@ function reply(messages: SessionMessageInfo[], userID: string, agent: string, mo
     throw new OpenCodeError(code, 'Session generation failed');
   }
   if (idle.outcome !== 'succeeded' || answer.finish !== 'stop') refuse();
-  return { data: { text: answer.content.filter(part => part.type === 'text').map(part => part.text).join('') } };
+  const text = answer.content.filter(part => part.type === 'text').map(part => part.text).join('');
+  const reasoning = answer.content.filter(part => part.type === 'reasoning').map(part => part.text).join('');
+  return { data: { text, ...(reasoning ? { reasoning } : {}) } };
 }
 
 /** One new location and one single-turn session. Never inherit repository

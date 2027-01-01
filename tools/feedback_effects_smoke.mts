@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import type { Browser } from 'puppeteer';
 import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
@@ -17,7 +17,8 @@ import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 
 const port = 5235;
 const fallback = process.env.OPEN_FALLBACK === '1';
-const published = fallback ? undefined : process.env.OWNED_PUBLIC;
+const defaultPublic = existsSync(`${root}public/imported/aoe2/manifest.json`) ? `${root}public` : undefined;
+const published = fallback ? undefined : (process.env.OWNED_PUBLIC ?? defaultPublic);
 assert(fallback || published, 'set OPEN_FALLBACK=1 or OWNED_PUBLIC');
 const source = !fallback && process.env.FEEDBACK_SOURCE === '1';
 const manifest = published ? JSON.parse(readFileSync(`${published}/imported/aoe2/manifest.json`, 'utf8')) : undefined;
@@ -129,7 +130,7 @@ try {
   await page.evaluateOnNewDocument('globalThis.__name = f => f');
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'networkidle0', timeout: 120000 });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function' && (window as any).__feedback.updates > 0);
   const query = async (q: object): Promise<any> => {
     const response = await fetch(`http://127.0.0.1:${port}/__debug`, { method: 'POST', body: JSON.stringify(q) });

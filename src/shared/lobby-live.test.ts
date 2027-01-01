@@ -497,8 +497,10 @@ describe('private live lobby host', () => {
     await h.until(() => h.last('view'));
     await g.client.until(() => g.client.last('view'));
     await h.until(() => new Set(decided).size === 3);
+    // Living owned entities only: a deleted sheep leaves a zero-HP harvestable
+    // carcass with owner===seat that cannot be deleted again and does not block defeat.
     const everything = (view: Of<'view'>, seat: number) =>
-      view.view.entities.filter(entity => entity.owner === seat).map(entity => entity.id);
+      view.view.entities.filter(entity => entity.owner === seat && entity.hp > 0).map(entity => entity.id);
 
     // Conquest through the public command surface: seat 1 deletes all it owns.
     // Re-issue only if a nearby herdable flips ownership in the ticks between

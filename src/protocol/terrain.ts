@@ -7,20 +7,37 @@ import { seatValue } from '../sim/army-teams';
  */
 export function observedTerrain(state: ReadonlyGameState, player: PlayerId): TerrainRun[][] {
   seatValue(state.players, player);
-  const rows: TerrainRun[][] = [];
+  const width = state.width;
+  const height = state.height;
+  const rows: TerrainRun[][] = new Array(height);
   const explored = seatValue(state.visibility, player).explored;
-  for (let y = 0; y < state.height; y++) {
+  const terrainGrid = state.terrain;
+  const elevationGrid = state.elevation;
+  for (let y = 0; y < height; y++) {
     const row: TerrainRun[] = [];
-    for (let x = 0; x < state.width; x++) {
-      const index = y * state.width + x;
-      const known = explored[index] && state.terrain[index] !== undefined;
-      const terrain = known ? state.terrain[index] : -1;
-      const height = known ? state.elevation?.[index] ?? 0 : -1;
-      const previous = row[row.length - 1];
-      if (previous && previous[1] === terrain && previous[2] === height) previous[0]++;
-      else row.push([1, terrain, height]);
+    if (width > 0) {
+      const rowOffset = y * width;
+      const k0 = explored[rowOffset] && terrainGrid[rowOffset] !== undefined;
+      let runLen = 1;
+      let runTerrain = k0 ? terrainGrid[rowOffset] : -1;
+      let runHeight = k0 ? (elevationGrid ? (elevationGrid[rowOffset] ?? 0) : 0) : -1;
+      for (let x = 1; x < width; x++) {
+        const index = rowOffset + x;
+        const known = explored[index] && terrainGrid[index] !== undefined;
+        const terrain = known ? terrainGrid[index] : -1;
+        const level = known ? (elevationGrid ? (elevationGrid[index] ?? 0) : 0) : -1;
+        if (terrain === runTerrain && level === runHeight) {
+          runLen++;
+        } else {
+          row.push([runLen, runTerrain, runHeight]);
+          runLen = 1;
+          runTerrain = terrain;
+          runHeight = level;
+        }
+      }
+      row.push([runLen, runTerrain, runHeight]);
     }
-    rows.push(row);
+    rows[y] = row;
   }
   return rows;
 }

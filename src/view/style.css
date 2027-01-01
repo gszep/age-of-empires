@@ -40,6 +40,75 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   background-repeat: repeat-x; background-size: auto 100%;
   pointer-events: none;
 }
+#spectator-bar {
+  top: calc(10px * var(--ui-scale));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  max-width: min(92vw, 920px);
+  padding: 5px 12px;
+  background: rgba(16, 13, 9, 0.92);
+  border: 1px solid rgba(186, 152, 86, 0.82);
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.72);
+  font-size: clamp(11px, calc(26px * var(--text-scale)), 14px);
+  font-variant-numeric: tabular-nums;
+}
+#spectator-bar[hidden] { display: none !important; }
+.spectator-badge {
+  color: #ffd966;
+  font-weight: bold;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.88em;
+}
+.spectator-seats {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.spectator-seat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.spectator-seat-name { font-weight: bold; text-shadow: 0 1px 2px #000; }
+.spectator-seat-meta { color: #e8dcbc; }
+.spectator-seat-ai {
+  font-size: 0.88em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #d8c89e;
+}
+.spectator-seat-ai[data-phase="requesting"] { color: #ffe082; border: 1px solid rgba(255, 217, 102, 0.55); }
+.spectator-seat-ai[data-phase="failed"] { color: #ffaba2; border: 1px solid rgba(226, 83, 75, 0.65); }
+.spectator-vs { color: #9c8f73; font-size: 0.9em; }
+.spectator-perspectives {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+#hud #spectator-bar .spectator-perspectives button {
+  padding: 2px 8px;
+  border: 1px solid rgba(178, 146, 84, 0.65);
+  border-radius: 3px;
+  background: rgba(42, 34, 21, 0.9);
+  color: #f3ead2;
+  font-size: 0.92em;
+  font-weight: bold;
+}
+#hud #spectator-bar .spectator-perspectives button:hover { filter: brightness(1.2); }
+#hud #spectator-bar .spectator-perspectives button.active {
+  background: #8a6d2f;
+  border-color: #ffd966;
+  color: #fff8e3;
+}
 #resource-panel {
   top: 0; left: 0;
   width: calc(1750px * var(--ui-scale));

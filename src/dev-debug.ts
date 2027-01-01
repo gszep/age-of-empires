@@ -19,10 +19,11 @@ import { gameTimeSeconds, queuedCount } from './sim/game';
 import { checksumState } from './sim/checksum';
 import { synchronizationHash } from './shared/checksum';
 import type { CommandResult } from './sim/game';
-import type { Command, Entity, GameState, Point } from './sim/types';
+import type { Command, Entity, GameState, Point, ReadonlyGameState } from './sim/types';
 import { colorStats, type ColorStats, edgeWidth, lumaProfile, matchCount } from './dev-debug-stats';
-import { worldToIso, TILE_W } from './view/iso';
+import { TILE_W } from './view/iso';
 import { WALL_JOINT, WALL_POST, WALL_RUN_X, WALL_RUN_Y, wallShape } from './view/sprites';
+import { elevatedWorldToIso } from './view/world';
 import type { ContentAssets } from './view/assets';
 
 export interface DebugContext {
@@ -92,6 +93,27 @@ export function spriteTextureStats(assets?: Pick<ContentAssets, 'spriteResidency
   return { resident: stats?.pages ?? 0, bytes: stats?.bytes ?? 0, compressed, png };
 }
 
+/**
+ * Canvas-relative CSS-pixel position of a world point, including interpolated
+ * terrain elevation so `entities[].screen` and `entityRect` match `lookAt`,
+ * `isOnScreen`, `screenToWorld`, selection markers, and `applyFrame(..., raise)`.
+ */
+export function worldPointToScreen(
+  state: Pick<ReadonlyGameState, 'width' | 'height'> & { readonly elevation?: ArrayLike<number> },
+  x: number,
+  y: number,
+  center: Point,
+  zoom: number,
+  clientWidth: number,
+  clientHeight: number,
+): Point {
+  const iso = elevatedWorldToIso(state as ReadonlyGameState, x, y);
+  return {
+    x: (iso.x - center.x) * zoom + clientWidth / 2,
+    y: -(iso.y - center.y) * zoom + clientHeight / 2,
+  };
+}
+
 export function installDebug(context: DebugContext): void {
   const hot = import.meta.hot!;
   // A page-local probe cannot accidentally measure another tab on the shared host.
@@ -110,13 +132,11 @@ export function installDebug(context: DebugContext): void {
   /** Canvas-relative CSS-pixel position of a world point. */
   function toScreen(x: number, y: number): Point {
     const canvas = context.renderer.domElement;
-    const center = context.cameraCenter();
-    const zoom = context.zoom();
-    const iso = worldToIso(x, y);
-    return {
-      x: (iso.x - center.x) * zoom + canvas.clientWidth / 2,
-      y: -(iso.y - center.y) * zoom + canvas.clientHeight / 2,
-    };
+    return worldPointToScreen(
+      context.game(), x, y,
+      context.cameraCenter(), context.zoom(),
+      canvas.clientWidth, canvas.clientHeight,
+    );
   }
 
   function describeEntity(entity: Entity): Record<string, unknown> {

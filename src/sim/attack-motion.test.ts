@@ -1,10 +1,11 @@
 import { expect, it } from 'vitest';
 import { applyCommand, createGame, stepGame, swingSeconds } from './game';
 import { FALLBACK_RULES, isBuilding } from './data';
+import { MotionAuditor } from './motion-audit';
 import { buildingRulesFor, unitRulesFor } from './rules';
 import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
-import type { BuildingKind, Entity, GameState } from './types';
+import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
 
 function chase(kind: 'scout-cavalry' | 'archer' = 'scout-cavalry') {
   const state = createGame(91);
@@ -326,4 +327,221 @@ it('building tolerance does not bypass a ranged minimum-range hold', () => {
   expect(attacker.attackWindup).toBeUndefined();
   expect(attacker.attackCooldown).toBe(7);
   expect(target.hp).toBe(1);
+});
+
+function flatArena(seed = 376) {
+  const rules = structuredClone(FALLBACK_RULES);
+  rules.technologies.ballistics = {
+    ...rules.technologies.loom,
+    effects: [{ unit: 'arrow', attribute: 'leadsTarget', operation: 'set', amount: 1 }],
+  };
+  const state = createGame(seed, rules);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  for (const player of [1, 2] as const) {
+    state.visibility[player].explored.fill(1);
+    state.players[player].age = 3;
+    state.players[player].researched.push('ballistics');
+  }
+  state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 15.5, y: 15.5 };
+  state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 104.5, y: 104.5 };
+  return state;
+}
+
+function spawnUnit(state: GameState, kind: UnitKind, owner: PlayerId | 0, x: number, y: number, hp?: number): Entity {
+  const stats = owner === 0 ? state.rules.units[kind] : unitRulesFor(state, owner, kind);
+  const entity: Entity = {
+    id: state.nextId++,
+    kind,
+    owner,
+    position: { x, y },
+    hp: hp ?? stats.hp,
+    maxHp: hp ?? stats.hp,
+    radius: stats.radius,
+    activity: 'idle',
+    order: { kind: 'idle' },
+    ...(stats.foodAmount !== undefined ? { resourceKind: 'food', amount: stats.foodAmount } : {}),
+  };
+  state.entities.push(entity);
+  return entity;
+}
+
+it.each([
+  // Melee infantry & siege
+  { family: 'melee', kind: 'militia' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: true },
+  { family: 'melee', kind: 'man-at-arms' as UnitKind, attackerOwner: 2 as PlayerId, fleeing: true },
+  { family: 'melee', kind: 'pikeman' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: false },
+  { family: 'melee', kind: 'battering-ram' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: false },
+  // Ranged infantry & siege
+  { family: 'ranged', kind: 'archer' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: true },
+  { family: 'ranged', kind: 'crossbowman' as UnitKind, attackerOwner: 2 as PlayerId, fleeing: true },
+  { family: 'ranged', kind: 'skirmisher' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: false },
+  { family: 'ranged', kind: 'mangonel' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: false },
+  { family: 'ranged', kind: 'scorpion' as UnitKind, attackerOwner: 2 as PlayerId, fleeing: false },
+  // Cavalry (both seat orders, including P1 fast cavalry overtaking fleeing P2 target)
+  { family: 'cavalry', kind: 'scout-cavalry' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: true },
+  { family: 'cavalry', kind: 'light-cavalry' as UnitKind, attackerOwner: 2 as PlayerId, fleeing: true },
+  { family: 'cavalry', kind: 'knight' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: true },
+  { family: 'cavalry', kind: 'cavalry-archer' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: true },
+  // Villager fighting (melee against fleeing/standing enemy, including with carried load)
+  { family: 'villager-fight', kind: 'villager' as UnitKind, attackerOwner: 1 as PlayerId, fleeing: false },
+  { family: 'villager-fight-fleeing', kind: 'villager' as UnitKind, attackerOwner: 2 as PlayerId, fleeing: true },
+])('$family ($kind, P$attackerOwner, fleeing=$fleeing) deals damage with zero sim displacement during windup/swing', ({
+  family, kind, attackerOwner, fleeing,
+}) => {
+  const state = flatArena(376 + attackerOwner);
+  const defenderOwner: PlayerId = attackerOwner === 1 ? 2 : 1;
+  const stats = unitRulesFor(state, attackerOwner, kind);
+  const range = stats.range ?? 0;
+  const gap = Math.max(1.4, range + (stats.minRange ?? 0) + 1.4);
+  // Insert in player order so P1 updates before P2 and P2 updates after P1.
+  const first = attackerOwner === 1
+    ? spawnUnit(state, kind, 1, 45.5, 60.5)
+    : spawnUnit(state, 'villager', 1, 45.5 + gap, 60.5, 200);
+  const second = attackerOwner === 1
+    ? spawnUnit(state, 'villager', 2, 45.5 + gap, 60.5, 200)
+    : spawnUnit(state, kind, 2, 45.5, 60.5);
+  const attacker = attackerOwner === 1 ? first : second;
+  const target = attackerOwner === 1 ? second : first;
+  if (family.startsWith('villager-fight')) {
+    attacker.carrying = { kind: 'wood', amount: 5, task: 'lumberjack', node: 'tree' };
+  }
+  // Make faster fleeing villager slightly slower than villager fighter so pursuit lands multiple hits.
+  if (family === 'villager-fight-fleeing') {
+    state.rules.units.villager.speed = 0.8;
+    target.kind = 'battering-ram';
+    target.radius = state.rules.units['battering-ram'].radius;
+  }
+  updateVisibility(state);
+  if (fleeing) {
+    expect(applyCommand(state, {
+      kind: 'order', player: defenderOwner, entityIds: [target.id], target: { x: 105.5, y: 60.5 },
+    }).ok).toBe(true);
+  }
+  expect(applyCommand(state, {
+    kind: 'order', player: attackerOwner, entityIds: [attacker.id], target: target.position, targetId: target.id,
+  }).ok).toBe(true);
+
+  const auditor = new MotionAuditor(state);
+  let attackTicks = 0;
+  let walkTicks = 0;
+  const initialHp = target.hp;
+  for (let tick = 0; tick < 360 && !target.dead && target.hp > initialHp - 15; tick++) {
+    const before = { ...attacker.position };
+    const beforeWindup = attacker.attackWindup;
+    const nextProjectileId = state.nextId;
+    auditor.step();
+    const moved = Math.hypot(attacker.position.x - before.x, attacker.position.y - before.y) > 1e-9;
+    if (attacker.activity === 'attacking') {
+      attackTicks++;
+      expect(moved, `${kind} translated while attacking at tick ${state.tick}`).toBe(false);
+    }
+    if (moved) {
+      walkTicks++;
+      expect(attacker.attackWindup, `${kind} spent windup while moving at tick ${state.tick}`).toBe(beforeWindup);
+      expect(state.projectiles.filter(p => p.id >= nextProjectileId && p.shooterId === attacker.id)).toHaveLength(0);
+      expect(swingSeconds(state, attacker)).toBeUndefined();
+    }
+  }
+  const report = auditor.report();
+  expect(walkTicks).toBeGreaterThan(0);
+  expect(attackTicks).toBeGreaterThan(0);
+  expect(target.hp).toBeLessThan(initialHp);
+  expect(report.counts.unattributed).toBe(0);
+  expect(report.counts['locomotion-above-budget']).toBe(0);
+  expect(report.nonTravelingByActivity.attacking ?? 0).toBe(0);
+  expect(report.endingNontravelByActivity.attacking ?? 0).toBe(0);
+});
+
+it.each(['deer', 'boar'] as const)('villager hunting %s pursues, shoots bow, and fights/harvests with zero attack displacement', animalKind => {
+  const state = flatArena(412);
+  const hunter = spawnUnit(state, 'villager', 1, 50.5, 60.5, 200);
+  const quarry = spawnUnit(state, animalKind, 0, 55.2, 60.5, animalKind === 'boar' ? 12 : undefined);
+  updateVisibility(state);
+  expect(applyCommand(state, {
+    kind: 'order', player: 1, entityIds: [hunter.id], target: quarry.position, targetId: quarry.id,
+  }).ok).toBe(true);
+  expect(hunter.order.kind).toBe('attack');
+
+  const auditor = new MotionAuditor(state);
+  let hunterAttackTicks = 0;
+  let hunterMoveTicks = 0;
+  let boarAttackTicks = 0;
+  for (let tick = 0; tick < 500 && !(quarry.dead && hunter.activity === 'gathering'); tick++) {
+    const hunterBefore = { ...hunter.position };
+    const quarryBefore = { ...quarry.position };
+    const hunterWindup = hunter.attackWindup;
+    auditor.step();
+    const hunterMoved = Math.hypot(hunter.position.x - hunterBefore.x, hunter.position.y - hunterBefore.y) > 1e-9;
+    if (hunter.activity === 'attacking') {
+      hunterAttackTicks++;
+      expect(hunterMoved, `hunter translated while shooting ${animalKind} at tick ${state.tick}`).toBe(false);
+    }
+    if (hunterMoved) {
+      hunterMoveTicks++;
+      expect(hunter.attackWindup).toBe(hunterWindup);
+    }
+    if (!quarry.dead && quarry.activity === 'attacking') {
+      boarAttackTicks++;
+      const quarryMoved = Math.hypot(quarry.position.x - quarryBefore.x, quarry.position.y - quarryBefore.y) > 1e-9;
+      expect(quarryMoved, `retaliating boar translated while attacking at tick ${state.tick}`).toBe(false);
+    }
+  }
+  const report = auditor.report();
+  expect(hunterMoveTicks).toBeGreaterThan(0);
+  expect(hunterAttackTicks).toBeGreaterThan(0);
+  if (animalKind === 'boar') expect(boarAttackTicks).toBeGreaterThan(0);
+  expect(quarry.dead).toBe(true);
+  expect(hunter.order.kind).toBe('gather');
+  expect(hunter.activity).toBe('gathering');
+  expect(report.counts.unattributed).toBe(0);
+  expect(report.nonTravelingByActivity.attacking ?? 0).toBe(0);
+  expect(report.endingNontravelByActivity.attacking ?? 0).toBe(0);
+});
+
+it.each(['unit', 'attack-ground'] as const)('unpacked trebuchet never glides in deployed pose inside hit tolerance (%s)', mode => {
+  const state = flatArena(499);
+  state.rules.units.trebuchet.abilityFlags = 8;
+  const treb = spawnUnit(state, 'trebuchet', 1, 40.5, 60.5);
+  treb.unpacked = true;
+  const setup = unitRulesFor(state, 1, 'trebuchet').unpacked!;
+  const enemy = spawnUnit(state, 'villager', 2, 40.5 + treb.radius + 0.2 + setup.range + 0.22, 60.5, 500);
+  updateVisibility(state);
+
+  if (mode === 'unit') {
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [treb.id], target: enemy.position, targetId: enemy.id,
+    }).ok).toBe(true);
+  } else {
+    expect(applyCommand(state, {
+      kind: 'attack-ground', player: 1, entityIds: [treb.id],
+      target: { x: 40.5 + treb.radius + setup.range + 0.22, y: 60.5 },
+    }).ok).toBe(true);
+  }
+
+  const deployedAnchor = { ...treb.position };
+  const auditor = new MotionAuditor(state);
+  let shots = 0;
+  for (let tick = 0; tick < 120 && shots < 1; tick++) {
+    const beforeNextId = state.nextId;
+    auditor.step();
+    expect(treb.unpacked).toBe(true);
+    expect(treb.position).toEqual(deployedAnchor);
+    shots += state.projectiles.filter(p => p.id >= beforeNextId && p.shooterId === treb.id).length;
+  }
+  expect(shots).toBe(1);
+
+  // Ordering beyond hit tolerance packs up first rather than sliding unpacked.
+  enemy.position.x = 40.5 + setup.range + 3;
+  expect(applyCommand(state, {
+    kind: 'order', player: 1, entityIds: [treb.id], target: enemy.position, targetId: enemy.id,
+  }).ok).toBe(true);
+  for (let tick = 0; tick < 15; tick++) {
+    auditor.step();
+    if (treb.unpacked) expect(treb.position).toEqual(deployedAnchor);
+  }
+  expect(treb.packingTicks).toBeGreaterThan(0);
+  expect(treb.position).toEqual(deployedAnchor);
+  expect(auditor.report().counts.unattributed).toBe(0);
 });

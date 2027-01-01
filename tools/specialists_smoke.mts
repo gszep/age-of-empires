@@ -71,7 +71,7 @@ try {
       { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
     const ready = () => page.waitForFunction(() => !!(window as any).__specialistProbe
       && typeof (window as any).__empiresDebug === 'function', { timeout: 120_000 });
-    await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' }); await ready();
+    await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'domcontentloaded' }); await ready();
     await page.removeScriptToEvaluateOnNewDocument(handle.identifier);
     const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
     const snapshot = () => query({ type: 'snapshot' });
@@ -95,11 +95,13 @@ try {
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       return page.evaluate(at => (window as any).__specialistProbe.screen(at), point);
     };
-    const rightClick = async (ids: number[], target: number) => {
+    const rightClick = async (ids: number[], target: number, alt = false) => {
       await select(ids);
       const at = await screen((await entity(target)).position);
       await page.mouse.move(at.x, at.y);
+      if (alt) await page.keyboard.down('Alt');
       await page.mouse.click(at.x, at.y, { button: 'right' });
+      if (alt) await page.keyboard.up('Alt');
     };
     const move = async (id: number, x: number, y: number) => {
       assert((await query({ type: 'command', command: { kind: 'order', player: 1, entityIds: [id], target: { x, y } } })).ok);
@@ -129,7 +131,7 @@ try {
     const [loaded, empty] = s.entities.filter((e: any) => e.owner === 1 && e.kind === 'battering-ram');
     await rendered(petard.id, 'petard'); await rendered(tower.id, 'siege-tower');
     console.log(civ, 'boarding ram and preserving cargo through reload');
-    await rightClick([crew.id, worker.id], loaded.id);
+    await rightClick([crew.id, worker.id], loaded.id, true);
     await runUntil((s, id) => s.entities.find((e: any) => e.id === id)?.garrison?.length === 2, loaded.id);
     const payload = (await entity(loaded.id)).garrison;
     assert.equal(payload.find((e: any) => e.id === worker.id).carrying.amount, 7);

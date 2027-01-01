@@ -1,7 +1,7 @@
 /** #172: retire a previously drawn contour, expire its page, then render the
  * occluded unit again. The fixture changes art availability, never live sim. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -30,7 +30,8 @@ const server = await startServer({ plugins: [{
       return code.replace(anchor, anchor + '\nif (globalThis.__outlineSuppress !== false) return;');
     }
   },
-}], port: 5241 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage();
@@ -39,7 +40,7 @@ try {
   page.on('pageerror', error => { const detail = error.stack ?? String(error); if (!errors.includes(detail)) errors.push(detail); });
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5241/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(id => {
     const piece = (window as any).__outlineViews?.get(`e${id}`)?.outline;
     return piece?.textureImage && !piece.pendingTexture;

@@ -59,8 +59,24 @@ body {
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: 12px;
-  margin: 20px 0 10px;
+  margin: 20px 0 8px;
 }
+.agents-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #101e23;
+}
+.agents-live-summary { font-size: 13px; color: var(--muted); }
+.agents-perspectives { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.agents-perspective { height: 30px; padding: 0 10px; font-size: 12px; }
+.agents-perspective.active { color: #1d211c; background: var(--gold); border-color: var(--gold); }
 .agents-status { color: var(--gold); }
 .agents-clock { font-size: 26px; letter-spacing: .04em; }
 .agents-context { text-align: right; color: var(--muted); }

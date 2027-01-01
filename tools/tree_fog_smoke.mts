@@ -40,7 +40,7 @@ try {
   await page.evaluateOnNewDocument('globalThis.__name = fn => fn;');
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5216/?solo=1', { waitUntil: 'domcontentloaded' });
+  await page.goto('http://127.0.0.1:5216/?solo=1&menu=0', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => !!(window as any).__treeContext, { timeout: 120_000, polling: 100 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   await page.keyboard.press('F3'); await query({ type: 'look', entity: tree.id });
@@ -50,8 +50,9 @@ try {
   const samples = await page.evaluate(async ({ id, atlas }) => {
     const context = (window as any).__treeContext;
     const view = context.views.get(`e${id}`), mesh = view.body.mesh;
-    const frame = atlas.frames[view.frameIndex];
-    const image = new Image(); image.src = '/imported/aoe2/' + atlas.image; await image.decode();
+    const frame = atlas.frames[Math.min(view.frameIndex, atlas.frames.length - 1)];
+    const pageInfo = atlas.pages?.[frame.page ?? 0] ?? atlas;
+    const image = new Image(); image.src = '/imported/aoe2/' + pageInfo.image; await image.decode();
     const source = document.createElement('canvas'); source.width = frame.w; source.height = frame.h;
     const ctx = source.getContext('2d')!;
     ctx.drawImage(image, frame.x, frame.y, frame.w, frame.h, 0, 0, frame.w, frame.h);
@@ -103,8 +104,9 @@ try {
     const context = (window as any).__treeContext, view = context.views.get(`e${id}`);
     const zoom = context.zoom(), center = context.cameraCenter();
     const source = async (atlas: any, mesh: any) => {
-      const f = atlas.frames[view.frameIndex];
-      const image = new Image(); image.src = '/imported/aoe2/' + atlas.image; await image.decode();
+      const f = atlas.frames[Math.min(view.frameIndex, atlas.frames.length - 1)];
+      const pageInfo = atlas.pages?.[f.page ?? 0] ?? atlas;
+      const image = new Image(); image.src = '/imported/aoe2/' + pageInfo.image; await image.decode();
       const canvas = document.createElement('canvas'); canvas.width = f.w; canvas.height = f.h;
       const ctx = canvas.getContext('2d')!; ctx.drawImage(image, f.x, f.y, f.w, f.h, 0, 0, f.w, f.h);
       return { f, data: ctx.getImageData(0, 0, f.w, f.h).data, w: mesh.scale.x * zoom, h: mesh.scale.y * zoom,

@@ -386,7 +386,7 @@ export interface GameState {
    * the v17 anchored-gatherer rules (#413). */
   solidResourceVersion?: 1;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
-   * 4: detailed Black Forest; 5: DE-calibrated Arabia woodlines, stragglers, pond skirts and circular opening distances.
+   * 4: detailed Black Forest; 5: DE-calibrated Arabia woodlines/stragglers/ponds and Black Forest flat-skirt ponds (no tilted water).
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
   mapgenVersion?: 1 | 2 | 3 | 4 | 5;
   /** Opt-in fixed200-year Wonder victory. Absent preserves legacy conquest. */

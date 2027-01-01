@@ -295,4 +295,62 @@ describe('revealed tactical board', () => {
     expect(canvas.paints).toEqual(second.paints);
     expect(canvas.images[0].matrix).toEqual(second.images[0].matrix);
   });
+
+  it('switches between P1, P2 and Reveal All perspectives without leaking hidden enemy entities (#352)', () => {
+    const state = board(4, 1);
+    state.terrain = [0, 0, 0, 0];
+    state.visibility = {
+      ...state.visibility,
+      1: {
+        visible: [1, 0, 0, 0],
+        explored: [1, 1, 0, 0],
+        memory: {
+          900: { id: 900, kind: 'resource', owner: 0, x: 1.5, y: 0.5, hp: 100, maxHp: 100, resource: 'gold', lastSeenAt: 1 },
+        },
+      },
+      2: {
+        visible: [0, 0, 0, 1],
+        explored: [0, 0, 1, 1],
+        memory: {},
+      },
+    };
+    state.entities = [
+      { ...entity('villager', 1, 0.5, 0.5), id: 1 },
+      { ...entity('scout-cavalry', 2, 3.5, 0.5), id: 2 },
+      { ...entity('resource', 0, 1.5, 0.5), id: 900, resourceKind: 'gold' },
+    ];
+
+    const p1Canvas = recordingCanvas();
+    drawTacticalBoard(p1Canvas.ctx, state, 400, 200, 1);
+    // Tile 0: visible grass [82,100,82]; Tile 1: explored dimmed [43,52,43]; Tiles 2,3: unexplored shroud [18,28,31].
+    expect([...p1Canvas.buffers[0].data]).toEqual([
+      82, 100, 82, 255,
+      43, 52, 43, 255,
+      18, 28, 31, 255,
+      18, 28, 31, 255,
+    ]);
+    // P1 sees its own blue villager + dimmed remembered gold in explored fog, never P2's hidden red scout.
+    const p1Markers = markers(p1Canvas);
+    expect(p1Markers.map(m => ({ color: m.color, alpha: m.alpha }))).toEqual([
+      { color: '#d4b868', alpha: 0.55 },
+      { color: '#4b7fe2', alpha: 1 },
+    ]);
+
+    const p2Canvas = recordingCanvas();
+    drawTacticalBoard(p2Canvas.ctx, state, 400, 200, 2);
+    // P2 sees only its own red scout on tile 3, never P1's hidden blue villager or unseen gold.
+    const p2Markers = markers(p2Canvas);
+    expect(p2Markers.map(m => ({ color: m.color, alpha: m.alpha }))).toEqual([
+      { color: '#e2534b', alpha: 1 },
+    ]);
+
+    const revealedCanvas = recordingCanvas();
+    drawTacticalBoard(revealedCanvas.ctx, state, 400, 200, 'all');
+    const allMarkers = markers(revealedCanvas);
+    expect(allMarkers.map(m => ({ color: m.color, alpha: m.alpha }))).toEqual([
+      { color: '#d4b868', alpha: 1 },
+      { color: '#4b7fe2', alpha: 1 },
+      { color: '#e2534b', alpha: 1 },
+    ]);
+  });
 });

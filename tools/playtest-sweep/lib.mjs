@@ -355,6 +355,55 @@ export const minimapFractionToWorld = (fx, fy, mapWidth, mapHeight) => {
 /** Luma of an sRGB mean, the number the shadow fans compare. */
 export const lumaOf = mean => Math.round(mean[0] * 0.2126 + mean[1] * 0.7152 + mean[2] * 0.0722);
 
+/** Default camera zoom in solo/live matches (`src/main.ts`: 2x UHD sprites at 0.80). */
+export const DEFAULT_SWEEP_ZOOM = 0.8;
+
+/**
+ * Calibrated CSS-pixel luma fan offsets at `DEFAULT_SWEEP_ZOOM = 0.8` (#379),
+ * relative to an entity's elevated screen hotspot (`e.screen`).
+ *
+ * AoE2:DE's sun shines from screen lower-right, casting tree and unit shadows
+ * into the upper-left quadrant (`dx < 0, dy < 0`) while leaving the lower and
+ * lower-right perimeter (`dy > 0`) as unshadowed bare ground:
+ * - Each 10-point fan pairs 4 cast-shadow probes (0% body/bark/boot overlap
+ *   across all 42 `tree-oak` variants and all 16 male/female villager facings,
+ *   so a shadow-off negative control reads `dip = 0` on uniform grass) with
+ *   6 bare-ground perimeter controls so the fan median is always bare terrain.
+ * - `TC_FAN` probes both Dark Age Town Center exposed shelter shadow plateaus
+ *   (`[-126, 0]` left shelter and `[59, 16]` right shelter, matching
+ *   `[-158, 0]` and `[74, 20]` at `0.8` zoom) plus 6 perimeter grass controls.
+ */
+export const TC_FAN = [
+  [-126, 0], [-120, 4], [59, 16], [64, 18],
+  [-168, 24], [-144, 44], [-48, 60], [0, 68], [48, 60], [120, 44],
+];
+
+export const TREE_FAN = [
+  [-29, -10], [-35, -4], [-38, -9], [-48, -14],
+  [-10, 16], [0, 16], [14, 14], [28, 12], [18, 22], [38, 20],
+];
+
+export const UNIT_FAN = [
+  [-11, -5], [-12, -3], [-12, -4], [-14, -5],
+  [-10, 10], [0, 10], [12, 8], [22, 6], [0, 16], [24, 14],
+];
+
+/** Scale a `DEFAULT_SWEEP_ZOOM`-calibrated fan proportionally for another zoom. */
+export const scaleShadowFan = (fan, zoom = DEFAULT_SWEEP_ZOOM) =>
+  zoom === DEFAULT_SWEEP_ZOOM
+    ? fan
+    : fan.map(([dx, dy]) => [
+      Math.round(dx * zoom / DEFAULT_SWEEP_ZOOM),
+      Math.round(dy * zoom / DEFAULT_SWEEP_ZOOM),
+    ]);
+
+/**
+ * Native `CombineTerrainSpriteSMP_ps` Default-profile shadow attenuation (#379):
+ * clamps combined shadow alpha to `[0, 0.375]` before doubling (`max = 0.75`).
+ */
+export const combineShadowAttenuation = alpha =>
+  Math.min(Math.max(alpha, 0), 0.375) * 2;
+
 /**
  * Shadow presence from a fan of patch lumas around an entity's base: the
  * deepest dip below the fan's median, which a cast shadow produces and bare

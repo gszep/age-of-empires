@@ -1,6 +1,6 @@
 /** Renderer allocation lifecycle: actual build/cancel and restart buttons. */
 import assert from 'node:assert/strict';
-import { startServer, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
+import { startServer, portOf, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
 
 const server = await startServer({ plugins: [{
   name: 'view-lifecycle-probe', enforce: 'pre', transform(code, id) {
@@ -9,12 +9,13 @@ const server = await startServer({ plugins: [{
     assert(code.includes(anchor));
     return code.replace(anchor, anchor + '\npaused = true; Object.assign(globalThis, { __lifecycleRenderer: renderer, __lifecycleGhost: () => ghostView, __lifecycleViews: views });');
   },
-}], port: 5237 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   if (process.env.OPEN_FALLBACK === '1') await blockImported(page);
-  await page.goto('http://127.0.0.1:5237/?solo=1&map=arabia&seed=42', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&map=arabia&seed=42`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => !!(window as any).__lifecycleRenderer, { timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const sample = async () => {

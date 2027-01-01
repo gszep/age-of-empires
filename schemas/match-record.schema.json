@@ -7,7 +7,10 @@
     "then": { "required": ["map"], "properties": { "map": { "const": "black-forest" }, "version": { "type": "integer", "minimum": 15 } } }
   }, {
     "if": { "required": ["mapgenVersion"], "properties": { "mapgenVersion": { "const": 5 } } },
-    "then": { "properties": { "map": { "const": "arabia" }, "version": { "type": "integer", "minimum": 18 } } }
+    "then": { "anyOf": [
+      { "properties": { "map": { "const": "arabia" }, "version": { "type": "integer", "minimum": 18 } } },
+      { "required": ["map"], "properties": { "map": { "const": "black-forest" }, "version": { "type": "integer", "minimum": 19 } } }
+    ] }
   }, { "if": { "properties": { "version": { "const": 1 } } },
     "then": { "not": { "anyOf": [{ "required": ["mode"] }, { "required": ["populationLimit"] }, { "required": ["wonderVictory"] }] } }, "else": { "required": ["mode"] } }],
   "type": "object",

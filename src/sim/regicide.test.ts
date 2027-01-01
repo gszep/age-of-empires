@@ -27,7 +27,7 @@ import type { Entity, GameState, PlayerId, UnitKind } from './types';
 // Every other (map, seed, generation) in this file is generated exactly once,
 // so recording it would only hold memory and add clone overhead.
 const start = (map: string, seed: number, generation?: 0 | GameState['mapgenVersion']) =>
-  createGame(seed, structuredClone(FALLBACK_RULES), undefined, map, 'regicide', undefined, undefined, generation);
+  createGame(seed, FALLBACK_RULES, undefined, map, 'regicide', undefined, undefined, generation);
 const game = (map = 'arabia', seed = 130, generation?: 0 | GameState['mapgenVersion']) =>
   map === 'black-forest' && generation !== undefined && generation < 3
     ? cachedGame(`regicide|black-forest|${seed}|0`, () => start('black-forest', seed, 0))
@@ -58,13 +58,13 @@ describe('Regicide starts and mode isolation', () => {
     for (const seed of [1, 50]) {
       const zero = canonicalSnapshot(game('black-forest', seed, 0));
       const fresh = (generation: 1 | 2) => canonicalSnapshot(createGame(
-        seed, structuredClone(FALLBACK_RULES), undefined, 'black-forest', 'regicide', undefined, undefined, generation));
+        seed, FALLBACK_RULES, undefined, 'black-forest', 'regicide', undefined, undefined, generation));
       expect(fresh(1)).toBe(zero);
       expect(fresh(2)).toBe(zero);
     }
   });
   for (const map of ['arabia', 'black-forest', 'islands']) for (let first = 1; first <= 50; first += 10) {
-    const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4] : map === 'arabia' ? [1, 5] : [undefined];
+    const policies: (0 | GameState['mapgenVersion'])[] = map === 'black-forest' ? [0, 1, 2, 3, 4, 5] : map === 'arabia' ? [1, 5] : [undefined];
     it.each(policies)(`${map} seeds ${first}–${first + 9}, generation %s: ten villagers, King, legal separated Castle and source bands`, generation => {
       for (let seed = first; seed < first + 10; seed++) {
         const s = game(map, seed, generation);
@@ -88,7 +88,7 @@ describe('Regicide starts and mode isolation', () => {
             expect(s.entities.filter(e => e.node === 'tree').every(e => Math.max(Math.abs(e.position.x - c.position.x), Math.abs(e.position.y - c.position.y)) > 3)).toBe(true);
             const i = c.position.y * s.width + c.position.x;
             for (const dx of [-4, 0, 4]) for (const dy of [-4, 0, 4]) expect(s.landIds![i + dy * s.width + dx]).toBe(s.landIds![i]);
-            if (map === 'black-forest' && generation === 4) {
+            if (map === 'black-forest' && (generation === 4 || generation === 5)) {
               // Black_Forest.rms 185872 defines REGICIDE_BACKWARD;
               // includes/regicide.inc 58–62 says find_closest_to_map_edge,
               // NOT "west for player 1". Derive outward normals from the TC's
@@ -130,8 +130,8 @@ describe('Regicide starts and mode isolation', () => {
     // Both sides regenerate: this checksum line is the determinism check (two
     // replays would compare a clone with itself), and no later caller reuses
     // these boards, so recording them would only add clone overhead.
-    const a = createGame(130, structuredClone(FALLBACK_RULES), undefined, map, 'regicide');
-    const b = createGame(130, structuredClone(FALLBACK_RULES), undefined, map, 'regicide');
+    const a = createGame(130, FALLBACK_RULES, undefined, map, 'regicide');
+    const b = createGame(130, FALLBACK_RULES, undefined, map, 'regicide');
     expect(livingKings(a)).toHaveLength(2); expect(checksumState(a)).toBe(checksumState(b));
     const copy = JSON.parse(JSON.stringify(a)) as GameState; run(a, 4); run(copy, 4);
     expect(checksumState(copy)).toBe(checksumState(a));
@@ -153,8 +153,13 @@ describe('Regicide starts and mode isolation', () => {
 });
 
 describe('King survival and temporary Treason', () => {
+  const combatGame = () => {
+    const s = game();
+    s.entities = s.entities.filter(e => e.owner !== 0);
+    return s;
+  };
   it('garrisons a King, survives a razed castle, and ends on actual unarmed King combat death', () => {
-    const s = game(), k = king(s, 1), c = castle(s, 1);
+    const s = combatGame(), k = king(s, 1), c = castle(s, 1);
     order(s, k, c);
     for (let i = 0; i < 1000 && !c.garrison?.length; i++) stepGame(s);
     expect(c.garrison?.[0].id).toBe(k.id); expect(s.winner).toBeUndefined();
@@ -170,7 +175,7 @@ describe('King survival and temporary Treason', () => {
     const before = checksumState(s); run(s, 2); expect(checksumState(s)).toBe(before);
   });
   it('retains nested passengers’ owners through carrier capture, tracks the King and loses it when the ship sinks', () => {
-    const s = game(), k = king(s, 1);
+    const s = combatGame(), k = king(s, 1);
     s.terrain = s.terrain.map(() => 0); s.elevation.fill(0);
     for (let y = 30; y < 50; y++) for (let x = 40; x < 60; x++) s.terrain[y * s.width + x] = 1;
     const ship = spawn(s, 'transport-ship', 1, 41.5, 40.5), tower = spawn(s, 'siege-tower', 1, 41.5, 40.5);
@@ -190,7 +195,7 @@ describe('King survival and temporary Treason', () => {
     expect(s.players[1].population).toBe(11); expect(s.players[2].population).toBe(13);
   });
   it('refuses direct conversion, pays per use without a research journal or fog reveal, expires and continues through JSON', () => {
-    const s = game(), target = king(s, 2), monk = spawn(s, 'monk', 1, target.position.x - 2, target.position.y);
+    const s = combatGame(), target = king(s, 2), monk = spawn(s, 'monk', 1, target.position.x - 2, target.position.y);
     order(s, monk, target); expect(monk.order.kind).toBe('move');
     // Remove the sight fixture and let tick-1 opening herd claims settle before measuring what Treason alone reveals.
     s.entities = s.entities.filter(e => e.id !== monk.id); stepGame(s); updateVisibility(s);

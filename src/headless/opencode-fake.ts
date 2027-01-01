@@ -6,7 +6,7 @@
  * a cancelled network request.
  */
 import type { PlayerId, SeatMap } from '../sim/types';
-import { seatValue } from '../sim/army-teams';
+import { isSeat, seatValue } from '../sim/army-teams';
 import type { PlayerObservation } from '../protocol/types';
 import type { OpenCodeModelRef, OpenCodeTransport } from './opencode-client';
 
@@ -81,13 +81,16 @@ export function fakeOpenCodeTransport(options: FakeTransportOptions): OpenCodeTr
       return catalogue;
     },
     async generateText(request, signal) {
-      const player = /player (\d) strategy/.exec(request.prompt)?.[1];
+      const digit = /player (\d) strategy/.exec(request.prompt)?.[1];
+      const parsed = digit !== undefined ? Number(digit) : undefined;
       const time = Number(/Decision time: ([\d.]+)/.exec(request.prompt)?.[1] ?? Number.NaN);
       const call: RecordedCall = {
         prompt: request.prompt,
         model: request.model,
         signal,
-        player: player === '2' ? 2 : 1,
+        // Typed 1..5 seat parsed from the strategy prompt (#374): army seats
+        // record their exact seat. Unknown shapes keep the legacy fallback.
+        player: isSeat(parsed) ? parsed : 1,
         time,
       };
       calls.push(call);

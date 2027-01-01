@@ -32,7 +32,23 @@ describe('source-backed tiny-map relic policies', () => {
         const rs = relics(s);
         expect(rs, `seed ${seed}`).toHaveLength(map === 'black-forest' ? 4 : 5);
         const homes = [1, 2].map(owner => s.entities.find(e => e.kind === 'town-center' && e.owner === owner)!);
-        const trees = s.entities.filter(e => e.node === 'tree');
+        const forestGrid = new Uint8Array(s.width * s.height);
+        for (const e of s.entities) {
+          if (e.node === 'tree') forestGrid[tile(s, e.position)] = 1;
+        }
+        const hasTreeWithin = (p: Point, radius: number): boolean => {
+          const minX = Math.max(0, Math.floor(p.x - radius - 0.5));
+          const maxX = Math.min(s.width - 1, Math.ceil(p.x + radius - 0.5));
+          const minY = Math.max(0, Math.floor(p.y - radius - 0.5));
+          const maxY = Math.min(s.height - 1, Math.ceil(p.y + radius - 0.5));
+          for (let ty = minY; ty <= maxY; ty++) {
+            const row = ty * s.width;
+            for (let tx = minX; tx <= maxX; tx++) {
+              if (forestGrid[row + tx] && Math.max(Math.abs(tx + 0.5 - p.x), Math.abs(ty + 0.5 - p.y)) <= radius) return true;
+            }
+          }
+          return false;
+        };
         const grid = buildNavGrid(s);
         for (let i = 0; i < rs.length; i++) {
           const p = rs[i].position;
@@ -45,7 +61,7 @@ describe('source-backed tiny-map relic policies', () => {
             expect(s.landIds![tile(s, p)]).toBe(20);
           } else {
             const forest = map === 'islands' ? 2 : 1;
-            expect(trees.every(t => boxDistance(p, t.position) > forest)).toBe(true);
+            expect(hasTreeWithin(p, forest)).toBe(false);
             const metric = central || map === 'islands' ? boxDistance : (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
             const min = map === 'arabia' ? 32 : map === 'black-forest' ? 24 : 18;
             expect(homes.every(h => metric(p, h.position) >= min)).toBe(true);

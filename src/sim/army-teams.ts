@@ -12,7 +12,7 @@ export const SEAT_MAX = PLAYER_IDS[PLAYER_IDS.length - 1];
 export const ARMY_TEAM_MAX = 5;
 
 export function isSeat(id: unknown): id is PlayerId {
-  return PLAYER_IDS.some(seat => seat === id);
+  return id === 1 || id === 2 || id === 3 || id === 4 || id === 5;
 }
 
 /** Own properties only: inherited/undefined entries never authorize a seat. */
@@ -48,7 +48,13 @@ export function visibilityFor(state: SeatState, id: PlayerId) {
  * roster seats, and every other number is filtered out.
  */
 export function occupiedSeats(state: { players: Readonly<SeatMap<unknown>> }): PlayerId[] {
-  return PLAYER_IDS.filter(seat => hasSeat(state.players, seat));
+  const seats: PlayerId[] = [];
+  const players = state.players;
+  for (let i = 0; i < PLAYER_IDS.length; i++) {
+    const seat = PLAYER_IDS[i];
+    if (Object.hasOwn(players, seat) && players[seat] != null) seats.push(seat);
+  }
+  return seats;
 }
 
 /** Validate external snapshots once, before publishing or stepping them. This

@@ -1,6 +1,6 @@
 /** #110: paid public construction, owned timer pixels, focus, reload, destruction and victory. */
 import assert from 'node:assert/strict';
-import { root, ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { createVisibility, updateVisibility } from '../src/sim/visibility.ts';
@@ -18,7 +18,7 @@ worker.position = { x: 12, y: 12 };
 Object.assign(state.players[1], { age: 3, researched: ['feudal-age', 'castle-age', 'imperial-age'], wood: 10000, gold: 10000, stone: 10000 });
 state.visibility = createVisibility(state); state.visibility[1].explored.fill(1); updateVisibility(state);
 const { rules: ignored, ...saved } = state;
-const server = await startServer({ port: 5298, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'wonder-public-outcome-clock', enforce: 'pre', transform(code, id) {
       if (!id.endsWith('/src/main.ts')) return;
       const anchor = 'renderer.setAnimationLoop(now => {'; assert(code.includes(anchor));
@@ -28,6 +28,7 @@ const server = await startServer({ port: 5298, plugins: [{
       });\n${anchor}\npaused = true;`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
@@ -40,7 +41,7 @@ try {
   const query = (q: object): Promise<any> => page.evaluate(q => (globalThis as any).__empiresDebug(q), q);
   const snapshot = () => query({ type: 'snapshot' });
   const step = (n: number) => page.evaluate(n => (globalThis as any).__wonderStep(n), n);
-  await page.goto('http://127.0.0.1:5298/?solo=1', { waitUntil: 'domcontentloaded' }); await ready();
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' }); await ready();
   assert.equal((await snapshot()).width, 40, 'fixture must actually resume');
   assert.equal((await snapshot()).wonderVictory, true);
   const build = async (x: number) => {

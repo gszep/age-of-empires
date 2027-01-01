@@ -1,7 +1,7 @@
 /** #137: real bell, self-rally production and ram boarding/unload, plus flag pixels. */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { root, ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { addNode, applyCommand, createGame, stepGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -36,13 +36,14 @@ const berries = addNode(state, 'berries', { x: tc.position.x + 5, y: tc.position
 applyCommand(state, { kind: 'order', player: 1, entityIds: workers.map(e => e.id), target: berries.position, targetId: berries.id });
 stepGame(state);
 const { rules: ignored, ...saved } = state;
-const server = await startServer({ port: 5237 });
+const server = await startServer({ port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser, { viewport: { width: 1600, height: 1000 } });
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5237/?solo=1', { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000, polling: 100 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const clickButton = async (command: string) => {
@@ -120,7 +121,10 @@ try {
   await select(ram.id);
   const carrier = (await query({ type: 'entities', id: ram.id })).entities[0];
   await query({ type: 'select', ids: [infantry.id] });
+  // #418: ram boarding requires Alt+right-click (or Garrison button).
+  await page.keyboard.down('Alt');
   await page.mouse.click(carrier.screen.x, carrier.screen.y, { button: 'right' });
+  await page.keyboard.up('Alt');
   await page.keyboard.press('F3');
   await until(`s.entities.find(e => e.id === ${ram.id}).garrison?.length === 1`);
   await page.keyboard.press('F3');

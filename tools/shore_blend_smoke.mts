@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
-import { startServer, launchBrowser } from './smoke-harness.mjs';
+import { startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 
-const server = await startServer({ port: 5247, plugins: [{ name: 'shore-shape-fixture', configureServer(s) {
+const server = await startServer({ port: 0, plugins: [{ name: 'shore-shape-fixture', configureServer(s) {
     s.middlewares.use('/__shore_fixture', (_req, res) => {
       res.setHeader('content-type', 'text/html');
       res.end('<!doctype html><script type="module" src="/tools/shore_blend_fixture.ts"></script>');
     });
   } }],
 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage();
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(String(error)));
-  await page.goto('http://127.0.0.1:5247/__shore_fixture', { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/__shore_fixture`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => !!(window as any).__shoreBlendResult, { timeout: 180_000 });
   const result = await page.evaluate(() => (window as any).__shoreBlendResult);
   console.log(JSON.stringify(result));

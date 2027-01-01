@@ -48,7 +48,7 @@ it('validates mapgenVersion 5 wire constraints and replays marker-less current-f
     expect(wire.map).toBeUndefined();
     expect(validateMatchRecord(wire)).toBe(true);
     expect(validateMatchRecord({ ...wire, map: 'arabia' })).toBe(true);
-    expect(validateMatchRecord({ ...wire, map: 'black-forest' })).toBe(false);
+    expect(validateMatchRecord({ ...wire, map: 'black-forest' })).toBe(MATCH_FORMAT_VERSION >= 19);
     expect(validateMatchRecord({ ...wire, map: 'islands' })).toBe(false);
     // Below the floor the marker never validates, whatever the current format.
     expect(validateMatchRecord({ ...wire, version: 16, result: { ...wire.result, version: 16 } })).toBe(false);

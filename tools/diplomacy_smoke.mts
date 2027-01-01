@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest, FALLBACK_RULES } from '../src/sim/data.ts';
@@ -16,7 +16,7 @@ const market: Entity = { id: state.nextId++, kind: 'market', owner: 1, position:
   maxHp: r.hp, radius: r.radius, activity: 'idle', order: { kind: 'idle' } };
 state.entities.push(market);
 const { rules: ignored, ...saved } = state;
-const server = await startServer({ port: 5292, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'private-diplomacy-clock', enforce: 'pre',
     configureServer(server) {
       if (fallback) server.middlewares.use((req, res, next) => {
@@ -29,12 +29,13 @@ const server = await startServer({ port: 5292, plugins: [{
       return code.replace(anchor, `Object.assign(globalThis, { __dipStep: (n: number) => { for (let i=0;i<n;i++) stepGame(game); } });\n${anchor}\npaused = true;`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5292/?solo=1', { waitUntil: 'networkidle0', timeout: 120000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120000 });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function');
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const snapshot = () => query({ type: 'snapshot' });

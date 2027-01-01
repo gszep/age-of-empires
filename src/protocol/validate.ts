@@ -38,6 +38,9 @@ for (const variant of armyCommandSchema.oneOf) {
     if (variant.properties[key]) variant.properties[key] = { enum: [...PLAYER_IDS] };
   }
 }
+/** The widened document itself, so the opt-in army strategy prompt can state
+ * exactly the contract `parseArmyStrategyLine` enforces. */
+export const ARMY_COMMAND_SCHEMA: unknown = structuredClone(armyCommandSchema);
 const validateArmyCommand = ajv.compile(armyCommandSchema);
 
 export function validateCommandForState(state: Pick<GameState, 'players' | 'visibility'>, input: unknown): input is Command {
@@ -62,6 +65,32 @@ export function parseStrategyLine(line: string): { time: number; commands: unkno
   }
   if (!validateStrategyMessage(parsed)) {
     throw new Error(`strategy message ${explain(validateStrategyMessage)}: ${line.slice(0, 200)}`);
+  }
+  return parsed as { time: number; commands: unknown[] };
+}
+
+/** Strict opt-in army strategy-message boundary (#374): the committed
+ * strategy-message shape with only the command seat enums widened to the army
+ * seat union, reusing every other command constraint unchanged. The legacy
+ * `parseStrategyLine` and both committed schemas stay byte-for-byte as they
+ * were; authoritative seats are still checked against occupied state by the
+ * match's own gate. */
+const armyStrategyMessageSchema = JSON.parse(readFileSync(join(schemaDirectory, 'strategy-message.schema.json'), 'utf8'));
+armyStrategyMessageSchema.$id = 'https://open-empires-lab/army-strategy-message.schema.json';
+armyStrategyMessageSchema.properties.commands.items = { $ref: 'https://open-empires-lab/army-command.schema.json' };
+const validateArmyStrategyMessage = ajv.compile(armyStrategyMessageSchema);
+
+/** Parse one army strategy JSONL line: identical shape, constraints and
+ * diagnostics to `parseStrategyLine`, with command seats widened to 1..5. */
+export function parseArmyStrategyLine(line: string): { time: number; commands: unknown[] } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new Error(`strategy wrote invalid JSON: ${line.slice(0, 200)}`);
+  }
+  if (!validateArmyStrategyMessage(parsed)) {
+    throw new Error(`strategy message ${explain(validateArmyStrategyMessage)}: ${line.slice(0, 200)}`);
   }
   return parsed as { time: number; commands: unknown[] };
 }

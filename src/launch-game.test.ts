@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { launchGame, launchHumanGame, trySoloLaunch } from './launch-game';
+import { humanSeatsForLive, launchGame, launchHumanGame, trySoloLaunch } from './launch-game';
 import { launchSeed, MAX_MAP_SEED } from './match-setup';
 import { batchSeeds } from './headless/batch';
 import { prepareMatch, replayRecord, runMatch } from './headless/runner';
@@ -117,4 +117,13 @@ it('enables auto-reseed only on fresh human launches while keeping core, headles
     expect(state.players[2].autoReseedFarms).toBeUndefined();
   })).toEqual({ ok: true, checked: 1 });
   expect(sawState).toBe(true);
+
+  // Dual-agent (agents=2) model-vs-model seats resolve to [] human seats and match launchGame byte-for-byte (#352).
+  expect(humanSeatsForLive()).toEqual([1, 2]);
+  expect(humanSeatsForLive([2])).toEqual([1]);
+  expect(humanSeatsForLive([1, 2])).toEqual([]);
+  const dualAgentsLaunch = launchHumanGame({ map: 'arabia', seed: 394 }, rules, humanSeatsForLive([1, 2]));
+  expect(dualAgentsLaunch.state.players[1].autoReseedFarms).toBeUndefined();
+  expect(dualAgentsLaunch.state.players[2].autoReseedFarms).toBeUndefined();
+  expect(checksumState(dualAgentsLaunch.state)).toBe(checksumState(core));
 });

@@ -70,7 +70,7 @@ describe('one household match', () => {
     expect(start({ map: 'arabia', seed: 13 }).randomSeed).toBeUndefined();
   });
 
-  it.each([0, 3, 4] as const)('preserves Black Forest generation%s on rejoin and restarts with v4', version => {
+  it.each([0, 3, 4, 5] as const)('preserves Black Forest generation%s on rejoin and restarts with v5', version => {
     const state = createGame(7, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
     const host = new SharedMatch(JSON.parse(JSON.stringify(state))); host.humanTwo = true;
     const clients: GameState[] = [1, 2].map(() => JSON.parse(JSON.stringify(host.snapshot())).state);
@@ -80,7 +80,7 @@ describe('one household match', () => {
       expect(synchronizationHash(game)).toBe(synchronizationHash(host.state));
     }
     host.restart(7, 'black-forest');
-    expect(host.state.mapgenVersion).toBe(4);
+    expect(host.state.mapgenVersion).toBe(5);
     expect(host.state.players[1].autoReseedFarms).toBe(true);
     expect(host.state.players[2].autoReseedFarms).toBe(true);
     const expected = createGame(7, undefined, undefined, 'black-forest');

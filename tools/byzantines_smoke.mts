@@ -4,7 +4,7 @@ import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
 import { buildingRulesFor, unitRulesFor } from '../src/sim/rules.ts';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from '../src/sim/types.ts';
 
-const b = await civilizationBrowser('byzantines', 5275);
+const b = await civilizationBrowser('byzantines');
 function home(s: GameState, kind: BuildingKind, owner: PlayerId, x: number, y: number) {
   const r = buildingRulesFor(s, owner, kind), e: Entity = { id: s.nextId++, kind, owner, position: { x, y },
     hp: r.hp, maxHp: r.hp, radius: r.radius, activity: 'idle', order: { kind: 'idle' } };

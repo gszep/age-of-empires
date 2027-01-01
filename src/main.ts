@@ -58,6 +58,14 @@ import { AudioPlayer } from './view/audio';
 import { MusicPlayer } from './view/music';
 import { EffectPlayer } from './view/effects';
 import { HerdableCues, resolveHerdableCollectionCue } from './view/herdable-cues';
+import {
+  SPECTATOR_READ_ONLY_REASON,
+  buildSpectatorHeaderModel,
+  parseSpectatorPerspective,
+  perspectiveForViewer,
+  resolveSpectatorPerspective,
+  type SpectatorPerspective,
+} from './view/spectator';
 import { worldSoundVolume } from './view/world-sounds';
 import { createBuildMenuController } from './view/build-menu';
 import { dispatchPointerOrders, type PointerOrderMode } from './view/move-feedback';
@@ -178,8 +186,15 @@ async function bootSolo(): Promise<GameState> {
 }
 let game = shared?.state ?? await bootSolo();
 loading.remove();
-const localPlayer: PlayerId = shared?.player ?? 1;
+let localPlayer: PlayerId = shared?.player ?? 1;
+const initialPerspective = parseSpectatorPerspective(pageParams.get('perspective'))
+  ?? (shared?.spectator ? 'all' : 1);
+let spectatorPerspective: SpectatorPerspective = initialPerspective;
 if (shared) rules = shared.state.rules;
+if (shared?.spectator) {
+  const resolved = resolveSpectatorPerspective(spectatorPerspective, localPlayer);
+  localPlayer = resolved.viewer;
+}
 visibilityFor(game, localPlayer);
 const playerRules = (owner: Entity['owner'] = localPlayer): GameRules => rulesForPlayer(game, owner);
 const civilizationForOwner = (owner: number) => hasSeat(game.players, owner) ? game.players[owner].civilization : undefined;
@@ -202,7 +217,10 @@ const renderEntity = (entity: Entity): Entity => {
 };
 let presentationRebuilds = 0;
 let cursorStamp = '';
+const isSpectatorMode = (): boolean => Boolean(replay || shared?.spectator);
+const canControlMatchSettings = (): boolean => !shared || !shared.spectator || shared.canControlPlayback;
 const applyCommand: typeof applyLocalCommand = (state, command) => {
+  if (isSpectatorMode()) return { ok: false, reason: SPECTATOR_READ_ONLY_REASON };
   const result = shared ? shared.command(command) : applyLocalCommand(state, command);
   cursorStamp = ''; // commands may change hover meaning even while paused
   return result;
@@ -237,7 +255,7 @@ let paused = false;
  * the simulation's visibility, the observation and every checksum are
  * untouched, so a revealed match replays identically to a fogged one.
  */
-let revealMap = false;
+let revealMap = shared?.spectator ? resolveSpectatorPerspective(spectatorPerspective, localPlayer).revealAll : false;
 /**
  * How many game seconds pass per real second. The simulation's tick length is
  * fixed — determinism depends on it — so speed multiplies how much time the
@@ -338,6 +356,7 @@ function startReplay(raw: unknown): boolean {
     verified: 0,
     failed: false,
   };
+  spectatorPerspective = perspectiveForViewer(localPlayer, revealMap);
   matchEngaged = true;
   resetMatchView();
   hud.showMessage(`Replaying seed ${record.seed}`);
@@ -522,6 +541,54 @@ function dropFlare(world: Point): void {
   playSound('flare');
 }
 
+function setSpectatorPerspective(next: SpectatorPerspective): void {
+  if (!isSpectatorMode()) return;
+  spectatorPerspective = next;
+  const prevPlayer = localPlayer;
+  const resolved = resolveSpectatorPerspective(next, localPlayer);
+  if (hasSeat(game.players, resolved.viewer)) localPlayer = resolved.viewer;
+  revealMap = resolved.revealAll;
+  visibilityFor(game, localPlayer);
+  hud.minimap.player = localPlayer;
+  if (prevPlayer !== localPlayer) {
+    scene.remove(fog.mesh);
+    disposeObject(fog.mesh);
+    fog.dispose();
+    fog = view.createFog(game, localPlayer);
+    scene.add(fog.mesh);
+    fog.update(game);
+    shownAge = game.players[localPlayer].age;
+    knownOwnUnits = new Set();
+    lastAnnouncedNextId = game.nextId;
+    cueWatcher = createCueWatcher();
+    constructionCues = new ConstructionCues();
+    herdableCues = new HerdableCues();
+    armedInputs.clear(true);
+  }
+  cursorStamp = '';
+  const rows = scoreRows();
+  hud.updateResources(game, localPlayer, resourceStatus());
+  hud.updateProduction(productionItems());
+  hud.updateScore(rows);
+  hud.setCommands(currentCommands());
+  hud.setSelection(selectionInfo());
+  updateSpectatorHud(rows);
+}
+
+function updateSpectatorHud(rows: ScoreRow[] = scoreRows()): void {
+  if (!isSpectatorMode()) {
+    hud.updateSpectator(undefined);
+    return;
+  }
+  hud.updateSpectator(buildSpectatorHeaderModel(
+    game,
+    rows,
+    spectatorPerspective,
+    replay ? 'Replay' : 'Spectator',
+    shared?.liveSeats,
+  ));
+}
+
 function createHud(): Hud {
   const created = new view.Hud(app, uiAssets, {
     onOptions: () => hud.options.show({ preferences: { ...preferences, speed: speedIndex },
@@ -529,8 +596,9 @@ function createHud(): Hud {
       palettes: ['default', ...Object.keys(uiAssets?.colorPalettes ?? {})] }),
     onPreferences: applyPreferences,
     onCommand: (id, shift) => runUiCommand(id, shift),
+    onSpectatorPerspective: perspective => setSpectatorPerspective(perspective),
     onTribute: (amounts, recipient) => {
-      if (replay || matchOver(game)) return { ok: false, reason: 'read-only' };
+      if (isSpectatorMode() || matchOver(game)) return { ok: false, reason: 'read-only' };
       return applyCommand(game, { kind: 'tribute-batch', player: localPlayer, recipient, amounts });
     },
     onMinimapNavigate: canvasPoint => {
@@ -540,11 +608,13 @@ function createHud(): Hud {
     // A right press on the minimap is one ground order for the selected owned
     // units (#391): never an entity pick, building order or camera move.
     onMinimapOrder: (canvasPoint, queue) => {
+      if (isSpectatorMode()) return;
       if (garrisonActors.length) { garrisonActors = []; return; }
       const world = hud.minimap.fromCanvas(game, canvasPoint.x, canvasPoint.y);
       if (minimapOrderTarget(game, world)) contextOrder(world, { queue, groundOnly: true });
     },
     onFlare: canvasPoint => {
+      if (isSpectatorMode()) { hud.consumeFlare(); return; }
       const world = hud.minimap.fromCanvas(game, canvasPoint.x, canvasPoint.y);
       // The same on-map guard as movement: an off-board press keeps the
       // flare armed for the next valid click, with no pulse or sound (#389).
@@ -565,12 +635,12 @@ function createHud(): Hud {
       hud.setSelection(selectionInfo());
     },
     onCancelTraining: (buildingId, index) => {
-      if (replay) return;
+      if (isSpectatorMode()) return;
       applyCommand(game, { kind: 'cancel-train', player: localPlayer, buildingId, index });
       hud.setSelection(selectionInfo());
     },
     onCancelResearch: (buildingId, index) => {
-      if (replay) return;
+      if (isSpectatorMode()) return;
       const result = applyCommand(game, { kind: 'cancel-research', player: localPlayer, buildingId, index });
       if (!result.ok) reject(result.reason);
       hud.setSelection(selectionInfo());
@@ -626,12 +696,14 @@ function createHud(): Hud {
   // rebuilt on hot reload.
   created.setQuitToStart(quitToStartAvailable(shared !== undefined),
     'the shared match keeps running for the other player');
+  created.setLiveAiEnabled(Boolean(shared?.liveSeat?.mind));
   return created;
 }
 
 function configureMapMenu(target: Hud): void {
+  const canConfigure = !shared ? true : shared.spectator ? shared.canControlPlayback : localPlayer === 1;
   target.configureMapMenu(mapChoices(messages), { ...activeSetup, mode: game.mode ?? 'random-map',
-    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, !shared || localPlayer === 1, messages, setupKnown && matchEngaged);
+    populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, canConfigure, messages, setupKnown && matchEngaged);
   const profiles = [rules, ...Object.values(rules.civilizations ?? {}).filter(profile => profile.civilization.enabled !== false)];
   // #374: an army roster deals its own sparse seats, so the two-slot
   // civilization setup has no seat pair to read and must not invent one;
@@ -640,7 +712,7 @@ function configureMapMenu(target: Hud): void {
   const selections = civilizationSelection(game);
   target.configureCivilizations(profiles.map(profile => ({ id: profile.civilization.key,
     label: profile.civilization.displayName ?? profile.civilization.name })),
-    selections, !shared || localPlayer === 1,
+    selections, canConfigure,
     messages.civilization ?? 'Civilization', playerRules().civilization.internalName, playerRules().civilization.hudStyle);
   if (game.armies) target.setRestartUnavailable('army matches deal fixed rosters');
 }
@@ -675,6 +747,7 @@ if (startBoot.show) {
 }
 
 function setPreferredSpeed(speed: number): void {
+  if (!canControlMatchSettings()) { hud.showMessage('Spectators cannot change match settings'); return; }
   preferences = { ...preferences, speed };
   savePreferences(preferences);
   if (shared) shared.send({ type: 'settings', speed });
@@ -696,6 +769,7 @@ function applyPreferences(value: Preferences): void {
 }
 
 function setPaused(value: boolean): void {
+  if (!canControlMatchSettings()) { hud.showMessage('Spectators cannot change match settings'); return; }
   if (shared) shared.send({ type: 'settings', paused: value });
   else paused = value;
 }
@@ -705,6 +779,11 @@ if (shared) {
   speedIndex = shared.settings.speed;
   shared.onSettings = settings => { paused = settings.paused; speedIndex = settings.speed; };
   shared.onNotice = notice => hud.showMessage(notice);
+  shared.onLiveSeats = () => {
+    const rows = scoreRows();
+    hud.updateScore(rows);
+    updateSpectatorHud(rows);
+  };
   shared.onSnapshot = (state, changedMap) => {
     visibilityFor(state, localPlayer);
     game = state;
@@ -724,7 +803,8 @@ if (shared) {
     // Same-map recovery replaces authoritative data only. syncScene reconciles
     // entity ids on the next frame; terrain, HUD, camera and textures survive.
   };
-  hud.showMessage(`Shared match — player ${localPlayer}${paused ? ' — paused (F3 to resume)' : ''}`);
+  const roleSummary = shared.spectator ? 'spectator' : `player ${localPlayer}`;
+  hud.showMessage(`Shared match — ${roleSummary}${paused ? ' — paused (F3 to resume)' : ''}`);
   if (launchFailure) hud.showPopup(launchFailure);
 }
 
@@ -763,13 +843,22 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
   if (!validMatchSetup(setup)) return false;
   if (setup.civilizations && ![1, 2].every(player => civilizationRules(rules, setup.civilizations![player as 1 | 2]))) return false;
   if (shared) {
-    if (localPlayer !== 1) { hud.showMessage('Ysgramor starts a new match'); return false; }
+    if (shared.spectator ? !shared.canControlPlayback : localPlayer !== 1) {
+      hud.showMessage('Ysgramor starts a new match');
+      return false;
+    }
     return shared.send({ ...setup, type: 'restart' });
   }
   const sides = setup.civilizations ?? { 1: game.players[1].civilization, 2: game.players[2].civilization };
   const next = trySoloLaunch({ ...setup, civilizations: sides }, rules, message => hud.showPopup(message));
   if (!next) return false;
+  const wasReplay = replay !== undefined;
   replay = undefined;
+  if (wasReplay) {
+    localPlayer = 1;
+    revealMap = false;
+    spectatorPerspective = 1;
+  }
   clearSession();
   activeSetup = next.setup;
   setupKnown = true;
@@ -857,10 +946,10 @@ function runUiCommand(id: string, shift = false): void {
     return;
   }
   if (id === 'market-tribute' || id === 'diplomacy') {
-    hud.diplomacy.show(diplomacyModel(game, localPlayer, scoreRows(), !!replay));
+    hud.diplomacy.show(diplomacyModel(game, localPlayer, scoreRows(), isSpectatorMode()));
     return;
   }
-  if (replay) return;
+  if (isSpectatorMode()) return;
   if (id === 'treason') {
     const castle = ownSelected().find(e => e.kind === 'castle' && e.buildProgress === undefined);
     if (castle) { const result = applyCommand(game, { kind: 'treason', player: localPlayer, castleId: castle.id }); if (!result.ok) reject(result.reason); }
@@ -1117,6 +1206,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
   // minimap (#389) — and never also selects, drags or orders. An off-board
   // click does nothing and keeps it armed for the next valid click.
   if (event.button === 0 && hud.flareArmed) {
+    if (isSpectatorMode()) { hud.consumeFlare(); return; }
     const world = screenToWorld(event.clientX, event.clientY);
     if (minimapOrderTarget(game, world)) {
       hud.consumeFlare();
@@ -1129,10 +1219,10 @@ renderer.domElement.addEventListener('pointerdown', event => {
     const armed = garrisonSelection === selectedIds.join(',');
     garrisonActors = [];
     // A right press cancels; a left press is the same forced intent as Alt-right.
-    if (armed && event.button === 0) contextOrder(point, { queue: event.shiftKey, boardRam: true });
+    if (!isSpectatorMode() && armed && event.button === 0) contextOrder(point, { queue: event.shiftKey, boardRam: true });
     return;
   }
-  if (groundAttackers.length && !replay) {
+  if (groundAttackers.length && !isSpectatorMode()) {
     if (event.button === 0) {
       const result = applyCommand(game, { kind: 'attack-ground', player: localPlayer,
         entityIds: groundAttackers.filter(id => ownSelected().some(e => e.id === id)), target: point });
@@ -1140,7 +1230,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
     }
     groundAttackers = []; return;
   }
-  if (gatherPointBuildings.length && !replay) {
+  if (gatherPointBuildings.length && !isSpectatorMode()) {
     const ids = gatherPointBuildings;
     gatherPointBuildings = [];
     if (event.button === 0) {
@@ -1158,7 +1248,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
     return;
   }
   if (event.button === 0) {
-    if (unloadShips.length && !replay) {
+    if (unloadShips.length && !isSpectatorMode()) {
       for (const id of unloadShips) {
         const result = applyCommand(game, { kind: 'ungarrison', player: localPlayer, buildingId: id, target: point });
         if (!result.ok) reject(result.reason);
@@ -1166,19 +1256,19 @@ renderer.domElement.addEventListener('pointerdown', event => {
       unloadShips = [];
       return;
     }
-    if (buildMode && isWall(buildMode) && !replay) {
+    if (buildMode && isWall(buildMode) && !isSpectatorMode()) {
       // A wall is dragged: the first press only anchors the line.
       wallStart = snapPlacement(point, playerRules().buildings[buildMode].radius);
       return;
     }
-    if (buildMode && !replay) {
+    if (buildMode && !isSpectatorMode()) {
       // Commit exactly where the preview showed it, not the raw cursor point.
       const accepted = placeBuilding(buildMode, [placementTarget()], event.shiftKey);
       // Keep build mode and page active if Shift is held; otherwise return to root on accepted placement.
       buildMenuState.onPlacementCommitted(accepted, event.shiftKey);
       return;
     }
-    if (repairMode && !replay) {
+    if (repairMode && !isSpectatorMode()) {
       repairMode = false;
       contextOrder(point, { queue: event.shiftKey, repair: true });
       return;
@@ -1189,7 +1279,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
     // through the build menu controller, so the sub-page resets to root as
     // #409's cancel contract requires. Shift also queues the context order
     // behind whatever the builders are already doing.
-    if (!replay && handleBuildModeRightClick(event.shiftKey, {
+    if (!isSpectatorMode() && handleBuildModeRightClick(event.shiftKey, {
       isBuildArmed: () => buildMode !== undefined,
       cancelBuildMode: () => { buildMenuState.cancelBuildMode(); wallStart = undefined; },
       issueQueuedContextOrder: () => contextOrder(point, { queue: true, boardRam: event.altKey }),
@@ -1266,7 +1356,7 @@ addEventListener('pointerup', event => {
 });
 
 function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
-  if (replay) return; // spectating: inputs must not perturb the command stream
+  if (isSpectatorMode()) return; // spectating: inputs must not perturb the command stream
   const selection = ownSelected();
   // A minimap right press (#391) never picks an entity or inherits Alt.
   const target = mode.groundOnly ? undefined : pickEntity(point);
@@ -1302,11 +1392,12 @@ function updateContextCursor(): void {
     || gatherPointBuildings.some(id => !ownSelected().some(e => e.id === id && e.buildProgress === undefined))) gatherPointBuildings = [];
   if (garrisonActors.length) {
     const selected = new Set(ownSelected().map(e => e.id));
-    if (replay || garrisonSelection !== selectedIds.join(',') || garrisonActors.some(id => !selected.has(id))) garrisonActors = [];
+    if (isSpectatorMode() || garrisonSelection !== selectedIds.join(',') || garrisonActors.some(id => !selected.has(id))) garrisonActors = [];
   }
   // Held state drives hover only. Orders use the actual canvas gesture's Alt.
   const boardRam = garrisonActors.length > 0 || heldKeys.has('Alt');
-  const stamp = `${pointerOnCanvas}/${game.tick}/${selectedIds.join(',')}/${buildMode}/${repairMode}/${groundAttackers.join(',')}/${unloadShips.length}/${boardRam}/${gatherPointBuildings.join(',')}/${!!replay}/${cursorPoint.x}/${cursorPoint.y}/${cameraCenter.x}/${cameraCenter.y}/${zoom}`;
+  const readOnly = isSpectatorMode();
+  const stamp = `${pointerOnCanvas}/${game.tick}/${selectedIds.join(',')}/${buildMode}/${repairMode}/${groundAttackers.join(',')}/${unloadShips.length}/${boardRam}/${gatherPointBuildings.join(',')}/${readOnly}/${cursorPoint.x}/${cursorPoint.y}/${cameraCenter.x}/${cameraCenter.y}/${zoom}`;
   if (game === cursorGame && stamp === cursorStamp) return;
   cursorGame = game; cursorStamp = stamp;
   const point = screenToWorld(cursorPoint.x, cursorPoint.y);
@@ -1314,7 +1405,7 @@ function updateContextCursor(): void {
   const target = pointerOnCanvas && selection.length ? pickEntity(point) : undefined;
   const name = pointerOnCanvas && groundAttackers.length ? 'attack' : pointerOnCanvas ? contextCursor(game, localPlayer, selection, point, target,
     { build: !!buildMode, repair: repairMode, unload: !!unloadShips.length,
-      rally: !!gatherPointBuildings.length, replay: !!replay, boardRam }) : 'default';
+      rally: !!gatherPointBuildings.length, replay: readOnly, boardRam }) : 'default';
   const css = cursorCss(uiAssets, name);
   if (renderer.domElement.style.cursor !== css) renderer.domElement.style.cursor = css;
 }
@@ -1369,6 +1460,10 @@ addEventListener('keydown', event => {
   if (key === 'F3') { setPaused(!paused); event.preventDefault(); return; }
   if (key === 'F4') {
     revealMap = !revealMap;
+    if (isSpectatorMode()) {
+      spectatorPerspective = perspectiveForViewer(localPlayer, revealMap);
+      updateSpectatorHud();
+    }
     hud.showMessage(`Reveal map (debug): ${revealMap ? 'on' : 'off'}`);
     event.preventDefault();
     return;
@@ -1376,6 +1471,7 @@ addEventListener('keydown', event => {
   // Every AoE2 F-key and Alt+R are bound, so the testing cheat takes Ctrl+Alt+R.
   if (event.ctrlKey && event.altKey && event.code === 'KeyR') {
     event.preventDefault();
+    if (isSpectatorMode()) { hud.showMessage('Resource cheat (debug): not available in spectator mode'); return; }
     if (shared) { hud.showMessage('Resource cheat (debug): not available in shared play'); return; }
     const result = applyCommand(game, { kind: 'cheat-resources', player: localPlayer });
     hud.showMessage(result.ok ? 'Resource cheat (debug): +1000 food, wood, gold and stone' : `Resource cheat refused: ${result.reason}`);
@@ -1401,6 +1497,7 @@ addEventListener('keydown', event => {
   }
   if (key === 'F10') { hud.toggleMenu(); event.preventDefault(); return; }
   if (key === 'Delete') {
+    if (isSpectatorMode()) { event.preventDefault(); return; }
     // The reference's Delete: destroy what you have selected, of your own.
     // Nothing comes back, so it asks first — and only about what it can
     // actually destroy, since the selection may hold somebody else's.
@@ -1514,6 +1611,7 @@ function panCamera(dt: number): void {
 // ---------------------------------------------------------------------------
 // Command grid derived from the current selection and player resources.
 function currentCommands(): CommandButton[] {
+  if (isSpectatorMode()) return [];
   const rules = playerRules();
   const selection = ownSelected();
   const player = game.players[localPlayer];
@@ -1940,7 +2038,9 @@ function scoreRows(): ScoreRow[] {
     const fallback = playerColorHex(assets, player) ?? SEAT_DOT_COLORS[player];
     // The shared client has labels for two humans, not controller identities.
     let name = `Player ${player}`;
-    if (shared && player === 1) name = 'Ysgramor';
+    const liveSeat = (player === 1 || player === 2) ? shared?.liveSeats?.[player] : undefined;
+    if (liveSeat) name = `${liveSeat.providerID}/${liveSeat.modelID}`;
+    else if (shared && player === 1) name = 'Ysgramor';
     else if (shared && player === 2) name = 'Artemis';
     else if (!game.armies && player === 2) {
       const names = civ.computerNames ?? [];
@@ -2089,7 +2189,7 @@ function selectionInfo(): SelectionInfo | undefined {
   const category = isUnit(entity.kind) ? 'Units' : 'Buildings';
   return {
     members,
-    trainingQueue: entity.owner === localPlayer && (entity.training || entity.researching) && selection.length === 1 ? {
+    trainingQueue: !isSpectatorMode() && entity.owner === localPlayer && (entity.training || entity.researching) && selection.length === 1 ? {
       buildingId: entity.id,
       cancelLabel: messages.stopCreating ?? 'Click to stop creating this unit.',
       entries: (entity.training ? [entity.training.kind, ...(entity.trainingQueue ?? [])] : []).map(kind => ({
@@ -2551,7 +2651,7 @@ renderer.setAnimationLoop(now => {
       if (replay) {
         if (game.tick >= replay.lastTick) { accumulator = 0; break; }
         while (replay.commands.length && replay.commands[0].tick === game.tick) {
-          applyCommand(game, replay.commands.shift()!.command);
+          applyLocalCommand(game, replay.commands.shift()!.command);
         }
         stepGame(game);
         const expected = replay.checksums.get(game.tick);
@@ -2603,7 +2703,7 @@ renderer.setAnimationLoop(now => {
     hud.updateResources(game, localPlayer, resourceStatus());
     const rows = scoreRows();
     const names = seatNames(rows);
-    if (hud.diplomacy.open) hud.diplomacy.update(diplomacyModel(game, localPlayer, rows, !!replay));
+    if (hud.diplomacy.open) hud.diplomacy.update(diplomacyModel(game, localPlayer, rows, isSpectatorMode()));
     const tree = uiAssets?.techTrees?.[game.players[localPlayer].civilization];
     const treeButton = hud.root.querySelector<HTMLButtonElement>('[data-command="techtree"]')!;
     treeButton.disabled = !tree || !uiAssets?.techTreeLayout;
@@ -2615,6 +2715,7 @@ renderer.setAnimationLoop(now => {
     if (hud.objectives.open) hud.objectives.update(objectivesModel(game, localPlayer, uiAssets?.objectivesStrings, names));
     hud.updateProduction(productionItems());
     hud.updateScore(rows);
+    updateSpectatorHud(rows);
     hud.wonders.update(game, localPlayer, names);
     hud.setCommands(currentCommands());
     hud.setSelection(selectionInfo());
@@ -2692,6 +2793,7 @@ function rebuildPresentation(): void {
   hud.updateProduction(productionItems());
   const rows = scoreRows();
   hud.updateScore(rows);
+  updateSpectatorHud(rows);
   hud.setCommands(currentCommands());
   hud.setSelection(selectionInfo());
   if (endWasOpen) presentMatchProgress(rows, true);

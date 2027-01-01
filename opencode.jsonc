@@ -22,6 +22,7 @@
     { "action": "external_directory", "resource": "~/.local/share/Steam/steamcmd/linux32/steamapps/content/app_813780/*", "effect": "allow" },
     { "action": "external_directory", "resource": "~/.local/share/Steam/steamapps/content/app_813780/*", "effect": "allow" },
     { "action": "external_directory", "resource": "~/.steam/steam/steamapps/content/app_813780/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "~/.local/share/aoe2de-*-facade/*", "effect": "allow" },
     { "action": "external_directory", "resource": "~/.claude/skills/*", "effect": "allow" },
     { "action": "external_directory", "resource": "~/.agents/skills/*", "effect": "allow" },
     { "action": "external_directory", "resource": "~/.claude/projects/*", "effect": "allow" },
@@ -35,11 +36,18 @@
     { "action": "read", "resource": "*.env.example", "effect": "allow" },
     { "action": "edit", "resource": "*", "effect": "allow" },
     { "action": "edit", "resource": "*/steamapps/content/app_813780/*", "effect": "deny" },
+    { "action": "edit", "resource": "~/.local/share/aoe2de-*-facade/*", "effect": "deny" },
+    { "action": "edit", "resource": "*/steamapps/common/AoE2DE/*", "effect": "deny" },
+    { "action": "edit", "resource": "~/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/*", "effect": "deny" },
     { "action": "edit", "resource": "~/.local/share/opencode/log", "effect": "deny" },
     { "action": "edit", "resource": "~/.local/share/opencode/log/*", "effect": "deny" },
     { "action": "doom_loop", "resource": "*", "effect": "deny" },
     { "action": "question", "resource": "*", "effect": "deny" },
-    { "action": "external_directory", "resource": "~/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/*", "effect": "ask" },
+    // #385: fail closed for personal Steam game-profile and game-install paths
+    // in unattended work. Deliberate interactive native observation uses
+    // `--agent native-observer`, which restores an explicit `ask` prompt.
+    { "action": "external_directory", "resource": "~/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/*", "effect": "deny" },
+    { "action": "external_directory", "resource": "*/steamapps/common/AoE2DE/*", "effect": "deny" },
     { "action": "external_directory", "resource": "/home/gszep/Documents/repos/age-of-empires/.local/worktrees/issue-375-input-latency/*", "effect": "allow" },
     { "action": "external_directory", "resource": "/home/gszep/Documents/repos/age-of-empires/.local/worktrees/issue-376-attack-motion/*", "effect": "allow" }
   ],
@@ -82,6 +90,16 @@
         { "action": "edit", "resource": "*", "effect": "deny" },
         { "action": "shell", "resource": "*", "effect": "deny" },
         { "action": "subagent", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "native-observer": {
+      "description": "Interactive-only single-player native DE observation with explicit Steam profile consent (#385)",
+      "mode": "primary",
+      "model": "anthropic/claude-opus-5-5#high",
+      "system": "Deliberate interactive native single-player observation only. Never touch multiplayer/ranked or steamapps/common/AoE2DE, never modify owned depots, and never delegate subagents.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "external_directory", "resource": "~/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/*", "effect": "ask" }
       ]
     }
   }

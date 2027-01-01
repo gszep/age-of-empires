@@ -105,8 +105,8 @@ describe('Black Forest v4 outcome', () => {
       // Close the legal band, not the wet roll, occupancy checks or placement
       // callbacks. The full 120×120 initialization still has to succeed.
       pond.avoidance = pond.distance;
-      const s = createGame(352, undefined, undefined, 'black-forest');
-      expect(checksumState(s)).toBe(checksumState(createGame(352, undefined, undefined, 'black-forest')));
+      const s = createGame(352, undefined, undefined, 'black-forest', undefined, undefined, undefined, 4);
+      expect(checksumState(s)).toBe(checksumState(createGame(352, undefined, undefined, 'black-forest', undefined, undefined, undefined, 4)));
       expect(s.terrain.some(isOpenWater)).toBe(false);
       expect(s.terrain).not.toContain(TERRAIN_BEACH);
       expect(s.entities.some(e => e.node === 'shore-fish')).toBe(false);
@@ -210,7 +210,7 @@ describe('Black Forest v4 outcome', () => {
 
   it.each(seeds)('seed%s is deterministic, mirrored, connected and has accessible opening resources', seed => {
     const s = game(seed);
-    expect(checksumState(createGame(seed, undefined, undefined, 'black-forest'))).toBe(checksumState(s));
+    expect(checksumState(createGame(seed, undefined, undefined, 'black-forest', undefined, undefined, undefined, 4))).toBe(checksumState(s));
     const d = distances(s, s.entities.find(e => e.kind === 'villager' && e.owner === 1)!);
     const objects = new Set(s.entities.filter(e => e.kind === 'resource' || ['sheep', 'deer', 'boar'].includes(e.kind))
       .map(e => `${e.kind}/${e.node}/${e.position.x}/${e.position.y}/${e.amount}`));
@@ -271,5 +271,5 @@ describe('Black Forest v4 outcome', () => {
     expect(s.players[1].food).toBeGreaterThan(200);
     expect(target.amount).toBeLessThan(200);
     expect(checksumState(restored)).toBe(checksumState(s));
-  });
+  }, 90_000);
 });

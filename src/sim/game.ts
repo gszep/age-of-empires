@@ -188,7 +188,7 @@ export function createGame(
 ): GameState {
   // Preserve callers explicitly selecting pre-v10 placement while omitting
   // the map policy: their historical generation ceiling was Islands(v2).
-  // Ordinary new games use v5 (Arabia v5, Black Forest v4, Islands v2); replay callers select explicitly.
+  // Ordinary new games use v5 (Arabia v5, Black Forest v5, Islands v2); replay callers select explicitly.
   const generation = mapgenVersion ?? (gridSpawnVersion === 0 ? 2 : 5);
   if (!validWonderVictory(wonderVictory)) throw new GameSetupError(`invalid Wonder victory setting ${wonderVictory}`);
   if (!validPopulationLimit(populationLimit)) throw new GameSetupError(`invalid population limit ${populationLimit}`);
@@ -246,6 +246,7 @@ export function createGame(
     ...(map === 'arabia' && generation >= 5 ? { mapgenVersion: 5 as const }
       : map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
+      : map === 'black-forest' && generation >= 5 ? { mapgenVersion: 5 as const }
       : map === 'black-forest' && generation >= 4 ? { mapgenVersion: 4 as const }
       : map === 'black-forest' && generation >= 3 ? { mapgenVersion: 3 as const } : {}),
     ...(wonderVictory ? { wonderVictory: true } : {}),
@@ -3083,7 +3084,7 @@ function updateAttacker(
   if (state.attackMotionVersion) {
     const closingDuringCooldown = coolingDown
       && (!state.meleeSpacingVersion || !isBuilding(target.kind));
-    if ((closingDuringCooldown || (entity.attackWindup === undefined && !isBuilding(target.kind)))
+    if (!entity.unpacked && (closingDuringCooldown || (entity.attackWindup === undefined && !isBuilding(target.kind)))
       && !inRange(entity, target, attackRange(state, entity, target))) {
       entity.activity = 'moving';
       moveAlong(state, grid, entity, target.position, rules.speed,

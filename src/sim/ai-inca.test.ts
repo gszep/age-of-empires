@@ -216,7 +216,9 @@ describe('Inca AI public-command outcomes', () => {
       const age = commands.find(c => c.kind === 'research' && c.tech === 'feudal-age');
       const recruit = commands.find(c => c.kind === 'train' && c.buildingId === barracks.id);
       expect(!!age).toBe(food === 500);
-      expect(!!recruit).toBe(!hasRecruit);
+      // At food === 500, Feudal Age spends all 500 food so a 50-food recruit
+      // cannot also be funded in the same batch (#372).
+      expect(!!recruit).toBe(!hasRecruit && food < 500);
       if (age) {
         expect(applyCommand(state, age).ok).toBe(true);
         expect(state.players[1].food).toBe(0); // affordable age takes precedence

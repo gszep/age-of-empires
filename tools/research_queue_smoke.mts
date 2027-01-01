@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Browser } from 'puppeteer';
-import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { researchCostFor } from '../src/sim/technologies.ts';
@@ -31,7 +31,8 @@ const server = await startServer({ publicDir, plugins: [{
     assert(code.includes('let paused = false;'));
     return code.replace('let paused = false;', 'let paused = true;');
   },
-}], port: 5293 });
+}], port: 0 });
+const port = portOf(server);
 let browser: Browser | undefined;
 try {
   browser = await launchBrowser();
@@ -42,7 +43,7 @@ try {
     localStorage.setItem(key, JSON.stringify(preferences));
   }, { snapshot: { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved },
     preferences: { ...DEFAULT_PREFERENCES, speed: 5, music: 0, sound: 0 }, key: PREFERENCES_KEY });
-  await page.goto('http://127.0.0.1:5293/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const snapshot = async () => page.evaluate(async id => {
     const s = await (window as any).__empiresDebug({ type: 'snapshot' });
@@ -53,7 +54,7 @@ try {
   assert.equal((await snapshot()).age, age, 'fixture age resumed');
   assert.equal((await snapshot()).purse.food, 2000, 'fixture resumed, not ordinary opening');
   await query({ type: 'look', entity: tc.id }); await query({ type: 'select', ids: [tc.id] });
-  const receipt: Record<string, unknown> = { origin: rules.origin, seed: 293, port: 5293 };
+  const receipt: Record<string, unknown> = { origin: rules.origin, seed: 293, port };
   const initial = await snapshot();
   const clickResearch = async (tech: string) => {
     const selector = `[data-command="research-${tech}"]:not(:disabled)`;

@@ -2,7 +2,8 @@ import { applyCommand, stepGame, type CommandResult } from '../sim/game';
 import { synchronizationHash } from './checksum';
 import { isAnimal, isUnit } from '../sim/data';
 import type { Command, Entity, GameState, PlayerId, Point, Projectile } from '../sim/types';
-import { SHARED_VERSION, type HostMessage, type MatchSettings } from './protocol';
+import { SHARED_VERSION, type HostMessage, type MatchSettings, type SharedLiveSeatStatus } from './protocol';
+import { humanSeatsForLive } from '../launch-game';
 import { TickPlayback } from './playback';
 import { validGameMode, validMatchSetup, type MatchSetup } from '../match-setup';
 import { validPopulationLimit } from '../sim/population';
@@ -27,9 +28,36 @@ interface ChecksumMismatch {
   actualHash: string;
 }
 
+export interface SharedLiveSeatInfo {
+  /** True when the host opted in to the AI Mind endpoints. */
+  mind?: boolean;
+  providerID?: string;
+  modelID?: string;
+  phase?: string;
+  requestsUsed?: number;
+  requestLimit?: number;
+}
+
+interface SharedConfigReply {
+  version: number;
+  player: PlayerId;
+  spectator?: boolean;
+  agents?: number;
+  liveSeat?: SharedLiveSeatStatus;
+  liveSeats?: Partial<Record<1 | 2, SharedLiveSeatStatus>>;
+}
+
+function extractLiveSeats(config: Partial<SharedConfigReply> | undefined): Partial<Record<1 | 2, SharedLiveSeatStatus>> {
+  const out: Partial<Record<1 | 2, SharedLiveSeatStatus>> = {};
+  if (config?.liveSeats?.[1]) out[1] = config.liveSeats[1];
+  if (config?.liveSeats?.[2]) out[2] = config.liveSeats[2];
+  else if (config?.liveSeat) out[2] = config.liveSeat;
+  return out;
+}
+
 /** Absence of a shared endpoint is a standalone host; failure of one is not.
  * Keep startup pending until discovery recovers, just like socket reconnects. */
-async function sharedConfiguration(notice?: (text: string) => void): Promise<{ version: number; player: PlayerId; liveSeat?: unknown } | undefined> {
+async function sharedConfiguration(notice?: (text: string) => void): Promise<SharedConfigReply | undefined> {
   for (;;) {
     try {
       const response = await fetch('/__match/config', { cache: 'no-store' });
@@ -57,10 +85,16 @@ export class SharedClient {
   settings!: MatchSettings;
   setup?: MatchSetup;
   connected = false;
+  liveSeats: Partial<Record<1 | 2, SharedLiveSeatStatus>> = {};
+  /** True when this client is a dual-agent (`agents=2`) spectator host viewer that may pause/restart. */
+  readonly canControlPlayback: boolean;
   onSnapshot?: (state: GameState, changedMap: boolean) => void;
   onSettings?: (settings: MatchSettings) => void;
   onNotice?: (notice: string) => void;
+  onLiveSeats?: (seats: Partial<Record<1 | 2, SharedLiveSeatStatus>>) => void;
   private socket?: WebSocket;
+  private liveStatusTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
   private syncing = true;
   private playback = new TickPlayback();
   private timer?: ReturnType<typeof setTimeout>;
@@ -77,7 +111,13 @@ export class SharedClient {
     maxQueuedTicks: 0, maxStepMs: 0, maxHashMs: 0,
     ticksApplied: 0, totalStepMs: 0, totalHashMs: 0,
   };
-  constructor(readonly player: PlayerId) {
+  constructor(
+    readonly player: PlayerId,
+    readonly spectator = false,
+    canControlPlayback?: boolean,
+    readonly liveSeat?: SharedLiveSeatInfo,
+  ) {
+    this.canControlPlayback = canControlPlayback ?? !spectator;
     this.immediate.port1.onmessage = event => {
       if (event.data === this.scheduleEpoch) this.pump();
     };
@@ -163,15 +203,40 @@ export class SharedClient {
     if (delay !== undefined && !this.syncing) this.schedulePump(delay);
   };
 
+  private scheduleLiveStatusRefresh(): void {
+    clearTimeout(this.liveStatusTimer);
+    this.liveStatusTimer = undefined;
+    if (this.closed || (!this.liveSeats[1] && !this.liveSeats[2])) return;
+    this.liveStatusTimer = setTimeout(() => { void this.refreshLiveSeats(); }, RECONNECT_DELAY_MS);
+  }
+
+  async refreshLiveSeats(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const response = await fetch('/__match/config', { cache: 'no-store' });
+      if (response.ok && (response.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
+        const next = extractLiveSeats(await response.json());
+        this.liveSeats = next;
+        this.onLiveSeats?.(next);
+      }
+    } catch { /* advisory HUD telemetry only */ }
+    if (this.connected && !this.closed) this.scheduleLiveStatusRefresh();
+  }
+
   async connect(resume?: GameState, setup?: MatchSetup): Promise<void> {
     return new Promise(resolve => {
       const open = () => {
+        if (this.closed) return;
         const url = new URL('/__match/socket', location.href);
         url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        url.searchParams.set('player', String(this.player));
+        if (this.spectator) url.searchParams.set('spectator', '1');
+        else url.searchParams.set('player', String(this.player));
         const socket = this.socket = new WebSocket(url);
         socket.onopen = () => {
-          socket.send(JSON.stringify({ type: 'join', version: SHARED_VERSION, resume, setup }));
+          const payload = this.spectator
+            ? { type: 'join', version: SHARED_VERSION }
+            : { type: 'join', version: SHARED_VERSION, resume, setup };
+          socket.send(JSON.stringify(payload));
           resume = undefined;
         };
         socket.onmessage = event => {
@@ -202,7 +267,9 @@ export class SharedClient {
             socket.send(JSON.stringify({ type: 'ready' }));
             this.onSnapshot?.(this.state, changedMap);
             this.onSettings?.(this.settings);
-            this.onNotice?.(`Connected as player ${this.player}${this.settings.paused ? ' — match paused (F3)' : ''}`);
+            const roleLabel = this.spectator ? 'spectator' : `player ${this.player}`;
+            this.onNotice?.(`Connected as ${roleLabel}${this.settings.paused ? ' — match paused (F3)' : ''}`);
+            this.scheduleLiveStatusRefresh();
             resolve();
           } else if ((message.type === 'tick' || message.type === 'settings') && !this.syncing) {
             if (message.type === 'tick') {
@@ -217,7 +284,9 @@ export class SharedClient {
         };
         socket.onclose = () => {
           this.connected = false; this.syncing = true;
+          clearTimeout(this.liveStatusTimer); this.liveStatusTimer = undefined;
           this.clearPlayback();
+          if (this.closed) return;
           this.onNotice?.('Disconnected — reconnecting to Ysgramor…');
           setTimeout(open, RECONNECT_DELAY_MS);
         };
@@ -248,7 +317,16 @@ export class SharedClient {
   }
 
   command(command: Command): CommandResult {
+    if (this.spectator) return { ok: false, reason: 'Spectator mode is read-only' };
     return this.send({ type: 'command', command }) ? { ok: true } : { ok: false, reason: 'Disconnected from host' };
+  }
+
+  close(): void {
+    this.closed = true;
+    clearTimeout(this.liveStatusTimer);
+    this.liveStatusTimer = undefined;
+    this.clearPlayback();
+    this.socket?.close();
   }
 }
 
@@ -257,8 +335,9 @@ export async function connectSharedMatch(
   notice?: (text: string) => void,
   setup?: MatchSetup,
 ): Promise<SharedClient | undefined> {
+  const params = new URLSearchParams(location.search);
   // An independent browser match for solo play and QA, even on the shared host.
-  if (new URLSearchParams(location.search).get('solo') === '1') return;
+  if (params.get('solo') === '1') return;
   const config = await sharedConfiguration(notice);
   if (!config) return;
   if (config.version !== SHARED_VERSION) {
@@ -266,11 +345,22 @@ export async function connectSharedMatch(
     notice?.(message);
     throw new Error(message);
   }
-  const requested = new URLSearchParams(location.search).get('player');
+  const liveSeats = extractLiveSeats(config);
+  const spectator = Boolean(config.spectator) || params.get('spectator') === '1';
+  if (spectator) {
+    const client = new SharedClient(1, true, Boolean(config.spectator));
+    client.liveSeats = liveSeats;
+    client.onNotice = notice;
+    await client.connect();
+    return client;
+  }
+  const requested = params.get('player');
   const player: PlayerId = requested === '2' ? 2 : requested === '1' ? 1 : config.player;
-  const client = new SharedClient(player);
+  const client = new SharedClient(player, false, true, config.liveSeat);
+  client.liveSeats = liveSeats;
   client.onNotice = notice;
-  const seats: readonly PlayerId[] = config.liveSeat ? [1] : [1, 2];
+  const controlled = ([1, 2] as const).filter(seat => Boolean(liveSeats[seat]));
+  const seats = humanSeatsForLive(controlled);
   await client.connect(player === 1 ? initialState?.(seats) : undefined, player === 1 ? setup : undefined);
   return client;
 }

@@ -41,12 +41,18 @@ describe('household live opt-in', () => {
 
   it('recognizes the exact model, optional variant and bounded integer options', () => {
     expect(parseLiveHost(env)).toEqual({
-      strategy: 'grove',
+      strategy: 'grove', liveMind: false,
       model: { providerID: 'openai', id: 'test-1.0', variant: 'high' }, lifetimeRequestCap: 2,
     });
+    // The AI Mind endpoints are an explicit opt-in (#402).
+    expect(parseLiveHost({ ...env, MATCH_LIVE_MIND: '1' })?.liveMind).toBe(true);
+    expect(parseLiveHost({ ...env, MATCH_LIVE_MIND: '0' })?.liveMind).toBe(false);
+    for (const bad of ['', 'yes', 'true', ' 1']) {
+      expect(() => parseLiveHost({ ...env, MATCH_LIVE_MIND: bad })).toThrow('MATCH_LIVE_MIND');
+    }
     expect(parseLiveHost({ ...env, MATCH_LIVE_STRATEGY: 'direct', MATCH_LIVE_MODEL: 'anthropic/test', MATCH_LIVE_LIMIT: '4096',
       MATCH_LIVE_INTERVAL_MS: '60000', MATCH_LIVE_TIMEOUT_MS: '300000' })).toEqual({
-      strategy: 'direct', model: { providerID: 'anthropic', id: 'test' }, lifetimeRequestCap: 4096,
+      strategy: 'direct', liveMind: false, model: { providerID: 'anthropic', id: 'test' }, lifetimeRequestCap: 4096,
       decisionIntervalMs: 60000, timeoutMs: 300000,
     });
   });

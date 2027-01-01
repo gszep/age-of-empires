@@ -1,6 +1,6 @@
 /** #131: actual Stop/train/right-click/group pack controls and original poses. */
 import assert from 'node:assert/strict';
-import { root, ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { FALLBACK_RULES, isBuilding, rulesFromManifest } from '../src/sim/data.ts';
 import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
 import { buildingRulesFor, unitRulesFor } from '../src/sim/rules.ts';
@@ -12,7 +12,7 @@ import type { BuildingKind, Entity, GameState, Point, UnitKind } from '../src/si
 const fallback = process.env.OPEN_FALLBACK === '1';
 const manifest = fallback ? undefined : ownedManifest();
 const rules = fallback ? FALLBACK_RULES : rulesFromManifest(manifest);
-const server = await startServer({ port: 5274, plugins: [{ name: 'trebuchet-observation', enforce: 'pre',
+const server = await startServer({ port: 0, plugins: [{ name: 'trebuchet-observation', enforce: 'pre',
     configureServer(server) { if (fallback) server.middlewares.use((req, res, next) => {
       if (!req.url?.startsWith('/imported/')) { next(); return; } res.writeHead(404); res.end();
     }); },
@@ -31,6 +31,7 @@ const server = await startServer({ port: 5274, plugins: [{ name: 'trebuchet-obse
         } });`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 const { page, errors } = await newPage(browser);
 const diagnostics = startupDiagnostics(page, browser, `${root}.local/browser-diagnostics/trebuchet-${fallback ? 'open' : 'owned'}`);
@@ -70,7 +71,7 @@ const stage = async (state: GameState) => {
   const { rules: ignored, ...saved } = state;
   const handle = await page.evaluateOnNewDocument(value => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(value)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5274/?solo=1', { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => !!(window as any).__trebuchetProbe && !!(window as any).__empiresDebug, { timeout: 120_000 });
   await page.removeScriptToEvaluateOnNewDocument(handle.identifier);
   const resumed = await snapshot(); assert.equal(resumed.nextId, state.nextId); assert.equal(resumed.tick, 0);

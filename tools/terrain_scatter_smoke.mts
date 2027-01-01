@@ -1,7 +1,7 @@
 /** #55: real owned plant pixels, deterministic reload and authoritative fog.
  * Private paused fixture; simulation state is never edited in the browser. */
 import assert from 'node:assert/strict';
-import { root, ownedManifest, startServer, launchBrowser } from './smoke-harness.mjs';
+import { root, ownedManifest, startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -22,7 +22,8 @@ const server = await startServer({ plugins: [{
       paused = true;
       Object.assign(globalThis, { __scatterProbe: { scatter, assets } });`);
   },
-}], port: 5273 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage();
@@ -38,7 +39,7 @@ try {
     await page.waitForFunction(() => (window as any).__scatterProbe?.scatter.children.some(c => c.visible && c.userData.terrainId !== undefined), { timeout: 60_000 });
     await page.waitForNetworkIdle({ idleTime: 500, timeout: 60_000 });
   };
-  await page.goto('http://127.0.0.1:5273/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await ready();
   const before = await query({ type: 'sim' });
   assert.equal(before.tick, state.tick, 'fixture resumed and paused');
@@ -102,7 +103,7 @@ try {
   console.log(`TERRAIN SCATTER GREEN: ${first.length} plants, ${first.filter(p => p.visible).length} visible, ${changed} changed sRGB pixels; fog/foundation coverage, deterministic reload and unchanged sim`);
   console.log(`TERRAIN SHADOW GREEN: ${shadows.length} visible owned masks, ${shadowDelta.darkened} darkened sRGB pixels; owned strength/colour, ground-fog order and unchanged sim`);
   await page.screenshot({ path: `${root}.local/scatter55-fixture.png` });
-  await page.goto('http://127.0.0.1:5273/?solo=1&map=islands&seed=3', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&map=islands&seed=3`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await ready();
   const natural = await placements();
   assert(natural.some(p => p.visible), 'an ordinary Islands opening draws plants without staged terrain');

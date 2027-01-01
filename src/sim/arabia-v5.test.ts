@@ -175,7 +175,9 @@ describe('Arabia v5 calibration (#398, #399, #401)', () => {
     expect(validRecordedMapgen({ version: MATCH_FORMAT_VERSION, mapgenVersion: 5 }))
       .toBe(MATCH_FORMAT_VERSION >= 18);
     expect(validRecordedMapgen({ version: MATCH_FORMAT_VERSION, map: 'islands', mapgenVersion: 5 })).toBe(false);
-    expect(validRecordedMapgen({ version: MATCH_FORMAT_VERSION, map: 'black-forest', mapgenVersion: 5 })).toBe(false);
+    expect(validRecordedMapgen({ version: 18, map: 'black-forest', mapgenVersion: 5 })).toBe(false);
+    expect(validRecordedMapgen({ version: MATCH_FORMAT_VERSION, map: 'black-forest', mapgenVersion: 5 }))
+      .toBe(MATCH_FORMAT_VERSION >= 19);
     expect(() => createReplayGame({ version: 16, seed: 42, mapgenVersion: 5, civilizations: civs }, FALLBACK_RULES)).toThrow();
     expect(() => createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 42, map: 'islands', mapgenVersion: 5, civilizations: civs }, FALLBACK_RULES)).toThrow();
   });

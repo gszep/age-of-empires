@@ -1,7 +1,7 @@
 /** #152: walk -> idle -> expiry -> walk in a real renderer. Advance only the
  * cache's clock, never the simulation's; verify pixels and GPU texture count. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { createGame, stepGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -32,13 +32,14 @@ const server = await startServer({ plugins: [{
       return code.replace(anchor, '() => performance.now() + (globalThis.__spriteClockOffset ?? 0)');
     }
   },
-}], port: 5233 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5233/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => !!(window as any).__spriteAssets, { timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert((await query({ type: 'snapshot' })).entities.length === saved.entities.length, 'staged snapshot resumed');

@@ -1,11 +1,10 @@
 // Standalone Vite dev page for the opt-in private live lobby (#380). Not an
 // entry in the production build and not linked from the game. It talks only to
 // a `startPrivateLobbyHost` process on loopback: the reviewed lobby screen
-// before launch, then a small tactical board drawn from this seat's own
-// observation. It is not the game HUD, minimap or renderer.
+// before launch, then a tactical board or opt-in isometric view drawn from
+// this seat's own observation.
 import './style.css';
 import './lobby.css';
-import type { TerrainRun } from '../protocol/types';
 import type { LobbyActor } from '../shared/lobby';
 import {
   LOBBY_LIVE_PATH, LOBBY_LIVE_REFUSED, LOBBY_LIVE_REPLACED,
@@ -13,6 +12,10 @@ import {
 } from '../shared/lobby-live-protocol';
 import type { PlayerId } from '../sim/types';
 import { mountLobby } from './lobby-screen';
+import { createSeatedView, type SeatedController } from './lobby-seated';
+import {
+  pickOrderTarget, pickOwnEntity, reconcileSelection, updateTerrainObservation, type TerrainObservation,
+} from './seated-model';
 
 // Player colours in the order of tools/import-spec.json, open-skin values.
 const palette = ['#668dff', '#ff6767', '#62cb71', '#ffdf54', '#51dbdb', '#d486ff', '#bebebe', '#ff9744'];
@@ -25,9 +28,13 @@ function live() {
   const lobbyRoot = $('lobby'), liveRoot = $('live'), hint = $('hint'), presence = $('presence');
   const bar = $('bar'), legend = $('legend'), note = $('note'), outcome = $('result');
   const board = $<HTMLCanvasElement>('board'), train = $<HTMLButtonElement>('train'), remove = $<HTMLButtonElement>('delete');
+  const boardWrap = $('board-wrap'), switchView = $<HTMLAnchorElement>('view-switch');
+  const seatedRoot = $('seated'), seatedCanvas = $<HTMLCanvasElement>('seated-board');
+  const seatedResources = $('seated-resources'), seatedScores = $('seated-scores'), seatedSelection = $('seated-selection');
   const context = board.getContext('2d')!;
 
   const query = new URLSearchParams(location.search);
+  const requestedIso = query.get('view') === 'iso';
   const port = Number(query.get('port'));
   const roomId = query.get('room') ?? '';
   const key = `lobby-live:${roomId}`;
@@ -62,14 +69,15 @@ function live() {
   let launch: LiveLaunchInfo | undefined;
   let view: LiveView | undefined;
   let tick = 0;
-  let tiles: Int16Array | undefined;
-  let explored: string[] | undefined;
+  let observation: TerrainObservation | undefined;
   let selected: number | undefined;
   let zoom = 14;
   let centred = false;
   const camera = { x: 0, y: 0 };
   let refusal = '';
   let result: LiveResult | undefined;
+  let seated: SeatedController | undefined;
+  let reconnect: number | undefined;
 
   const send = (message: LiveClientMessage) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -83,17 +91,6 @@ function live() {
   const toTile = (x: number, y: number) =>
     ({ x: (x - board.width / 2) / zoom + camera.x, y: (y - board.height / 2) / zoom + camera.y });
 
-  function decode(rows: TerrainRun[][], width: number, height: number): Int16Array {
-    const grid = new Int16Array(width * height).fill(-1);
-    rows.slice(0, height).forEach((row, y) => {
-      let x = 0;
-      for (const [length, terrain] of row) {
-        grid.fill(terrain, y * width + x, y * width + Math.min(width, x + length));
-        x += length;
-      }
-    });
-    return grid;
-  }
   const tints = new Map<number, string>();
   const tint = (terrain: number) => {
     if (terrain < 0) return '#0b0d0a';
@@ -102,17 +99,36 @@ function live() {
     return value;
   };
 
+  function syncControls() {
+    const chosen = view?.entities.find(entity => entity.id === selected);
+    const canDelete = !result && chosen?.owner === seat;
+    const canTrain = canDelete && chosen?.kind === 'town-center';
+    if (train.disabled === canTrain) train.disabled = !canTrain;
+    if (remove.disabled === canDelete) remove.disabled = !canDelete;
+    const text = view
+      ? `Tick ${tick} · ${view.time.toFixed(1)} s · Food ${Math.floor(view.food)} · Wood ${Math.floor(view.wood)}`
+        + ` · Gold ${Math.floor(view.gold)} · Stone ${Math.floor(view.stone)} · Pop ${view.population}/${view.populationCap}`
+        + (chosen ? ` · Selected ${chosen.kind} #${chosen.id}` : '')
+        + view.entities.filter(entity => entity.owner === seat && entity.training)
+          .map(entity => ` · Training ${entity.training!.kind} (${Math.ceil(entity.training!.remainingSeconds)} s)`).join('')
+      : 'Waiting for this seat’s view…';
+    if (bar.textContent !== text) bar.textContent = text;
+  }
+
   function draw() {
-    if (!view) return;
+    syncControls();
+    if (!view || !observation) return;
+    if (seated) return seated.render({ launch, view, seat, selected, observation });
     const { mapWidth, mapHeight } = view;
     context.fillStyle = '#050605';
     context.fillRect(0, 0, board.width, board.height);
     const from = toTile(0, 0), to = toTile(board.width, board.height);
-    if (tiles) {
+    const { terrain: tiles, explored } = observation;
+    if (tiles && explored) {
       for (let y = Math.max(0, Math.floor(from.y)); y < Math.min(mapHeight, Math.ceil(to.y)); y++) {
         for (let x = Math.max(0, Math.floor(from.x)); x < Math.min(mapWidth, Math.ceil(to.x)); x++) {
           const at = toScreen(x, y);
-          context.fillStyle = explored?.[y]?.[x] === '1' ? tint(tiles[y * mapWidth + x]) : '#0b0d0a';
+          context.fillStyle = explored[y * mapWidth + x] === 1 ? tint(tiles[y * mapWidth + x]) : '#0b0d0a';
           context.fillRect(at.x, at.y, zoom + 0.5, zoom + 0.5);
         }
       }
@@ -135,20 +151,33 @@ function live() {
         context.strokeRect(at.x - zoom * 0.7, at.y - zoom * 0.7, zoom * 1.4, zoom * 1.4);
       }
     }
-    const chosen = view.entities.find(entity => entity.id === selected);
-    train.disabled = !!result || !(chosen && chosen.owner === seat && chosen.kind === 'town-center');
-    remove.disabled = !!result || !(chosen && chosen.owner === seat);
-    bar.textContent = `Tick ${tick} · ${view.time.toFixed(1)} s · Food ${Math.floor(view.food)} · Wood ${Math.floor(view.wood)}`
-      + ` · Gold ${Math.floor(view.gold)} · Stone ${Math.floor(view.stone)} · Pop ${view.population}/${view.populationCap}`
-      + (chosen ? ` · Selected ${chosen.kind} #${chosen.id}` : '')
-      + view.entities.filter(entity => entity.owner === seat && entity.training)
-        .map(entity => ` · Training ${entity.training!.kind} (${Math.ceil(entity.training!.remainingSeconds)} s)`).join('');
+  }
+
+  /** Drop every cached observation, pick and selection for a new epoch. */
+  function clearObservation() {
+    view = undefined;
+    tick = 0;
+    observation = undefined;
+    selected = undefined;
+    centred = false;
+    camera.x = camera.y = 0;
+    zoom = 14;
+    tints.clear();
+    context.clearRect(0, 0, board.width, board.height);
+    result = undefined;
+    note.textContent = '';
+    outcome.textContent = '';
+    launch = undefined;
+    legend.replaceChildren();
+    seated?.reset();
+    syncControls();
   }
 
   function showLaunch(next: LiveLaunchInfo) {
     launch = next;
     lobbyRoot.style.display = 'none';
     liveRoot.hidden = false;
+    document.body.scrollTop = 0;
     legend.replaceChildren(...next.seats.map(info => {
       const chip = document.createElement('span');
       chip.className = 'chip';
@@ -165,6 +194,8 @@ function live() {
       if (message.reconnectToken) { remember({ as: 'guest', token: message.reconnectToken }); invite = undefined; }
       seat = message.seat;
       actor = { role: message.role, seat };
+      clearObservation();
+      refusal = '';
       presence.textContent = `You are the ${message.role} on seat ${seat}. Live maps: ${message.maps.join(', ')}.`;
       paint ??= mountLobby(lobbyRoot, { rules: message.policy, strings: {}, civLabels: {}, speed: message.speed },
         action => send({ type: 'lobby', action }));
@@ -182,10 +213,16 @@ function live() {
     } else if (message.type === 'launched') {
       showLaunch(message.launch);
     } else if (message.type === 'view') {
+      if (!launch || message.view.player !== seat) {
+        clearObservation();
+        socket?.close();
+        return;
+      }
       view = message.view;
       tick = message.tick;
-      if (view.terrain) tiles = decode(view.terrain, view.mapWidth, view.mapHeight);
-      if (view.explored) explored = view.explored;
+      // Fold deltas even when the next animation frame will skip this view.
+      observation = updateTerrainObservation(observation, view);
+      selected = reconcileSelection(selected, view, seat);
       if (!centred) {
         const home = view.entities.find(entity => entity.owner === seat && entity.kind === 'town-center')
           ?? view.entities.find(entity => entity.owner === seat);
@@ -214,19 +251,26 @@ function live() {
     }
     const ws = new WebSocket(`ws://${location.hostname}:${port}${LOBBY_LIVE_PATH}`);
     socket = ws;
-    ws.addEventListener('open', () => send(session
-      ? { type: 'hello', room: roomId, as: session.as, token: session.token }
-      : { type: 'hello', room: roomId, as: 'guest', invite: invite! }));
+    ws.addEventListener('open', () => {
+      if (socket !== ws) return;
+      send(session
+        ? { type: 'hello', room: roomId, as: session.as, token: session.token }
+        : { type: 'hello', room: roomId, as: 'guest', invite: invite! });
+    });
     ws.addEventListener('message', event => {
+      if (socket !== ws) return;
       try { receive(JSON.parse(String(event.data)) as LiveServerMessage); } catch { ws.close(); }
     });
     ws.addEventListener('close', event => {
       if (socket !== ws) return;
+      socket = undefined;
+      actor = undefined;
+      clearObservation();
       if (event.code === LOBBY_LIVE_REPLACED) note.textContent = hint.textContent = 'This seat was opened in another tab.';
       else if (event.code === LOBBY_LIVE_REFUSED) note.textContent = hint.textContent = refusal || 'The host refused this connection.';
       else {
         note.textContent = 'Connection lost. Reconnecting to the same seat…';
-        setTimeout(connect, 1000);
+        reconnect = window.setTimeout(connect, 1000);
       }
     });
   }
@@ -235,38 +279,38 @@ function live() {
     const rect = board.getBoundingClientRect();
     return toTile((event.clientX - rect.left) * board.width / rect.width, (event.clientY - rect.top) * board.height / rect.height);
   };
-  const nearest = (at: { x: number; y: number }, reach: number, own: boolean) => {
-    let best: LiveView['entities'][number] | undefined, distance = reach;
-    for (const entity of view?.entities ?? []) {
-      if ((entity.owner === seat) !== own) continue;
-      const gap = Math.hypot(entity.x - at.x, entity.y - at.y);
-      if (gap <= distance) { best = entity; distance = gap; }
-    }
-    return best;
-  };
+  // Both boards use the original admission and authoritative rejection path.
+  // A post-result attempt names only our still-present unit and ground, never
+  // a context target. The host supplies the refusal text, not a local guess.
+  function order(target: { x: number; y: number }, targetId?: number) {
+    const id = reconcileSelection(selected, view, seat);
+    if (id === undefined) return;
+    const other = !result && targetId !== undefined
+      ? view?.entities.find(entity => entity.id === targetId && entity.owner !== seat) : undefined;
+    note.textContent = '';
+    send({ type: 'command', command: { kind: 'order', player: seat as PlayerId, entityIds: [id], target,
+      ...(other ? { targetId: other.id } : {}) } });
+  }
   board.addEventListener('mousedown', event => {
-    if (event.button !== 0) return;
-    selected = nearest(pointer(event), Math.max(0.9, 8 / zoom), true)?.id;
+    if (seated || !view || event.button !== 0) return;
+    selected = pickOwnEntity(view, seat, pointer(event), Math.max(0.9, 8 / zoom))?.id;
     draw();
   });
   board.addEventListener('contextmenu', event => {
     event.preventDefault();
-    const chosen = view?.entities.find(entity => entity.id === selected);
-    if (!view || !chosen || chosen.owner !== seat) return;
+    if (seated || !view) return;
     const at = pointer(event);
     const target = { x: Math.min(view.mapWidth - 0.5, Math.max(0.5, at.x)), y: Math.min(view.mapHeight - 0.5, Math.max(0.5, at.y)) };
-    const other = nearest(at, 0.7, false);
-    note.textContent = '';
-    send({ type: 'command', command: { kind: 'order', player: seat as PlayerId, entityIds: [chosen.id], target,
-      ...(other ? { targetId: other.id } : {}) } });
+    order(target, pickOrderTarget(view, seat, at)?.id);
   });
   board.addEventListener('wheel', event => {
+    if (seated || !view) return;
     event.preventDefault();
     zoom = Math.min(32, Math.max(4, zoom * (event.deltaY < 0 ? 1.2 : 1 / 1.2)));
     draw();
   }, { passive: false });
   window.addEventListener('keydown', event => {
-    if (liveRoot.hidden) return;
+    if (liveRoot.hidden || seated || !view) return;
     const step = 60 / zoom;
     if (event.key === 'ArrowLeft' || event.key === 'a') camera.x -= step;
     else if (event.key === 'ArrowRight' || event.key === 'd') camera.x += step;
@@ -278,7 +322,7 @@ function live() {
   });
   train.addEventListener('click', () => {
     const chosen = view?.entities.find(entity => entity.id === selected);
-    if (chosen && chosen.owner === seat && chosen.kind === 'town-center') {
+    if (!result && chosen && chosen.owner === seat && chosen.kind === 'town-center') {
       send({ type: 'command', command: { kind: 'train', player: seat as PlayerId, buildingId: chosen.id, unit: 'villager' } });
     }
   });
@@ -289,13 +333,67 @@ function live() {
     }
   });
 
+  function showMode() {
+    boardWrap.hidden = !!seated;
+    seatedRoot.hidden = !seated;
+    const switchParams = new URLSearchParams({ port: String(port), room: roomId });
+    if (!seated) switchParams.set('view', 'iso');
+    switchView.textContent = seated ? 'Switch to marker board' : 'Switch to isometric view (experimental)';
+    switchView.href = `?${switchParams.toString()}`;
+    liveRoot.querySelector('h1')!.textContent = 'Live army match · ' + (seated ? 'isometric view'
+      : requestedIso ? 'tactical board (WebGL unavailable)' : 'tactical board');
+  }
+
+  function fallback() {
+    seated?.dispose();
+    seated = undefined;
+    selected = undefined;
+    showMode();
+    draw();
+  }
+
+  if (requestedIso) {
+    try {
+      seated = createSeatedView({
+        canvas: seatedCanvas, resources: seatedResources, scores: seatedScores, selection: seatedSelection,
+        colorOf,
+        isActive: () => !liveRoot.hidden,
+        onSelect: id => { selected = reconcileSelection(id, view, seat); draw(); },
+        onOrder: order, onFallback: fallback,
+      });
+    } catch {
+      fallback();
+    }
+  }
+  showMode();
+  window.addEventListener('pagehide', () => {
+    clearTimeout(reconnect);
+    socket?.close();
+    socket = undefined;
+    seated?.dispose();
+    seated = undefined;
+    clearObservation();
+  }, { once: true });
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+
   // Dev probe for the opt-in smoke: this seat's already-received view with
   // on-screen positions. It never returns a credential.
   (window as unknown as { __lobbyLive?: () => unknown }).__lobbyLive = () => {
-    const rect = board.getBoundingClientRect();
+    const target = seated ? seatedCanvas : board;
+    const rect = target.getBoundingClientRect();
     const scale = rect.width / board.width;
+    const project = (x: number, y: number) => {
+      if (seated) {
+        const at = seated.project(x, y);
+        return { x: rect.left + at.x * rect.width / seatedCanvas.width, y: rect.top + at.y * rect.height / seatedCanvas.height };
+      }
+      const at = toScreen(x, y);
+      return { x: rect.left + at.x * scale, y: rect.top + at.y * scale };
+    };
     return {
-      phase: launch ? 'live' : actor ? 'lobby' : 'connecting', seat, tick, selected, zoom: zoom * scale,
+      phase: launch ? 'live' : actor ? 'lobby' : 'connecting', viewMode: seated ? 'iso' : 'board',
+      painted: seated ? seated.ready : !!view,
+      seat, tick, selected, zoom: seated ? seated.zoom * rect.width / seatedCanvas.width : zoom * scale,
       stored: sessionStorage.getItem(key) !== null, fragment: location.hash.length,
       food: view?.food, population: view?.population, result: result?.outcome,
       trainEnabled: !train.disabled, deleteEnabled: !remove.disabled, bar: bar.textContent, outcome: outcome.textContent,
@@ -303,9 +401,9 @@ function live() {
       enemiesSeen: (view?.entities ?? []).filter(entity => entity.owner !== 0
         && launch?.seats.find(info => info.id === entity.owner)?.team !== launch?.seats.find(info => info.id === seat)?.team).length,
       own: (view?.entities ?? []).filter(entity => entity.owner === seat).map(entity => {
-        const at = toScreen(entity.x, entity.y);
+        const at = project(entity.x, entity.y);
         return { id: entity.id, kind: entity.kind, x: entity.x, y: entity.y, training: entity.training?.kind,
-          sx: rect.left + at.x * scale, sy: rect.top + at.y * scale };
+          sx: at.x, sy: at.y };
       }),
     };
   };

@@ -12,8 +12,23 @@
       #live #bar, #live #note { min-height: 22px; }
       #live #note { color: #ffb998; }
       #live #result { color: #ffd966; font-size: 18px; margin: 4px 0; }
-      #live canvas { display: block; width: 960px; height: 560px; max-width: 100%; background: #050605; border: 1px solid #8a7340; cursor: crosshair; }
+      #live [hidden] { display: none; }
+      #live canvas { display: block; width: 960px; height: auto; max-width: 100%; background: #050605; outline: 1px solid #8a7340; cursor: crosshair; }
       #live .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+      #live a#view-switch { color: #ffd966; }
+      #live:has(#seated:not([hidden])) { width: min(1216px, 96%); }
+      #seated:not([hidden]) { display: grid; grid-template-columns: minmax(0, 960px) 244px; align-items: start; gap: 12px; }
+      .seated-hud { display: grid; gap: 8px; }
+      .seated-panel { padding: 6px 10px; background: #14110bcc; border: 1px solid #8a7340; font-size: 14px; line-height: 1.45; }
+      .seated-values { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+      .seated-team { margin-top: 4px; }
+      .seated-team-name { color: #ffd966; }
+      .seated-detail { color: #cfc4a6; }
+      #seated-scores .score-value { margin-left: auto; }
+      @media (max-width: 900px) {
+        #seated:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+        .seated-hud { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); }
+      }
       #live button { min-height: 34px; padding: 6px 14px; color: #f3ead2; background: #241c10; border: 1px solid #8a7340; font: 15px Georgia, serif; cursor: pointer; }
       #live button:disabled { opacity: .6; cursor: default; }
       #live .chip { padding: 2px 8px; border-bottom: 4px solid transparent; background: #21170880; }
@@ -34,20 +49,31 @@
       <h1>Live army match · tactical board</h1>
       <div id="bar" role="status"></div>
       <div id="result" role="status"></div>
-      <canvas id="board" width="960" height="560"></canvas>
-      <div class="row">
-        <span>Left-click one of your units to select it, then right-click the board to send it there. Select your town centre to train.</span>
+      <div id="seated" hidden>
+        <canvas id="seated-board" width="960" height="560"></canvas>
+        <div class="seated-hud">
+          <div class="seated-panel" id="seated-resources"></div>
+          <div class="seated-panel" id="seated-selection" aria-live="polite"></div>
+          <div class="seated-panel team-match" id="seated-scores"></div>
+        </div>
+      </div>
+      <div id="board-wrap">
+        <canvas id="board" width="960" height="560"></canvas>
       </div>
       <div class="row">
         <button id="train" disabled>Train villager</button>
         <button id="delete" disabled>Delete selected (no undo)</button>
         <span>Deleting your town centre concedes · arrow keys pan · wheel zooms</span>
       </div>
+      <div id="note" aria-live="polite"></div>
       <div class="row">
-        <span>Markers only, not the game HUD. Memory only: nothing is saved, and stopping the host ends the match.</span>
+        <span>Left-click one of your units to select it, then right-click the board to send it there. Select your town centre to train.</span>
+        <a id="view-switch" href="#">Isometric view (experimental)</a>
+      </div>
+      <div class="row">
+        <span>Your seat’s public observation only; memory is not drawn and unexplored terrain is omitted. Memory only: nothing is saved, and stopping the host ends the match.</span>
       </div>
       <div class="row" id="legend"></div>
-      <div id="note" aria-live="polite"></div>
     </section>
     <script type="module" src="/src/view/lobby-live.ts"></script>
   </body>

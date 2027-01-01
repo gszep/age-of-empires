@@ -1,7 +1,7 @@
 /** #116: all native family routes, overlay crossings and both farm stages. */
 import assert from 'node:assert/strict';
-import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
-const server=await startServer({ port:5281,
+import { root, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
+const server=await startServer({ port: 0,
   plugins:[{ name:'land-blend-fixture',configureServer(s) {
     s.middlewares.use('/__land_fixture',(_req,res) => {
       res.setHeader('content-type','text/html');
@@ -9,10 +9,11 @@ const server=await startServer({ port:5281,
     });
   } }],
 });
+const port = portOf(server);
 const browser=await launchBrowser();
 try {
   const { page, errors }=await newPage(browser,{ viewport:{ width:1024,height:768 } });
-  await page.goto('http://127.0.0.1:5281/__land_fixture',{ waitUntil:'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/__land_fixture`,{ waitUntil:'domcontentloaded' });
   await page.waitForFunction(() => !!(window as any).__landBlendResult,{ timeout:180_000 });
   const result=await page.evaluate(() => (window as any).__landBlendResult);
   console.log(JSON.stringify(result));

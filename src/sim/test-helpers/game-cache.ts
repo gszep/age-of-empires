@@ -28,5 +28,11 @@ const bases = new Map<string, GameState>();
 export function cachedGame(key: string, create: () => GameState): GameState {
   let base = bases.get(key);
   if (!base) bases.set(key, base = create());
-  return structuredClone(base);
+  const shared = base.rules;
+  base.rules = undefined as never;
+  try {
+    return { ...structuredClone(base), rules: shared };
+  } finally {
+    base.rules = shared;
+  }
 }

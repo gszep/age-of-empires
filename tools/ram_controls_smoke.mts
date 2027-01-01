@@ -1,6 +1,6 @@
 /** #418: HUD Garrison click (Escape/cancel), normal right-click, Alt-right, real selection clicks and Ungarrison. */
 import assert from 'node:assert/strict';
-import { startServer, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
+import { startServer, portOf, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { FALLBACK_RULES } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -24,7 +24,8 @@ const archer = put('archer', 8, -3);
 const infantry = put('militia', 8, -2);
 const worker = put('villager', 8, -1);
 const { rules: ignored, ...saved } = state;
-const server = await startServer({ port: 5241 });
+const server = await startServer({ port: 0 });
+const port = portOf(server);
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined;
 try {
   browser = await launchBrowser();
@@ -32,7 +33,7 @@ try {
   await blockImported(page);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: FALLBACK_RULES.origin, state: saved });
-  await page.goto('http://127.0.0.1:5241/?solo=1', { waitUntil: 'domcontentloaded' });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000, polling: 100 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const orderOf = async (id: number) => (await query({ type: 'snapshot' })).entities.find((e: Entity) => e.id === id).order;

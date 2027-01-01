@@ -106,14 +106,14 @@ it('records v4 in live starts, reconnects mid-stream and exports the identical f
         live.apply({ type: 'tick', ...progress });
       },
     });
-  expect(start.mapgenVersion).toBe(4);
+  expect(start.mapgenVersion).toBe(5);
   expect(record.version).toBe(19);
   expect(live.gameState?.attackMotionVersion).toBe(1);
   expect(live.gameState?.movingSeparationVersion).toBe(2);
   expect(live.gameState?.boardingSeparationVersion).toBe(1);
   expect(live.gameState?.meleeSpacingVersion).toBe(1);
   expect(live.gameState?.orderQueueVersion).toBe(1);
-  expect(record.mapgenVersion).toBe(4);
+  expect(record.mapgenVersion).toBe(5);
   live.apply(wire({ type: 'match-ended', status: 'finished', record, result: record.result }));
   expect(live.summary()).toMatchObject({ verified: true, reconstructionOk: true, reconstructionFailures: 0 });
   const reconnect = new MatchView();

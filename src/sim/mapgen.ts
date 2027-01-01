@@ -533,6 +533,11 @@ const BLACK_FOREST_V4: MapDescriptor = {
   fish: { shore: { spacing: 20, passes: 2 }, deep: [] },
 };
 
+/** #366 v5: builds on BLACK_FOREST_V4 and enforces a flat elevation-0 1-tile
+ * skirt around open water so pond vertices and beaches never tilt on hills.
+ * Keep BLACK_FOREST_V4 frozen for recordings carrying mapgenVersion 4. */
+const BLACK_FOREST_V5: MapDescriptor = { ...BLACK_FOREST_V4 };
+
 /**
  * Islands is Arabia with the base terrain set to water: one land per player
  * carved out of the sea, dressed in a biome, wooded, and shored by the
@@ -607,7 +612,8 @@ export interface MapgenContext {
   rng: { seed: number };
   width: number;
   height: number;
-  /** 1 selects Arabia's eleven biomes; 2 corrects Islands fish zone clearance; 5 calibrates Arabia opening/woods/ponds. */
+  /** 1 selects Arabia's eleven biomes; 2 corrects Islands fish zone clearance;
+   * 3–5 select Black Forest generations (5 enforces flat pond skirts) and 5 calibrates Arabia opening/woods/ponds. */
   mapgenVersion?: 1 | 2 | 3 | 4 | 5;
   /** Tile centre free of the edge and of every footprint already placed.
    * The board has no terrain yet when this is asked, so a water node is the
@@ -640,19 +646,38 @@ function candidateOrder(
 function candidateOrderBox(
   ctx: MapgenContext, minX: number, minY: number, maxX: number, maxY: number,
 ): number[] {
-  const stamp = new Map<number, number>();
-  let sequence = 0;
-  for (let y = minY; y <= maxY; y++) {
-    for (let x = minX; x <= maxX; x++) stamp.set(y * ctx.width + x, sequence++);
-  }
   const spanX = maxX - minX + 1;
   const spanY = maxY - minY + 1;
-  for (let i = Math.floor(spanX * spanY / 4); i > 0; i--) {
-    const x = minX + randInt(ctx.rng, spanX);
-    const y = minY + randInt(ctx.rng, spanY);
-    stamp.set(y * ctx.width + x, sequence++);
+  const count = spanX * spanY;
+  if (count <= 0) return [];
+  const extra = Math.floor(count / 4);
+  const stamp = new Int32Array(count);
+  const bySeq = new Int32Array(count + extra);
+  let sequence = 0;
+  for (let dy = 0; dy < spanY; dy++) {
+    const row = (minY + dy) * ctx.width + minX;
+    for (let dx = 0; dx < spanX; dx++) {
+      const idx = dy * spanX + dx;
+      stamp[idx] = sequence;
+      bySeq[sequence++] = row + dx;
+    }
   }
-  return [...stamp.entries()].sort((a, b) => b[1] - a[1]).map(([tile]) => tile);
+  for (let i = extra; i > 0; i--) {
+    const dx = randInt(ctx.rng, spanX);
+    const dy = randInt(ctx.rng, spanY);
+    const idx = dy * spanX + dx;
+    stamp[idx] = sequence;
+    bySeq[sequence++] = (minY + dy) * ctx.width + (minX + dx);
+  }
+  const out = new Array<number>(count);
+  let k = 0;
+  for (let s = sequence - 1; s >= 0; s--) {
+    const tile = bySeq[s];
+    const tx = tile % ctx.width;
+    const ty = (tile - tx) / ctx.width;
+    if (stamp[(ty - minY) * spanX + (tx - minX)] === s) out[k++] = tile;
+  }
+  return out;
 }
 
 /** Inside the per-axis exclusion square of any start -- the original tests
@@ -943,6 +968,7 @@ function candidateOrderForSpec(ctx: MapgenContext, centre: Point, spec: Pick<Obj
  * states keep the complete48987 land parameters, not a mutable current copy. */
 export function descriptorForMapgen(descriptor: MapDescriptor, version?: MapgenContext['mapgenVersion']): MapDescriptor {
   if (descriptor === ARABIA && version === 5) return ARABIA_V5;
+  if (descriptor === BLACK_FOREST && version === 5) return BLACK_FOREST_V5;
   if (descriptor === BLACK_FOREST && version === 4) return BLACK_FOREST_V4;
   return descriptor === BLACK_FOREST && version !== 3
     ? { ...descriptor, land: legacyBlackForestReference.land }
@@ -954,7 +980,8 @@ export function generateMap(
   mirror: (p: Point) => Point,
 ): { terrain: number[]; elevation: number[]; landIds: number[] } {
   descriptor = descriptorForMapgen(descriptor, ctx.mapgenVersion);
-  const forestV4 = descriptor === BLACK_FOREST_V4;
+  const forestV5 = descriptor === BLACK_FOREST_V5;
+  const forestV4 = descriptor === BLACK_FOREST_V4 || forestV5;
   const arabiaV5 = descriptor === ARABIA_V5;
   // Black_Forest.rms rolls POND_GENERATION before land generation. Keep that
   // decision independent of the number of RNG draws made growing the lands.
@@ -1328,7 +1355,7 @@ export function generateMap(
   }
 
   if (!descriptor.baked && descriptor.hills) {
-    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, mirror, false, arabiaV5);
+    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, mirror, false, arabiaV5 || forestV5);
   }
 
   // The script's water masking: the sea keeps its base terrain as a rim
@@ -2033,7 +2060,7 @@ export function generateArmyMap(
     throw new Error('army matches are dealt on grown grass and forest boards only');
   }
   if (starts.length < 2) throw new Error('an army board needs at least two starts');
-  const forestV4 = descriptor === BLACK_FOREST_V4;
+  const forestV4 = descriptor === BLACK_FOREST_V4 || descriptor === BLACK_FOREST_V5;
   const arabiaV5 = descriptor === ARABIA_V5;
   const area = ctx.width * ctx.height;
   const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };

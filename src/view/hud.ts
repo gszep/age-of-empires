@@ -23,6 +23,7 @@ import { TechTreeDialog } from './techtree';
 import './techtree.css';
 import './objectives.css';
 import { ObjectivesDialog } from './objectives';
+import { AiMindDrawer } from './ai-mind';
 import { OptionsDialog } from './options';
 import type { Preferences } from './preferences';
 import { POPULATION_LIMITS } from '../sim/population';
@@ -33,6 +34,7 @@ import type { GameState, PlayerId, Point, ReadonlyGameState, ResourceKind } from
 import { seatValue, occupiedSeats, armySeat } from '../sim/army-teams';
 import { calculateScore } from '../sim/score';
 import type { MatchOutcome } from './cues';
+import { parseSpectatorPerspective, type SpectatorHeaderModel, type SpectatorPerspective } from './spectator';
 
 /**
  * What the resource panel shows beside the stockpiles: who is gathering what,
@@ -91,6 +93,39 @@ export function matchScoreRows(
       ...(roster && { team: roster.team, defeated: !!roster.defeated, own: seat === viewer }),
     };
   });
+}
+
+/** One seat of a public roster, e.g. the private lobby launch (#380). No
+ * hidden state: absence of a score means "not reported", never zero. */
+export interface PublicSeatRowInput {
+  id: number;
+  team: number;
+  score?: number;
+  defeated?: boolean;
+}
+
+/**
+ * The #374 score panel's row shape built only from public data: the launch
+ * roster and the scores this observer's own observation reports. Age is not
+ * part of the public lobby view, so it stays 0 and a viewer must not draw an
+ * age icon from it; seat, team, own, score and defeated are public.
+ */
+export function publicScoreRows(
+  seats: readonly PublicSeatRowInput[], viewer: number,
+  present?: (seat: PlayerId) => Partial<Pick<ScoreRow, 'name' | 'color' | 'textColor' | 'civIcon'>>,
+): ScoreRow[] {
+  return seats.map(seat => ({
+    number: seat.id as PlayerId,
+    name: `Player ${seat.id}`,
+    color: SEAT_DOT_COLORS[seat.id as PlayerId] ?? '#ffffff',
+    textColor: '#ffffff',
+    ...present?.(seat.id as PlayerId),
+    age: 0,
+    ...(seat.score !== undefined ? { score: seat.score } : {}),
+    team: seat.team,
+    ...(seat.defeated !== undefined ? { defeated: seat.defeated } : {}),
+    own: seat.id === viewer,
+  }));
 }
 
 export interface CommandButton {
@@ -176,6 +211,7 @@ export interface HudCallbacks {
   onReplayFile(record: unknown): void;
   onSound(alias: string): void;
   onStartMatch(setup: import('../match-setup').MatchSetup): boolean;
+  onSpectatorPerspective?(perspective: SpectatorPerspective): void;
 }
 
 function escapeSelectionHtml(text: string): string {
@@ -298,6 +334,7 @@ export class Hud {
   techtree: TechTreeDialog;
   objectives: ObjectivesDialog;
   options: OptionsDialog;
+  aiMind: AiMindDrawer;
   private palette = 'default';
   private commandGrid!: HTMLElement;
   private commandTooltip!: CommandTooltip;
@@ -322,6 +359,7 @@ export class Hud {
   private buttons = new Map<string, HTMLButtonElement>();
   private lastCommandSignature = '';
   private lastQueueSignature = '';
+  private lastSpectatorSignature = '';
   /** The flare button was pressed: the next valid left click drops one, on
    * the map or the minimap (#389). */
   private flareArm = false;
@@ -377,6 +415,7 @@ export class Hud {
     this.techtree = new TechTreeDialog(this.root, ui, (category, index) => this.iconFor(category, index),
       () => this.callbacks.onSound('button_ui'));
     this.objectives = new ObjectivesDialog(this.root, ui, () => this.callbacks.onSound('button_ui'));
+    this.aiMind = new AiMindDrawer(this.root, undefined, () => this.callbacks.onSound('button_ui'));
     const canvas = this.root.querySelector<HTMLCanvasElement>('#minimap-canvas')!;
     this.minimap = new Minimap(canvas);
     this.minimap.playerColor = owner => this.uiColor(this.colorName(owner), 'MiniMap');
@@ -426,6 +465,11 @@ export class Hud {
     installUiColors(this.root, this.ui, palette);
   }
 
+  /** Show or hide the live AI Mind / Prompt drawer (#402). */
+  setLiveAiEnabled(active: boolean): void {
+    this.aiMind.setActive(active);
+  }
+
   private colorName(owner: number): string | undefined {
     const name = this.playerColors?.players[String(owner)]?.name;
     return name === 'teal' ? 'Aqua' : name ? name[0].toUpperCase() + name.slice(1) : undefined;
@@ -446,6 +490,7 @@ export class Hud {
     this.diplomacy.close();
     this.techtree.close();
     this.objectives.close();
+    this.aiMind.destroy();
     this.resolveConfirmation?.('aborted');
     for (const timer of this.messageTimers.values()) window.clearTimeout(timer);
     window.clearTimeout(this.defeatTimer);
@@ -499,6 +544,27 @@ export class Hud {
   private build(): void {
     this.root.innerHTML = `
       <div id="topbar-strip" class="panel"></div>
+      <div id="spectator-bar" class="panel" hidden role="region" aria-label="Spectator controls">
+        <span class="spectator-badge" data-spectator-mode>Spectator · Read-only</span>
+        <div class="spectator-seats">
+          <div class="spectator-seat" data-spectator-seat="1">
+            <span class="spectator-seat-name"></span>
+            <span class="spectator-seat-meta"></span>
+            <span class="spectator-seat-ai" hidden></span>
+          </div>
+          <span class="spectator-vs">vs</span>
+          <div class="spectator-seat" data-spectator-seat="2">
+            <span class="spectator-seat-name"></span>
+            <span class="spectator-seat-meta"></span>
+            <span class="spectator-seat-ai" hidden></span>
+          </div>
+        </div>
+        <div class="spectator-perspectives" role="group" aria-label="Spectator perspective">
+          <button type="button" data-perspective="1" title="View Player 1 perspective and fog">P1</button>
+          <button type="button" data-perspective="2" title="View Player 2 perspective and fog">P2</button>
+          <button type="button" data-perspective="all" title="Reveal full map">Reveal All</button>
+        </div>
+      </div>
       <div id="resource-panel" class="panel">
         ${['wood', 'food', 'gold', 'stone'].map(resource => `
           <div class="resource-slot" data-resource="${resource}">
@@ -716,6 +782,12 @@ export class Hud {
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
     this.root.addEventListener('click', event => {
       const target = event.target as HTMLElement;
+      const perspectiveChoice = parseSpectatorPerspective(target.closest<HTMLElement>('[data-perspective]')?.dataset.perspective);
+      if (perspectiveChoice !== undefined) {
+        this.callbacks.onSound('button_ui');
+        this.callbacks.onSpectatorPerspective?.(perspectiveChoice);
+        return;
+      }
       const commandButton = target.closest<HTMLElement>('[data-command]');
       if (commandButton && (commandButton as HTMLButtonElement).disabled) return;
       const command = commandButton?.dataset.command;
@@ -1514,6 +1586,35 @@ export class Hud {
    * whose `FontsHolder` anchor sits 20 in from the right and 30 up from the
    * bottom, in a 48pt face (issue #67). The rows stack upward from there.
    */
+  updateSpectator(model: SpectatorHeaderModel | undefined): void {
+    const bar = this.root.querySelector<HTMLElement>('#spectator-bar')!;
+    const signature = JSON.stringify(model ?? null);
+    if (signature === this.lastSpectatorSignature) return;
+    this.lastSpectatorSignature = signature;
+    bar.hidden = !model;
+    this.root.classList.toggle('spectator-mode', Boolean(model));
+    if (!model) return;
+    bar.querySelector<HTMLElement>('[data-spectator-mode]')!.textContent = `${model.modeLabel} · Read-only`;
+    for (const seat of [1, 2] as const) {
+      const info = model.seats[seat];
+      const container = bar.querySelector<HTMLElement>(`[data-spectator-seat="${seat}"]`)!;
+      const name = container.querySelector<HTMLElement>('.spectator-seat-name')!;
+      name.textContent = `P${seat} ${info.name}`;
+      name.style.color = info.color;
+      container.querySelector<HTMLElement>('.spectator-seat-meta')!.textContent = `${info.score} · ${info.ageName}`;
+      const ai = container.querySelector<HTMLElement>('.spectator-seat-ai')!;
+      ai.hidden = !info.aiBadge;
+      ai.textContent = info.aiBadge ?? '';
+      if (info.aiPhase) ai.dataset.phase = info.aiPhase;
+      else delete ai.dataset.phase;
+    }
+    for (const button of bar.querySelectorAll<HTMLButtonElement>('[data-perspective]')) {
+      const active = button.dataset.perspective === String(model.perspective);
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+
   updateScore(rows: ScoreRow[]): void {
     const panel = this.root.querySelector<HTMLElement>('#score-panel')!;
     const signature = JSON.stringify(rows);

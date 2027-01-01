@@ -16,7 +16,7 @@ import './agents.css';
 import { AgentsClient, AgentsClientError, type AgentsStartRequest } from './agents-client';
 import { MatchView, type MatchViewSummary } from './match-view';
 import { spectatorStats } from './scoreboard';
-import { drawTacticalBoard } from './tactical-board';
+import { drawTacticalBoard, type TacticalPerspective } from './tactical-board';
 import { launchSeed, mapChoices, MAX_MAP_SEED } from '../../match-setup';
 import type { OpenCodeModelSummary } from '../protocol';
 
@@ -39,6 +39,7 @@ const ui = {
   capability: undefined as string | undefined,
   requestError: undefined as string | undefined,
   busy: false,
+  perspective: 'all' as TacticalPerspective,
   retained: [] as RetainedReplay[],
 };
 
@@ -88,6 +89,39 @@ const clock = el('strong', 'agents-clock', '00:00');
 const context = el('span', 'agents-context');
 const ticker = el('div', 'agents-ticker');
 ticker.append(status, clock, context);
+
+const liveHeader = el('div', 'agents-live-bar');
+liveHeader.id = 'agents-live-bar';
+const liveSummary = el('span', 'agents-live-summary', 'Spectator · Read-only');
+liveSummary.id = 'agents-live-summary';
+const perspectiveGroup = el('div', 'agents-perspectives');
+perspectiveGroup.setAttribute('role', 'group');
+perspectiveGroup.setAttribute('aria-label', 'Spectator perspective');
+const perspectiveButtons = new Map<TacticalPerspective, HTMLButtonElement>();
+for (const [choice, label] of [[1, 'P1'], [2, 'P2'], ['all', 'Reveal All']] as const) {
+  const button = el('button', 'agents-button agents-perspective', label);
+  button.type = 'button';
+  button.id = `agents-perspective-${choice}`;
+  button.dataset.perspective = String(choice);
+  const active = choice === ui.perspective;
+  button.classList.toggle('active', active);
+  button.setAttribute('aria-pressed', String(active));
+  button.addEventListener('click', () => {
+    ui.perspective = choice;
+    for (const [key, node] of perspectiveButtons) {
+      const selected = key === choice;
+      node.classList.toggle('active', selected);
+      node.setAttribute('aria-pressed', String(selected));
+    }
+    const labelText = choice === 'all' ? 'Revealed map' : `Player ${choice} perspective`;
+    board.setAttribute('aria-label', `${labelText}. Player 1 is blue, player 2 is red.`);
+    boardNote.textContent = `${labelText} · Read-only spectator view. Players see only their own view. Lab scores are estimates, not native DE points. Orders include rejections.`;
+    markDirty();
+  });
+  perspectiveButtons.set(choice, button);
+  perspectiveGroup.append(button);
+}
+liveHeader.append(liveSummary, perspectiveGroup);
 
 function playerCard(player: 1 | 2) {
   const card = el('section', 'agents-player');
@@ -144,7 +178,7 @@ const result = el('div', 'agents-result'); result.id = 'agents-result';
 const replays = el('div', 'agents-replays'); replays.id = 'agents-replays';
 footer.append(result, replays);
 
-app.append(header, controls, catalogue, failure, ticker, players, boardNote, footer);
+app.append(header, controls, catalogue, failure, ticker, liveHeader, players, boardNote, footer);
 
 // --- live view -------------------------------------------------------------
 
@@ -176,7 +210,7 @@ function paint(): void {
     return;
   }
   empty.hidden = true;
-  drawTacticalBoard(ctx, state, width, height);
+  drawTacticalBoard(ctx, state, width, height, ui.perspective);
 }
 
 let dirty = false;
@@ -205,6 +239,17 @@ function renderSummary(summary: MatchViewSummary): void {
   const seconds = Math.floor(summary.timeSeconds);
   clock.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
   context.textContent = summary.seed !== undefined ? `Seed ${summary.seed} · Tick ${summary.tick}` : '';
+  const validBoard = view.gameState && !summary.viewError && summary.reconstructionOk !== false;
+  const s1 = validBoard ? spectatorStats(view.gameState!, 1) : undefined;
+  const s2 = validBoard ? spectatorStats(view.gameState!, 2) : undefined;
+  const aiState = (player: 1 | 2) => {
+    const info = summary.players[player];
+    const phase = info.thinking ? 'Thinking' : info.last === 'failed' ? 'Failed' : summary.matchId ? 'Ready' : 'Idle';
+    return `P${player}${info.model ? ` ${info.model}` : ''}: ${s1 && player === 1 ? s1.score : s2 && player === 2 ? s2.score : '—'} (${phase}, ${info.usage} req)`;
+  };
+  liveSummary.textContent = summary.matchId
+    ? `Spectator · Read-only · ${aiState(1)} vs ${aiState(2)}`
+    : 'Spectator · Read-only — awaiting match';
   const problems: string[] = [];
   if (ui.requestError) problems.push(ui.requestError);
   if (summary.failure) problems.push(`match failed (${summary.failure.code}): ${summary.failure.message}`);
@@ -370,12 +415,13 @@ if (import.meta.env.DEV) {
     const q = query as { type?: string };
     if (q?.type === 'view') {
       const summary = view.summary();
-      return { ...summary, painted, boardWidth: board.width };
+      return { ...summary, perspective: ui.perspective, painted, boardWidth: board.width };
     }
     if (q?.type === 'page') {
       return {
         models: ui.models.length,
         selected: [model1.value, model2.value],
+        perspective: ui.perspective,
         seed: seed.value,
         startDisabled: start.disabled,
         stopDisabled: stop.disabled,

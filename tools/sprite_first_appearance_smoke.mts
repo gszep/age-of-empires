@@ -1,6 +1,6 @@
 /** #287: an already visible unit must survive a cold animation-page load. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { immutableWatch } from './vite-watch.ts';
 import { createGame, stepGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
@@ -35,14 +35,15 @@ const server = await startServer({ plugins: [{
       return code.replace(anchor, `${anchor} await globalThis.__holdSprite?.(image);`);
     }
   },
-}], port: 5267, publicDir: process.env.OWNED_PUBLIC ?? 'public' });
+}], port: 0, publicDir: process.env.OWNED_PUBLIC ?? 'public' });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
   await page.evaluateOnNewDocument('globalThis.__name = f => f');
-  await page.goto('http://127.0.0.1:5267/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'networkidle0', timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert.equal((await query({ type: 'snapshot' })).entities.length, saved.entities.length);
   await query({ type: 'look', entity: villager.id });

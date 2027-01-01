@@ -8,6 +8,12 @@ import { decodeObservedTerrain } from '../protocol/terrain';
 import type { PlayerObservation } from '../protocol/types';
 import type { BuildingKind, Point } from './types';
 
+/** `observeEntity` rounds coordinates to 2 decimal places (`0.01`), so a
+ * non-grid obstacle's true position can lie up to 0.005 tiles closer than
+ * observed (#369). Exact half-tile grid positions retain exact adjacency. */
+const OBSERVATION_ROUNDING_MARGIN = 0.005 + 1e-6;
+const onHalfGrid = (p: Point): boolean => Number.isInteger(p.x * 2) && Number.isInteger(p.y * 2);
+
 export function observedBuildingSites(observation: PlayerObservation) {
   const grid = decodeObservedTerrain(observation);
   const obstacles = [...observation.entities, ...observation.memory]
@@ -31,7 +37,9 @@ export function observedBuildingSites(observation: PlayerObservation) {
       const radius = building?.radius ?? (e.node ? FALLBACK_RULES.nodes[e.node]?.radius : undefined) ?? .5;
       // Unknown node identity reserves a whole tile, as the existing AI does.
       const size = building?.footprint ?? { x: radius, y: radius };
-      return Math.abs(at.x - e.x) >= half.x + size.x || Math.abs(at.y - e.y) >= half.y + size.y;
+      const margin = onHalfGrid(e) ? 0 : OBSERVATION_ROUNDING_MARGIN;
+      return Math.abs(at.x - e.x) >= half.x + size.x + margin
+        || Math.abs(at.y - e.y) >= half.y + size.y + margin;
     });
   };
 }

@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CompressedTexture, DataTexture, RGBA_S3TC_DXT1_Format, Texture } from 'three/webgpu';
-import { spriteTextureStats } from './dev-debug';
+import { spriteTextureStats, worldPointToScreen } from './dev-debug';
+import { worldToIso } from './view/iso';
 import { SpriteResidency } from './view/sprite-residency';
+import { ELEVATION_PIXELS, elevatedWorldToIso } from './view/world';
 
 describe('read-only textures debug query', () => {
   it('reports an empty open fallback', () => {
@@ -37,5 +39,27 @@ describe('read-only textures debug query', () => {
     textures.set('terrain', new DataTexture(new Uint8Array(64), 4, 4));
     current = { textures, spriteResidency: new SpriteResidency(textures) };
     expect(spriteTextureStats(context.assets)).toEqual({ resident: 0, bytes: 0, compressed: 0, png: 1 });
+  });
+});
+
+describe('elevated debug entity screen projection (#379)', () => {
+  it('matches worldToIso on flat ground and elevatedWorldToIso on hills when lookAt centers an entity', () => {
+    const width = 16;
+    const height = 16;
+    const flat = { width, height, elevation: Array<number>(width * height).fill(0) };
+    const flatCenter = elevatedWorldToIso(flat as never, 8.5, 8.5);
+    expect(flatCenter).toEqual(worldToIso(8.5, 8.5));
+    expect(worldPointToScreen(flat, 8.5, 8.5, flatCenter, 0.8, 1440, 900)).toEqual({ x: 720, y: 450 });
+
+    // A plateau of elevation 2 raises the rendered sprite and shadow hotspot by 2 * ELEVATION_PIXELS;
+    // when lookAt centers that point, e.screen must still land at (720, 450), not 38.4px below.
+    const hill = { width, height, elevation: Array<number>(width * height).fill(2) };
+    const hillCenter = elevatedWorldToIso(hill as never, 8.5, 8.5);
+    expect(hillCenter.y - flatCenter.y).toBe(2 * ELEVATION_PIXELS);
+    expect(worldPointToScreen(hill, 8.5, 8.5, hillCenter, 0.8, 1440, 900)).toEqual({ x: 720, y: 450 });
+    expect(worldPointToScreen(hill, 8.5, 8.5, flatCenter, 0.8, 1440, 900)).toEqual({
+      x: 720,
+      y: 450 - 2 * ELEVATION_PIXELS * 0.8,
+    });
   });
 });

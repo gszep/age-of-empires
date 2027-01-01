@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { activateAutomaticTechnologies, createGame, placementLegal } from '../src/sim/game.ts';
 import { buildingRulesFor } from '../src/sim/rules.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
@@ -43,7 +43,8 @@ const server = await startServer({ plugins: [{
       }) });`);
   },
 }],
-  port: 5247 });
+  port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   for (const age of [0, 2]) {
@@ -63,7 +64,7 @@ try {
     const { page, errors } = await newPage(browser);
     await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
       { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-    await page.goto('http://127.0.0.1:5247/?solo=1', { waitUntil: 'domcontentloaded' });
+    await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000, polling: 100 });
     const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
     const hover = async (target: { x: number; y: number }, tint: number) => {

@@ -51,9 +51,9 @@ it('accepts legacy launches but records/replays new Black Forest in the current 
   expect(record.version).toBe(MATCH_FORMAT_VERSION); expect(result.version).toBe(MATCH_FORMAT_VERSION);
   expect(validateMatchRecord(record)).toBe(true); expect(validateMatchResult(result)).toBe(true);
   const wire = JSON.parse(JSON.stringify(record));
-  expect(wire.mapgenVersion).toBe(4);
+  expect(wire.mapgenVersion).toBe(5);
   expect(createReplayGame(record).attackMotionVersion).toBe(1);
-  expect(replayRecord(wire, undefined, state => expect(state.mapgenVersion).toBe(4)))
+  expect(replayRecord(wire, undefined, state => expect(state.mapgenVersion).toBe(5)))
     .toEqual({ ok: true, checked: record.checksums.length });
   expect(replayRecord({ ...wire, mapgenVersion: undefined }).ok).toBe(false);
   expect(replayRecord({ ...wire, version: 11 }).ok).toBe(false);
@@ -62,8 +62,13 @@ it('accepts legacy launches but records/replays new Black Forest in the current 
   expect(validateMatchRecord(invalidV14)).toBe(false);
   expect(replayRecord(invalidV14)).toMatchObject({ ok: false, checked: 0 });
   expect(() => createReplayGame(invalidV14)).toThrow('invalid recorded map generation');
-  expect(validateMatchRecord({ ...wire, map: 'arabia' })).toBe(false);
-  expect(validateMatchRecord({ ...wire, mapgenVersion: 5 })).toBe(false);
+  const invalidV18 = { ...wire, version: 18, result: { ...wire.result, version: 18 } };
+  expect(validateMatchRecord(invalidV18)).toBe(false);
+  expect(() => createReplayGame(invalidV18)).toThrow('invalid recorded map generation');
+  expect(validateMatchRecord({ ...wire, mapgenVersion: 4 })).toBe(true);
+  expect(validateMatchRecord({ ...wire, map: 'arabia' })).toBe(true);
+  expect(validateMatchRecord({ ...wire, map: 'islands' })).toBe(false);
+  expect(validateMatchRecord({ ...wire, mapgenVersion: 6 })).toBe(false);
   expect(() => createReplayGame({ ...wire, version: 11 })).toThrow('invalid recorded map generation');
   expect(validateMatchConfig({ version: MATCH_FORMAT_VERSION + 1, seed: 7 })).toBe(false);
   expect(validateMatchRecord({ ...wire, version: MATCH_FORMAT_VERSION + 1 })).toBe(false);

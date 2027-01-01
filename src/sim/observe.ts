@@ -1,11 +1,10 @@
 import { TICK_SECONDS } from './data';
-import { isEntityVisible } from './visibility';
 import { isAnimal, isUnit } from './data';
-import type { BuildingKind, Entity, GameState, PlayerId, TeamVictory } from './types';
+import type { Entity, GameState, PlayerId, TeamVictory } from './types';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, populationLimitFor } from './rules';
 import { wonderCountdowns } from './wonder';
 import { researchCostFor, technologyRequirementsMet } from './technologies';
-import { COMMODITIES, hasMarket, marketQuote, tributeFee } from './market';
+import { COMMODITIES, marketQuote, tributeFee } from './market';
 import { TREASON_GOLD, treasonMarkers } from './regicide';
 import { rulesForPlayer } from './civilizations';
 import { fireChargeOf } from './fire-charge';
@@ -13,14 +12,54 @@ import type { ObservedEntity, PlayerObservation, RememberedEntityObservation } f
 import { PROTOCOL_VERSION } from '../protocol/types';
 import { observedTerrain } from '../protocol/terrain';
 import { garrisonCount, hasGarrisonFlag } from './garrison';
-import { alliedSeats, occupiedSeats, seatRecords, seatValue } from './army-teams';
-import { calculateScore } from './score';
+import { alliedSeats, occupiedSeats, sameSide, seatRecords, seatValue } from './army-teams';
+import { calculateAllScores } from './score';
 
 /** Kind identity is public; memory must never consult the hidden live actor. */
-function livestockIdentity(state: GameState, entity: Pick<Entity, 'kind' | 'owner'>): { livestock?: true } {
+function isLivestock(state: GameState, entity: Pick<Entity, 'kind' | 'owner'>): boolean {
+  if (entity.kind === 'resource') return false;
   const rules = rulesForPlayer(state, entity.owner);
-  return isAnimal(entity.kind, rules) && rules.units[entity.kind].herdRange !== undefined
-    ? { livestock: true } : {};
+  return isAnimal(entity.kind, rules) && rules.units[entity.kind].herdRange !== undefined;
+}
+
+const zeroRowCache = new Map<number, string>();
+const latin1Decoder = new TextDecoder('latin1');
+let rowByteBuf = new Uint8Array(256);
+
+function encodeExploredRows(exploredGrid: readonly number[], width: number, height: number): string[] {
+  const rows: string[] = new Array(height);
+  if (width === 0) {
+    rows.fill('');
+    return rows;
+  }
+  let zeroRow = zeroRowCache.get(width);
+  if (zeroRow === undefined) {
+    zeroRow = '0'.repeat(width);
+    zeroRowCache.set(width, zeroRow);
+  }
+  if (rowByteBuf.length < width) {
+    rowByteBuf = new Uint8Array(width);
+  }
+  const sliceView = rowByteBuf.length === width ? rowByteBuf : rowByteBuf.subarray(0, width);
+  for (let y = 0; y < height; y++) {
+    const offset = y * width;
+    let anyNonZero = 0;
+    let nonBit = false;
+    for (let x = 0; x < width; x++) {
+      const v = exploredGrid[offset + x];
+      if (v !== 0 && v !== 1) { nonBit = true; break; }
+      anyNonZero |= v;
+      sliceView[x] = 48 + v;
+    }
+    if (nonBit) {
+      rows[y] = exploredGrid.slice(offset, offset + width).join('');
+    } else if (anyNonZero === 0) {
+      rows[y] = zeroRow;
+    } else {
+      rows[y] = latin1Decoder.decode(sliceView);
+    }
+  }
+  return rows;
 }
 
 function observeEntity(state: GameState, entity: Entity, player: PlayerId): ObservedEntity {
@@ -32,8 +71,8 @@ function observeEntity(state: GameState, entity: Entity, player: PlayerId): Obse
     y: Math.round(entity.position.y * 100) / 100,
     hp: entity.dead ? 0 : Math.max(0, Math.ceil(entity.hp)),
     maxHp: entity.maxHp,
-    ...livestockIdentity(state, entity),
   };
+  if (isLivestock(state, entity)) observed.livestock = true;
   if (entity.resourceKind) observed.resource = entity.resourceKind;
   if (entity.node) observed.node = entity.node;
   if (entity.amount !== undefined) observed.amount = Math.floor(entity.amount);
@@ -100,32 +139,55 @@ export interface SimulationObservation extends PlayerObservation {
 export function observe(state: GameState, player: PlayerId): SimulationObservation {
   const self = seatValue(state.players, player);
   const visibility = seatValue(state.visibility, player);
+  const occupied = self.id === player;
+  const visibleGrid = visibility.visible;
+  const width = state.width;
+  const height = state.height;
+  const gaiaRules = state.rules;
   const visibleIds = new Set<number>();
+  const ownedCompletedBuildings = new Set<Entity['kind']>();
   const entities: ObservedEntity[] = [];
-  for (const entity of state.entities) {
-    if ((entity.dead && !(isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) && (entity.amount ?? 0) > 0))
-      || !isEntityVisible(state, player, entity)) continue;
-    visibleIds.add(entity.id);
-    entities.push(observeEntity(state, entity, player));
+  if (occupied) {
+    for (let i = 0, n = state.entities.length; i < n; i++) {
+      const entity = state.entities[i];
+      const owner = entity.owner;
+      if (owner === 0) {
+        const px = entity.position.x, py = entity.position.y;
+        if (px < 0 || py < 0 || px >= width || py >= height) continue;
+        if (visibleGrid[Math.floor(py) * width + Math.floor(px)] !== 1) continue;
+        if (entity.dead && !(isAnimal(entity.kind, gaiaRules) && (entity.amount ?? 0) > 0)) continue;
+      } else {
+        if (owner === player && !entity.dead && entity.buildProgress === undefined) {
+          ownedCompletedBuildings.add(entity.kind);
+        }
+        if (!sameSide(state, player, owner)) {
+          const px = entity.position.x, py = entity.position.y;
+          if (px < 0 || py < 0 || px >= width || py >= height) continue;
+          if (visibleGrid[Math.floor(py) * width + Math.floor(px)] !== 1) continue;
+        }
+        if (entity.dead && !(isAnimal(entity.kind, rulesForPlayer(state, owner)) && (entity.amount ?? 0) > 0)) continue;
+      }
+      visibleIds.add(entity.id);
+      entities.push(observeEntity(state, entity, player));
+    }
   }
   const memory: RememberedEntityObservation[] = Object.values(visibility.memory)
     .filter(remembered => !visibleIds.has(remembered.id))
     .sort((a, b) => a.id - b.id)
     .map(remembered => ({
       ...remembered,
-      ...livestockIdentity(state, remembered),
+      ...(isLivestock(state, remembered) ? { livestock: true as const } : {}),
       lastSeenAt: Math.round(remembered.lastSeenAt * TICK_SECONDS * 100) / 100,
     }));
-  const explored: string[] = [];
-  for (let y = 0; y < state.height; y++) {
-    explored.push(visibility.explored.slice(y * state.width, (y + 1) * state.width).join(''));
-  }
+  const explored = encodeExploredRows(visibility.explored, width, height);
   const populationLimit = populationLimitFor(state, player);
+  const allScores = calculateAllScores(state);
+  const seats = occupiedSeats(state);
   const observation: SimulationObservation = {
     version: PROTOCOL_VERSION,
     // Every occupied seat, ascending: legacy observations still carry
     // exactly seats 1 and 2; an army match (#374) scores all its seats.
-    scores: seatRecords(occupiedSeats(state), seat => calculateScore(state, seat).total),
+    scores: seatRecords(seats, seat => allScores[seat].total),
     mode: state.mode ?? 'random-map',
     time: Math.round(state.tick * TICK_SECONDS * 100) / 100,
     player,
@@ -156,7 +218,7 @@ export function observe(state: GameState, player: PlayerId): SimulationObservati
   if (state.winner) observation.winner = state.winner;
   if (state.draw) observation.draw = true;
   if (state.mode === 'regicide') observation.treason = {
-    goldCost: TREASON_GOLD, available: state.entities.some(e => e.owner === player && e.kind === 'castle' && !e.dead && e.buildProgress === undefined),
+    goldCost: TREASON_GOLD, available: ownedCompletedBuildings.has('castle'),
     untilTick: state.treasonUntil?.[player] ?? 0,
     kings: treasonMarkers(state, player).map(k => ({ owner: k.owner, x: k.position.x, y: k.position.y })),
   };
@@ -165,14 +227,14 @@ export function observe(state: GameState, player: PlayerId): SimulationObservati
     .filter(([key, tech]) => !(state.mode === 'regicide' && tech.effects.some(e => e.resource === 'spies'))
       && (modifiedResearchPrices || tech.effects.some(e => e.resource === 'spies'))
       && !self.researched.includes(key) && tech.requiresAge <= self.age && technologyRequirementsMet(state, player, tech)
-      && state.entities.some(e => e.owner === player && !e.dead && e.kind === tech.researchedAt && e.buildProgress === undefined))
+      && ownedCompletedBuildings.has(tech.researchedAt))
     .map(([key]) => [key, researchCostFor(state, player, key)]));
-  if (hasMarket(state, player)) observation.market = {
+  if (ownedCompletedBuildings.has('market')) observation.market = {
     buy: Object.fromEntries(COMMODITIES.map(r => [r, marketQuote(state, player, r, 'buy').gold])) as Record<'wood' | 'food' | 'stone', number>,
     sell: Object.fromEntries(COMMODITIES.map(r => [r, marketQuote(state, player, r, 'sell').gold])) as Record<'wood' | 'food' | 'stone', number>,
     tributeFee: tributeFee(state, player, 100),
   };
-  const wonders = wonderCountdowns(state);
+  const wonders = state.wonderCountdowns?.length ? wonderCountdowns(state) : [];
   if (wonders.length) observation.wonderCountdowns = wonders.map(timer => {
     // wonderCountdowns has already checked that this standing entity exists.
     const entity = state.entities.find(e => e.id === timer.entityId)!;

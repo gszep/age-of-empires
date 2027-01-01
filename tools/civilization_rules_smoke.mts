@@ -1,5 +1,6 @@
 /** Mixed-rule plumbing through the real page; synthetic profile, not Frankish fidelity. */
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
@@ -38,8 +39,19 @@ state.entities.push(barracks);
 const target = { x: 36.5, y: 56.5 };
 assert(placementLegal(state, 'house', target, 'x', 1).ok);
 const { rules: ignored, ...saved } = state;
+// Serve over HTTP with gzip: full multi-profile manifests exceed CDP's ~100 MiB
+// interception limit after base64 encoding.
+const manifestBody = gzipSync(JSON.stringify(manifest));
 const server = await startServer({ plugins: [{
-  name: 'civilization-rule-probe', enforce: 'pre', transform(code, id) {
+  name: 'civilization-rule-probe', enforce: 'pre',
+  configureServer(server) {
+    server.middlewares.use((req, res, next) => {
+      if (req.url?.split('?')[0] !== '/imported/aoe2/manifest.json') return next();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+      res.end(manifestBody);
+    });
+  },
+  transform(code, id) {
     if (!id.endsWith('/src/main.ts')) return;
     assert(code.includes('let paused = false;'));
     const anchor = 'renderer.setAnimationLoop(now => {';
@@ -58,13 +70,9 @@ const server = await startServer({ plugins: [{
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
-  await page.setRequestInterception(true);
-  const body = JSON.stringify(manifest);
-  page.on('request', request => { void (new URL(request.url()).pathname === '/imported/aoe2/manifest.json'
-    ? request.respond({ status: 200, contentType: 'application/json', body }) : request.continue()); });
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5263/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto('http://127.0.0.1:5263/?solo=1&menu=0', { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => !!(window as any).__civilizationProbe, { timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const initial = await query({ type: 'snapshot' });

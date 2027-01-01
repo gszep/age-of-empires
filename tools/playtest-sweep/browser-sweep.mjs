@@ -21,6 +21,9 @@ import { pathToFileURL } from 'node:url';
 import { launchBrowser, newPage, root, startServer } from '../smoke-harness.mjs';
 import {
   CANONICAL_CAPTURE_SPECS,
+  TC_FAN,
+  TREE_FAN,
+  UNIT_FAN,
   buildCaptureIndex,
   check,
   expectedRingRatio,
@@ -53,9 +56,6 @@ const freePort = () => new Promise((resolvePort, rejectPort) => {
   });
 });
 
-/** Luma fan offsets in CSS pixels, relative to an entity's screen anchor. */
-const UNIT_FAN = [[-12, 6], [12, 6], [0, 10], [-7, 12], [7, 12], [-22, 8], [22, 8], [0, 16], [30, 10], [40, 10]];
-const TREE_FAN = [[-14, 10], [14, 10], [34, 10], [54, 10], [-34, 10], [24, 20], [44, 20], [-24, 20], [0, 24], [-44, 20]];
 const TERRAIN_WATER = new Set([1, 4, 15, 22, 23, 28, 57, 58, 95, 96]);
 
 const main = async () => {
@@ -229,9 +229,23 @@ const main = async () => {
       `villager ${!!villager}, scout ${!!scout}, town center ${!!tc}`);
 
     if (ready) {
-      // Capture 01: Opening Town Center view
+      // Capture 01: Opening Town Center view — wait for opening units, TC, and
+      // any visible nearby tree sprites to finish loading before snapping (#360).
       await q({ type: 'look', rect: [tc.position.x, tc.position.y] });
-      await waitFrames(600);
+      const openingIds = await page.evaluate(async ({ tcId, villagerId, scoutId, tcPos }) => {
+        const snap = await window.__empiresDebug({ type: 'snapshot' });
+        const nearTree = snap.entities.find(e => !e.dead && e.resourceKind === 'wood'
+          && Math.hypot(e.position.x - tcPos.x, e.position.y - tcPos.y) <= 10);
+        return nearTree ? [tcId, villagerId, scoutId, nearTree.id] : [tcId, villagerId, scoutId];
+      }, { tcId: tc.id, villagerId: villager.id, scoutId: scout.id, tcPos: tc.position });
+      await until(async () => {
+        for (const id of openingIds) {
+          const ent = (await q({ type: 'entities', id })).entities[0];
+          if (!ent?.bodyVisible) return false;
+        }
+        return true;
+      }, 30000);
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
       await recordCapture('01-opening-tc', { lookAt: tc.position });
 
       // ---- map-edge void pixel === unexplored shroud #000000 (#403) ----
@@ -795,9 +809,9 @@ const main = async () => {
       await q({ type: 'select', ids: [] });
       await q({ type: 'look', rect: [tc.position.x, tc.position.y] });
       await waitFrames(800);
-      const tcFan = await lumaFan(tc.id, TREE_FAN);
+      const tcFan = await lumaFan(tc.id, TC_FAN);
       const tcDip = shadowDip(tcFan.values);
-      add(shadows, 'shadow method reads the town center shadow', tcDip.dip >= 12,
+      add(shadows, 'shadow method reads the town center shadow', tcDip.dip >= 24,
         `fan dip ${tcDip.dip} (median ${tcDip.median}, min ${tcDip.min}); a failed read here`
         + ` means the method, not the tree`);
       await page.keyboard.press('F4');
@@ -815,12 +829,16 @@ const main = async () => {
         await waitFrames(800);
         const treeFan = await lumaFan(tree.id, TREE_FAN);
         const treeDip = shadowDip(treeFan.values);
-        add(shadows, 'standing tree casts a shadow', treeDip.dip >= 12,
+        add(shadows, 'standing tree casts a shadow', treeDip.dip >= 20,
           `fan dip ${treeDip.dip} (median ${treeDip.median}, min ${treeDip.min})`);
       } else add(shadows, 'standing tree casts a shadow', false, 'no tree found to measure');
-      const villagerFan = await lumaFan(villager.id, UNIT_FAN);
+      const [villagerNow] = await units('villager');
+      const shadowVillager = villagerNow ?? villager;
+      await q({ type: 'look', rect: [shadowVillager.position.x, shadowVillager.position.y] });
+      await waitFrames(500);
+      const villagerFan = await lumaFan(shadowVillager.id, UNIT_FAN);
       const villagerDip = shadowDip(villagerFan.values);
-      add(shadows, 'villager casts a shadow', villagerDip.dip >= 6,
+      add(shadows, 'villager casts a shadow', villagerDip.dip >= 15,
         `fan dip ${villagerDip.dip} (median ${villagerDip.median}, min ${villagerDip.min})`);
       await page.keyboard.press('F4');
     }

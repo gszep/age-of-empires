@@ -107,6 +107,10 @@ export interface EntityView {
   launch?: { shot: Projectile; dx: number; dy: number; point: Point };
   /** Last complete pose, distinct from an animation whose pages are pending. */
   poseAnimation?: string;
+  /** Post-release follow-through broken by locomotion/non-attack; never resume at a new tile. */
+  swingBroken?: boolean;
+  /** Last observed authoritative attackCooldown, so 1-tick releases reset swingBroken. */
+  lastAttackCooldown?: number;
 }
 
 /**
@@ -514,7 +518,8 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
   let variant = 'villager';
   // The repairer is the DAT's own task unit (156) and draws the builder's art.
   if (entity.order.kind === 'build' || entity.order.kind === 'repair') variant = 'villager-builder';
-  else if (entity.order.kind === 'gather' || entity.carrying) {
+  else if (huntingTarget(state, entity)) variant = 'villager-hunter';
+  else if (entity.order.kind === 'gather' || (entity.carrying && entity.order.kind !== 'attack')) {
     // Working an animal is not foraging, and the DAT splits it in two: the
     // shepherd's crook (unit 592, task class 58) is for a herdable standing
     // still, the hunter's bow (122) for game that has to be brought down.
@@ -538,7 +543,8 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
   // In-field travel is explicitly 'moving' even with a partial harvest.
   // Keep a loaded walk consistent on frames between ticks, too.
   if (traveling || (state.attackMotionVersion && entity.activity === 'moving')) {
-    const laden = entity.carrying && !(variant === 'villager-farmer' && entity.activity === 'moving');
+    const laden = entity.carrying && entity.order.kind !== 'attack'
+      && !(variant === 'villager-farmer' && entity.activity === 'moving');
     return { key: variant, name: laden || entity.activity === 'carrying' ? 'carry' : 'walk' };
   }
   switch (entity.activity) {
@@ -1253,6 +1259,14 @@ export function updateEntityView(
   }
 
   const traveling = !!state.attackMotionVersion && !!motion?.translating && !entity.dead;
+  const cooldown = entity.attackCooldown ?? 0;
+  if (motion?.snapped || entity.attackWindup !== undefined || cooldown > (view.lastAttackCooldown ?? cooldown)) {
+    view.swingBroken = false;
+  }
+  view.lastAttackCooldown = cooldown;
+  if (entity.attackWindup === undefined && (entity.activity !== 'attacking' || traveling)) {
+    view.swingBroken = true;
+  }
   const choice = chooseAnimation(state, entity, traveling);
   // A snapshot from before the seed was kept has none; the roll still holds.
   const salt = state.matchSeed ?? 0;
@@ -1317,11 +1331,22 @@ export function updateEntityView(
   // view's clock stands in as before.
   // The one place the view hands its read-only state to a simulation helper
   // typed on the mutable one; `swingSeconds` only reads.
+  if (state.attackMotionVersion && choice.name.startsWith('attack') && entity.attackWindup === undefined && (entity.attackCooldown ?? 0) > 0 && view.swingBroken) {
+    // Once a post-release follow-through is interrupted by pursuit or catch-up
+    // walking, never pop back into late swing frames at the new tile (#376).
+    choice.name = 'idle';
+  }
+  if (choice.name.startsWith('attack') && choice.name !== 'attack'
+    && (!imported?.animations[choice.name] || !imported?.atlases[choice.name])) {
+    choice.name = 'attack';
+  }
   let swing = choice.name.startsWith('attack') ? swingSeconds(state as GameState, entity) : undefined;
   if (swing !== undefined) {
     const attack = imported?.animations[choice.name];
-    const length = attack ? attack.frames * (attack.frameSeconds > 0 ? attack.frameSeconds : 0.1) : 0;
-    if (swing >= length) { choice.name = 'idle'; swing = undefined; }
+    if (attack && swing >= attack.frames * (attack.frameSeconds > 0 ? attack.frameSeconds : 0.1)) {
+      choice.name = 'idle';
+      swing = undefined;
+    }
   }
   let animation: AnimationInfo | undefined = imported?.animations[choice.name];
   let atlas: Atlas | undefined = imported?.atlases[choice.name];
@@ -1372,6 +1397,9 @@ export function updateEntityView(
         updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
       }
     }
+    // A missing attack clip stands in as idle on the view clock, not frozen on
+    // the swing clock (#376): drop the swing so the idle loop keeps playing.
+    if (choice.name.startsWith('attack')) { choice.name = 'idle'; swing = undefined; }
     animation = imported?.animations['idle'];
     atlas = imported?.atlases['idle'];
   }
@@ -1450,7 +1478,7 @@ export function updateEntityView(
     requestLayers(choice.name, frameIndex);
     for (const layer of imported?.animationLayers?.[choice.name]?.slice(1) ?? []) {
       const anim = imported!.animations[layer.animation], sheet = imported!.atlases[layer.animation];
-      if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, elapsed, false));
+      if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, swing ?? elapsed, swing !== undefined));
     }
     if (!ready) {
       // Do not publish sound events for a cold pose whose pages are still
@@ -1610,7 +1638,7 @@ export function updateEntityView(
       const anim = layer && imported.animations[layer.animation];
       const sheet = layer && imported.atlases[layer.animation];
       if (!layer || !anim || !sheet) continue;
-      const frame = layerFrameIndex(anim, sheet, facing, elapsed, !!entity.dead);
+      const frame = layerFrameIndex(anim, sheet, facing, swing ?? elapsed, !!entity.dead || swing !== undefined);
       const pieceOrder = layer.belowBody ? -2 : 2 + index * 2;
       const order = spriteLayerOrder(depth, pieceOrder);
       applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise);

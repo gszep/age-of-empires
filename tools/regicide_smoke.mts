@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { root, ownedManifest, startServer, launchBrowser } from './smoke-harness.mjs';
+import { root, ownedManifest, startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { applyCommand, createGame, stepGame } from '../src/sim/game.ts';
@@ -21,7 +21,7 @@ while (state.tick % 20) stepGame(state);
 const { rules: omitted, ...saved } = state;
 const replay = await runMatch({ version: 2, seed: 131, mode: 'regicide', map: 'islands', maxTimeSeconds: 5 },
   { 1: { decide: () => [] }, 2: { decide: () => [] } }, rules);
-const server = await startServer({ port: 5293, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'private-regicide-clock', enforce: 'pre',
     transform(code, id) {
       if (!id.endsWith('/src/main.ts')) return;
@@ -34,6 +34,7 @@ const server = await startServer({ port: 5293, plugins: [{
       });\n${anchor}\nif (!(globalThis as any).__regicidePlayback) paused = true;`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 const errors: string[] = [];
 try {
@@ -56,9 +57,10 @@ try {
     await page.mouse.click(p.x, p.y);
   };
   const ready = () => page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120000 });
-  await page.goto('http://127.0.0.1:5293/?solo=1&map=arabia&seed=130&mode=random-map', { waitUntil: 'networkidle0', timeout: 120000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0&map=arabia&seed=130&mode=random-map`, { waitUntil: 'networkidle0', timeout: 120000 });
   await ready(); assert.equal((await snapshot()).entities.filter((e: any) => e.kind === 'king').length, 0);
-  await click('[data-menu="open"]'); await page.select('#map-choice', 'islands');
+  await click('[data-menu="open"]'); await click('#menu-dialog [data-menu="setup"]');
+  await page.select('#map-choice', 'islands');
   await click('#regicide-mode'); await click('#map-setup button[type="submit"]');
   let s = await snapshot(); assert.equal(s.mode, 'regicide');
   assert.equal(s.entities.filter((e: any) => e.kind === 'king').length, 2);
@@ -77,9 +79,12 @@ try {
   await step(7); const savedTick = (await snapshot()).tick;
   await page.reload({ waitUntil: 'networkidle0', timeout: 120000 }); await ready();
   s = await snapshot(); assert.equal(s.mode, 'regicide'); assert.equal(s.tick, savedTick);
-  await click('[data-menu="open"]'); assert(await page.$eval('#regicide-mode', e => (e as HTMLInputElement).checked));
+  await click('[data-menu="open"]'); await click('#menu-dialog [data-menu="setup"]');
+  assert(await page.$eval('#regicide-mode', e => (e as HTMLInputElement).checked));
+  await click('[data-lab-close]');
   await click('[data-menu="restart"]'); s = await snapshot(); assert.equal(s.mode, 'regicide'); assert.equal(s.tick, 0);
-  await click('[data-menu="open"]'); await click('#regicide-mode'); await click('#map-setup button[type="submit"]');
+  await click('[data-menu="open"]'); await click('#menu-dialog [data-menu="setup"]');
+  await click('#regicide-mode'); await click('#map-setup button[type="submit"]');
   s = await snapshot(); assert.equal(s.mode, undefined); assert.equal(s.entities.filter((e: any) => e.kind === 'king').length, 0);
   assert.equal(await page.$('[data-command="treason"]'), null);
   console.log('REGICIDE SETUP GREEN: real menu, King art/colour/voice, ten villagers/player, reload/restart and return to random map');
@@ -87,7 +92,7 @@ try {
   // Paid action fixture uses generated geography and a publicly garrisoned enemy King.
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved, setup: { map: 'islands', seed: 130, mode: 'regicide' } });
-  await page.goto('http://127.0.0.1:5293/?solo=1', { waitUntil: 'networkidle0', timeout: 120000 }); await ready();
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'networkidle0', timeout: 120000 }); await ready();
   assert.equal((await snapshot()).tick, saved.tick);
   await query({ type: 'select', ids: [castles[0].id] });
   await page.waitForSelector('[data-command="treason"]');

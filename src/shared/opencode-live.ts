@@ -20,9 +20,12 @@
 import type { StrategyInputMessage } from '../protocol/types';
 import { opencodeStrategy } from '../headless/opencode-strategy';
 import { MatchGrant } from '../agents/protocol';
+import { isSeat } from '../sim/army-teams';
+import type { PlayerId } from '../sim/types';
 import type { OpenCodeClient, OpenCodeModelRef } from '../headless/opencode-client';
 import { OpenCodeError } from '../headless/opencode-client';
 import type { LiveControllerOptions } from './live-controller';
+import type { LiveAiMindHooks } from './live-mind';
 
 export interface OpenCodeLiveOptions {
   /** Pre-validated OpenCode client. Caller must ensure it's approved for subscription use. */
@@ -31,8 +34,14 @@ export interface OpenCodeLiveOptions {
   admissionSignal?: AbortSignal;
   /** Only the household host can authorize one fresh, billed cold retry. */
   reverify?: (signal: AbortSignal) => Promise<void>;
-  /** Exact model to use for P2 agent. Must exist and be enabled chat. */
+  /** Command seat for this live agent (#352). Defaults to player 2. */
+  player?: 1 | 2;
+  /** Exact model to use for the live agent. Must exist and be enabled chat. */
   model: OpenCodeModelRef;
+  /** Seat this factory's strategies issue commands for (#374). Defaults to
+   * the legacy live P2 seat; army seats 3..5 validate replies with the
+   * strict opt-in army command schema instead of the two-player wire enum. */
+  seat?: PlayerId;
   /** Per-call timeout in ms. Defaults to strategy default (30s). */
   timeoutMs?: number;
   /** Global lifetime request cap across all strategies in controller lifecycle.
@@ -46,6 +55,8 @@ export interface OpenCodeLiveOptions {
   onStatus?: LiveControllerOptions['onStatus'];
   /** Counts grant claims, not routine executions between strategic reviews. */
   onRequest?: (used: number) => void;
+  /** Optional privacy-safe telemetry and mid-game player directive hooks (#402). */
+  mind?: LiveAiMindHooks;
 }
 
 /**
@@ -81,9 +92,12 @@ export async function validateModel(
 /** Shared admission for command strategies and strategic reviews. One closure
  * per controller lifetime, not per generation or connection. */
 export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
-  const { client, model, lifetimeRequestCap = 4096, authorize } = options;
+  const { client, model, lifetimeRequestCap = 4096, authorize, player = 2 } = options;
   if (authorize !== true) {
     throw new Error('OpenCode live agent requires explicit authorization (set authorize: true)');
+  }
+  if (player !== 1 && player !== 2) {
+    throw new OpenCodeError('invalid-request', 'Invalid live player seat');
   }
   if (!Number.isInteger(lifetimeRequestCap) || lifetimeRequestCap < 1 || lifetimeRequestCap > 1_000_000) {
     throw new OpenCodeError('invalid-request', 'Invalid lifetime request cap');
@@ -137,20 +151,38 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
   };
 }
 
-/** Create directly usable options with a fresh grant per strategy. */
+/** Create controller options with a fresh grant per strategy. For seats 3..5
+ * the caller must also supply LiveControllerOptions.validateCommand bound
+ * to the actor and validateCommandForState on the occupied match, as in
+ * ArmyMatch. Without that gate the controller refuses army orders. */
 export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise<LiveControllerOptions> {
-  const { timeoutMs, decisionIntervalMs, onStatus } = options;
+  const { timeoutMs, decisionIntervalMs, onStatus, mind } = options;
+  const seatId: PlayerId = options.seat ?? options.player ?? 2;
+  if (!isSeat(seatId)) throw new OpenCodeError('invalid-request', 'invalid live seat');
+  // Seats 1 and 2 keep the exact legacy two-player wire validator; only the
+  // army seats 3..5 opt into the widened army command schema.
+  const army = seatId !== 1 && seatId !== 2;
   const open = await prepareOpenCodeLive(options);
   return {
+    commandSeat: seatId,
     createStrategy: () => {
       const seat = open();
+      let lastReasoning: string | undefined;
+      let pendingDirectives: string[] = [];
       const strategy = opencodeStrategy({
-        player: 2,
+        player: seatId,
         match: seat.match,
         model: seat.model,
         client: seat.client,
         timeoutMs,
         maxRequests: seat.remaining,
+        consumeDirectives: mind ? () => {
+          const drained = pendingDirectives;
+          pendingDirectives = [];
+          return drained;
+        } : undefined,
+        onReasoning: mind ? (text) => { lastReasoning = text; } : undefined,
+        ...(army ? { army: true } : {}),
       });
 
       // Wrap strategy.stop to end grant and abort
@@ -165,8 +197,47 @@ export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise
       // Track requests against global budget
       const originalDecide = strategy.decide;
       strategy.decide = async function decide(input: StrategyInputMessage) {
+        if (input.observation.player !== seatId) {
+          throw new OpenCodeError('wrong-player', 'refusing to prompt for another seat');
+        }
         seat.claimRequest();
-        return originalDecide.call(this, input);
+        if (!mind) return originalDecide.call(this, input);
+        lastReasoning = undefined;
+        pendingDirectives = mind.consumeDirectives();
+        const consumed = pendingDirectives;
+        const started = Date.now();
+        const reviewId = mind.onReviewStart({
+          gameTime: input.observation.time,
+          event: pendingDirectives.length ? 'Player directive' : 'Direct decision',
+          ...(pendingDirectives.length ? { directives: pendingDirectives } : {}),
+        });
+        try {
+          const commands = await originalDecide.call(this, input);
+          mind.onReviewComplete({
+            reviewId,
+            gameTime: input.observation.time,
+            status: 'accepted',
+            durationMs: Date.now() - started,
+            thinking: lastReasoning,
+            summary: commands.length
+              ? `Issued ${commands.length} command${commands.length === 1 ? '' : 's'}: ${commands.slice(0, 4).map(c => c.kind).join(', ')}${commands.length > 4 ? '…' : ''}`
+              : 'No commands this turn',
+          });
+          return commands;
+        } catch (error) {
+          const code = error instanceof OpenCodeError ? error.code : 'decision-failed';
+          // The model never acted on these; give them to the next review.
+          mind.requeueDirectives(consumed, reviewId);
+          mind.onReviewComplete({
+            reviewId,
+            gameTime: input.observation.time,
+            status: code === 'malformed-reply' ? 'rejected' : 'failed',
+            durationMs: Date.now() - started,
+            thinking: lastReasoning,
+            errorCode: code,
+          });
+          throw error;
+        }
       };
 
       return strategy;

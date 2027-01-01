@@ -6,12 +6,39 @@
  * Script-specific plugins, waits and timeouts stay in each script.
  */
 import { existsSync, readFileSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import { createServer } from 'vite';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
+
+/** Shared dev/service ports that ephemeral browser smokes must never claim. */
+const FORBIDDEN_PORTS = new Set([5173, 5174, 5428, 5439, 5442, 5443]);
+
+/**
+ * Ask the OS for a free localhost TCP port outside `FORBIDDEN_PORTS`.
+ * Vite treats `server.port: 0` as falsy and falls back to 5173, so `startServer`
+ * resolves `port: 0` through this probe before passing the port to Vite (#358).
+ * @returns {Promise<number>}
+ */
+export function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createNetServer();
+    probe.unref();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      probe.close(error => {
+        if (error) reject(error);
+        else if (!port || FORBIDDEN_PORTS.has(port)) freePort().then(resolve, reject);
+        else resolve(port);
+      });
+    });
+  });
+}
 
 // WSL2/CI have no GPU. SwiftShader's WebGPU device dies spontaneously under this
 // app, so WebGPU is disabled and three's WebGL2 fallback renders via SwiftShader.
@@ -29,11 +56,13 @@ export const ownedManifest = (base = root) => JSON.parse(readFileSync(`${base}pu
 /**
  * A listening private dev server. Only one tab may attach to it: the debug
  * bridge answers from whichever page replies first.
- * @param {{ port: number, strictPort?: boolean, root?: string } & import('vite').InlineConfig} options
+ * Pass `port: 0` (or omit `port`) to allocate a free OS port safely (#358).
+ * @param {{ port?: number, strictPort?: boolean, root?: string } & import('vite').InlineConfig} [options]
  */
-export async function startServer({ port, strictPort = true, root: base = root, ...options }) {
+export async function startServer({ port = 0, strictPort = true, root: base = root, ...options } = {}) {
+  const resolvedPort = port || await freePort();
   const server = await createServer({ root: base, configFile: `${base}vite.config.ts`, logLevel: 'error',
-    ...options, server: { host: '127.0.0.1', port, strictPort } });
+    ...options, server: { host: '127.0.0.1', port: resolvedPort, strictPort } });
   await server.listen();
   return server;
 }

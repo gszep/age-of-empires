@@ -4,6 +4,7 @@ import type { Strategy } from '../../headless/runner';
 import type { PlayerObservation, StrategyInputMessage } from '../../protocol/types';
 import { TICKS_PER_SECOND } from '../../sim/data';
 import { MAX_LIVE_COMMANDS, type LiveControllerOptions, type ReviewResult } from '../live-controller';
+import { formatPlanSummary, type LiveAiMindHooks } from '../live-mind';
 import { prepareOpenCodeLive, type OpenCodeLiveOptions } from '../opencode-live';
 import { createPolicy } from './executor';
 import { opposition } from './opposition';
@@ -30,7 +31,14 @@ function liveOrder(text: string) {
   return parseStrategy(JSON.parse(match[1]));
 }
 
-function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, onReview?: (result: ReviewResult) => void) {
+function createSeat(
+  grant: Grant,
+  timeoutMs: number,
+  frozen: boolean,
+  onReview?: (result: ReviewResult) => void,
+  expectedPlayer: 1 | 2 = 2,
+  mind?: LiveAiMindHooks,
+) {
   const execute = createPolicy(), promptFor = createPrompt(frozen);
   const refusals = new Map<string, number>();
   let previous = -1, previousHP = 0, threat = false, highWaterWorkers = 0;
@@ -51,7 +59,7 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, onReview?:
 
   function begin({ observation: o, rejected }: StrategyInputMessage) {
     adopt();
-    if (o.player !== 2 || o.civilization !== 'britons' || !Number.isFinite(o.time) || o.time <= previous) {
+    if (o.player !== expectedPlayer || o.civilization !== 'britons' || !Number.isFinite(o.time) || o.time <= previous) {
       throw new Error('Grove requires increasing observations for the Britons live seat');
     }
     previous = o.time;
@@ -75,37 +83,89 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, onReview?:
     // Both clocks start at the observation submitted, not at network receipt.
     const elapsed = o.time - lastReview;
     const interrupt = lastLoss > lastReview && elapsed >= 30;
+    const hasDirective = !frozen && !!mind?.hasPendingDirectives();
+    const directiveInterrupt = hasDirective && (lastReview === -Infinity || elapsed >= 5);
     // A spent cap stops reviews, not the current local order. A new seat
     // still requires a fresh grant with budget; frozen runs remain strict.
-    if (review || (!frozen && !grant.remaining) || (elapsed < 120 && !interrupt)) return;
-    const event = reason ?? (interrupt ? 'Recent losses or threat' : 'Scheduled review');
+    if (review || (!frozen && !grant.remaining) || (elapsed < 120 && !interrupt && !directiveInterrupt)) return;
+    const directives = !frozen && mind ? mind.consumeDirectives() : [];
+    const event = directives.length
+      ? 'Player directive'
+      : (reason ?? (interrupt ? 'Recent losses or threat' : 'Scheduled review'));
+    const directiveClause = directives.length
+      ? `\nPlayer message / coaching directive (optional mid-game guidance; still return ONLY the valid eight-field JSON object): ${directives.map(d => JSON.stringify(d)).join('; ')}`
+      : '';
     const prompt = promptFor(o, plan) +
       `\n${event}. Town Center HP ${hp}. Own rejections since review: ${JSON.stringify(Object.fromEntries(refusals))}. ` +
-      'The new order replaces the previous one. No points win at timeout.';
+      'The new order replaces the previous one. No points win at timeout.' +
+      directiveClause;
     if (Buffer.byteLength(prompt, 'utf8') > MAX_OPENCODE_PROMPT_BYTES) {
+      mind?.requeueDirectives(directives);
       throw new OpenCodeError('invalid-request', 'Grove prompt too large');
     }
-    grant.claimRequest();
+    try { grant.claimRequest(); } catch (error) { mind?.requeueDirectives(directives); throw error; }
     lastReview = o.time;
     highWaterWorkers = workers;
     refusals.clear();
     const token = epoch;
+    const startedAt = Date.now();
+    const reviewId = mind?.onReviewStart({
+      gameTime: o.time,
+      event,
+      ...(directives.length ? { directives } : {}),
+    });
+    let reasoningText: string | undefined;
     review = grant.client.generateText(prompt, {
       signal: grant.match.signal, model: grant.model, timeoutMs,
       onTransportStart(settlement) { transport = settlement; },
+      onReasoning: mind ? (text) => { reasoningText = text; } : undefined,
     }).then(text => {
       if (token !== epoch) return;
       try { ready = frozen ? parseStrategy(JSON.parse(text)) : liveOrder(text); }
       catch { throw new OpenCodeError('malformed-reply', 'Invalid Grove strategic order'); }
+      if (reviewId !== undefined) {
+        const planRecord = ready as unknown as Record<string, unknown>;
+        mind?.onReviewComplete({
+          reviewId,
+          gameTime: o.time,
+          status: 'accepted',
+          durationMs: Date.now() - startedAt,
+          thinking: reasoningText,
+          plan: planRecord,
+          summary: formatPlanSummary(planRecord),
+        });
+      }
       onReview?.('accepted');
     }).catch(error => {
       if (token !== epoch) return;
       if (!frozen && error instanceof OpenCodeError && error.code === 'malformed-reply') {
+        mind?.requeueDirectives(directives, reviewId);
+        if (reviewId !== undefined) {
+          mind?.onReviewComplete({
+            reviewId,
+            gameTime: o.time,
+            status: 'rejected',
+            durationMs: Date.now() - startedAt,
+            thinking: reasoningText,
+            errorCode: 'malformed-reply',
+          });
+        }
         onReview?.('rejected');
         return;
       }
       epoch++;
       failure = error instanceof OpenCodeError ? error : new OpenCodeError('unknown', 'Grove review failed');
+      mind?.requeueDirectives(directives, reviewId);
+      if (reviewId !== undefined) {
+        mind?.onReviewComplete({
+          reviewId,
+          gameTime: o.time,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          thinking: reasoningText,
+          errorCode: failure.code,
+        });
+      }
       grant.end();
       onReview?.(failure);
     }).finally(() => { review = undefined; });
@@ -133,12 +193,12 @@ function createSeat(grant: Grant, timeoutMs: number, frozen: boolean, onReview?:
 
 /** Server-only. Pass these options directly to sharedMatchPlugin/LiveController. */
 export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<LiveControllerOptions> {
-  const { timeoutMs = 24_000, decisionIntervalMs = 100, onStatus } = options;
+  const { timeoutMs = 24_000, decisionIntervalMs = 100, onStatus, player = 2, mind } = options;
   const open = await prepareOpenCodeLive(options);
   return {
-    timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
+    commandSeat: player, timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
     createStrategy(onReview) {
-      const seat = createSeat(open(), timeoutMs, false, onReview);
+      const seat = createSeat(open(), timeoutMs, false, onReview, player, mind);
       return {
         backgroundReviews: true,
         decide(input) {
@@ -153,9 +213,9 @@ export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<Li
 
 /** Headless preservation only. Never install a blocking review in the host. */
 export async function groveLockstep(options: OpenCodeLiveOptions): Promise<Strategy> {
-  const { timeoutMs = 24_000 } = options;
+  const { timeoutMs = 24_000, player = 2 } = options;
   const open = await prepareOpenCodeLive(options);
-  const seat = createSeat(open(), timeoutMs, true);
+  const seat = createSeat(open(), timeoutMs, true, undefined, player);
   return {
     async decide(input) {
       await seat.begin(input);

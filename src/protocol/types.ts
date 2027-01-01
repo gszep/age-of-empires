@@ -184,7 +184,7 @@ export interface RememberedEntityObservation {
 
 /** Everything needed to reproduce a match tick-for-tick. */
 export interface MatchRecord {
-  /** New Black Forest records opt into v4; new Arabia records opt into v5.
+  /** New Black Forest records opt into v4/v5; new Arabia records opt into v5.
    * Absent preserves the generation selected by the historical format. */
   mapgenVersion?: 4 | 5;
   wonderVictory?: boolean;

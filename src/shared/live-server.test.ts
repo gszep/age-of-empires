@@ -213,11 +213,14 @@ describe('private shared host with live P2', () => {
     const reply = deferred<Command[]>(), seen = deferred<StrategyInputMessage>();
     const statuses: LiveControllerStatus[] = [];
     const stop = vi.fn();
+    let calls = 0;
     const decide = vi.fn<Strategy['decide']>(input => {
       seen.resolve(structuredClone(input));
       input.observation.researched.push('forged');
       input.observation.entities[0].hp = -123;
-      return reply.promise;
+      // Only the first review awaits the reply. A later wall-clock decision
+      // interval (1 s) on a slow host must not replay the same resolved order.
+      return ++calls === 1 ? reply.promise : Promise.resolve([] as Command[]);
     });
     const f = await fixture({ createStrategy: () => ({ decide, stop }), onStatus: s => statuses.push(s) }, 95);
     const one = await f.connect(1), mirror = await f.connect(1), attacker = await f.connect(2, false);

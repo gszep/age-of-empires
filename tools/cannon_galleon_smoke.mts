@@ -1,6 +1,6 @@
 /** #297: a public Cannon Galleon attack must draw its owned cannonball pixels. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { updateVisibility } from '../src/sim/visibility.ts';
@@ -30,13 +30,14 @@ const server = await startServer({ plugins: [{
     return code.replace('let paused = false;', 'let paused = true;').replace('renderer.render(scene, camera);',
       'Object.assign(globalThis, { __cannon: { views, renderer, scene, camera, assets } }); renderer.render(scene, camera);');
   },
-}], port: 5269 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5269/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   assert((await query({ type: 'snapshot' })).entities.some((e: any) => e.id === ship.id && e.kind === ship.kind), 'snapshot resumed');
   await query({ type: 'look', rect: [50, 25, 0, 0] });

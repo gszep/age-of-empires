@@ -1,6 +1,6 @@
 /** #176: real build buttons/previews/clicks reject a steep site and accept a ramp. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { createGame, placementLegal } from '../src/sim/game.ts';
@@ -41,14 +41,15 @@ const server = await startServer({ plugins: [{
         },
       } });`);
   },
-}], port: 5241 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   if (fallback) await blockImported(page);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5241/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => !!(window as any).__placementRelief, { timeout: 120_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const snapshot = await query({ type: 'snapshot' });
@@ -58,7 +59,8 @@ try {
   await page.locator('[data-command="page-military"]').click();
   const before = await query({ type: 'sim' });
   for (const [target, tint, legal] of [[steep, 0xff5f5f, false], [ramp, 0x7fff9e, true]] as const) {
-    await page.locator('[data-command="build-barracks"]').click();
+    // Rejected placement keeps buildMode armed (#406/#409), so only click build-barracks when not already armed.
+    if (await page.$('[data-command="build-barracks"]')) await page.locator('[data-command="build-barracks"]').click();
     const screen = await page.evaluate(at => (window as any).__placementRelief.screen(at), target);
     await page.mouse.move(screen.x, screen.y);
     await page.waitForFunction(({ target, tint }) => {

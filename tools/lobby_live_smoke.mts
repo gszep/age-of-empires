@@ -17,6 +17,11 @@
  * checks the link file, its permissions, the console output and that no
  * listener or file is left.
  *
+ *   OPEN_CONTENT_ONLY=1 npx tsx tools/lobby_live_smoke.mts --iso
+ * adds `&view=iso` to both part-1 lobby links and uses the seated isometric
+ * view's projection for the same real click/move/Train/reload/result steps.
+ * Also measures both clients' rendered roof and tunic pixels before moving.
+ *
  * Settings: FALLBACK_RULES (open content, one civilisation), Arabia, random
  * seed, population 200, shared default speed, headless Chrome on SwiftShader.
  * The three model seats are idle test fixtures: no provider, no model call.
@@ -30,18 +35,30 @@ import { DEFAULT_PORT, root, startLobbyLive } from './lobby_live.mts';
 import { blockImported, launchBrowser, newPage } from './smoke-harness.mjs';
 
 const VITE_PORT = Number(process.env.LOBBY_LIVE_SMOKE_PORT ?? 5484);
+const ISO = process.argv.includes('--iso');
+const withIso = (url: string) => {
+  if (!ISO) return url;
+  const [base, hash] = url.split('#');
+  return `${base}${base.includes('?') ? '&' : '?'}view=iso${hash ? `#${hash}` : ''}`;
+};
 const evidence = process.env.LOBBY_LIVE_EVIDENCE;
 
 interface Probe {
-  phase: string; seat: number; tick: number; selected?: number; zoom: number; stored: boolean; fragment: number;
+  phase: string; viewMode: string; painted: boolean; seat: number; tick: number; selected?: number; zoom: number; stored: boolean; fragment: number;
   food: number; population: number; result?: string; trainEnabled: boolean; deleteEnabled: boolean; bar: string; outcome: string;
   colors: Record<string, number>; enemiesSeen: number;
   own: { id: number; kind: string; x: number; y: number; sx: number; sy: number; training?: string }[];
 }
-const probe = (page: Page) => page.evaluate(() => (window as unknown as { __lobbyLive: () => unknown }).__lobbyLive()) as Promise<Probe>;
+const readProbe = (page: Page) => page.evaluate(() => (window as unknown as { __lobbyLive: () => unknown }).__lobbyLive()) as Promise<Probe>;
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
+function requireMode(state: Probe) {
+  const expected = ISO ? 'iso' : 'board';
+  check(state.viewMode === expected, `seat ${state.seat}: expected ${expected}, got ${state.viewMode}`);
+  return state;
+}
+const probe = async (page: Page) => requireMode(await readProbe(page));
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const began = Date.now();
 /** Progress marker on stderr, so a stalled run shows where it stopped. Never a credential. */
@@ -52,29 +69,94 @@ const get = (url: string) => fetch(url, { signal: AbortSignal.timeout(15_000) })
 async function waitProbe(page: Page, what: string, test: (state: Probe) => boolean, timeout = 60_000): Promise<Probe> {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const state = await probe(page).catch(() => undefined); // a reloading page has no probe yet
-    if (state && test(state)) return state;
+    const state = await readProbe(page).catch(() => undefined); // a reloading page has no probe yet
+    if (state && test(requireMode(state))) return state;
     if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await delay(100);
   }
 }
 const live = (page: Page, afterTick = 0) =>
-  waitProbe(page, `live view after tick ${afterTick}`, state => state.phase === 'live' && state.tick > afterTick && state.own.length > 0);
+  waitProbe(page, `live view after tick ${afterTick}`, state =>
+    state.phase === 'live' && state.painted && state.tick > afterTick && state.own.length > 0);
 const count = (texts: string[], secrets: string[]) => texts.filter(text => secrets.some(secret => text.includes(secret))).length;
 const noteOf = (page: Page) => page.$eval('#note', element => element.textContent ?? '');
 
+/** Use the composited viewport screenshot, not WebGL's transient drawing
+ * buffer or an actor count. Compare sRGB pixels with this seat's badge. */
+async function measureOpening(page: Page, state: Probe) {
+  const centre = state.own.find(entity => entity.kind === 'town-center');
+  const unit = state.own.find(entity => entity.kind === 'villager');
+  check(centre && unit, 'missing opening subjects');
+  const png = await page.screenshot({ type: 'png', encoding: 'base64',
+    ...(evidence ? { path: join(evidence, `lobby-live-iso-opening-${state.seat}.png`) } : {}) });
+  const pixels = await page.evaluate(async (data, seat, zoom, crops) => {
+    const badge = document.querySelector<HTMLElement>('#seated-scores .own .score-badge');
+    if (!badge || badge.textContent !== String(seat)) throw new Error('missing own public scoreboard row');
+    const rgb = getComputedStyle(badge).backgroundColor.match(/\d+/g)?.map(Number);
+    if (!rgb || rgb.length !== 3) throw new Error('missing seat colour');
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(image, 0, 0);
+    const counts = [];
+    for (const [sx, sy, lift, width, height] of crops) {
+      const x = sx, y = sy - lift * zoom;
+      if (document.elementFromPoint(x, y)?.id !== 'seated-board') throw new Error('subject is off the ISO canvas');
+      const { data } = ctx.getImageData(x - width * zoom / 2, y - height * zoom / 2, width * zoom, height * zoom);
+      let count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (Math.abs(data[i] - rgb[0]) <= 3 && Math.abs(data[i + 1] - rgb[1]) <= 3 && Math.abs(data[i + 2] - rgb[2]) <= 3) count++;
+      }
+      counts.push(count);
+    }
+    return { rgb, roof: counts[0], tunic: counts[1] };
+  }, png, state.seat, state.zoom, [[centre.sx, centre.sy, 55, 100, 48], [unit.sx, unit.sy, 16, 20, 14]]);
+  step(`seat ${state.seat} opening sRGB owner pixels ${JSON.stringify(pixels)}`);
+  check(pixels.roof >= 600 * state.zoom ** 2 && pixels.tunic >= 45 * state.zoom ** 2,
+    `seat ${state.seat}: roof or villager is not visibly owner-coloured`);
+  return pixels;
+}
+
+/** Reacquire viewport coordinates after any button scroll. Refuse to click
+ * outside the actual canvas, including when the wrong view is on screen. */
+async function onBoard(page: Page) {
+  await page.$eval(ISO ? '#seated-board' : '#board', canvas => canvas.scrollIntoView({ block: 'nearest' }));
+  return probe(page);
+}
+async function boardClick(page: Page, x: number, y: number, button: 'left' | 'right' = 'left') {
+  const hit = await page.evaluate((x, y) => document.elementFromPoint(x, y)?.id, x, y);
+  check(hit === (ISO ? 'seated-board' : 'board'), `${button} click off board at ${x},${y}`);
+  await page.mouse.click(x, y, { button });
+}
+
 /** Select an own villager with a left click and send it away with a right click. */
 async function moveVillager(page: Page) {
-  const before = await probe(page);
+  const before = await onBoard(page);
   const unit = before.own.find(entity => entity.kind === 'villager');
   const centre = before.own.find(entity => entity.kind === 'town-center');
   check(unit && centre, 'the view shows no own villager and town centre');
-  await page.mouse.click(unit.sx, unit.sy);
+  await boardClick(page, unit.sx, unit.sy - (ISO ? 16 * before.zoom : 0));
   check((await probe(page)).selected === unit.id, 'clicking the villager did not select it');
   let dx = unit.x - centre.x, dy = unit.y - centre.y;
   if (!dx && !dy) dx = 1;
   const length = Math.hypot(dx, dy);
-  await page.mouse.click(unit.sx + dx / length * 5 * before.zoom, unit.sy + dy / length * 5 * before.zoom, { button: 'right' });
+  let stepX: number, stepY: number;
+  if (before.viewMode === 'iso') {
+    // The seated view reports zoom in screen pixels per isometric pixel; map
+    // the TILE_W/TILE_H axes like iso.ts so the click lands ~4 tiles away.
+    const tx = dx / length * 4, ty = dy / length * 4;
+    stepX = (ty - tx) * 48 * before.zoom;
+    stepY = (tx + ty) * 24 * before.zoom;
+  } else {
+    stepX = dx / length * 5 * before.zoom;
+    stepY = dy / length * 5 * before.zoom;
+  }
+  await boardClick(page, unit.sx + stepX, unit.sy + stepY, 'right');
+  step(`seat ${before.seat}: villager selected and ordered at tick ${before.tick}`);
   const after = await waitProbe(page, `villager ${unit.id} moving`, state => {
     const now = state.own.find(entity => entity.id === unit.id);
     return !!now && Math.hypot(now.x - unit.x, now.y - unit.y) > 2;
@@ -87,20 +169,25 @@ async function moveVillager(page: Page) {
 /** Reload the tab and reclaim the same seat, tick and unit from the tab session. */
 async function reloadAndReclaim(page: Page, seat: number, unit: { id: number; from: number[] }) {
   const tickBefore = (await probe(page)).tick;
+  step(`seat ${seat}: reloading at tick ${tickBefore}`);
   await page.reload();
   const after = await live(page, tickBefore);
   const same = after.own.find(entity => entity.id === unit.id);
   check(after.seat === seat && after.stored && after.fragment === 0, `the reload did not reclaim seat ${seat} from the tab session`);
   check(same && Math.hypot(same.x - unit.from[0], same.y - unit.from[1]) > 2, 'the reloaded view lost the moved villager');
+  check(after.selected === undefined, 'reloading retained a selection');
+  step(`seat ${seat}: reclaimed at tick ${after.tick}`);
   return { seat: after.seat, tickBefore, tickAfter: after.tick, unit: unit.id, at: [same.x, same.y] };
 }
 
 async function selectTownCentre(page: Page) {
-  const state = await probe(page);
+  const state = await onBoard(page);
   const centre = state.own.find(entity => entity.kind === 'town-center');
   check(centre, 'the view shows no own town centre');
-  await page.mouse.click(centre.sx, centre.sy);
+  step(`seat ${state.seat}: selecting town centre at tick ${state.tick}`);
+  await boardClick(page, centre.sx, centre.sy - (ISO ? 55 * state.zoom : 0));
   check((await probe(page)).selected === centre.id, 'clicking the town centre did not select it');
+  step(`seat ${state.seat}: town centre selected`);
   return centre.id;
 }
 
@@ -190,9 +277,9 @@ try {
     pages.push({ page, errors, requested, consoles, received });
   }
   const [host, guest] = pages;
-  await host.page.goto(session.hostLink);
+  await host.page.goto(withIso(session.hostLink));
   await host.page.waitForSelector('#ready-1:not(:disabled)');
-  await guest.page.goto(session.inviteLink);
+  await guest.page.goto(withIso(session.inviteLink));
   await guest.page.waitForSelector('#ready-2:not(:disabled)');
   check(lobby.status().tick === undefined && !lobby.status().running, 'the host ticked before launch');
   for (const { page } of pages) {
@@ -215,9 +302,11 @@ try {
   check(hostStart.enemiesSeen === 0 && guestStart.enemiesSeen === 0, 'an enemy is visible through the opening fog');
   check(!hostStart.result && !guestStart.result, 'a fresh match shows a result');
 
-  step('launched');
+  step(`launched: host ${hostStart.viewMode}, guest ${guestStart.viewMode}`);
+  const opening = ISO ? [await measureOpening(host.page, hostStart), await measureOpening(guest.page, guestStart)] : undefined;
   // Real orders from both players.
   const hostMove = await moveVillager(host.page);
+  step('host moved a villager');
   const guestMove = await moveVillager(guest.page);
 
   step('host and guest moved a villager');
@@ -226,13 +315,23 @@ try {
   const beforeTrain = await probe(host.page);
   check(beforeTrain.trainEnabled, 'Train villager is disabled with the town centre selected');
   const villagersBefore = beforeTrain.own.filter(entity => entity.kind === 'villager').length;
+  step(`Train enabled, clicking with ${beforeTrain.food} food`);
   await host.page.click('#train');
-  const queued = await waitProbe(host.page, 'the town centre queueing a villager',
-    state => state.own.find(entity => entity.id === centreId)?.training === 'villager' && state.food < beforeTrain.food);
+  step('Train clicked, checking queue and payment');
+  let sawQueue = false, sawPayment = false;
+  const queued = await waitProbe(host.page, 'the town centre queueing a villager', state => {
+    const training = state.own.find(entity => entity.id === centreId)?.training === 'villager';
+    const paid = state.food < beforeTrain.food;
+    if (!sawQueue && training) { sawQueue = true; step(`queued at tick ${state.tick}`); }
+    if (!sawPayment && paid) { sawPayment = true; step(`food ${beforeTrain.food} -> ${state.food} at tick ${state.tick}`); }
+    return training && paid;
+  });
   check(queued.bar.includes('Training villager'), 'the board does not show the training queue');
+  step('queue visible in status bar; waiting for villager');
   const trained = await waitProbe(host.page, 'the trained villager appearing',
     state => state.own.filter(entity => entity.kind === 'villager').length > villagersBefore, 120_000);
   check(!(await noteOf(host.page)), 'the train order was refused');
+  step(`villager appeared at tick ${trained.tick}`);
   if (evidence) await host.page.screenshot({ path: join(evidence, 'lobby-live-host.png') });
 
   step('villager trained');
@@ -254,10 +353,12 @@ try {
   await selectTownCentre(host.page);
   check((await probe(host.page)).deleteEnabled, 'Delete is disabled with the town centre selected');
   await host.page.click('#delete');
+  step('host Delete clicked');
   await waitProbe(host.page, 'the host town centre being deleted', state => !state.own.some(entity => entity.kind === 'town-center'));
   check(!lobby.status().ended && !(await probe(guest.page)).result, 'the match ended while an ally still stood');
   await selectTownCentre(guest.page);
   await guest.page.click('#delete');
+  step('guest Delete clicked, checking both results');
   const hostEnd = await waitProbe(host.page, 'the result on the host tab', state => state.result === 'team-victory');
   const guestEnd = await waitProbe(guest.page, 'the result on the guest tab', state => state.result === 'team-victory');
   const status = lobby.status();
@@ -266,16 +367,30 @@ try {
   check(hostEnd.outcome.includes('Nothing was saved'), 'the result claims more than memory-only play');
   check(!hostEnd.trainEnabled && !hostEnd.deleteEnabled, 'controls stay enabled after the result');
   // A late order with real input is refused by the host.
-  const survivor = hostEnd.own.find(entity => entity.kind === 'villager');
+  step(`both results confirmed at tick ${status.tick}, checking late order`);
+  const finalBoard = await onBoard(host.page);
+  const survivor = finalBoard.own.find(entity => entity.kind === 'villager');
   check(survivor, 'the host tab shows no surviving villager to order');
-  await host.page.mouse.click(survivor.sx, survivor.sy);
-  await host.page.mouse.click(survivor.sx + 40, survivor.sy + 40, { button: 'right' });
+  await boardClick(host.page, survivor.sx, survivor.sy - (ISO ? 16 * finalBoard.zoom : 0));
+  check((await probe(host.page)).selected === survivor.id, 'surviving villager not selected');
+  const beforeLate = host.received.length;
+  const late = hostEnd.viewMode === 'iso'
+    ? { x: 48 * hostEnd.zoom, y: 24 * hostEnd.zoom }
+    : { x: 40, y: 40 };
+  await boardClick(host.page, survivor.sx + late.x, survivor.sy + late.y, 'right');
   await host.page.waitForFunction(() => document.querySelector('#note')?.textContent?.includes('The match is over.'), { timeout: 30_000 });
   const lateOrder = await noteOf(host.page);
+  check(host.received.slice(beforeLate).some(frame => {
+    try {
+      const reply = JSON.parse(frame);
+      return reply.type === 'rejected' && reply.reason === 'The match is over.';
+    } catch { return false; }
+  }), 'the late refusal was not received from the host');
   step('match ended, late order refused');
   // The terminal state survives a reload and nothing restarts.
   await host.page.reload();
-  const afterEnd = await waitProbe(host.page, 'the result after a reload', state => state.phase === 'live' && state.result === 'team-victory');
+  const afterEnd = await waitProbe(host.page, 'the result after a reload', state =>
+    state.phase === 'live' && state.painted && state.result === 'team-victory');
   await delay(300);
   check(lobby.status().tick === status.tick && !lobby.status().running && lobby.status().launches === 1, 'the ended match ran again after a reload');
   if (evidence) await host.page.screenshot({ path: join(evidence, 'lobby-live-ended.png') });
@@ -313,7 +428,8 @@ try {
   ];
 
   console.log(JSON.stringify({
-    ok: true, vitePort: VITE_PORT, launcherDefaultPort: DEFAULT_PORT, lobbyPortIsPrivate: lobby.port !== VITE_PORT,
+    ok: true, viewMode: hostStart.viewMode, opening, vitePort: VITE_PORT,
+    launcherDefaultPort: DEFAULT_PORT, lobbyPortIsPrivate: lobby.port !== VITE_PORT,
     launches: lobby.status().launches, colors: afterEnd.colors,
     host: { move: hostMove, reload: hostReload,
       train: { foodBefore: beforeTrain.food, foodQueued: queued.food, villagersBefore,

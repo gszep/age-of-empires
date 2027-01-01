@@ -8,6 +8,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+export const STEAM_PROFILE_SAMPLE = `${homedir()}/.local/share/Steam/steamapps/compatdata/813780/pfx/drive_c/users/steamuser/Games/Age of Empires 2 DE/profile/savegame.aoe2spgame`;
+export const STEAM_INSTALL_SAMPLE = `${homedir()}/.local/share/Steam/steamapps/common/AoE2DE/AoE2DE_s.exe`;
 
 // OpenCode permission wildcards match across slashes; the last match wins.
 function matches(pattern, value) {
@@ -66,6 +68,10 @@ export function preflight() {
   }
   assert.equal(actionFor(agent.permissions, 'read', `${root}.env`), 'deny');
   assert.equal(actionFor(agent.permissions, 'external_directory', '/unconfigured-location/*'), 'deny');
+  assert.equal(actionFor(agent.permissions, 'external_directory', STEAM_PROFILE_SAMPLE), 'deny',
+    'unattended orchestrator must fail closed on personal Steam game-profile access (#385)');
+  assert.equal(actionFor(agent.permissions, 'external_directory', STEAM_INSTALL_SAMPLE), 'deny',
+    'unattended orchestrator must deny Steam game-install access');
 
   const depot = run('uv', ['run', '--locked', 'python', 'tools/depot.py']);
   const source = `${depot}/depot_813781/resources/_common/dat/dropsites.json`;
@@ -77,6 +83,7 @@ export function preflight() {
   assert.equal(actionFor(agent.permissions, 'external_directory', '/tmp/opencode/*'), 'allow');
   assert.equal(actionFor(agent.permissions, 'external_directory', `${homedir()}/.claude/skills/*`), 'allow');
   verifyAgentRouting(response.data, source);
+  verifyInteractiveNativeObserver(response.data, source);
 
   const repo = JSON.parse(run('gh', ['repo', 'view', '--json', 'nameWithOwner,viewerPermission']));
   assert(['ADMIN', 'MAINTAIN', 'WRITE'].includes(repo.viewerPermission), 'GitHub account lacks repository write permission');
@@ -101,8 +108,12 @@ export function verifyAgentRouting(agents, ownedSource) {
     assert.equal(agent.mode, role === 'orchestrator' ? 'primary' : 'subagent', `${role} mode`);
     assert.deepEqual(unresolvedAsks(agent.permissions), [], `${role} has unresolved permission prompts`);
     assert.equal(actionFor(agent.permissions, 'edit', ownedSource), 'deny', `${role} can edit owned sources`);
+    assert.equal(actionFor(agent.permissions, 'edit', STEAM_INSTALL_SAMPLE), 'deny', `${role} can edit Steam game install`);
+    assert.equal(actionFor(agent.permissions, 'external_directory', STEAM_PROFILE_SAMPLE), 'deny', `${role} can access personal Steam profile`);
+    assert.equal(actionFor(agent.permissions, 'external_directory', STEAM_INSTALL_SAMPLE), 'deny', `${role} can access Steam game install`);
     assert.equal(actionFor(agent.permissions, 'read', '/repo/.env'), 'deny', `${role} can read credential files`);
     assert.equal(actionFor(agent.permissions, 'subagent', 'general'), 'deny', `${role} can bypass the worker tier`);
+    assert.equal(actionFor(agent.permissions, 'subagent', 'native-observer'), 'deny', `${role} can delegate to interactive native-observer`);
     for (const target of ['worker', 'escalation', 'reviewer']) {
       assert.equal(actionFor(agent.permissions, 'subagent', target), role === 'orchestrator' ? 'allow' : 'deny', `${role} -> ${target}`);
     }
@@ -111,6 +122,27 @@ export function verifyAgentRouting(agents, ownedSource) {
       assert.equal(actionFor(agent.permissions, 'shell', 'npm test'), 'deny');
     }
   }
+}
+
+/** Verify deliberate interactive consent for native observation (#385):
+ * primary-only, explicit `ask` (never blanket `allow`) on the personal Steam
+ * game-profile folder, and fail-closed on unconfigured paths and edits. */
+export function verifyInteractiveNativeObserver(agents, ownedSource) {
+  const observer = agents.find(agent => agent.id === 'native-observer');
+  assert(Array.isArray(observer?.permissions), 'interactive native-observer agent missing');
+  assert.equal(observer.mode, 'primary', 'native-observer must be primary-only (deliberate interactive launch)');
+  assert.equal(actionFor(observer.permissions, 'external_directory', STEAM_PROFILE_SAMPLE), 'ask',
+    'native-observer must require interactive consent (ask, never allow) for personal Steam profile');
+  assert.equal(actionFor(observer.permissions, 'external_directory', STEAM_INSTALL_SAMPLE), 'deny',
+    'native-observer must deny Steam game-install access');
+  assert.equal(actionFor(observer.permissions, 'external_directory', '/unconfigured-location/*'), 'deny',
+    'native-observer must deny unconfigured external directories');
+  assert.equal(actionFor(observer.permissions, 'edit', ownedSource), 'deny',
+    'native-observer must keep owned sources read-only');
+  assert.equal(actionFor(observer.permissions, 'edit', STEAM_INSTALL_SAMPLE), 'deny',
+    'native-observer must keep Steam game install read-only');
+  assert.equal(actionFor(observer.permissions, 'subagent', 'worker'), 'deny',
+    'native-observer must not delegate subagents');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

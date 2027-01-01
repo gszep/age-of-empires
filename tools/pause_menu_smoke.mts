@@ -9,12 +9,13 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import puppeteer, { type Browser } from 'puppeteer';
 import { createServer } from 'vite';
+import { freePort } from './smoke-harness.mjs';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { runMatch } from '../src/headless/runner.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const publicDir = existsSync(`${root}public/imported/aoe2/manifest.json`) ? 'public' : false;
-const port = 5241;
+const port = await freePort();
 const server = await createServer({ root, configFile: `${root}vite.config.ts`, publicDir, logLevel: 'error',
   server: { host: '127.0.0.1', port, strictPort: true } });
 const errors: string[] = [];

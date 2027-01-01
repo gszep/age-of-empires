@@ -1,9 +1,9 @@
 /** #91: the actual player-2 example AI starts from an untouched Islands opening. */
 import assert from 'node:assert/strict';
-import { startServer, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
+import { startServer, portOf, launchBrowser, newPage, blockImported } from './smoke-harness.mjs';
 
 const fallback = process.env.OPEN_FALLBACK === '1';
-const server = await startServer({ port: 5298, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'private-fishing-observer', enforce: 'pre',
     transform(code, id) {
       if (!id.endsWith('/src/main.ts')) return;
@@ -29,11 +29,12 @@ const server = await startServer({ port: 5298, plugins: [{
           Object.assign(globalThis,{__fishingProbe});\n${anchor}`);
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const { page, errors } = await newPage(browser);
   if (fallback) await blockImported(page);
-  await page.goto('http://127.0.0.1:5298/?solo=1&map=islands&seed=2', { waitUntil: 'domcontentloaded', timeout: 120000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1&map=islands&seed=2`, { waitUntil: 'domcontentloaded', timeout: 120000 });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   for (let i = 0; i < 6; i++) await page.keyboard.press('+');

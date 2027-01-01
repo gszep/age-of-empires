@@ -1,7 +1,7 @@
 /** Real Briton/Frank selection, construction, research, unique production and art. */
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
-import { ownedManifest, startServer, launchBrowser } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
@@ -46,7 +46,8 @@ const server = await startServer({ plugins: [{
             sources: Object.fromEntries(Object.entries(imported?.animations ?? {}).map(([k,a]) => [k,a.source])) }; },
       } });`);
   },
-}], port: 5267 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser({ dumpio: process.env.CIV_BROWSER_DIAGNOSTICS === '1' });
 browser.process()?.on('exit', (code, signal) => console.log('browser exit', { code, signal }));
 try {
@@ -75,7 +76,7 @@ try {
       } finally { await pause(true); }
     };
     console.log(civ, 'opening');
-    await page.goto('http://127.0.0.1:5267/?solo=1', { waitUntil: 'domcontentloaded' });
+    await page.goto(`http://127.0.0.1:${port}/?solo=1&menu=0`, { waitUntil: 'domcontentloaded' });
     await ready();
     console.log(civ, 'selecting menu');
     await page.keyboard.press('F10');
@@ -166,15 +167,16 @@ try {
       await runUntil((s, age) => s.players[1].age === age, age);
     };
     assert(!s.entities.some((e: any) => e.owner === 1 && e.kind === 'mill'));
-    const early = await build('farm', { x: 40.5, y: 46.5 }, workers[1]);
-    let earlyFarm = (await snapshot()).entities.find((e: any) => e.id === early.site.id);
-    const earlyFood = earlyFarm.amount;
-    assert(earlyFood <= (civ === 'franks' ? 250 : 175) && earlyFood > (civ === 'franks' ? 245 : 170));
-    assert(!(await snapshot()).entities.some((e: any) => e.owner === 1 && e.kind === 'mill'), 'paid farm completed before any Mill');
+    // #405: Farms require a completed Mill before placement; build the Mill first
+    // and verify Frankish free Horse Collar still did not charge food.
     await build('mill', { x: 40, y: 40 });
     s = await snapshot();
     assert.equal(s.players[1].researched.filter((key: string) => key === 'horse-collar').length, civ === 'franks' ? 1 : 0);
     assert.equal(s.players[1].food, 20000, 'free research did not charge food');
+    const early = await build('farm', { x: 40.5, y: 46.5 }, workers[1]);
+    let earlyFarm = (await snapshot()).entities.find((e: any) => e.id === early.site.id);
+    const earlyFood = earlyFarm.amount;
+    assert(earlyFood <= (civ === 'franks' ? 250 : 175) && earlyFood > (civ === 'franks' ? 245 : 170));
     await researchAge('castle-age', 2);
     const expansion = await build('town-center', { x: 49, y: 40 });
     assert.equal(expansion.before.players[1].wood - expansion.after.players[1].wood, civ === 'britons' ? 138 : 275);
@@ -233,7 +235,9 @@ try {
         await runUntil((s, key) => s.players[1].researched.includes(key), key);
         assert(!(await snapshot()).players[2].researched.includes(key));
       };
-      await paidResearch(castle.site.id, 'bearded-axe');
+      // #324: deferred-civ exclusion removes Bearded Axe from the Frankish profile.
+      await select(castle.site.id);
+      assert.equal(await page.$('[data-command="research-bearded-axe"]'), null, 'Bearded Axe excluded under #324');
       await paidResearch(castle.site.id, 'elite-throwing-axeman');
       finalUnique = 'dat-unit-531';
       s = await snapshot();

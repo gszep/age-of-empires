@@ -1,0 +1,428 @@
+import { describe, expect, it } from 'vitest';
+import { addNode, addStartingEntity, applyCommand, createGame, stepGame } from './game';
+import { createArmyGame, type ArmySeatSetup } from './army-scenario';
+import { canonicalSnapshot, checksumState, checksumText, orderedSnapshotValue } from './checksum';
+import { synchronizationHash } from '../shared/checksum';
+import { FALLBACK_RULES, TICK_SECONDS, isAnimal, isUnit, lingersInFog } from './data';
+import { observe, type SimulationObservation } from './observe';
+import { calculateAllScores, calculateScore } from './score';
+import { isEntityVisible, updateVisibility } from './visibility';
+import { alliedSeats, occupiedSeats, sameSide, seatRecords, seatValue } from './army-teams';
+import { PLAYER_IDS } from './types';
+import { buildingRulesForEntity, playerAttributeFor, populationLimitFor, unitRulesForEntity } from './rules';
+import { rulesForPlayer } from './civilizations';
+import { fireChargeOf } from './fire-charge';
+import { garrisonCount, hasGarrisonFlag } from './garrison';
+import { COMMODITIES, hasMarket, marketQuote, tributeFee } from './market';
+import { TREASON_GOLD, treasonMarkers } from './regicide';
+import { researchCostFor, technologyRequirementsMet } from './technologies';
+import { wonderCountdowns } from './wonder';
+import { PROTOCOL_VERSION, type ObservedEntity, type RememberedEntityObservation, type TerrainRun } from '../protocol/types';
+import type { Entity, GameState, PlayerId } from './types';
+
+function referenceChecksumState(state: GameState): string {
+  return checksumText(canonicalSnapshot(state));
+}
+
+function referenceSynchronizationHash(state: GameState): string {
+  const { rules, ...dynamic } = state;
+  return checksumText(JSON.stringify(orderedSnapshotValue({ rulesOrigin: rules.origin, ...dynamic })));
+}
+
+function referenceObservedTerrain(state: GameState, player: PlayerId): TerrainRun[][] {
+  seatValue(state.players, player);
+  const rows: TerrainRun[][] = [];
+  const explored = seatValue(state.visibility, player).explored;
+  for (let y = 0; y < state.height; y++) {
+    const row: TerrainRun[] = [];
+    for (let x = 0; x < state.width; x++) {
+      const index = y * state.width + x;
+      const known = explored[index] && state.terrain[index] !== undefined;
+      const terrain = known ? state.terrain[index] : -1;
+      const height = known ? state.elevation?.[index] ?? 0 : -1;
+      const previous = row[row.length - 1];
+      if (previous && previous[1] === terrain && previous[2] === height) previous[0]++;
+      else row.push([1, terrain, height]);
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function referenceObserve(state: GameState, player: PlayerId): SimulationObservation {
+  const livestock = (entity: Pick<Entity, 'kind' | 'owner'>): { livestock?: true } => {
+    const rules = rulesForPlayer(state, entity.owner);
+    return isAnimal(entity.kind, rules) && rules.units[entity.kind].herdRange !== undefined
+      ? { livestock: true } : {};
+  };
+  const self = seatValue(state.players, player);
+  const visibility = seatValue(state.visibility, player);
+  const visibleIds = new Set<number>();
+  const entities: ObservedEntity[] = [];
+  for (const entity of state.entities) {
+    if ((entity.dead && !(isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) && (entity.amount ?? 0) > 0))
+      || !isEntityVisible(state, player, entity)) continue;
+    visibleIds.add(entity.id);
+    const observed: ObservedEntity = {
+      id: entity.id,
+      kind: entity.kind,
+      owner: entity.owner,
+      x: Math.round(entity.position.x * 100) / 100,
+      y: Math.round(entity.position.y * 100) / 100,
+      hp: entity.dead ? 0 : Math.max(0, Math.ceil(entity.hp)),
+      maxHp: entity.maxHp,
+      ...livestock(entity),
+    };
+    if (entity.resourceKind) observed.resource = entity.resourceKind;
+    if (entity.node) observed.node = entity.node;
+    if (entity.amount !== undefined) observed.amount = Math.floor(entity.amount);
+    if (entity.buildProgress !== undefined) observed.buildProgress = Math.round(entity.buildProgress * 1000) / 1000;
+    if (hasGarrisonFlag(entity)) observed.hasGarrison = true;
+    if (isUnit(entity.kind) && entity.relics?.length) observed.carryingRelic = true;
+    if (entity.owner === player) {
+      observed.activity = entity.activity;
+      observed.order = entity.order.kind;
+      if (entity.relics?.length) observed.relics = entity.relics.length;
+      if (entity.faith !== undefined) observed.faith = Math.floor(entity.faith);
+      if (isUnit(entity.kind)) {
+        const charge = fireChargeOf(state, entity) ?? unitRulesForEntity(state, entity).alternateAttack;
+        if (charge) observed.charge = { current: Math.round((entity.charge ?? charge.maximum) * 1000) / 1000, maximum: charge.maximum };
+      }
+      if (entity.kind === 'town-center') observed.townBell = !!entity.townBell;
+      if (entity.order.kind === 'build') observed.buildTargetId = entity.order.targetId;
+      if (entity.order.kind === 'gather') observed.gatherTargetId = entity.order.targetId;
+      if (entity.carrying) {
+        const { task: _task, ...load } = entity.carrying;
+        observed.carrying = load;
+      }
+      if (entity.garrison?.length) observed.garrisoned = garrisonCount(entity);
+      const workRate = entity.training || entity.researching
+        ? buildingRulesForEntity(state, entity).workRate ?? 1 : 1;
+      if (entity.training) {
+        observed.training = {
+          kind: entity.training.kind,
+          remainingSeconds: Math.round(entity.training.remainingTicks / workRate * TICK_SECONDS * 100) / 100,
+        };
+      }
+      if (entity.researching) {
+        observed.researching = {
+          tech: entity.researching.tech,
+          remainingSeconds: Math.round(entity.researching.remainingTicks / workRate * TICK_SECONDS * 100) / 100,
+        };
+      }
+      if (entity.researchQueue?.length) {
+        observed.researchQueue = [...entity.researchQueue];
+      }
+    }
+    entities.push(observed);
+  }
+  const memory: RememberedEntityObservation[] = Object.values(visibility.memory)
+    .filter(remembered => !visibleIds.has(remembered.id))
+    .sort((a, b) => a.id - b.id)
+    .map(remembered => ({
+      ...remembered,
+      ...livestock(remembered),
+      lastSeenAt: Math.round(remembered.lastSeenAt * TICK_SECONDS * 100) / 100,
+    }));
+  const explored: string[] = [];
+  for (let y = 0; y < state.height; y++) {
+    explored.push(visibility.explored.slice(y * state.width, (y + 1) * state.width).join(''));
+  }
+  const populationLimit = populationLimitFor(state, player);
+  const observation: SimulationObservation = {
+    version: PROTOCOL_VERSION,
+    scores: seatRecords(occupiedSeats(state), seat => calculateScore(state, seat).total),
+    mode: state.mode ?? 'random-map',
+    time: Math.round(state.tick * TICK_SECONDS * 100) / 100,
+    player,
+    mapWidth: state.width,
+    mapHeight: state.height,
+    food: self.food,
+    wood: self.wood,
+    gold: self.gold,
+    stone: self.stone,
+    population: self.population,
+    populationCap: self.populationCap,
+    ...(Number.isFinite(populationLimit) ? { populationLimit } : {}),
+    civilization: self.civilization,
+    age: self.age,
+    ...(self.autoReseedFarms !== undefined ? { autoReseedFarms: self.autoReseedFarms } : {}),
+    researched: [...self.researched],
+    entities,
+    memory,
+    explored,
+    terrain: referenceObservedTerrain(state, player),
+  };
+  if (state.armies) {
+    observation.allies = alliedSeats(state, player);
+    observation.enemies = occupiedSeats(state).filter(id => id !== player && !observation.allies!.includes(id));
+    observation.defeated = state.armies.seats.filter(s => s.defeated).map(s => s.id);
+    if (state.teamVictory) observation.teamVictory = { team: state.teamVictory.team, seats: [...state.teamVictory.seats] };
+  }
+  if (state.winner) observation.winner = state.winner;
+  if (state.draw) observation.draw = true;
+  if (state.mode === 'regicide') observation.treason = {
+    goldCost: TREASON_GOLD,
+    available: state.entities.some(e => e.owner === player && e.kind === 'castle' && !e.dead && e.buildProgress === undefined),
+    untilTick: state.treasonUntil?.[player] ?? 0,
+    kings: treasonMarkers(state, player).map(k => ({ owner: k.owner, x: k.position.x, y: k.position.y })),
+  };
+  const modifiedResearchPrices = (playerAttributeFor(state, player, 'researchCostMod') ?? 0) !== 0;
+  observation.researchCosts = Object.fromEntries(Object.entries(rulesForPlayer(state, player).technologies)
+    .filter(([key, tech]) => !(state.mode === 'regicide' && tech.effects.some(e => e.resource === 'spies'))
+      && (modifiedResearchPrices || tech.effects.some(e => e.resource === 'spies'))
+      && !self.researched.includes(key) && tech.requiresAge <= self.age && technologyRequirementsMet(state, player, tech)
+      && state.entities.some(e => e.owner === player && !e.dead && e.kind === tech.researchedAt && e.buildProgress === undefined))
+    .map(([key]) => [key, researchCostFor(state, player, key)]));
+  if (hasMarket(state, player)) observation.market = {
+    buy: Object.fromEntries(COMMODITIES.map(r => [r, marketQuote(state, player, r, 'buy').gold])) as Record<'wood' | 'food' | 'stone', number>,
+    sell: Object.fromEntries(COMMODITIES.map(r => [r, marketQuote(state, player, r, 'sell').gold])) as Record<'wood' | 'food' | 'stone', number>,
+    tributeFee: tributeFee(state, player, 100),
+  };
+  const wonders = wonderCountdowns(state);
+  if (wonders.length) observation.wonderCountdowns = wonders.map(timer => {
+    const entity = state.entities.find(e => e.id === timer.entityId)!;
+    return {
+      owner: timer.owner,
+      entityId: timer.entityId,
+      x: entity.position.x,
+      y: entity.position.y,
+      remainingSeconds: Math.max(0, Math.round((timer.finishTick - state.tick) * TICK_SECONDS * 100) / 100),
+    };
+  });
+  return observation;
+}
+
+function referenceUpdateVisibility(state: GameState): void {
+  let livingById: Map<number, Entity> | undefined;
+  const players = occupiedSeats(state);
+  for (const player of players) {
+    const visibility = seatValue(state.visibility, player);
+    const refreshed = new Set<number>();
+    visibility.visible.fill(0);
+    for (const entity of state.entities) {
+      const friendly = sameSide(state, player, entity.owner);
+      if (entity.dead || !friendly) continue;
+      const los = isUnit(entity.kind)
+        ? unitRulesForEntity(state, entity).lineOfSight
+        : entity.buildProgress !== undefined ? 0 : buildingRulesForEntity(state, entity).lineOfSight;
+      const losSquared = los * los;
+      const cx = entity.position.x, cy = entity.position.y;
+      const minX = Math.max(0, Math.floor(cx - los));
+      const maxX = Math.min(state.width - 1, Math.ceil(cx + los));
+      const minY = Math.max(0, Math.floor(cy - los));
+      const maxY = Math.min(state.height - 1, Math.ceil(cy + los));
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          const dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+          if (dx * dx + dy * dy > losSquared) continue;
+          const index = y * state.width + x;
+          visibility.visible[index] = 1;
+          visibility.explored[index] = 1;
+        }
+      }
+    }
+    for (const entity of state.entities) {
+      if (entity.owner === player) {
+        delete visibility.memory[entity.id];
+        continue;
+      }
+      if (entity.dead) continue;
+      const tx = Math.floor(entity.position.x), ty = Math.floor(entity.position.y);
+      const onTile = entity.position.x >= 0 && entity.position.y >= 0
+        && entity.position.x < state.width && entity.position.y < state.height
+        && visibility.visible[ty * state.width + tx] === 1;
+      if (!sameSide(state, player, entity.owner) && !onTile) continue;
+      if (!lingersInFog(rulesForPlayer(state, entity.owner), entity)) continue;
+      const snapshot: RememberedEntityObservation = {
+        id: entity.id,
+        kind: entity.kind,
+        owner: entity.owner,
+        x: Math.round(entity.position.x * 100) / 100,
+        y: Math.round(entity.position.y * 100) / 100,
+        hp: Math.max(0, Math.ceil(entity.hp)),
+        maxHp: entity.maxHp,
+        lastSeenAt: state.tick,
+      };
+      if (entity.resourceKind) snapshot.resource = entity.resourceKind;
+      if (entity.node) snapshot.node = entity.node;
+      if (entity.amount !== undefined) snapshot.amount = Math.floor(entity.amount);
+      if (entity.buildProgress !== undefined) snapshot.buildProgress = Math.round(entity.buildProgress * 1000) / 1000;
+      if (hasGarrisonFlag(entity)) snapshot.hasGarrison = true;
+      visibility.memory[entity.id] = snapshot;
+      refreshed.add(entity.id);
+    }
+    for (const key of Object.keys(visibility.memory)) {
+      const remembered = visibility.memory[Number(key)];
+      if (refreshed.has(remembered.id)) continue;
+      const index = Math.floor(remembered.y) * state.width + Math.floor(remembered.x);
+      if (!visibility.visible[index]) continue;
+      if (!livingById) {
+        livingById = new Map();
+        for (const entity of state.entities) if (!entity.dead) livingById.set(entity.id, entity);
+      }
+      const entity = livingById.get(remembered.id);
+      if (!entity) delete visibility.memory[Number(key)];
+      else if (remembered.lastSeenAt !== state.tick && !isEntityVisible(state, player, entity)) {
+        delete visibility.memory[Number(key)];
+      }
+    }
+  }
+}
+
+function fiveSeats(): ArmySeatSetup[] {
+  const civ = FALLBACK_RULES.civilization.key;
+  return ([1, 2, 3, 4, 5] as const).map(id => ({ id, team: id <= 2 ? 1 : 2, civ }));
+}
+
+describe('streaming checksumState, synchronizationHash, and 5-seat Black Forest observe parity (#386)', () => {
+  it('matches canonicalSnapshot + ordered JSON hashes and exact observation JSON on 5-seat Black Forest', () => {
+    const state = createArmyGame(18, FALLBACK_RULES, fiveSeats(), { map: 'black-forest' });
+    expect(state.width).toBe(200);
+    expect(state.height).toBe(200);
+    expect(state.entities.length).toBeGreaterThan(20_000);
+
+    // Cold and warm hash parity at tick 0.
+    for (let pass = 0; pass < 2; pass++) {
+      expect(checksumState(state)).toBe(referenceChecksumState(state));
+      expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    }
+
+    // Issue gather, move, and train orders across all 5 seats, plus add a market to exercise market observations.
+    for (const seat of occupiedSeats(state)) {
+      const initial = observe(state, seat);
+      expect(JSON.stringify(initial)).toBe(JSON.stringify(referenceObserve(state, seat)));
+      const vils = initial.entities.filter(e => e.owner === seat && e.kind === 'villager');
+      const berries = [...initial.entities, ...initial.memory].filter(e => e.kind === 'resource' && e.node === 'berries');
+      if (berries.length && vils.length > 1) {
+        applyCommand(state, {
+          kind: 'order', player: seat, entityIds: [vils[0].id],
+          target: { x: berries[0].x, y: berries[0].y }, targetId: berries[0].id,
+        });
+      }
+      const scout = initial.entities.find(e => e.owner === seat && e.kind === 'scout-cavalry');
+      if (scout) {
+        applyCommand(state, {
+          kind: 'order', player: seat, entityIds: [scout.id],
+          target: { x: Math.min(190, scout.x + 14), y: Math.min(190, scout.y + 10) },
+        });
+      }
+      const tc = initial.entities.find(e => e.owner === seat && e.kind === 'town-center');
+      if (tc) {
+        applyCommand(state, { kind: 'train', player: seat, buildingId: tc.id, unit: 'villager' });
+      }
+    }
+    const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    addStartingEntity(state, 'market', 1, { x: tc1.position.x + 5, y: tc1.position.y }, state.rules.buildings.market);
+    updateVisibility(state);
+
+    for (let tick = 1; tick <= 60; tick++) {
+      stepGame(state);
+      if (tick % 20 === 0) {
+        const allScores = calculateAllScores(state);
+        for (const seat of occupiedSeats(state)) {
+          expect(allScores[seat]).toEqual(calculateScore(state, seat));
+          const actual = observe(state, seat);
+          const expected = referenceObserve(state, seat);
+          expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+        }
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+      }
+    }
+
+    // Verify updateVisibility produces bit-identical visibility grids & memories to the reference loop.
+    const clone: GameState = structuredClone(state);
+    updateVisibility(state);
+    referenceUpdateVisibility(clone);
+    expect(canonicalSnapshot(state)).toBe(canonicalSnapshot(clone));
+  }, 60_000);
+
+  it('invalidates cached resource node slots on every value, property-set, or key-order mutation', () => {
+    const state = createGame(42);
+    const node = addNode(state, 'tree', { x: 12.5, y: 14.5 });
+
+    // Populate the per-state slot cache.
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    // 1. Amount and HP depletion / death flag / extra property mutations.
+    node.amount = 77;
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    node.hp = 0;
+    node.dead = true;
+    node.decayTicks = 15;
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    delete node.dead;
+    delete node.decayTicks;
+    node.hp = 1;
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    // 2. Deleting and re-adding a key changes raw insertion-order JSON (`checksumState`)
+    // while keeping sorted-key `synchronizationHash` unchanged.
+    const syncBefore = synchronizationHash(state);
+    const nodeRecord = node as unknown as Record<string, unknown>;
+    const savedHp = node.hp;
+    delete nodeRecord.hp;
+    nodeRecord.hp = savedHp;
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(syncBefore);
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    // 3. Position coordinate mutation, non-ASCII string field, and grid edge values.
+    const node2 = addNode(state, 'gold', { x: 20.5, y: 21.5 });
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    node2.position.x = 22.75;
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+
+    (node2 as unknown as Record<string, unknown>).customNote = 'café-π-🌲';
+    state.terrain[0] = 142;
+    state.elevation[0] = -1;
+    state.elevation[1] = 2.5;
+    state.visibility[1].explored[0] = 1;
+    state.players[1].civilization = 'britons-é';
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+  });
+});
+
+describe('hardening guards for the streaming hash and the LOS stamp (#386 review)', () => {
+  it('keeps seat ids single-digit so string-sorted seat keys equal numeric order', () => {
+    // The streaming sorted hash orders seat keys as strings; the original
+    // rebuilt objects, whose integer keys serialize numerically. Identical
+    // only while every seat id is one digit.
+    expect(Math.max(...PLAYER_IDS)).toBeLessThanOrEqual(9);
+  });
+
+  it('stamps exactly the reference line-of-sight tiles for arbitrary float positions', () => {
+    const state = createArmyGame(18, FALLBACK_RULES, fiveSeats(), { map: 'black-forest' });
+    // Deterministic LCG so the run is reproducible without touching sim RNG.
+    let seed = 0x2545f491;
+    const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 0x1_0000_0000;
+    const movers = state.entities.filter(e => e.owner !== 0 && isUnit(e.kind));
+    expect(movers.length).toBeGreaterThan(10);
+    for (let round = 0; round < 25; round++) {
+      for (const mover of movers) {
+        mover.position.x = 2 + next() * (state.width - 4);
+        mover.position.y = 2 + next() * (state.height - 4);
+      }
+      const clone = structuredClone({ ...state, rules: undefined }) as unknown as GameState;
+      clone.rules = state.rules;
+      updateVisibility(state);
+      referenceUpdateVisibility(clone);
+      for (const seat of occupiedSeats(state)) {
+        const a = seatValue(state.visibility, seat), b = seatValue(clone.visibility, seat);
+        expect(a.visible, `visible seat ${seat} round ${round}`).toEqual(b.visible);
+        expect(a.explored, `explored seat ${seat} round ${round}`).toEqual(b.explored);
+        expect(JSON.stringify(a.memory)).toBe(JSON.stringify(b.memory));
+      }
+    }
+  });
+});
+

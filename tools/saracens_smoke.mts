@@ -4,7 +4,7 @@ import { activateAutomaticTechnologies, createGame } from '../src/sim/game.ts';
 import { buildingRulesFor, unitRulesFor } from '../src/sim/rules.ts';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from '../src/sim/types.ts';
 
-const b = await civilizationBrowser('saracens', 5277);
+const b = await civilizationBrowser('saracens');
 function home(s: GameState, kind: BuildingKind, owner: PlayerId, x: number, y: number) {
   const r = buildingRulesFor(s, owner, kind), e: Entity = { id: s.nextId++, kind, owner, position: { x, y },
     hp: r.hp, maxHp: r.hp, radius: r.radius, activity: 'idle', order: { kind: 'idle' } };
@@ -28,7 +28,7 @@ try {
   const monastery = home(s, 'monastery', 1, 40, 20);
   home(s, 'mill', 1, 30, 30);
   const worker = unit(s, 'villager', 1, 40, 40);
-  const monk = unit(s, 'monk', 1, 50, 50), patient = unit(s, 'militia', 1, 53, 50); patient.hp = 1;
+  const monk = unit(s, 'monk', 1, 50, 50);
   activateAutomaticTechnologies(s); await b.stage(s);
   await b.art(castle.id, 'castle');
   const mameluke = await b.train(castle.id, 'dat-unit-282'); await b.art(mameluke.id, 'dat-unit-282');
@@ -36,8 +36,9 @@ try {
   await b.research(s.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.id, 'imperial-age');
   await b.research(castle.id, 'elite-mameluke'); await b.art(mameluke.id, 'dat-unit-556');
   await b.research(castle.id, 'counterweights');
-  await b.research(castle.id, 'bimaristan');
-  await b.until((s, id) => s.entities.find((e: any) => e.id === id).hp > 5, patient.id);
+  // #324: deferred-civ exclusion removes Bimaristan from the Saracen profile.
+  await b.select(castle.id);
+  assert.equal(await b.page.$('[data-command="research-bimaristan"]'), null, 'Bimaristan excluded under #324');
   await b.art(monk.id, 'monk');
   const camel = await b.train(stable.id, 'dat-unit-329'); await b.art(camel.id, 'dat-unit-329'); assert.equal(camel.maxHp, 125);
   await b.train(monastery.id, 'monk');
@@ -48,7 +49,7 @@ try {
   const result = await b.query({ type: 'command', command: { kind: 'exchange', player: 1, marketId: market.site.id, resource: 'food', side: 'sell', amount: 100 } });
   assert(result.ok); assert.equal((await b.snapshot()).players[1].gold - before.players[1].gold, 95);
   await b.reload(); assert.equal((await b.snapshot()).players[1].civilization, 'saracens');
-  assert((await b.snapshot()).players[1].researched.includes('bimaristan'));
+  assert((await b.snapshot()).players[1].researched.includes('counterweights'));
   const fight = { ...(await b.snapshot()), rules: b.rules } as GameState;
   const attacker = fight.entities.find(e => e.id === mameluke.id)!;
   attacker.position = { x: 60, y: 60 };

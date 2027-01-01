@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
-import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 
 const fixture = resolve(root, '.local/sdf-ui'), output = resolve(root, '.local/sdf-browser');
 assert(existsSync(`${fixture}/manifest.json`), 'private UI extraction required');
@@ -29,7 +29,7 @@ const update = () => hud.updateResources(state, 1, status);
 update(); await hud.sdfLabels.ready; await document.fonts.ready;
 window.fixture = { hud, state, status, update };
 </script></body></html>`;
-const server = await startServer({ port: 5292, plugins: [{
+const server = await startServer({ port: 0, plugins: [{
     name: 'private-sdf-fixture', configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -42,6 +42,7 @@ const server = await startServer({ port: 5292, plugins: [{
       });
     },
   }] });
+const port = portOf(server);
 const browser = await launchBrowser({ args: ['--no-sandbox'] });
 try {
   const results: Record<string, unknown> = {};
@@ -49,7 +50,7 @@ try {
     const { page, errors } = await newPage(browser, { viewport: { width: 2000, height: 1125, deviceScaleFactor: 1 } });
     await page.evaluateOnNewDocument('globalThis.__name = f => f');
     const query = `${mode.startsWith('fallback') ? 'fallback&' : ''}${mode.endsWith('before') ? 'before&' : ''}${mode === 'broken' ? 'broken' : ''}`;
-    await page.goto(`http://127.0.0.1:5292/__sdf?${query}`, { waitUntil: 'networkidle0' });
+    await page.goto(`http://127.0.0.1:${port}/__sdf?${query}`, { waitUntil: 'networkidle0' });
     await page.waitForFunction(() => !!(window as any).fixture);
     assert.deepEqual(errors, []);
     await page.screenshot({ path: `${output}/${mode}.png`, clip: { x: 0, y: 0, width: 900, height: 145 } });

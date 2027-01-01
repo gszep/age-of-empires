@@ -28,6 +28,14 @@ export function launchGame(setup: MatchSetup, rules: GameRules, mapgenVersion?: 
   }
 }
 
+/** Human seats for a two-player match given the live-agent-controlled seats.
+ * Dual-agent (`agents=2`) matches have no human seats (`[]`), leaving
+ * `autoReseedFarms` unset on both players so initial hashes match `launchGame`. */
+export function humanSeatsForLive(controlledSeats: Iterable<PlayerId> = []): PlayerId[] {
+  const controlled = new Set(controlledSeats);
+  return ([1, 2] as const).filter(seat => !controlled.has(seat));
+}
+
 /** Fresh human-match defaults: automatic farm reseeding starts enabled for the
  * human seats (#394), leaving core `createGame`/`launchGame`, headless runners,
  * replays, and saved checkpoints untouched. */

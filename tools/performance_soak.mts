@@ -70,14 +70,14 @@ const server = await startServer({ plugins: [{
     if (!id.endsWith('/src/main.ts')) return;
     const ai = 'for (const command of exampleAiCommands(observe(game, 2))) applyCommand(game, command);';
     const loop = 'renderer.setAnimationLoop(now => {';
-    const sync = '  syncScene(gameTimeSeconds(game));\n  fog.mesh.visible';
+    const sync = '  syncScene(gameTimeSeconds(game));\n  effectPlayer.update(';
     const render = '  renderer.render(scene, camera);';
     for (const anchor of [ai, loop, sync, render]) assert(code.includes(anchor), `probe anchor: ${anchor}`);
     assert.equal(code.split('stepGame(game);').length - 1, 2);
     return code.replace(ai, '{ const at = performance.now(); for (const player of [1, 2]) for (const command of exampleAiCommands(observe(game, player))) applyCommand(game, command); soakSamples.ai.push(performance.now() - at); }')
       .replaceAll('stepGame(game);', '{ const at = performance.now(); stepGame(game); soakSamples.step.push(performance.now() - at); }')
       .replace(loop, instrumentation + loop + '\nconst soakStart = performance.now(); soakSamples.interval.push(now - previous);')
-      .replace(sync, '  const soakSync = performance.now();\n  syncScene(gameTimeSeconds(game));\n  soakSamples.sync.push(performance.now() - soakSync);\n  fog.mesh.visible')
+      .replace(sync, '  const soakSync = performance.now();\n  syncScene(gameTimeSeconds(game));\n  soakSamples.sync.push(performance.now() - soakSync);\n  effectPlayer.update(')
       .replace(render, '  const soakRender = performance.now();\n' + render + '\n  soakSamples.render.push(performance.now()-soakRender); soakSamples.frame.push(performance.now()-soakStart);');
   },
 }], port });

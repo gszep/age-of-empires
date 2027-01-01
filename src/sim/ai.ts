@@ -144,17 +144,17 @@ const AGE_UP: { tech: string; food: number; gold: number }[] = [
  */
 const WISH_LIST: {
   tech: string; at: 'town-center' | 'barracks' | 'archery-range' | 'blacksmith';
-  food: number; wood: number; gold: number;
+  food: number; wood: number; gold: number; minAge: number;
 }[] = [
-  { tech: 'loom', at: 'town-center', food: 0, wood: 0, gold: 50 },
-  { tech: 'man-at-arms', at: 'barracks', food: 100, wood: 0, gold: 40 },
+  { tech: 'loom', at: 'town-center', food: 0, wood: 0, gold: 50, minAge: 0 },
+  { tech: 'man-at-arms', at: 'barracks', food: 100, wood: 0, gold: 40, minAge: 1 },
   // The blacksmith lines are the best value in the tree (Q2): +1 attack or
   // armour for every soldier at once, for the price of two of them.
-  { tech: 'fletching', at: 'blacksmith', food: 100, wood: 0, gold: 50 },
-  { tech: 'forging', at: 'blacksmith', food: 150, wood: 0, gold: 0 },
-  { tech: 'padded-archer-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0 },
-  { tech: 'scale-mail-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0 },
-  { tech: 'crossbowman', at: 'archery-range', food: 175, wood: 0, gold: 100 },
+  { tech: 'fletching', at: 'blacksmith', food: 100, wood: 0, gold: 50, minAge: 1 },
+  { tech: 'forging', at: 'blacksmith', food: 150, wood: 0, gold: 0, minAge: 1 },
+  { tech: 'padded-archer-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0, minAge: 1 },
+  { tech: 'scale-mail-armor', at: 'blacksmith', food: 100, wood: 0, gold: 0, minAge: 1 },
+  { tech: 'crossbowman', at: 'archery-range', food: 175, wood: 0, gold: 100, minAge: 2 },
 ];
 
 /**
@@ -229,6 +229,8 @@ export interface ExampleAiOptions {
   herding?: boolean;
   /** Control for measuring the late-game siege policy. */
   siege?: boolean;
+  /** Technologies already rejected by the host as unknown in this ruleset. */
+  unavailableTechs?: ReadonlySet<string>;
 }
 
 export function exampleAiCommands(
@@ -462,6 +464,20 @@ export function exampleAiCommands(
     }
     return undefined;
   };
+  /** Observation-only expanding ring fallback when every nominal candidate is
+   * blocked (e.g. tight forest clearing around home, #368). Only admits sites
+   * accepted by `legalSite` (known terrain, flat ground, no observed overlap). */
+  const fallbackSite = (kind: BuildingKind) => {
+    for (let r = 4; r <= 16; r++) {
+      for (let dx = -r; dx <= r; dx++) {
+        for (const dy of dx === -r || dx === r ? Array.from({ length: 2 * r + 1 }, (_, i) => i - r) : [-r, r]) {
+          const at = place({ x: dx, y: dy });
+          if (legalSite(kind, at)) return at;
+        }
+      }
+    }
+    return undefined;
+  };
   const headroom = observation.populationCap - observation.population;
   // Economy before barracks: the starting wood is exactly enough for either a
   // barracks or a camp and a house, and on a map where the trees are twenty
@@ -638,9 +654,13 @@ export function exampleAiCommands(
   }
 
   if (!barracks && idleBuilder && observation.wood >= 175 && woodIsHandy) {
-    // Cycle candidate spots like houses do, so terrain under one spot cannot
-    // block the barracks -- and the whole military opening -- permanently.
-    const spot = clearSpot(BARRACKS_SPOTS, 'barracks');
+    // Cycle candidate spots like houses do, and fall back to the other rings
+    // plus an observation-only local search when all five nominal sites are
+    // blocked so military production is never stranded (#368).
+    const spot = clearSpot(BARRACKS_SPOTS, 'barracks')
+      ?? clearSpot(RANGE_SPOTS, 'barracks')
+      ?? clearSpot(HOUSE_SPOTS, 'barracks')
+      ?? fallbackSite('barracks');
     if (spot) build('barracks', spot);
   }
 
@@ -726,43 +746,64 @@ export function exampleAiCommands(
     && army.length >= (inca && observation.age === 0 ? 1
       : ARMY_BEFORE_AGE[Math.min(observation.age, ARMY_BEFORE_AGE.length - 1)])
     && observation.food < nextAge.food + 50;
+  // Track cumulative bank and population across research + training in the
+  // same decision batch so one order never double-spends another's food,
+  // gold, wood, or population headroom (#372).
+  let foodLeft = observation.food;
+  let goldLeft = observation.gold;
+  let researchWoodSpent = 0;
+  const availableWood = () => unreservedWood() - researchWoodSpent;
+  const researchingBuildings = new Set<number>();
+
   if (ageing && nextAge && tc && !tc.researching
-      && observation.food >= nextAge.food && observation.gold >= nextAge.gold) {
+      && foodLeft >= nextAge.food && goldLeft >= nextAge.gold) {
     commands.push({ kind: 'research', player, buildingId: tc.id, tech: nextAge.tech });
+    foodLeft -= nextAge.food;
+    goldLeft -= nextAge.gold;
+    researchingBuildings.add(tc.id);
   }
 
   const siegeGold = siege?.reserve ?? 0;
-  if (siege?.producer && unreservedWood() >= TREBUCHET_BUDGET
-    && observation.gold >= TREBUCHET_BUDGET && headroom > 0) {
+  if (siege?.producer && availableWood() >= TREBUCHET_BUDGET
+    && goldLeft >= TREBUCHET_BUDGET && headroom > 0) {
     commands.push({ kind: 'train', player, buildingId: siege.producer.id, unit: 'trebuchet' });
+    goldLeft -= TREBUCHET_BUDGET;
   }
   const plannedPopulation = commands.filter(c => c.kind === 'train').length;
   const wantVillagers = VILLAGERS_BY_AGE[Math.min(observation.age, VILLAGERS_BY_AGE.length - 1)];
   // Spend what the age is not waiting for. Anything on the list it can afford
   // outright, at a building of its own that is standing idle.
   for (const entry of WISH_LIST) {
-    if (inca && entry.tech === 'man-at-arms' && observation.age < 1) continue;
     const want = inca && entry.tech === 'man-at-arms'
       ? { ...entry, tech: 'champi-runner', food: 90, gold: 60 } : entry;
+    if (observation.age < want.minAge) continue;
+    if (options.unavailableTechs?.has(want.tech)) continue;
     if (observation.researched.includes(want.tech)) continue;
     // Saving for an age is saving food; a technology that costs none of it
     // -- loom is fifty gold -- is not what the age is waiting for.
     if (banking && want.food > 0) continue;
-    if (observation.food < want.food || observation.wood < want.wood + (siege?.reserve ?? 0)
-      || observation.gold < want.gold + siegeGold) continue;
-    const at = mine.find(e => e.kind === want.at && (e.buildProgress ?? 1) >= 1 && !e.researching);
+    if (foodLeft < want.food || observation.wood - researchWoodSpent < want.wood + (siege?.reserve ?? 0)
+      || goldLeft < want.gold + siegeGold) continue;
+    const at = mine.find(e => e.kind === want.at && (e.buildProgress ?? 1) >= 1
+      && !e.researching && !researchingBuildings.has(e.id));
     if (!at) continue;
     commands.push({ kind: 'research', player, buildingId: at.id, tech: want.tech });
+    foodLeft -= want.food;
+    goldLeft -= want.gold;
+    researchWoodSpent += want.wood;
+    researchingBuildings.add(at.id);
     break; // one at a time: the next decision will pick up the next one
   }
 
   if (tc && !tc.training && villagers.length < wantVillagers
-      && observation.food >= 50 && headroom > plannedPopulation) {
+      && foodLeft >= 50 && headroom > plannedPopulation) {
     commands.push({ kind: 'train', player, buildingId: tc.id, unit: 'villager' });
+    foodLeft -= 50;
   }
+  const infantryGold = inca ? 25 : 20;
   if (
     barracks && (barracks.buildProgress ?? 1) >= 1 && !barracks.training && !banking &&
-    observation.food >= 50 && observation.gold >= (inca ? 25 : 20) + siegeGold && headroom > plannedPopulation
+    foodLeft >= 50 && goldLeft >= infantryGold + siegeGold && headroom > plannedPopulation
   ) {
     // Whatever the barracks actually offers: once the upgrade lands the
     // militia is gone from it, and asking for one is refused for ever.
@@ -772,6 +813,8 @@ export function exampleAiCommands(
           : observation.researched.includes('champi-runner') ? 'dat-unit-2588' : 'dat-unit-2550'
       : observation.researched.includes('man-at-arms') ? 'man-at-arms' : 'militia';
     commands.push({ kind: 'train', player, buildingId: barracks.id, unit: infantry });
+    foodLeft -= 50;
+    goldLeft -= infantryGold;
   }
   // Archers cost wood and gold rather than food, so they are what a player
   // saving food for the next age can still afford to build -- but the age
@@ -779,14 +822,15 @@ export function exampleAiCommands(
   // as fast as the food was saved: winners ended matches with nine hundred
   // food and thirty gold. While banking, the age's gold is spoken for.
   const goldFree = !banking || nextAge === undefined
-    || observation.gold >= nextAge.gold + 100;
+    || goldLeft >= nextAge.gold + 100;
   if (
     range && (range.buildProgress ?? 1) >= 1 && !range.training && goldFree &&
-    unreservedWood() >= 25 + militaryWoodReserve && observation.gold >= 45 + siegeGold && headroom > plannedPopulation
+    availableWood() >= 25 + militaryWoodReserve && goldLeft >= 45 + siegeGold && headroom > plannedPopulation
   ) {
     const archer = observation.researched.includes('arbalester') ? 'arbalester'
       : observation.researched.includes('crossbowman') ? 'crossbowman' : 'archer';
     commands.push({ kind: 'train', player, buildingId: range.id, unit: archer });
+    goldLeft -= 45;
   }
 
   // What could actually stop a demolition. Villagers are not it: counting them

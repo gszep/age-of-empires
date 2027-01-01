@@ -1,7 +1,7 @@
 /** #70: unaffordable build/train/research buttons remain actionable and show
  * the owned resource warning, without spending resources or changing the match. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, blockImported } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, blockImported } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { FALLBACK_RULES, rulesFromManifest } from '../src/sim/data.ts';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
@@ -21,7 +21,8 @@ const server = await startServer({ plugins: [{
     assert(code.includes(anchor));
     return code.replace(anchor, anchor + '\npaused = true;');
   },
-}], port: 5275 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage();
@@ -31,7 +32,7 @@ try {
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(String(e)));
-  await page.goto('http://127.0.0.1:5275/?solo=1', { waitUntil: 'networkidle0', timeout: 120_000 });
+  await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'networkidle0', timeout: 120_000 });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 60_000 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const before = await query({ type: 'sim' });

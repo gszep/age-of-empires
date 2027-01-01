@@ -7,13 +7,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Browser } from 'puppeteer';
-import { root, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { root, startServer, freePort, launchBrowser, newPage } from './smoke-harness.mjs';
 
 const fallback = process.env.OPEN_FALLBACK === '1';
 const published = fallback ? undefined : process.env.OWNED_PUBLIC;
 const fixture = fallback || published ? undefined : JSON.parse(execFileSync('uv', ['run', '--locked', 'python',
   'tools/test_objectives_extraction.py', '--fixture'], { cwd: root, encoding: 'utf8' }));
-const port = 5233;
+const port = await freePort();
 const out = `${root}.local/objectives-${fallback ? 'fallback' : published ? 'owned-published' : 'owned-source'}`;
 mkdirSync(`${root}.local`, { recursive: true });
 const server = await startServer({ publicDir: published ?? false, port, plugins: [{

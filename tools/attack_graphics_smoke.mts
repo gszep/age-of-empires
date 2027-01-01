@@ -5,7 +5,7 @@ import { unitRulesFor } from '../src/sim/rules.ts';
 import { updateVisibility } from '../src/sim/visibility.ts';
 import type { Entity, UnitKind } from '../src/sim/types.ts';
 
-const b = await civilizationBrowser('byzantines', 5277);
+const b = await civilizationBrowser('byzantines');
 try {
   await b.menu('britons');
   for (const kind of ['dat-unit-329', 'galley', 'cannon-galleon'] as UnitKind[]) {

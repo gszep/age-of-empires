@@ -1,6 +1,6 @@
 /** #133: private-browser public move orders and actual imported gate poses. */
 import assert from 'node:assert/strict';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { createGame } from '../src/sim/game.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { updateVisibility } from '../src/sim/visibility.ts';
@@ -22,7 +22,8 @@ const server = await startServer({ plugins: [{
           pieces: [v.body, ...v.annexes].filter(p => p.mesh.visible).map(p => ({ image: p.textureImage, pending: p.pendingTexture })) };
       } } });`);
   },
-}], port: 5273 });
+}], port: 0 });
+const port = portOf(server);
 const browser = await launchBrowser();
 try {
   for (const [kind, axis] of [['palisade-gate', 'x'], ['stone-gate', 'y'], ['fortified-gate', 'x']] as const) {
@@ -52,7 +53,7 @@ try {
     const { page, errors } = await newPage(browser);
     const handle = await page.evaluateOnNewDocument(value => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(value)),
       { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-    await page.goto('http://127.0.0.1:5273/?solo=1', { waitUntil: 'domcontentloaded' });
+    await page.goto(`http://127.0.0.1:${port}/?solo=1`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!(window as any).__gateProbe && typeof (window as any).__empiresDebug === 'function', { timeout: 120_000 });
     await page.removeScriptToEvaluateOnNewDocument(handle.identifier);
     const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);

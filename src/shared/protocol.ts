@@ -12,6 +12,18 @@ export const SHARED_SPEEDS = [1, 1.5, 1.7, 2, 5, 10];
 /** Native Normal; existing persisted indices retain their original multiplier. */
 export const DEFAULT_GAME_SPEED = 2;
 export interface MatchSettings { paused: boolean; speed: number; generation: number }
+export interface SharedLiveSeatStatus {
+  /** True when the host opted in to the AI Mind endpoints (#402). */
+  mind?: boolean;
+  providerID: string;
+  modelID: string;
+  phase: string;
+  reviewsAccepted: number;
+  reviewsRejected: number;
+  reason: string | null;
+  requestsUsed: number;
+  requestLimit: number;
+}
 export type HostMessage =
   | { type: 'snapshot'; state: GameState; settings: MatchSettings; setup?: MatchSetup }
   | { type: 'tick'; tick: number; commands: Command[]; hash?: string; settings: MatchSettings }

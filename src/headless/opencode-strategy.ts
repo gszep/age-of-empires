@@ -15,7 +15,7 @@
  * retries -- a failed decision fails the match.
  */
 import { readFileSync } from 'node:fs';
-import { parseStrategyLine } from '../protocol/validate';
+import { ARMY_COMMAND_SCHEMA, parseArmyStrategyLine, parseStrategyLine } from '../protocol/validate';
 import type { Command, PlayerId } from '../sim/types';
 import type { StrategyInputMessage } from '../protocol/types';
 import { MatchGrant, type OpenCodeModelRef } from '../agents/protocol';
@@ -40,12 +40,25 @@ export interface OpenCodeStrategyOptions {
   timeoutMs?: number;
   /** Per-player request-count cap across the whole match. */
   maxRequests?: number;
+  /** Optional provider of queued mid-game player directives (#402). */
+  consumeDirectives?: () => string[];
+  /** Optional observer for model reasoning/thinking text (#402). */
+  onReasoning?: (reasoning: string) => void;
+  /** Strict opt-in army seats (#374): validate replies against the widened
+   * army command schema (seats 1..5) and state that schema in the prompt,
+   * instead of the legacy two-player wire enum. The default keeps the exact
+   * legacy schema and validator; the match's own occupied-state gate still
+   * has the final say over every applied command. */
+  army?: boolean;
 }
 
 export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
   const { player, match, model, client } = options;
   const timeoutMs = options.timeoutMs ?? DEFAULT_OPENCODE_TIMEOUT_MS;
   const maxRequests = options.maxRequests ?? DEFAULT_OPENCODE_MAX_REQUESTS;
+  const army = options.army === true;
+  const parse = army ? parseArmyStrategyLine : parseStrategyLine;
+  const schemaText = army ? JSON.stringify(ARMY_COMMAND_SCHEMA) : commandSchema;
   if (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 1_000_000
     || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
     throw new OpenCodeError('invalid-request', 'invalid request cap or timeout');
@@ -65,7 +78,8 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
         throw new OpenCodeError('request-cap', `player ${player} reached its ${maxRequests}-request cap`);
       }
       if (match.signal.aborted) throw new OpenCodeError('aborted', `match ${match.matchId} was aborted`);
-      const prompt = buildPrompt(player, input);
+      const directives = options.consumeDirectives?.() ?? [];
+      const prompt = buildPrompt(player, input, schemaText, directives);
       requests++;
       const call = new AbortController();
       inFlight.add(call);
@@ -74,12 +88,13 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
       try {
         const text = await client.generateText(prompt, {
           model, timeoutMs, signal: call.signal,
+          onReasoning: options.onReasoning,
           onTransportStart(settlement) {
             transportSettlements.add(settlement);
             void settlement.then(() => { transportSettlements.delete(settlement); });
           },
         });
-        return validateReply(text, input, player);
+        return validateReply(text, input, player, parse);
       } finally {
         match.signal.removeEventListener('abort', onMatchAbort);
         inFlight.delete(call);
@@ -104,15 +119,18 @@ export function opencodeStrategy(options: OpenCodeStrategyOptions): Strategy {
  * No full GameState or other player's private observation is sent. Visible
  * opponents, remembered facts and public announcements remain as observe emits them.
  */
-function buildPrompt(player: PlayerId, input: StrategyInputMessage): string {
+function buildPrompt(player: PlayerId, input: StrategyInputMessage, schemaText: string, directives: readonly string[] = []): string {
   const lines = [
     `You are the player ${player} strategy in a deterministic RTS match.`,
     'Reply with one JSON object and no other text, shaped exactly:',
     `{"type":"commands","time":${input.observation.time},"commands":[]}`,
     `Fill "commands" with zero or more game commands; every command must have "player":${player}.`,
     `Use exactly "time":${input.observation.time}.`,
-    `Each command must satisfy this JSON Schema: ${commandSchema}`,
+    `Each command must satisfy this JSON Schema: ${schemaText}`,
   ];
+  if (directives.length) {
+    lines.push(`Mid-game player message / coaching directive (optional guidance; still obey all game rules and return valid JSON): ${JSON.stringify(directives)}`);
+  }
   if (input.rejected.length) {
     lines.push(`Your previously rejected commands, do not repeat them: ${JSON.stringify(input.rejected)}`);
   }
@@ -129,10 +147,10 @@ function buildPrompt(player: PlayerId, input: StrategyInputMessage): string {
 }
 
 /** Validate the model reply against the same public command schema as every other strategy. */
-function validateReply(text: string, input: StrategyInputMessage, player: PlayerId): Command[] {
+function validateReply(text: string, input: StrategyInputMessage, player: PlayerId, parse: typeof parseStrategyLine): Command[] {
   let message: ReturnType<typeof parseStrategyLine>;
   try {
-    message = parseStrategyLine(text);
+    message = parse(text);
   } catch {
     // The shared parser includes raw model text in diagnostics. Never expose it.
     throw new OpenCodeError('malformed-reply', 'model reply was not a valid commands message');

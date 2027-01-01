@@ -115,7 +115,7 @@ describe('authoritative elevation', () => {
       expect(checksumState(generate())).toBe(checksumState(state));
       for (let y = 0; y < state.height; y++) for (let x = 0; x < state.width; x++) {
         const level = elevationAt(state, x, y);
-        const oppositeY = state.mapgenVersion === 4 ? state.height - 1 - y : y;
+        const oppositeY = map === 'black-forest' && (state.mapgenVersion ?? 0) >= 4 ? state.height - 1 - y : y;
         expect(level).toBe(elevationAt(state, state.width - 1 - x, oppositeY));
         for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
           expect(Math.abs(level - elevationAt(state, x + dx, y + dy))).toBeLessThanOrEqual(1);

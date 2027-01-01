@@ -26,7 +26,7 @@ try {
   const { page, errors } = await newPage(browser);
   await page.evaluateOnNewDocument(snapshot => sessionStorage.setItem('open-empires-lab:dev-session', JSON.stringify(snapshot)),
     { version: SNAPSHOT_VERSION, rulesOrigin: rules.origin, state: saved });
-  await page.goto('http://127.0.0.1:5211/?solo=1', { waitUntil: 'domcontentloaded' });
+  await page.goto('http://127.0.0.1:5211/?solo=1&menu=0', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => typeof (window as any).__empiresDebug === 'function', { timeout: 120_000, polling: 100 });
   const query = (q: object): Promise<any> => page.evaluate(q => (window as any).__empiresDebug(q), q);
   const until = (expression: string) => page.waitForFunction(async text => {
@@ -57,6 +57,10 @@ try {
   await page.waitForSelector('[data-command="train-heavy-scorpion"]');
   assert.equal(await page.$('[data-command="train-scorpion"]'), null);
   await query({ type: 'look', entity: trained.id });
+  await page.waitForFunction(async id => {
+    const reply = await (window as any).__empiresDebug({ type: 'entities', id });
+    return reply.entities[0]?.rendered;
+  }, { timeout: 30_000, polling: 100 }, trained.id);
   const heavy = (await query({ type: 'entities', id: trained.id })).entities[0];
   assert(heavy.rendered);
   await page.mouse.click(heavy.screen.x, heavy.screen.y);

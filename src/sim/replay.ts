@@ -10,9 +10,13 @@ export function validRecordedMapgen(record: Pick<MatchRecord, 'version' | 'map' 
   if (record.mapgenVersion === undefined) return true;
   if (!Number.isInteger(record.version) || record.version > MATCH_FORMAT_VERSION) return false;
   if (record.mapgenVersion === 4) return record.map === 'black-forest' && record.version >= 15;
-  // v5 lands after Batch 12's format 18, so no real format-17 record can carry
-  // the marker; anything older claiming it is not a recording that ever existed.
-  if (record.mapgenVersion === 5) return (record.map ?? 'arabia') === 'arabia' && record.version >= 18;
+  // Arabia v5 lands after Batch 12's format 18; Black Forest v5 lands at format 19.
+  if (record.mapgenVersion === 5) {
+    const map = record.map ?? 'arabia';
+    if (map === 'arabia') return record.version >= 18;
+    if (map === 'black-forest') return record.version >= 19;
+    return false;
+  }
   return false;
 }
 

@@ -1,7 +1,7 @@
 /** Private owned-profile acceptance. Explicit staging, passive opponent, UI/public commands. */
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
-import { ownedManifest, startServer, launchBrowser, newPage } from './smoke-harness.mjs';
+import { ownedManifest, startServer, portOf, launchBrowser, newPage } from './smoke-harness.mjs';
 import { SNAPSHOT_VERSION } from '../src/dev-session.ts';
 import { rulesFromManifest } from '../src/sim/data.ts';
 import { researchCostFor } from '../src/sim/technologies.ts';
@@ -9,7 +9,7 @@ import { pageOf } from '../src/view/build-menu.ts';
 import { displayName } from '../src/view/names.ts';
 import type { BuildingKind, GameState } from '../src/sim/types.ts';
 
-export async function civilizationBrowser(civ: string, port = 5269) {
+export async function civilizationBrowser(civ: string, port = 0) {
   const manifest = ownedManifest();
   const profile = manifest.civilizations[civ]; assert(profile, `${civ} must be imported`);
   const pending = process.env.CIV_ACCEPT_PENDING === '1';
@@ -38,6 +38,7 @@ export async function civilizationBrowser(civ: string, port = 5269) {
                 pending:v?.body.pendingTexture,fallback:v?.fallback};}}});`);
       },
     }] });
+  const actualPort = portOf(server);
   const browser = await launchBrowser();
   const { page, errors } = await newPage(browser);
   const ready=()=>page.waitForFunction(()=>!!(window as any).__civProbe&&!!(window as any).__empiresDebug,{timeout:120000});
@@ -61,7 +62,7 @@ export async function civilizationBrowser(civ: string, port = 5269) {
   };
   const reload=async()=>{await page.reload({waitUntil:'domcontentloaded'});await ready();};
   const menu=async(rival:string)=>{
-    await page.goto(`http://127.0.0.1:${port}/?solo=1`,{waitUntil:'domcontentloaded'});await ready();
+    await page.goto(`http://127.0.0.1:${actualPort}/?solo=1&menu=0`,{waitUntil:'domcontentloaded'});await ready();
     await page.keyboard.press('F10');await page.click('#menu-dialog [data-menu="setup"]');await page.select('#civilization-1',civ);await page.select('#civilization-2',rival);
     await page.locator('#map-setup button[type="submit"]').click();await pause(true);
     assert.equal((await snapshot()).players[1].civilization,civ);

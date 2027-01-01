@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FALLBACK_RULES, isAnimal, rulesFromManifest, type ContentManifest } from './data';
+import { FALLBACK_RULES, isAnimal, rulesFromManifest, type ContentManifest, type GameRules } from './data';
 import { checksumState } from './checksum';
 import { applyCommand, carryCapacityFor, createGame, stepGame, unitRulesFor } from './game';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
@@ -8,6 +8,27 @@ import { boardFor, importedManifest, importedRules as sharedImportedRules, impor
 
 // A local const preserves narrowing inside the upgrade-line callbacks.
 const importedRules = sharedImportedRules;
+
+/** Cached no-Gaia 120x120 board per ruleset (#359): keeps the real map, terrain,
+ * elevation, TCs, villagers and scouts while dropping ~1,400 Gaia trees/animals
+ * that pure technology/upgrade tests never touch (~12x faster per tick).
+ * Full-map replay determinism tests still call `createGame` directly. */
+const leanTechBoards = new Map<GameRules, GameState>();
+function techBoardFor(rules: GameRules = FALLBACK_RULES): GameState {
+  let pristine = leanTechBoards.get(rules);
+  if (!pristine) {
+    pristine = boardFor(42, rules);
+    pristine.entities = pristine.entities.filter(e => e.owner !== 0);
+    leanTechBoards.set(rules, pristine);
+  }
+  const shared = pristine.rules;
+  pristine.rules = undefined as never;
+  try {
+    return { ...structuredClone(pristine), rules: shared };
+  } finally {
+    pristine.rules = shared;
+  }
+}
 
 
 describe('technologies', () => {
@@ -44,7 +65,7 @@ describe('technologies', () => {
   });
 
   it('researches Loom at its DAT cost and heals the villagers already standing there', () => {
-    const state = boardFor(41);
+    const state = techBoardFor();
     const loom = state.rules.technologies.loom;
     expect(loom.researchedAt).toBe('town-center');
     expect(loom.cost).toEqual({ food: 0, wood: 0, gold: 50, stone: 0 });
@@ -77,7 +98,7 @@ describe('technologies', () => {
   });
 
   it('gates the Feudal age behind its own research, and everything behind the age', () => {
-    const state = boardFor(42);
+    const state = techBoardFor();
     expect(state.players[1].age).toBe(0);
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     state.players[1].wood = 1000;
@@ -221,14 +242,14 @@ describe('the technology tree', () => {
   it('refuses a technology before its age and applies it after', async () => {
     if (!importedRules) return;
     for (const key of ['forging', 'fletching', 'wheelbarrow']) {
-      const early = boardFor(51, importedRules);
+      const early = techBoardFor(importedRules);
       const tech = early.rules.technologies[key];
       expect(tech.requiresAge, `${key} should not be a Dark Age technology`).toBeGreaterThan(0);
       const refused = await research(early, key);
       expect(refused.ok, `${key} was allowed in the Dark Age`).toBe(false);
       expect(refused.ok ? '' : refused.reason).toContain('later age');
 
-      const state = boardFor(51, importedRules);
+      const state = techBoardFor(importedRules);
       state.players[1].age = tech.requiresAge;
       expect((await research(state, key)).ok, `${key} was refused in its own age`).toBe(true);
       expect(state.players[1].researched).toContain(key);
@@ -240,7 +261,7 @@ describe('the technology tree', () => {
     // rules table, because #26 proved a lookup can be right while nothing
     // reads it. Probe 9.5 tiles west of the actual home, beyond its base8
     // sight and inside Town Watch's +4, away from the eastern starting units.
-    const state = boardFor(51, importedRules!);
+    const state = techBoardFor(importedRules!);
     state.players[1].age = state.rules.technologies['town-watch'].requiresAge;
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const west = { x: Math.floor(tc.position.x) - 10, y: Math.floor(tc.position.y) };
@@ -293,7 +314,7 @@ describe('the technology tree', () => {
     // player could research Blast Furnace without ever taking Forging and
     // collect the same bonus for a third of the clicks.
     if (!importedRules) return;
-    const state = boardFor(57, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 3;
     const early = await research(state, 'iron-casting');
     expect(early.ok).toBe(false);
@@ -306,7 +327,7 @@ describe('the technology tree', () => {
 
   it('gives Forging the melee attack the DAT says it gives', async () => {
     if (!importedRules) return;
-    const state = boardFor(52, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 1;
     const meleeBefore = unitRulesFor(state, 1, 'militia').attacks.find(a => a.class === 4)!.amount;
     expect((await research(state, 'forging')).ok).toBe(true);
@@ -319,7 +340,7 @@ describe('the technology tree', () => {
 
   it('gives Fletching the range and pierce attack the DAT says it gives', async () => {
     if (!importedRules) return;
-    const state = boardFor(53, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 1;
     const before = unitRulesFor(state, 1, 'archer');
     const pierceBefore = before.attacks.find(a => a.class === 3)!.amount;
@@ -333,7 +354,7 @@ describe('the technology tree', () => {
 
   it('makes Wheelbarrow move and carry more', async () => {
     if (!importedRules) return;
-    const state = boardFor(54, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 1;
     const speedBefore = unitRulesFor(state, 1, 'villager').speed;
     const carryBefore = carryCapacityFor(state, 1);
@@ -344,7 +365,7 @@ describe('the technology tree', () => {
 
   it('raises the hit points of what is already standing, and of what comes next', async () => {
     if (!importedRules) return;
-    const state = boardFor(55, importedRules);
+    const state = techBoardFor(importedRules);
     const standing = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const before = standing.maxHp;
     expect((await research(state, 'loom')).ok).toBe(true);
@@ -372,7 +393,7 @@ describe('unit upgrades', () => {
     // standing on the map becomes a man-at-arms where it stands — and being
     // promoted is not a heal: it keeps the damage it had taken.
     if (!importedRules) return;
-    const state = boardFor(64, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 1;
     Object.assign(state.players[1], { food: 9000, gold: 9000, wood: 9000 });
     const rules = state.rules.buildings.barracks;
@@ -423,7 +444,7 @@ describe('unit upgrades', () => {
     expect(upgradeLines.some(l => l.key === 'elite-longbowman')).toBe(true);
   });
   it.each(upgradeLines.map(l => [`${l.key} from ${l.step.from}`, l] as const))('promotes a standing unit through %s', (_name, { key, tech, step }) => {
-    const state = boardFor(66, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 3;
     state.players[1].researched.push('feudal-age', 'castle-age', 'imperial-age', ...(tech.requires ?? []));
     Object.assign(state.players[1], { food: 9000, gold: 9000, wood: 9000, stone: 9000 });
@@ -451,7 +472,7 @@ describe('unit upgrades', () => {
 
   it('stops the barracks offering what it has upgraded past', () => {
     if (!importedRules) return;
-    const state = boardFor(65, importedRules);
+    const state = techBoardFor(importedRules);
     state.players[1].age = 1;
     Object.assign(state.players[1], { food: 9000, gold: 9000, populationCap: 50 });
     const rules = state.rules.buildings.barracks;

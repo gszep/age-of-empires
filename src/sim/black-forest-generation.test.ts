@@ -35,7 +35,7 @@ it('preserves the historical omitted-map-policy/pre-v10-spawn call without coupl
   expect(explicit.terrain).not.toEqual(historical.terrain);
 });
 
-it.each([0, 3, 4] as const)('JSON continuation preserves Black Forest generation%s without adding markers', version => {
+it.each([0, 3, 4, 5] as const)('JSON continuation preserves Black Forest generation%s without adding markers', version => {
   const state = createGame(29, undefined, undefined, 'black-forest', undefined, undefined, undefined, version);
   const restored = JSON.parse(JSON.stringify(state));
   expect(restored.mapgenVersion).toBe(version || undefined);

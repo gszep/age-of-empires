@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { skinRoll } from '../../src/view/skins.ts';
 import {
   CANONICAL_CAPTURE_SPECS,
+  DEFAULT_SWEEP_ZOOM,
+  TC_FAN,
+  TREE_FAN,
+  UNIT_FAN,
   auditGatherAndHerdableAudio,
   buildCaptureIndex,
   check,
+  combineShadowAttenuation,
   evaluateArabiaOpeningBounds,
   expectedRingRatio,
   findFloatTailLiterals,
@@ -20,6 +25,7 @@ import {
   penetratesSolidResource,
   readCliArg,
   ringMeasured,
+  scaleShadowFan,
   selectionRingExtent,
   shadowDip,
   solidResourceClearance,
@@ -315,5 +321,102 @@ describe('the invariant helpers', () => {
     expect(lumaOf([255, 255, 255])).toBe(255);
     expect(lumaOf([0, 0, 0])).toBe(0);
     expect(lumaOf([245, 240, 220])).toBe(240);
+  });
+
+  it('calibrates TC_FAN, TREE_FAN and UNIT_FAN to AoE2:DE upper-left cast shadows with zero-body negative controls (#379)', () => {
+    expect(DEFAULT_SWEEP_ZOOM).toBe(0.8);
+    expect(combineShadowAttenuation(0)).toBe(0);
+    expect(combineShadowAttenuation(89 / 255)).toBeCloseTo(2 * (89 / 255), 6);
+    expect(combineShadowAttenuation(0.375)).toBeCloseTo(0.75, 6);
+    expect(combineShadowAttenuation(1)).toBeCloseTo(0.75, 6);
+
+    for (const fan of [TC_FAN, TREE_FAN, UNIT_FAN]) {
+      expect(fan).toHaveLength(10);
+      // >= 6 unshadowed lower-perimeter bare-ground controls keep the 10-point median on bare grass.
+      expect(fan.filter(([, dy]) => dy >= 6).length).toBeGreaterThanOrEqual(6);
+    }
+    // Tree and unit cast-shadow probes sample DE's upper-left shadow quadrant (dx < 0, dy < 0).
+    for (const fan of [TREE_FAN, UNIT_FAN]) {
+      const shadowProbes = fan.slice(0, 4);
+      expect(shadowProbes.every(([dx, dy]) => dx < 0 && dy < 0)).toBe(true);
+    }
+    // Town Center probes both detached Dark Age shelter shadow plateaus (left dx < -110, right dx > 50).
+    expect(TC_FAN.some(([dx, dy]) => dx <= -120 && Math.abs(dy) <= 6)).toBe(true);
+    expect(TC_FAN.some(([dx, dy]) => dx >= 55 && dy >= 14 && dy <= 20)).toBe(true);
+
+    // Zoom scaling preserves 0.8 identity and scales 1.0 proportionally (1.25x).
+    expect(scaleShadowFan(TREE_FAN, 0.8)).toBe(TREE_FAN);
+    expect(scaleShadowFan([[-29, -10], [28, 12]], 1.0)).toEqual([[-36, -12], [35, 15]]);
+
+    // Synthetic CSS-pixel 10x6 patch sampler matching browser-sweep's lumaFan + CombineTerrainSpriteSMP_ps:
+    const grassLuma = 132;
+    const samplePatchMean = (evalPixel: (x: number, y: number) => number, dx: number, dy: number) => {
+      let sum = 0;
+      for (let py = dy - 3; py < dy + 3; py++) {
+        for (let px = dx - 5; px < dx + 5; px++) sum += evalPixel(px, py);
+      }
+      return Math.round(sum / 60);
+    };
+    const measureEntity = (
+      fan: number[][],
+      shadowAlphaAt: (x: number, y: number) => number,
+      bodyAt: (x: number, y: number) => { alpha: number; luma: number },
+      shadowsEnabled: boolean,
+    ) => {
+      const values = fan.map(([dx, dy]) => samplePatchMean((x, y) => {
+        const atten = shadowsEnabled ? combineShadowAttenuation(shadowAlphaAt(x, y)) : 0;
+        const ground = grassLuma * (1 - atten);
+        const body = bodyAt(x, y);
+        return ground * (1 - body.alpha) + body.luma * body.alpha;
+      }, dx, dy));
+      return shadowDip(values);
+    };
+
+    const ellipseAlpha = (x: number, y: number, cx: number, cy: number, rx: number, ry: number, peak: number) => {
+      const d2 = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      return d2 >= 1 ? 0 : peak * (1 - d2 * 0.35);
+    };
+
+    // 1. Standing straggler tree (UHD scale=2 at zoom=0.8: trunk/canopy above (0,0), shadow cast upper-left):
+    const treeBody = (x: number, y: number) => {
+      const inTrunk = Math.abs(x) <= 6 && y >= -36 && y <= 3;
+      const inCanopy = ((x / 38) ** 2 + ((y + 72) / 52) ** 2) <= 1;
+      return inTrunk || inCanopy ? { alpha: 1, luma: 34 } : { alpha: 0, luma: 0 };
+    };
+    const fullTreeShadow = (x: number, y: number) =>
+      ellipseAlpha(x, y, -36, -12, 34, 15, 145 / 255);
+    const sparseSaplingShadow = (x: number, y: number) =>
+      ellipseAlpha(x, y, -29, -9, 13, 7, 80 / 255);
+
+    // Old below-trunk fan (dy >= +10) completely missed the upper-left canopy shadow:
+    const oldBelowTrunkTreeFan = [
+      [-14, 10], [14, 10], [34, 10], [54, 10], [-34, 10],
+      [24, 20], [44, 20], [-24, 20], [0, 24], [-44, 20],
+    ];
+    expect(measureEntity(oldBelowTrunkTreeFan, fullTreeShadow, treeBody, true).dip).toBeLessThan(15);
+
+    // Calibrated TREE_FAN reads strong DE-matching dip (>= 36, ~88 on full oak, >= 20 on sparse sapling)
+    // and reads 0 when shadows are disabled (dark trunk/canopy never contaminates the fan):
+    expect(measureEntity(TREE_FAN, fullTreeShadow, treeBody, true).dip).toBeGreaterThanOrEqual(70);
+    expect(measureEntity(TREE_FAN, sparseSaplingShadow, treeBody, true).dip).toBeGreaterThanOrEqual(20);
+    expect(measureEntity(TREE_FAN, fullTreeShadow, treeBody, false).dip).toBe(0);
+
+    // 2. Villager (shadow cast upper-left around (-12, -4), body above (0, 2)):
+    const villagerBody = (x: number, y: number) =>
+      Math.abs(x) <= 6 && y >= -30 && y <= 2 ? { alpha: 1, luma: 40 } : { alpha: 0, luma: 0 };
+    const villagerShadow = (x: number, y: number) =>
+      ellipseAlpha(x, y, -11, -4, 9, 5, 92 / 255);
+    expect(measureEntity(UNIT_FAN, villagerShadow, villagerBody, true).dip).toBeGreaterThanOrEqual(30);
+    expect(measureEntity(UNIT_FAN, villagerShadow, villagerBody, false).dip).toBe(0);
+
+    // 3. Dark Age Town Center (left shelter plateau around (-126, 0), right around (59, 16), alpha 89/255):
+    const tcBody = (x: number, y: number) =>
+      Math.abs(x) <= 52 && y >= -90 && y <= 36 ? { alpha: 1, luma: 48 } : { alpha: 0, luma: 0 };
+    const tcShadow = (x: number, y: number) => Math.max(
+      ellipseAlpha(x, y, -124, 2, 24, 14, 89 / 255),
+      ellipseAlpha(x, y, 62, 17, 24, 14, 89 / 255),
+    );
+    expect(measureEntity(TC_FAN, tcShadow, tcBody, true).dip).toBeGreaterThanOrEqual(75);
+    expect(measureEntity(TC_FAN, tcShadow, tcBody, false).dip).toBe(0);
   });
 });

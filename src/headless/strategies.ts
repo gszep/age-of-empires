@@ -8,15 +8,35 @@ import type { Strategy } from './runner';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+function recordUnavailableTechs(input: StrategyInputMessage, unavailableTechs: Set<string>): void {
+  for (const r of input.rejected) {
+    if (r.command.kind === 'research' && r.reason.startsWith('unknown technology')) {
+      unavailableTechs.add(r.command.tech);
+    }
+  }
+}
+
 /** The built-in example AI as an in-process strategy. */
 export function builtinStrategy(): Strategy {
-  return { decide: input => exampleAiCommands(input.observation) };
+  const unavailableTechs = new Set<string>();
+  return {
+    decide: input => {
+      recordUnavailableTechs(input, unavailableTechs);
+      return exampleAiCommands(input.observation, { unavailableTechs });
+    },
+  };
 }
 
 /** The same AI without its blacksmith: Q2's control, so the two can be run
  * against each other and the value of the smith measured. */
 export function builtinNoSmithStrategy(): Strategy {
-  return { decide: input => exampleAiCommands(input.observation, { blacksmith: false }) };
+  const unavailableTechs = new Set<string>();
+  return {
+    decide: input => {
+      recordUnavailableTechs(input, unavailableTechs);
+      return exampleAiCommands(input.observation, { blacksmith: false, unavailableTechs });
+    },
+  };
 }
 
 export interface SubprocessOptions {

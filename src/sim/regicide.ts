@@ -57,7 +57,23 @@ export function placeRegicideStart(state: GameState, map: string, hooks: {
 }): void {
   const modern = map === 'arabia' || map === 'black-forest', islands = map === 'islands';
   const rng = { seed: seedFrom(state.matchSeed ^ 434) };
-  const trees = state.entities.filter(e => e.node === 'tree');
+  const forest = new Uint8Array(state.width * state.height);
+  for (const e of state.entities) {
+    if (e.node === 'tree') forest[Math.floor(e.position.y) * state.width + Math.floor(e.position.x)] = 1;
+  }
+  const treeWithin = (p: Point, radius: number): boolean => {
+    const minX = Math.max(0, Math.floor(p.x - radius - 0.5));
+    const maxX = Math.min(state.width - 1, Math.ceil(p.x + radius - 0.5));
+    const minY = Math.max(0, Math.floor(p.y - radius - 0.5));
+    const maxY = Math.min(state.height - 1, Math.ceil(p.y + radius - 0.5));
+    for (let ty = minY; ty <= maxY; ty++) {
+      const row = ty * state.width;
+      for (let tx = minX; tx <= maxX; tx++) {
+        if (forest[row + tx] && Math.max(Math.abs(tx + 0.5 - p.x), Math.abs(ty + 0.5 - p.y)) <= radius) return true;
+      }
+    }
+    return false;
+  };
   const grid = buildNavGrid({ ...state, terrain: state.terrain.slice() });
   const box = (a: Point, b: Point) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
   const centre = { x: state.width / 2, y: state.height / 2 };
@@ -87,10 +103,11 @@ export function placeRegicideStart(state: GameState, map: string, hooks: {
       const far = islands ? kind === 'king' ? reference.islands.kingMaximum : reference.islands.villagerDistance : Infinity;
       const occupied = state.entities.filter(e => isUnit(e.kind) && !e.dead);
       const constraint = reference.modern[kind];
-      const p = points.find(c => c.d >= near && c.d <= far && hooks.free(c.point)
+      const p = points.find(c => c.d >= near && c.d <= far
+        && (!modern || (edgeDistance(c.point) >= constraint.edge && sameZone(c.point, constraint.zone)))
+        && !treeWithin(c.point, modern ? constraint.forest : 0)
         && occupied.every(e => box(e.position, c.point) >= 1)
-        && (!modern || (sameZone(c.point, constraint.zone) && edgeDistance(c.point) >= constraint.edge))
-        && trees.every(t => box(t.position, c.point) > (modern ? constraint.forest : 0)));
+        && hooks.free(c.point));
       if (!p) throw new Error(`Regicide ${map}: no legal ${kind} start for player ${owner}`);
       hooks.add(kind, owner, p.point);
     };
@@ -106,9 +123,9 @@ export function placeRegicideStart(state: GameState, map: string, hooks: {
         const p = c.point;
         if (modern && Math.hypot(p.x - home.position.x, p.y - home.position.y) > reference.modern.castle.maximumDistance) return false;
         if (islands && box(p, home.position) !== reference.islands.castleDistance) return false;
-        if (!hooks.castleLegal(p, owner)) return false;
         if (modern && (edgeDistance(p) < reference.modern.castle.edge || !sameZone(p, reference.modern.castle.zone))) return false;
-        if (modern && trees.some(t => box(t.position, p) <= reference.modern.castle.forest)) return false;
+        if (modern && treeWithin(p, reference.modern.castle.forest)) return false;
+        if (!hooks.castleLegal(p, owner)) return false;
         return true;
       });
     if (!castle) throw new Error(`Regicide ${map}: no legal castle start for player ${owner}`);
