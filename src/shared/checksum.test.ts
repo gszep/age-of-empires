@@ -3,6 +3,7 @@ import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
 import { synchronizationHash } from './checksum';
 import type { GameState } from '../sim/types';
+import { playerFor } from '../sim/army-teams';
 
 describe('transport-stable synchronization checksums', () => {
   it('survives a cleared path gaining values after a JSON snapshot join', () => {
@@ -25,9 +26,9 @@ describe('transport-stable synchronization checksums', () => {
   it('still detects changed game values and simulation-significant entity ordering', () => {
     const state = createGame(42);
     const original = synchronizationHash(state);
-    state.players[1].food++;
+    playerFor(state, 1).food++;
     expect(synchronizationHash(state)).not.toBe(original);
-    state.players[1].food--;
+    playerFor(state, 1).food--;
     state.entities.reverse();
     expect(synchronizationHash(state)).not.toBe(original);
   });

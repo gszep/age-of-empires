@@ -6,6 +6,7 @@ import { researchCostFor, technologyRequirementsMet } from '../sim/technologies'
 import type { UiAssets } from './assets';
 import { buildMenu } from './build-menu';
 import { plainHelp } from './names';
+import { playerFor } from '../sim/army-teams';
 
 export interface TechTreeNode {
   nodeId: number; buildingId: number; ageId: number; simId?: number;
@@ -116,17 +117,17 @@ function formatTreeHelp(node: Pick<TreeNodeModel, 'help' | 'cost'>): string {
 /** Read-only tree availability, not a promise that a command is payable or has
  * a producer. Use the same sim gates as the command grid, never native static
  * ResearchedCompleted as a player's research history. IDs are typed namespaces.
- * When `compareCiv` differs from `state.players[owner].civilization`, returns
+ * When `compareCiv` differs from `playerFor(state, owner).civilization`, returns
  * a strictly fog-safe static comparison model (never reading enemy research). */
 export function techTreeModel(tree: TechTreeData, state: GameState, owner: PlayerId,
   strings: Record<string, string> = {}, compareCiv?: string, availableCivKeys?: readonly string[]): TechTreeModel {
-  const ownCiv = state.players[owner].civilization;
+  const ownCiv = playerFor(state, owner).civilization;
   const targetCiv = compareCiv ?? ownCiv;
   const comparing = targetCiv !== ownCiv;
   const rules = comparing
     ? (state.rules.civilizations?.[targetCiv] ?? rulesForPlayer(state, owner))
     : rulesForPlayer(state, owner);
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const techs = Object.entries(rules.technologies);
   const buildings = Object.entries(rules.buildings), units = Object.entries(rules.units);
   const buildable = comparing ? new Set<BuildingKind>() : new Set([...buildMenu(rules, player.age, 'economic', player.researched),

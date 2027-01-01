@@ -6,6 +6,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { updateVisibility } from './visibility';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { Command, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 // Deliberately contrasting diagnostic profiles, not invented civilisation data.
 const kinds = ['militia', 'longbowman', 'villager', 'battering-ram'] as const;
@@ -77,7 +78,7 @@ function command(state: GameState, value: Command): void {
 function research(state: GameState, player: PlayerId, tech: string): void {
   const tc = state.entities.find(e => e.owner === player && e.kind === 'town-center')!;
   command(state, { kind: 'research', player, buildingId: tc.id, tech });
-  until(state, () => state.players[player].researched.includes(tech));
+  until(state, () => playerFor(state, player).researched.includes(tech));
 }
 function convert(state: GameState, monk: Entity, target: Entity): void {
   command(state, { kind: 'order', player: monk.owner as PlayerId, entityIds: [monk.id],
@@ -181,7 +182,7 @@ describe('converted unit inheritance (#178)', () => {
     const loom = (player: PlayerId) => {
       const tc = state.entities.find(e => e.kind === 'town-center' && e.owner === player)!;
       command(state, { kind: 'research', player, buildingId: tc.id, tech: 'loom' });
-      until(state, () => state.players[player].researched.includes('loom'), 600);
+      until(state, () => playerFor(state, player).researched.includes('loom'), 600);
     };
     if (donorLoom) loom(2);
     const target = spawn(state, 'villager', 2), native = spawn(state, 'villager', 1, 20.5, 20.5);
@@ -219,7 +220,7 @@ describe('converted unit inheritance (#178)', () => {
         .toMatchObject({ ok: false, reason: expect.stringContaining('do not have') });
     }
     // Beyond recipient sight, within donor sight, recomputed by the real fog pass.
-    expect(state.visibility[1].visible[50 * state.width + 69]).toBe(1);
+    expect(visibilityFor(state, 1).visible[50 * state.width + 69]).toBe(1);
     const start = { ...target.position };
     command(state, { kind: 'order', player: 1, entityIds: [target.id], target: { x: start.x + 10, y: start.y } });
     run(state, 20);
@@ -287,8 +288,8 @@ describe('converted unit inheritance (#178)', () => {
     expect(ram.garrison![0]).toMatchObject({ id: passenger.id, owner: 2, hp: 90, maxHp: 90 });
     expect(passenger.convertedRules).toBeUndefined();
     expect(state.entities.some(e => e.id === passenger.id)).toBe(false);
-    expect(state.players[1].population).toBe(2); // monk and carrier only
-    expect(state.players[2].population).toBe(1);
+    expect(playerFor(state, 1).population).toBe(2); // monk and carrier only
+    expect(playerFor(state, 2).population).toBe(1);
     const resumed = JSON.parse(JSON.stringify(state)) as GameState;
     for (const match of [state, resumed]) {
       research(match, 1, 'after');
@@ -326,8 +327,8 @@ describe('converted unit inheritance (#178)', () => {
     expect(ship.garrison![0].convertedRules).toBeUndefined();
     expect(passenger).toMatchObject({ owner: 2, hp: 73, maxHp: 80 });
     expect(passenger.convertedRules).toBeUndefined();
-    expect(state.players[1].population).toBe(2);
-    expect(state.players[2].population).toBe(2);
+    expect(playerFor(state, 1).population).toBe(2);
+    expect(playerFor(state, 2).population).toBe(2);
     const resumed = JSON.parse(JSON.stringify(state)) as GameState;
     for (const match of [state, resumed]) {
       const carrier = match.entities.find(e => e.id === ship.id)!;

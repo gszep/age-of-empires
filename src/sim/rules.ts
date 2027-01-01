@@ -8,7 +8,7 @@ import type { BuildingRules, GameRules, ProjectileRules, TechEffect, UnitRules }
 import { isBuilding, isUnit } from './data';
 import { rulesForPlayer } from './civilizations';
 import { technologyFor } from './technologies';
-import { sameSide, seatValue } from './army-teams';
+import { sameSide, seatValue, playerFor } from './army-teams';
 import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, UnitKind } from './types';
 
 interface CachedUnitRulesEntry {
@@ -61,7 +61,7 @@ export function withRulesCache<T>(fn: () => T): T {
 /** Shared by the build menu, placement preview and public build command. */
 export function buildingLimitReached(state: GameState, owner: PlayerId, kind: BuildingKind): boolean {
   const age = buildingRulesFor(state, owner, kind).additionalAge;
-  return age !== undefined && state.players[owner].age < age
+  return age !== undefined && playerFor(state, owner).age < age
     && state.entities.some(e => e.owner === owner && e.kind === kind && !e.dead);
 }
 
@@ -94,7 +94,7 @@ export function playerAttributeFor(
   const attributes = rules.playerAttributes;
   let value = (attributes && Object.hasOwn(attributes, name) ? attributes[name] : undefined) ?? legacy;
   if (value === undefined || owner === 0) return value;
-  const researched = state.players[owner as PlayerId].researched;
+  const researched = playerFor(state, owner as PlayerId).researched;
   if (!researched.length) return value;
   const lastTech = researched[researched.length - 1] ?? '';
   if (cacheDepth > 0) {
@@ -195,13 +195,13 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
   const source = rulesForPlayer(state, owner);
   const base = source.units[kind];
   if (owner === 0) return base;
-  const researched = state.players[owner as PlayerId].researched;
+  const researched = playerFor(state, owner as PlayerId).researched;
   if (!researched.length) return base;
 
   const lastTech = researched[researched.length - 1] ?? '';
   // Check cache if active (per-owner Map keyed by unit kind, zero string allocation).
   if (cacheDepth > 0) {
-    const age = state.players[owner as PlayerId].age;
+    const age = playerFor(state, owner as PlayerId).age;
     const slot = unitCacheByOwner[owner];
     const entry = slot?.get(kind);
     if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
@@ -276,7 +276,7 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
 
   // Store in cache if active.
   if (cacheDepth > 0) {
-    const age = state.players[owner as PlayerId].age;
+    const age = playerFor(state, owner as PlayerId).age;
     let slot = unitCacheByOwner[owner];
     if (!slot) { slot = new Map(); unitCacheByOwner[owner] = slot; }
     slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
@@ -414,12 +414,12 @@ export function buildingRulesFor(
 ): BuildingRules {
   const source = rulesForPlayer(state, owner);
   const original = source.buildings[kind];
-  const age = owner === 0 ? 0 : state.players[owner as PlayerId].age;
+  const age = owner === 0 ? 0 : playerFor(state, owner as PlayerId).age;
   const variant = ['imperial', 'castle', 'feudal'].find((name, index) =>
     age >= 3 - index && original.ageStats?.[name]);
   const base = variant ? { ...original, ...original.ageStats![variant], datId: original.datId } : original;
   if (owner === 0) return base;
-  const researched = state.players[owner as PlayerId].researched;
+  const researched = playerFor(state, owner as PlayerId).researched;
   if (!researched.length) return base;
 
   const lastTech = researched[researched.length - 1] ?? '';

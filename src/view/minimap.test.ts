@@ -3,6 +3,7 @@ import { Minimap, minimapReliefShade, minimapResourceDotSize, minimapTerrainColo
 import type { Entity, EntityKind, PlayerId } from '../sim/types';
 import { createGame } from '../sim/game';
 import { playerColorHex } from './sprites';
+import { visibilityFor } from '../sim/army-teams';
 
 describe('minimap resource density', () => {
   it('keeps classic-board resource dots at their established size', () => {
@@ -134,9 +135,9 @@ describe('minimap draw mode integration', () => {
     const state = createGame(138);
     state.width = 2; state.height = 2;
     state.terrain = [0, 1, 0, 1]; state.elevation = [0, 0, 0, 0];
-    state.visibility[1].visible = [1, 1, 0, 0];
-    state.visibility[1].explored = [1, 1, 1, 0];
-    state.visibility[1].memory = { 999: { id: 999, kind: 'market', owner: 2, x: 0, y: 1,
+    visibilityFor(state, 1).visible = [1, 1, 0, 0];
+    visibilityFor(state, 1).explored = [1, 1, 1, 0];
+    visibilityFor(state, 1).memory = { 999: { id: 999, kind: 'market', owner: 2, x: 0, y: 1,
       hp: 100, maxHp: 100, lastSeenAt: 0 } };
     state.entities = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').slice(0, 1);
     state.entities[0].position = { x: 0, y: 0 };
@@ -179,7 +180,7 @@ describe('minimap privacy across every filter and terrain mode', () => {
     state.width = 2; state.height = 2;
     state.terrain = [0, 1, 10, 24]; state.elevation = [0, 0, 0, 0];
     state.entities = [];
-    const visibility = state.visibility[1];
+    const visibility = visibilityFor(state, 1);
     visibility.visible = [0, 0, 0, 0];
     visibility.explored = [0, 0, 0, 0];
     visibility.memory = {};

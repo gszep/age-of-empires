@@ -8,6 +8,7 @@ import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
 import { legacyBeardedAxe } from './test-helpers/legacy-civ-effects';
+import { playerFor } from './army-teams';
 
 const path = 'public/imported/aoe2/manifest.json';
 const imported = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -15,7 +16,7 @@ function arena(source = imported!) {
   const state = createGame(180, source, { 1: 'franks', 2: 'britons' });
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const p of [1, 2] as const) Object.assign(state.players[p], {
+  for (const p of [1, 2] as const) Object.assign(playerFor(state, p), {
     age: 3, food: 20000, wood: 20000, gold: 20000, stone: 20000,
   });
   activateAutomaticTechnologies(state);
@@ -40,12 +41,12 @@ function until(s: GameState, done: () => boolean, ticks = 4000) {
 function research(s: GameState, home: Entity, tech: string) {
   const owner = home.owner as PlayerId, rule = rulesForPlayer(s, owner).technologies[tech];
   expect(rule, `${tech} must be published`).toBeDefined();
-  const before = { ...s.players[owner] };
+  const before = { ...playerFor(s, owner) };
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: home.id, tech }).ok).toBe(true);
   for (const r of ['food', 'wood', 'gold', 'stone'] as const) {
-    expect(before[r] - s.players[owner][r]).toBe(rule.cost[r]);
+    expect(before[r] - playerFor(s, owner)[r]).toBe(rule.cost[r]);
   }
-  until(s, () => s.players[owner].researched.includes(tech));
+  until(s, () => playerFor(s, owner).researched.includes(tech));
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: home.id, tech }).ok).toBe(false);
 }
 
@@ -61,10 +62,10 @@ describe.skipIf(!imported?.civilizations?.franks)('owned Frankish completion out
       //185872 FRANKS.json no longer offers83. DAT281/531 base range3/4→5/6;
       // the old effect291 definition still exists but must not apply twice.
       expect(rulesForPlayer(s, 1).technologies['bearded-axe']).toBeUndefined();
-      const before = { ...s.players[1] };
+      const before = { ...playerFor(s, 1) };
       expect(applyCommand(s, { kind: 'research', player: 1, buildingId: castle.id, tech: 'bearded-axe' }))
         .toEqual({ ok: false, reason: 'unknown technology bearded-axe' });
-      expect(s.players[1]).toEqual(before);
+      expect(playerFor(s, 1)).toEqual(before);
     }
     expect(unitRulesFor(s, 1, 'dat-unit-281').range).toBe(5);
     const target = unit(s, 'villager', 2, 54.8);
@@ -86,7 +87,7 @@ describe.skipIf(!imported?.civilizations?.franks)('owned Frankish completion out
     expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [axe.id], target: target.position, targetId: target.id }).ok).toBe(true);
     until(s, () => target.hp < 1000);
     expect(axe.position).toEqual(at);
-    expect(s.players[2].researched).not.toContain('bearded-axe');
+    expect(playerFor(s, 2).researched).not.toContain('bearded-axe');
   });
 
   it('Chivalry accelerates real stable training and research without accelerating the opponent', () => {
@@ -105,21 +106,21 @@ describe.skipIf(!imported?.civilizations?.franks)('owned Frankish completion out
     const researchStart = s.tick;
     for (const home of [own, enemy]) expect(applyCommand(s, { kind: 'research', player: home.owner as PlayerId,
       buildingId: home.id, tech: 'cavalier' }).ok).toBe(true);
-    until(s, () => s.players[1].researched.includes('cavalier'));
-    expect(s.players[2].researched).not.toContain('cavalier');
+    until(s, () => playerFor(s, 1).researched.includes('cavalier'));
+    expect(playerFor(s, 2).researched).not.toContain('cavalier');
     expect((s.tick - researchStart) * TICK_SECONDS).toBeCloseTo(
       rulesForPlayer(s, 1).technologies.cavalier.researchSeconds / 1.4, 1);
     const saved = JSON.parse(JSON.stringify(s)) as GameState;
-    until(s, () => s.players[2].researched.includes('cavalier'));
+    until(s, () => playerFor(s, 2).researched.includes('cavalier'));
     while (saved.tick < s.tick) stepGame(saved);
     expect(synchronizationHash(saved)).toBe(synchronizationHash(s));
   });
 
   it('pays for Heresy, denies it to Britons, and kills a converted Frankish unit with normal death feedback', () => {
     const s = arena(), home = building(s, 'monastery', 1), foreign = building(s, 'monastery', 2, 80, 80);
-    const gold = s.players[2].gold;
+    const gold = playerFor(s, 2).gold;
     expect(applyCommand(s, { kind: 'research', player: 2, buildingId: foreign.id, tech: 'heresy' }).ok).toBe(false);
-    expect(s.players[2].gold).toBe(gold);
+    expect(playerFor(s, 2).gold).toBe(gold);
     research(s, home, 'heresy');
     const target = unit(s, 'villager', 1, 54), monk = unit(s, 'monk', 2, 50);
     updateVisibility(s);

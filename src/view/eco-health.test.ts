@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyCommand, createGame, stepGame } from '../sim/game';
 import { FALLBACK_RULES, TICK_SECONDS } from '../sim/data';
+import { playerFor } from '../sim/army-teams';
 import {
   EcoHealthTracker,
   POP_HOUSED_TOOLTIP,
@@ -15,13 +16,13 @@ describe('AoE2:DE eco-health cues (housed warning, fallow farms, Dark/Feudal idl
     expect(isPopulationHoused(state, 1)).toBe(false);
 
     // At 5/5 pop (below 200 limit) -> housed!
-    state.players[1].population = 5;
-    state.players[1].populationCap = 5;
+    playerFor(state, 1).population = 5;
+    playerFor(state, 1).populationCap = 5;
     expect(isPopulationHoused(state, 1)).toBe(true);
 
     // At 200/200 pop (at max populationLimit) -> NOT housed (cannot build more housing).
-    state.players[1].population = 200;
-    state.players[1].populationCap = 200;
+    playerFor(state, 1).population = 200;
+    playerFor(state, 1).populationCap = 200;
     expect(isPopulationHoused(state, 1)).toBe(false);
   });
 
@@ -88,12 +89,12 @@ describe('AoE2:DE eco-health cues (housed warning, fallow farms, Dark/Feudal idl
 
     // Advance to Castle Age (age = 2) with idle TC -> Dark/Feudal tracker stops counting.
     delete tc.training;
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     for (let i = 0; i < ticksPerSecond * 2; i++) stepGame(state);
     expect(tracker.update(state, 1).idleTcSeconds).toBe(3);
 
     // Housed tooltip includes the clear warning phrase.
-    state.players[1].population = state.players[1].populationCap;
+    playerFor(state, 1).population = playerFor(state, 1).populationCap;
     const housedSnap = tracker.update(state, 1);
     expect(housedSnap.housed).toBe(true);
     expect(housedSnap.tooltip).toContain(POP_HOUSED_TOOLTIP);

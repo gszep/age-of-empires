@@ -12,6 +12,7 @@ import {
   contextTargets, meshOpaqueAt, pickTarget, rallyFlagPosition, spriteHitBoxes,
   type ClickTarget, type SpriteHitBox,
 } from './selection';
+import { visibilityFor } from '../sim/army-teams';
 
 function addSheep(state: GameState, owner: Entity['owner'], at: Point): Entity {
   const rule = state.rules.units.sheep;
@@ -241,8 +242,8 @@ describe('painted sprite picking and off-centre clicks (#388)', () => {
     state.elevation.fill(0);
     const tree = addNode(state, 'tree', { x: 90.5, y: 90.5 });
     const hiddenGold = addNode(state, 'gold', { x: 95.5, y: 95.5 });
-    state.visibility[1].visible.fill(0);
-    state.visibility[1].memory = {
+    visibilityFor(state, 1).visible.fill(0);
+    visibilityFor(state, 1).memory = {
       [tree.id]: {
         id: tree.id, kind: 'resource', owner: 0,
         x: 90.5, y: 90.5, hp: 0, maxHp: 0, resource: 'wood', node: 'tree', amount: 100, lastSeenAt: 0,
@@ -303,7 +304,7 @@ describe('painted sprite picking and off-centre clicks (#388)', () => {
 
     // Even a tall canopy near the north corner (world ray outside [0, width]) round-trips iso coordinates exactly.
     const rimTree = addNode(state, 'tree', { x: 0.5, y: 0.5 });
-    state.visibility[1].visible[0] = 1;
+    visibilityFor(state, 1).visible[0] = 1;
     const rimMesh = makeTreeMesh(state, rimTree);
     const rimAnchor = elevatedWorldToIso(state, rimTree.position.x, rimTree.position.y);
     const rimCanopyIso = { x: rimAnchor.x + 4, y: rimAnchor.y + 120 };
@@ -388,8 +389,8 @@ describe('rallyFlagPosition snapping, moving-sheep tracking, and fog safety (#38
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const rememberedSpot = { x: tc.position.x + 15, y: tc.position.y + 15 };
     const sheep = addSheep(state, 0, rememberedSpot);
-    state.visibility[1].visible.fill(0);
-    state.visibility[1].memory[sheep.id] = {
+    visibilityFor(state, 1).visible.fill(0);
+    visibilityFor(state, 1).memory[sheep.id] = {
       id: sheep.id, kind: 'sheep', owner: 0,
       x: rememberedSpot.x, y: rememberedSpot.y,
       hp: sheep.hp, maxHp: sheep.maxHp, resource: 'food', amount: 100, lastSeenAt: 0,
@@ -407,7 +408,7 @@ describe('rallyFlagPosition snapping, moving-sheep tracking, and fog safety (#38
     expect(livePos).not.toHaveBeenCalled();
 
     // Once the old tile is scouted empty (memory dropped or tile visible), flag falls back to stored ground point.
-    delete state.visibility[1].memory[sheep.id];
+    delete visibilityFor(state, 1).memory[sheep.id];
     expect(rallyFlagPosition(state, 1, tc, false, livePos)).toEqual(fallbackGround);
     expect(livePos).not.toHaveBeenCalled();
 

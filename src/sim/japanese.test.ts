@@ -9,6 +9,7 @@ import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const imported = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -18,7 +19,7 @@ function arena(age = 2, water = false) {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(water ? 23 : 0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
   activateAutomaticTechnologies(s);
   return s;
 }
@@ -41,11 +42,11 @@ function order(s: GameState, actor: Entity, target: Entity) {
   expect(applyCommand(s, { kind: 'order', player: actor.owner as PlayerId, entityIds: [actor.id], targetId: target.id, target: target.position }).ok).toBe(true);
 }
 function research(s: GameState, home: Entity, tech: string) {
-  const owner = home.owner as PlayerId, before = { ...s.players[owner] };
+  const owner = home.owner as PlayerId, before = { ...playerFor(s, owner) };
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: home.id, tech }).ok).toBe(true);
   const cost = rulesForPlayer(s, owner).technologies[tech].cost;
-  for (const r of ['food', 'wood', 'gold', 'stone'] as const) expect(before[r] - s.players[owner][r]).toBe(cost[r]);
-  until(s, () => s.players[owner].researched.includes(tech));
+  for (const r of ['food', 'wood', 'gold', 'stone'] as const) expect(before[r] - playerFor(s, owner)[r]).toBe(cost[r]);
+  until(s, () => playerFor(s, owner).researched.includes(tech));
 }
 function train(s: GameState, home: Entity, kind: UnitKind) {
   const owner = home.owner as PlayerId, next = s.nextId;
@@ -58,9 +59,9 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
   it.each([0, 1, 2, 3])('age %s pays half for completed mills and camps, without discounting the opponent', age => {
     const s = arena(age);
     for (const [i, kind] of (['mill', 'lumber-camp', 'mining-camp'] as const).entries()) {
-      const worker = unit(s, 'villager', 1, 39, 40 + i * 10), wood = s.players[1].wood;
+      const worker = unit(s, 'villager', 1, 39, 40 + i * 10), wood = playerFor(s, 1).wood;
       expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: kind, target: { x: 40, y: 40 + i * 10 } }).ok).toBe(true);
-      expect(wood - s.players[1].wood).toBe(50);
+      expect(wood - playerFor(s, 1).wood).toBe(50);
       until(s, () => s.entities.some(e => e.kind === kind && e.buildProgress === undefined));
       expect(buildingRulesFor(s, 2, kind).cost.wood).toBe(100);
     }
@@ -88,8 +89,8 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
     expect(applyCommand(s, { kind: 'ungarrison', player: 1, buildingId: tc.id }).ok).toBe(true);
     expect(interval(passenger, 50, 60)).toBe(Math.round(dark * .75));
     expect(interval(train(s, barracks, 'militia'), 50, 70)).toBe(Math.round(dark * .75));
-    expect(s.players[1].researched.filter(k => k === 'automatic-341')).toHaveLength(1);
-    expect(s.players[2].researched).not.toContain('automatic-341');
+    expect(playerFor(s, 1).researched.filter(k => k === 'automatic-341')).toHaveLength(1);
+    expect(playerFor(s, 2).researched).not.toContain('automatic-341');
     expect(mill.hp).toBeGreaterThan(0);
   });
 
@@ -104,9 +105,9 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
       const fish: Entity = { id: s.nextId++, kind: 'resource', owner: 0, node: 'fish', resourceKind: 'food', amount: 10,
         position: { x: x + 4, y: 40 }, hp: 1, maxHp: 1, radius: .5, activity: 'idle', order: { kind: 'idle' } };
       s.entities.push(fish);
-      const before = s.players[owner].food, start = s.tick;
-      order(s, ship, fish); until(s, () => s.players[owner].food > before);
-      expect(s.players[owner].food - before).toBe(10);
+      const before = playerFor(s, owner).food, start = s.tick;
+      order(s, ship, fish); until(s, () => playerFor(s, owner).food > before);
+      expect(playerFor(s, owner).food - before).toBe(10);
       bankTicks.push(s.tick - start);
     }
     expect(bankTicks[0]).toBeLessThan(bankTicks[1]);
@@ -118,8 +119,8 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
       s.entities = []; unit(s, kind, 1, 30.5, 30.5); unit(s, kind, 2, 70.5, 30.5);
       updateVisibility(s);
       const normal = unitRulesFor(s, 2, kind).lineOfSight;
-      expect(s.visibility[1].visible[30 * s.width + 30 + normal + 3]).toBe(1);
-      expect(s.visibility[2].visible[30 * s.width + 70 + normal + 3]).toBe(0);
+      expect(visibilityFor(s, 1).visible[30 * s.width + 30 + normal + 3]).toBe(1);
+      expect(visibilityFor(s, 2).visible[30 * s.width + 70 + normal + 3]).toBe(0);
     }
   });
 
@@ -130,7 +131,7 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
     s.entities.push(fish);
     const collected: number[] = [];
     for (const age of [0, 1, 2, 3]) {
-      s.players[1].age = age; activateAutomaticTechnologies(s);
+      playerFor(s, 1).age = age; activateAutomaticTechnologies(s);
       ship.carrying = undefined; ship.gatherProgress = 0;
       order(s, ship, fish);
       const before = fish.amount!;
@@ -158,11 +159,11 @@ describe.skipIf(!imported?.civilizations?.japanese)('owned Japanese gameplay', (
 
   it('pays and refunds Samurai training, upgrades existing and garrisoned Samurai, and rejects foreign training', () => {
     const s = arena(3), castle = building(s, 'castle', 1), other = building(s, 'castle', 2, 80, 80);
-    const before = { ...s.players[1] };
+    const before = { ...playerFor(s, 1) };
     expect(applyCommand(s, { kind: 'train', player: 1, buildingId: castle.id, unit: 'dat-unit-291' }).ok).toBe(true);
-    expect(before.food - s.players[1].food).toBe(45); expect(before.gold - s.players[1].gold).toBe(30);
+    expect(before.food - playerFor(s, 1).food).toBe(45); expect(before.gold - playerFor(s, 1).gold).toBe(30);
     expect(applyCommand(s, { kind: 'cancel-train', player: 1, buildingId: castle.id }).ok).toBe(true);
-    expect(s.players[1].food).toBe(before.food); expect(s.players[1].gold).toBe(before.gold);
+    expect(playerFor(s, 1).food).toBe(before.food); expect(playerFor(s, 1).gold).toBe(before.gold);
     const a = train(s, castle, 'dat-unit-291'), b = train(s, castle, 'dat-unit-291');
     order(s, b, castle); until(s, () => !!castle.garrison?.length);
     research(s, castle, 'elite-samurai');

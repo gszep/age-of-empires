@@ -9,6 +9,7 @@ import { updateVisibility } from './visibility';
 import { chooseAnimation, createEntityView, updateEntityView } from '../view/sprites';
 import { fakeAssets } from '../view/test-helpers/sprite-assets';
 import type { GameState, Entity } from './types';
+import { playerFor } from './army-teams';
 
 describe('farm motion', () => {
   function fixture() {
@@ -161,7 +162,7 @@ describe('authoritative in-field walk/work contract (#350)', () => {
     const assets = fakeAssets();
     const view = createEntityView(assets, worker);
     updateEntityView(view, assets, state, worker, state.tick * TICK_SECONDS);
-    const stock = state.players[1].food;
+    const stock = playerFor(state, 1).food;
     const capacity = holdOf(state, worker, farm);
     let walked = 0, fullSteps = 0, resumed = false, stationary = 0;
     const transitions = [worker.activity];
@@ -176,7 +177,7 @@ describe('authoritative in-field walk/work contract (#350)', () => {
       updateEntityView(view, assets, state, worker, state.tick * TICK_SECONDS);
       const travelled = distance(before, worker.position);
       expect(travelled).toBeLessThanOrEqual(step + 1e-9);
-      expect(state.players[1].food).toBe(stock);
+      expect(playerFor(state, 1).food).toBe(stock);
       expect(worker.order).toEqual({ kind: 'gather', targetId: farm.id });
       expect(worker.fishingPosition).toBeUndefined();
       expect(100 - farm.amount!).toBe(worker.carrying?.amount ?? 0);
@@ -208,8 +209,8 @@ describe('authoritative in-field walk/work contract (#350)', () => {
     expect(resumed).toBe(true);
     expect(transitions.slice(0, 3)).toEqual(['gathering', 'moving', 'gathering']);
     expect(worker.carrying?.amount).toBe(capacity);
-    for (let i = 0; i < 1000 && state.players[1].food === stock; i++) stepGame(state);
-    expect(state.players[1].food - stock).toBe(capacity);
+    for (let i = 0; i < 1000 && playerFor(state, 1).food === stock; i++) stepGame(state);
+    expect(playerFor(state, 1).food - stock).toBe(capacity);
     expect(100 - farm.amount!).toBe(capacity);
     expect(worker.carrying).toBeUndefined();
   });

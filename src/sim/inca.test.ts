@@ -6,6 +6,7 @@ import { buildMenu } from '../view/build-menu';
 import { replayRecord, runMatch } from '../headless/runner';
 import { SharedMatch } from '../shared/match';
 import type { BuildingKind, Entity, GameState, PlayerId, ResourceKind, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const sides = { 1: 'inca', 2: 'britons' } as const;
 
@@ -81,10 +82,10 @@ function loaded(state: GameState, task: 'forager' | 'lumberjack' | 'goldminer' |
 }
 
 function bank(state: GameState, worker: Entity, resource: ResourceKind): number {
-  const before = state.players[1][resource];
-  for (let tick = 0; tick < 600 && state.players[1][resource] === before; tick++) stepGame(state);
+  const before = playerFor(state, 1)[resource];
+  for (let tick = 0; tick < 600 && playerFor(state, 1)[resource] === before; tick++) stepGame(state);
   expect(worker.carrying).toBeUndefined();
-  return state.players[1][resource] - before;
+  return playerFor(state, 1)[resource] - before;
 }
 
 describe('Inca simulation support', () => {
@@ -120,16 +121,16 @@ describe('Inca simulation support', () => {
   it('settlement accepts wood, gold, and stone resources at drop-off', () => {
     const rules = rulesFromManifest(manifest());
     const state = arena(rules);
-    Object.assign(state.players[1], { age: 1, wood: 5000, gold: 5000, stone: 5000 });
+    Object.assign(playerFor(state, 1), { age: 1, wood: 5000, gold: 5000, stone: 5000 });
 
     const settlement = building(state, 'settlement', 40);
 
     for (const [task, resource] of [['lumberjack', 'wood'], ['goldminer', 'gold'], ['stonemason', 'stone']] as const) {
       const worker = loaded(state, task, resource);
       const amount = worker.carrying!.amount;
-      const before = state.players[1][resource];
+      const before = playerFor(state, 1)[resource];
       stepGame(state);
-      expect(state.players[1][resource]).toBe(before);
+      expect(playerFor(state, 1)[resource]).toBe(before);
       expect(bank(state, worker, resource)).toBe(amount);
       expect(Math.hypot(worker.position.x - settlement.position.x, worker.position.y - settlement.position.y))
         .toBeLessThanOrEqual(worker.radius + settlement.radius + 0.3);
@@ -139,29 +140,29 @@ describe('Inca simulation support', () => {
   it('settlement provides popSupport and removes it when destroyed', () => {
     const rules = rulesFromManifest(manifest());
     const state = arena(rules);
-    const initialPopCap = state.players[1].populationCap;
-    const britonPopCap = state.players[2].populationCap;
+    const initialPopCap = playerFor(state, 1).populationCap;
+    const britonPopCap = playerFor(state, 2).populationCap;
     const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const target = { x: 50, y: 45 };
     worker.position = { x: 48.7, y: 45 };
     expect(isBuilding('settlement')).toBe(true);
     expect(placementLegal(state, 'settlement', target, 'x', 1).ok).toBe(true);
-    const before = state.players[1].wood;
+    const before = playerFor(state, 1).wood;
     expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [worker.id], building: 'settlement', target }).ok).toBe(true);
-    expect(state.players[1].wood).toBe(before - 100);
+    expect(playerFor(state, 1).wood).toBe(before - 100);
     const settlement = state.entities.find(e => e.kind === 'settlement')!;
     expect(settlement.buildProgress).toBe(0);
-    expect(state.players[1].populationCap).toBe(initialPopCap);
+    expect(playerFor(state, 1).populationCap).toBe(initialPopCap);
 
     for (let tick = 0; tick < 200 && settlement.buildProgress !== undefined; tick++) stepGame(state);
     expect(settlement.buildProgress).toBeUndefined();
-    expect(state.players[1].populationCap).toBe(initialPopCap + 5);
-    expect(state.players[2].populationCap).toBe(britonPopCap);
+    expect(playerFor(state, 1).populationCap).toBe(initialPopCap + 5);
+    expect(playerFor(state, 2).populationCap).toBe(britonPopCap);
 
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [settlement.id] }).ok).toBe(true);
     expect(settlement.dead).toBe(true);
-    expect(state.players[1].populationCap).toBe(initialPopCap);
-    expect(state.players[2].populationCap).toBe(britonPopCap);
+    expect(playerFor(state, 1).populationCap).toBe(initialPopCap);
+    expect(playerFor(state, 2).populationCap).toBe(britonPopCap);
     // Housing disappears at death, not only when the corpse expires.
     const decayTicks = settlement.decayTicks!;
     for (let tick = 0; tick <= decayTicks; tick++) stepGame(state);
@@ -195,11 +196,11 @@ describe('Inca simulation support', () => {
     expect(checksumState(resumed)).toBe(checksumState(state));
     const match = new SharedMatch(resumed);
     match.restart(199, 'arabia');
-    expect(match.state.players[1].autoReseedFarms).toBe(true);
-    expect(match.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(match.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(match.state, 2).autoReseedFarms).toBe(true);
     const expected = createGame(199, rules, sides);
-    expected.players[1].autoReseedFarms = true;
-    expected.players[2].autoReseedFarms = true;
+    playerFor(expected, 1).autoReseedFarms = true;
+    playerFor(expected, 2).autoReseedFarms = true;
     expect(checksumState(match.state)).toBe(checksumState(expected));
     const idle = { decide: () => [] };
     const { record } = await runMatch({ version: 1, seed: 199, maxTimeSeconds: 5, civilizations: sides },

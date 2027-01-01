@@ -18,6 +18,7 @@ import type { LiveControllerOptions, LiveControllerStatus } from './live-control
 import { liveCanaryOptions, startLiveCanaryHost, LIVE_CANARY_MAX_CAP,
   type LiveCanaryConfig, type LiveCanaryHost, type LiveCanaryHostSetup, type LiveCanaryModelRef } from './live-canary';
 import { connectLiveCanaryPeer, probeDeniedUpgrade, until } from './live-canary-harness';
+import { playerFor } from '../sim/army-teams';
 
 const model: LiveCanaryModelRef = { id: 'canary-model', providerID: 'canary-provider', variant: 'canary-variant' };
 const catalogue = { data: [{ ...model, name: 'Canary Model', type: 'chat', enabled: true }] };
@@ -241,7 +242,7 @@ describe('private live canary match', () => {
     const aiTick = await one.wait('tick', packet => packet.commands.some(command => command.player === 2));
     expect(aiTick.commands).toEqual([agent]);
     const beforePause = await one.request({ type: 'resync' }, 'snapshot');
-    expect(beforePause.state.players[2].food)
+    expect(playerFor(beforePause.state, 2).food)
       .toBe(FALLBACK_RULES.startingResources.food - FALLBACK_RULES.units.villager.cost.food);
     // Pause: a NEW discard event after the startup baseline, plus abort of the
     // pending second request. Startup already emitted its own discard.
@@ -260,7 +261,7 @@ describe('private live canary match', () => {
     await one.request({ type: 'settings', paused: false }, 'settings');
     await until('a fresh live request after resume', () => wire.calls.length >= 3);
     const afterLate = await one.request({ type: 'resync' }, 'snapshot');
-    expect(afterLate.state.players[2].food).toBe(beforePause.state.players[2].food);
+    expect(playerFor(afterLate.state, 2).food).toBe(playerFor(beforePause.state, 2).food);
     expect(one.history.filter(packet => packet.type === 'tick'
       && packet.commands.some(command => command.player === 2))).toHaveLength(1);
     // A fresh nonempty batch must actually apply, not merely start or emit
@@ -271,7 +272,7 @@ describe('private live canary match', () => {
     expect(freshTick.tick).toBeGreaterThan(aiTick.tick);
     await intervals(350);
     const snapshot = await one.request({ type: 'resync' }, 'snapshot');
-    expect(snapshot.state.players[2].food)
+    expect(playerFor(snapshot.state, 2).food)
       .toBe(FALLBACK_RULES.startingResources.food - 2 * FALLBACK_RULES.units.villager.cost.food);
     expect(one.history.filter(packet => packet.type === 'tick'
       && packet.commands.some(command => command.player === 2))).toHaveLength(2);

@@ -9,6 +9,7 @@ import {
   type TechTreeNode,
 } from './techtree';
 import type { UiAssets } from './assets';
+import { playerFor } from '../sim/army-teams';
 
 const node = (values: Partial<TechTreeNode>): TechTreeNode => ({
   nodeId: 22,
@@ -91,12 +92,12 @@ describe('AoE2:DE tech tree polish (live highlights, civ comparison, Britons & I
 
   it('keeps static civ comparison strictly fog-safe (never leaking enemy research or age)', () => {
     const state = fixture();
-    state.players[1].civilization = 'britons';
-    state.players[2].civilization = 'inca';
-    state.players[1].age = 1;
-    state.players[1].researched.push('loom');
-    state.players[2].age = 3;
-    state.players[2].researched.push('loom');
+    playerFor(state, 1).civilization = 'britons';
+    playerFor(state, 2).civilization = 'inca';
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).researched.push('loom');
+    playerFor(state, 2).age = 3;
+    playerFor(state, 2).researched.push('loom');
 
     const treeData: TechTreeData = { civId: 'INCA', nodes: [node({})] };
     // Own civ view shows live researched + currentAge = 1.
@@ -146,8 +147,8 @@ describe('AoE2:DE tech tree polish (live highlights, civ comparison, Britons & I
     dialog.onSelectCiv = civ => switched.push(civ);
 
     const state = fixture();
-    state.players[1].civilization = 'britons';
-    state.players[1].age = 1; // Feudal Age
+    playerFor(state, 1).civilization = 'britons';
+    playerFor(state, 1).age = 1; // Feudal Age
     const treeData: TechTreeData = { civId: 'BRITONS', nodes: [node({})] };
     dialog.show(techTreeModel(treeData, state, 1, {}, 'britons', ['britons', 'inca']));
     expect(dialog.open).toBe(true);

@@ -11,6 +11,7 @@ import { checksumState } from './checksum';
 import { MATCH_FORMAT_VERSION, type MatchConfig, type MatchRecord } from '../protocol/types';
 import { validateMatchRecord } from '../protocol/validate';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, Point, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const rules = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -32,7 +33,7 @@ function arena(age = 2, rival = 'britons') {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
   activateAutomaticTechnologies(s); return s;
 }
 function home(s: GameState, kind: BuildingKind, owner: PlayerId = 1, x = 20, y = 20) {
@@ -55,18 +56,18 @@ function order(s: GameState, actor: Entity, target: Entity) {
 }
 function research(s: GameState, building: Entity, tech: string) {
   expect(applyCommand(s, { kind: 'research', player: building.owner as PlayerId, buildingId: building.id, tech }), tech).toEqual({ ok: true });
-  until(s, () => s.players[building.owner as PlayerId].researched.includes(tech));
+  until(s, () => playerFor(s, building.owner as PlayerId).researched.includes(tech));
 }
 function researchPendingJSON(s: GameState, building: Entity, tech: string) {
   const owner = building.owner as PlayerId;
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: building.id, tech }), tech).toEqual({ ok: true });
   // The shortened clock still crosses a real pending-research completion boundary.
   until(s, () => building.researching?.remainingTicks === 1);
-  expect(s.players[owner].researched).not.toContain(tech);
+  expect(playerFor(s, owner).researched).not.toContain(tech);
   const saved: GameState = JSON.parse(JSON.stringify(s));
   expect(saved.entities.find(e => e.id === building.id)!.researching?.remainingTicks).toBe(1);
   for (let i = 0; i < 40; i++) { stepGame(s); stepGame(saved); }
-  expect(saved.players[owner].researched).toContain(tech);
+  expect(playerFor(saved, owner).researched).toContain(tech);
   expect(synchronizationHash(saved)).toBe(synchronizationHash(s));
   return saved;
 }
@@ -128,13 +129,13 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
       expect(foraged(i) - control[i]).toBeCloseTo(.31 * 10, 5);
       expect(applyCommand(s, { kind: 'stop', player: worker.owner as PlayerId, entityIds: [worker.id] }).ok).toBe(true);
     }
-    const bank = [s.players[1].food, s.players[2].food];
-    until(s, () => s.players[1].food > bank[0] || s.players[2].food > bank[1], 2400);
-    expect(s.players[1].food - bank[0]).toBe(35); expect(s.players[2].food - bank[1]).toBe(0);
+    const bank = [playerFor(s, 1).food, playerFor(s, 2).food];
+    until(s, () => playerFor(s, 1).food > bank[0] || playerFor(s, 2).food > bank[1], 2400);
+    expect(playerFor(s, 1).food - bank[0]).toBe(35); expect(playerFor(s, 2).food - bank[1]).toBe(0);
     continueJSON(s);
     for (let i = 0; i < 180 * TICKS_PER_SECOND; i++) stepGame(s);
-    expect(s.players[1].food - bank[0]).toBeGreaterThan(s.players[2].food - bank[1]);
-    for (const owner of [1, 2] as const) expect((s.players[owner].food - bank[owner - 1]) % 35).toBe(0);
+    expect(playerFor(s, 1).food - bank[0]).toBeGreaterThan(playerFor(s, 2).food - bank[1]);
+    for (const owner of [1, 2] as const) expect((playerFor(s, owner).food - bank[owner - 1]) % 35).toBe(0);
   });
 
   it.each([1, 2, 3])('paid age and cavalry upgrades through age %i give source HP to existing/new troops at equal ages, never to the rival', age => {
@@ -145,7 +146,7 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     for (const side of sides) { expect(side.scout.maxHp).toBe(45); side.scout.hp -= 7; }
     for (const [index, tech] of ['feudal-age', 'castle-age', 'imperial-age'].slice(0, age).entries()) {
       for (const side of sides) research(s, side.tc, tech);
-      expect(s.players[1].age).toBe(index + 1); expect(s.players[2].age).toBe(index + 1);
+      expect(playerFor(s, 1).age).toBe(index + 1); expect(playerFor(s, 2).age).toBe(index + 1);
       const factor = index === 0 ? 1 : index === 1 ? 1.2 : 1.2 * 1.084;
       for (const { owner, scout, stable } of sides) {
         if (index > 0) research(s, stable, index === 1 ? 'light-cavalry' : 'hussar');
@@ -155,10 +156,10 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
       }
       continueJSON(s, 1);
     }
-    expect(s.players[1].researched.includes('automatic-288')).toBe(age >= 2);
-    expect(s.players[1].researched.includes('automatic-388')).toBe(age >= 3);
-    expect(s.players[1].researched).not.toContain('automatic-286');
-    expect(s.players[1].researched).not.toContain('automatic-287');
+    expect(playerFor(s, 1).researched.includes('automatic-288')).toBe(age >= 2);
+    expect(playerFor(s, 1).researched.includes('automatic-388')).toBe(age >= 3);
+    expect(playerFor(s, 1).researched).not.toContain('automatic-286');
+    expect(playerFor(s, 1).researched).not.toContain('automatic-287');
   });
 
   it.each(['before-castle', 'after-castle', 'after-imperial'] as const)('Bloodlines %s selects only one HP branch and preserves JSON completion history', when => {
@@ -185,10 +186,10 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     expect(scout.maxHp).toBe(98);
     expect(a.maxHp).toBeCloseTo(hp, 5); expect(a.maxHp - a.hp).toBeCloseTo(7, 5);
     expect(resumed.entities.find(e => e.id === a.id)!.maxHp).toBeCloseTo(hp, 5);
-    expect(resumed.players[1].researched).toContain(when === 'after-imperial' ? 'automatic-388' : 'automatic-287');
-    expect(resumed.players[1].researched).not.toContain(when === 'after-imperial' ? 'automatic-287' : 'automatic-388');
+    expect(playerFor(resumed, 1).researched).toContain(when === 'after-imperial' ? 'automatic-388' : 'automatic-287');
+    expect(playerFor(resumed, 1).researched).not.toContain(when === 'after-imperial' ? 'automatic-287' : 'automatic-388');
     expect(b.maxHp).toBe(80); expect(train(s, stable, 'light-cavalry').maxHp).toBeCloseTo(hp, 5);
-    for (const pair of [[286, 288], [287, 388]]) expect(pair.filter(id => s.players[1].researched.includes(`automatic-${id}`))).toHaveLength(1);
+    for (const pair of [[286, 288], [287, 388]]) expect(pair.filter(id => playerFor(s, 1).researched.includes(`automatic-${id}`))).toHaveLength(1);
     continueJSON(s);
   });
 
@@ -200,8 +201,8 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     expect(applyCommand(s, { kind: 'train', player: 2, buildingId: other.id, unit: 'dat-unit-1370' }).ok).toBe(false);
     research(s, tc, 'imperial-age'); research(s, rivalTc, 'imperial-age');
     expect(lancer.maxHp).toBe(78); expect(rival.maxHp).toBe(60);
-    const bank = { ...s.players[1] }; research(s, stable, 'elite-steppe-lancer');
-    expect(bank.food - s.players[1].food).toBe(600); expect(bank.gold - s.players[1].gold).toBe(550);
+    const bank = { ...playerFor(s, 1) }; research(s, stable, 'elite-steppe-lancer');
+    expect(bank.food - playerFor(s, 1).food).toBe(600); expect(bank.gold - playerFor(s, 1).gold).toBe(550);
     expect(lancer.kind).toBe('dat-unit-1372'); expect(lancer.maxHp).toBe(104);
     expect(lancer.maxHp - lancer.hp).toBeCloseTo(9);
     expect(train(s, stable, 'dat-unit-1372').maxHp).toBe(104);
@@ -239,8 +240,8 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     const s = arena(3), castle = home(s, 'castle'), a = train(s, castle, 'dat-unit-11');
     expect(a.maxHp).toBe(60); a.hp -= 8;
     const b = unit(s, 'dat-unit-11', 1, 20, 23); order(s, b, castle); until(s, () => castle.garrison?.length === 1);
-    const bank = { ...s.players[1] }; research(s, castle, 'elite-mangudai');
-    expect(bank.food - s.players[1].food).toBe(1100); expect(bank.gold - s.players[1].gold).toBe(675);
+    const bank = { ...playerFor(s, 1) }; research(s, castle, 'elite-mangudai');
+    expect(bank.food - playerFor(s, 1).food).toBe(1100); expect(bank.gold - playerFor(s, 1).gold).toBe(675);
     expect(a.kind).toBe('dat-unit-561'); expect(a.hp).toBe(52);
     expect(castle.garrison![0].kind).toBe('dat-unit-561'); expect(train(s, castle, 'dat-unit-561').maxHp).toBe(60);
     const foreign = home(s, 'castle', 2, 80, 20);
@@ -305,8 +306,8 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
       for (const e of [ram, other, treb]) applyCommand(s, { kind: 'stop', player: e.owner as PlayerId, entityIds: [e.id] });
       return distances;
     };
-    const before = travel(), bank = { ...s.players[1] }; research(s, castle, 'drill');
-    expect(bank.wood - s.players[1].wood).toBe(500); expect(bank.gold - s.players[1].gold).toBe(450);
+    const before = travel(), bank = { ...playerFor(s, 1) }; research(s, castle, 'drill');
+    expect(bank.wood - playerFor(s, 1).wood).toBe(500); expect(bank.gold - playerFor(s, 1).gold).toBe(450);
     const after = travel(); expect(before[0]).toBeCloseTo(.6); expect(before[1]).toBeCloseTo(.6);
     expect(after[0]).toBeCloseTo(.9); expect(after[1]).toBeCloseTo(.6); expect(after[2]).toBeCloseTo(before[2]);
     continueJSON(s);
@@ -345,34 +346,34 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
   it('Nomads retains prior/future completed Houses, not earlier losses, foundations or rival housing; survives rubble expiry and legacy JSON', () => {
     const s = arena(), castle = home(s, 'castle');
     const lost = buildHouse(s, 35), prior = buildHouse(s, 45);
-    const initial = s.players[1].populationCap;
+    const initial = playerFor(s, 1).populationCap;
     deleteOwned(s, lost);
-    expect(s.players[1].populationCap).toBe(initial - 5);
-    expect(s.players[1].retainedHousing).toBeUndefined();
-    const bank = { ...s.players[1] };
+    expect(playerFor(s, 1).populationCap).toBe(initial - 5);
+    expect(playerFor(s, 1).retainedHousing).toBeUndefined();
+    const bank = { ...playerFor(s, 1) };
     researchPendingJSON(s, castle, 'nomads');
-    expect(bank.wood - s.players[1].wood).toBe(300);
-    expect(bank.gold - s.players[1].gold).toBe(150);
-    expect(s.players[1].populationCap).toBe(initial - 5);
+    expect(bank.wood - playerFor(s, 1).wood).toBe(300);
+    expect(bank.gold - playerFor(s, 1).gold).toBe(150);
+    expect(playerFor(s, 1).populationCap).toBe(initial - 5);
     // A pre-feature JSON save has neither a counter nor new per-house fields.
     const legacy: GameState = JSON.parse(JSON.stringify(s));
-    expect(legacy.players[1].retainedHousing).toBeUndefined();
+    expect(playerFor(legacy, 1).retainedHousing).toBeUndefined();
     deleteOwned(legacy, legacy.entities.find(e => e.id === prior.id)!);
-    expect(legacy.players[1].populationCap).toBe(initial - 5);
-    expect(legacy.players[1].retainedHousing).toBe(5);
+    expect(playerFor(legacy, 1).populationCap).toBe(initial - 5);
+    expect(playerFor(legacy, 1).retainedHousing).toBe(5);
     const fresh = buildHouse(legacy, 55);
-    expect(legacy.players[1].populationCap).toBe(initial);
+    expect(playerFor(legacy, 1).populationCap).toBe(initial);
     deleteOwned(legacy, fresh);
-    expect(legacy.players[1].populationCap).toBe(initial);
+    expect(playerFor(legacy, 1).populationCap).toBe(initial);
     const unfinished = buildHouse(legacy, 65, 55, 1, false);
     deleteOwned(legacy, unfinished);
-    expect(legacy.players[1].retainedHousing).toBe(10);
-    const rival = buildHouse(legacy, 85, 55, 2), rivalCap = legacy.players[2].populationCap;
+    expect(playerFor(legacy, 1).retainedHousing).toBe(10);
+    const rival = buildHouse(legacy, 85, 55, 2), rivalCap = playerFor(legacy, 2).populationCap;
     deleteOwned(legacy, rival);
-    expect(legacy.players[2].populationCap).toBe(rivalCap - 5);
-    expect(legacy.players[2].retainedHousing).toBeUndefined();
+    expect(playerFor(legacy, 2).populationCap).toBe(rivalCap - 5);
+    expect(playerFor(legacy, 2).retainedHousing).toBeUndefined();
     until(legacy, () => !legacy.entities.some(e => e.id === prior.id || e.id === fresh.id), 8000);
-    expect(legacy.players[1].populationCap).toBe(initial);
+    expect(playerFor(legacy, 1).populationCap).toBe(initial);
     continueJSON(legacy);
   });
 
@@ -380,39 +381,39 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     const s = arena(), tc = ageHomes(s, 1), castle = s.entities.find(e => e.owner === 1 && e.kind === 'castle')!;
     s.populationLimit = 25;
     const a = buildHouse(s, 35), b = buildHouse(s, 45);
-    expect(s.players[1].populationCap).toBe(25);
+    expect(playerFor(s, 1).populationCap).toBe(25);
     research(s, castle, 'nomads');
     deleteOwned(s, a); deleteOwned(s, b);
-    expect(s.players[1].populationCap).toBe(25);
-    expect(s.players[1].retainedHousing).toBe(10);
+    expect(playerFor(s, 1).populationCap).toBe(25);
+    expect(playerFor(s, 1).retainedHousing).toBe(10);
     researchPendingJSON(s, tc, 'imperial-age');
-    expect(s.players[1].researched).toContain('automatic-641');
-    expect(s.players[1].retainedHousing).toBe(10);
+    expect(playerFor(s, 1).researched).toContain('automatic-641');
+    expect(playerFor(s, 1).retainedHousing).toBe(10);
     deleteOwned(s, castle);
-    expect(s.players[1].populationCap).toBe(15); // TC 5 + retained Houses 10.
+    expect(playerFor(s, 1).populationCap).toBe(15); // TC 5 + retained Houses 10.
     const fresh = buildHouse(s, 55);
     deleteOwned(s, fresh);
-    expect(s.players[1].retainedHousing).toBe(15);
+    expect(playerFor(s, 1).retainedHousing).toBe(15);
     // Losing the TC ends this simulator's match on the next tick: complete
     // all construction first, then expose only the retained population.
     deleteOwned(s, tc);
-    expect(s.players[1].populationCap).toBe(15);
+    expect(playerFor(s, 1).populationCap).toBe(15);
     continueJSON(s);
   });
 
   it('Nomads destruction through public combat retains support only once and does not reward the attacker', () => {
     const s = arena(), castle = home(s, 'castle'), house = buildHouse(s, 45);
     research(s, castle, 'nomads');
-    const cap = s.players[1].populationCap;
+    const cap = playerFor(s, 1).populationCap;
     const ram = unit(s, 'battering-ram', 2, 47, 55);
     order(s, ram, house);
     until(s, () => !!house.dead);
-    expect(s.players[1].populationCap).toBe(cap);
-    expect(s.players[1].retainedHousing).toBe(5);
-    expect(s.players[2].retainedHousing).toBeUndefined();
+    expect(playerFor(s, 1).populationCap).toBe(cap);
+    expect(playerFor(s, 1).retainedHousing).toBe(5);
+    expect(playerFor(s, 2).retainedHousing).toBeUndefined();
     expect(applyCommand(s, { kind: 'delete', player: 1, entityIds: [house.id] }).ok).toBe(false);
     continueJSON(s);
-    expect(s.players[1].retainedHousing).toBe(5);
+    expect(playerFor(s, 1).retainedHousing).toBe(5);
   });
 
   it('records and JSON-replays paid Nomads, house deletion and Bloodlines/age HP branches with matching outcome checksums', async () => {
@@ -454,17 +455,17 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     };
     const paid = (building: Entity, tech: string) => {
       issue({ kind: 'research', player: 1, buildingId: building.id, tech });
-      until(planned, () => planned.players[1].researched.includes(tech));
+      until(planned, () => playerFor(planned, 1).researched.includes(tech));
     };
     build('mill'); build('lumber-camp'); build('barracks');
     const house = build('house');
     paid(tc, 'feudal-age');
     const stable = build('stable'); build('market');
     paid(stable, 'bloodlines'); paid(tc, 'castle-age'); paid(castle, 'nomads');
-    const housing = planned.players[1].populationCap;
+    const housing = playerFor(planned, 1).populationCap;
     issue({ kind: 'delete', player: 1, entityIds: [house.id] });
-    expect(planned.players[1].retainedHousing).toBe(5);
-    expect(planned.players[1].populationCap).toBe(housing);
+    expect(playerFor(planned, 1).retainedHousing).toBe(5);
+    expect(playerFor(planned, 1).populationCap).toBe(housing);
     paid(tc, 'imperial-age');
     expect(scout.maxHp).toBe(79);
     const endTick = (Math.ceil(planned.tick / 100) + 1) * 100;
@@ -482,13 +483,13 @@ describe.skipIf(!rules?.civilizations?.mongols)('owned Mongols gameplay', () => 
     let resumed: GameState | undefined;
     expect(replayRecord(wire, replayRules, state => { resumed = state; }))
       .toEqual({ ok: true, checked: record.checksums.length });
-    expect(resumed!.players[1].retainedHousing).toBe(5);
-    expect(resumed!.players[1].populationCap).toBe(housing);
+    expect(playerFor(resumed!, 1).retainedHousing).toBe(5);
+    expect(playerFor(resumed!, 1).populationCap).toBe(housing);
     expect(resumed!.entities.find(e => e.id === house.id)?.dead).toBe(true);
     expect(resumed!.entities.find(e => e.id === scout.id)!.maxHp).toBe(79);
-    expect(resumed!.players[1].researched).toEqual(expect.arrayContaining(['nomads', 'bloodlines', 'automatic-286', 'automatic-287', 'automatic-641']));
-    expect(resumed!.players[1].researched).not.toContain('automatic-288');
-    expect(resumed!.players[1].researched).not.toContain('automatic-388');
+    expect(playerFor(resumed!, 1).researched).toEqual(expect.arrayContaining(['nomads', 'bloodlines', 'automatic-286', 'automatic-287', 'automatic-641']));
+    expect(playerFor(resumed!, 1).researched).not.toContain('automatic-288');
+    expect(playerFor(resumed!, 1).researched).not.toContain('automatic-388');
     expect(checksumState(resumed!)).toBe(checksumState(planned));
   });
 

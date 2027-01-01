@@ -442,11 +442,11 @@ export interface GameState {
    * two-player game, so those snapshots and checksums are unchanged.
    * Allies share vision; teams stay fixed throughout the match. */
   armies?: ArmyMatch;
-  /** Internally indexed only after checking membership or iterating occupiedSeats.
-   * seatRecords is the sole constructor assertion for these sparse-at-runtime maps.
-   * Public lookups must use hasSeat/seatValue, never assume the union is occupied. */
-  players: Record<PlayerId, PlayerState>;
-  visibility: Record<PlayerId, PlayerVisibility>;
+  /** Sparse per-seat maps (#382): only occupied seats have entries.
+   * Use `playerFor` / `visibilityFor` / `seatValue` / `hasSeat` or iterate
+   * `occupiedSeats(state)` rather than indexing blindly. */
+  players: SeatMap<PlayerState>;
+  visibility: SeatMap<PlayerVisibility>;
   winner?: PlayerId;
   /** Army conquest only; never overload a legacy player id with a team. */
   teamVictory?: TeamVictory;

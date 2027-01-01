@@ -3,6 +3,7 @@ import * as THREE from 'three/webgpu';
 import { createGame } from '../sim/game';
 import { createFootprint, ELEVATION_PIXELS, updateFootprint } from './world';
 import { worldToIso } from './iso';
+import { playerFor } from '../sim/army-teams';
 import {
   evaluatePlacementGhost,
   evaluateWallDragPreview,
@@ -16,7 +17,7 @@ describe('building placement ghost, wall-drag affordability and sloped draping',
     state.entities = state.entities.filter(e => e.owner !== 0);
     state.terrain.fill(0);
     state.elevation.fill(0);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     const clear = { x: 40.5, y: 40.5 };
 
     // Farm requires a Mill (#405)
@@ -37,7 +38,7 @@ describe('building placement ghost, wall-drag affordability and sloped draping',
     expect(ok).toEqual({ legal: true, tint: GHOST_LEGAL_TINT });
 
     // Zero wood -> red with resource notice
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     const broke = evaluatePlacementGhost(state, 1, 'house', clear);
     expect(broke.legal).toBe(false);
     expect(broke.tint).toBe(GHOST_ILLEGAL_TINT);
@@ -51,7 +52,7 @@ describe('building placement ghost, wall-drag affordability and sloped draping',
     state.elevation.fill(0);
     // Set wood to afford exactly 3 palisade wall segments
     const wallCost = state.rules.buildings['palisade-wall'].cost.wood;
-    state.players[1].wood = wallCost * 3;
+    playerFor(state, 1).wood = wallCost * 3;
     const tiles = [
       { x: 40.5, y: 40.5 },
       { x: 41.5, y: 40.5 },

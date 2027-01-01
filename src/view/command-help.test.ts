@@ -28,6 +28,7 @@ import { displayName } from './names';
 import { placeCommands } from './command-grid';
 import type { ImportedEntity, UiAssets } from './assets';
 import { Hud, type CommandButton } from './hud';
+import { playerFor } from '../sim/army-teams';
 
 const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
 
@@ -170,8 +171,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
   it('shows only the immediate next age under fallback rules without inventing building requirements', () => {
     const state = createGame(392, FALLBACK_RULES);
     const tc = findOwned(state, 1, 'town-center');
-    state.players[1].food = 200;
-    state.players[1].gold = 50;
+    playerFor(state, 1).food = 200;
+    playerFor(state, 1).gold = 50;
 
     const dark = researchCommandsForSelection(state, 1, [tc]);
     const feudal = dark.find(d => d.id === 'research-feudal-age');
@@ -187,17 +188,17 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     expect(feudal!.tooltip.statusLines!.join(' ')).not.toMatch(/building/i);
 
     // Meeting food enables Feudal Age immediately in fallback rules.
-    state.players[1].food = 500;
+    playerFor(state, 1).food = 500;
     const ready = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-feudal-age')!;
     expect(ready.enabled).toBe(true);
     expect(ready.statusKind).toBeUndefined();
     expect(ready.tooltip.statusLines).toBeUndefined();
 
     // Advance to Feudal Age: Feudal disappears, Castle Age appears in slot 11.
-    state.players[1].age = 1;
-    state.players[1].researched.push('feudal-age');
-    state.players[1].food = 300;
-    state.players[1].gold = 50;
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).researched.push('feudal-age');
+    playerFor(state, 1).food = 300;
+    playerFor(state, 1).gold = 50;
     const feudalCommands = researchCommandsForSelection(state, 1, [tc]);
     expect(feudalCommands.find(d => d.id === 'research-feudal-age')).toBeUndefined();
     const castle = feudalCommands.find(d => d.id === 'research-castle-age')!;
@@ -207,8 +208,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     expect(castle.tooltip.statusLines).toEqual(['Need 500 more food (300/800), 150 more gold (50/200)']);
 
     // Fallback rules cap at Castle Age: no Imperial Age button at max age.
-    state.players[1].age = 2;
-    state.players[1].researched.push('castle-age');
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).researched.push('castle-age');
     const maxAgeCommands = researchCommandsForSelection(state, 1, [tc]);
     expect(maxAgeCommands.some(d => d.id.endsWith('-age'))).toBe(false);
   });
@@ -216,8 +217,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
   it('keeps the next age visible and disabled while researching, queued, or blocked by a busy legacy TC', () => {
     const state = createGame(392, FALLBACK_RULES);
     const tc = findOwned(state, 1, 'town-center');
-    state.players[1].food = 1000;
-    state.players[1].gold = 200;
+    playerFor(state, 1).food = 1000;
+    playerFor(state, 1).gold = 200;
 
     // Queue Feudal Age behind Loom.
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'loom' }).ok).toBe(true);
@@ -246,8 +247,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     const legacy = createGame(392, FALLBACK_RULES);
     legacy.researchQueueVersion = undefined;
     const legacyTc = findOwned(legacy, 1, 'town-center');
-    legacy.players[1].food = 1000;
-    legacy.players[1].gold = 200;
+    playerFor(legacy, 1).food = 1000;
+    playerFor(legacy, 1).gold = 200;
     expect(applyCommand(legacy, { kind: 'research', player: 1, buildingId: legacyTc.id, tech: 'loom' }).ok).toBe(true);
     const busyEval = evaluateResearchCommand(legacy, 1, [legacyTc], 'feudal-age');
     expect(busyEval.visible).toBe(true);
@@ -258,7 +259,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
 
   it('never offers or permits next-age research on enemy, incomplete, dead, or unavailable Town Centers', () => {
     const state = createGame(392, FALLBACK_RULES);
-    state.players[1].food = 1000;
+    playerFor(state, 1).food = 1000;
     const enemyTc = findOwned(state, 2, 'town-center');
     expect(researchCommandsForSelection(state, 1, [enemyTc])).toEqual([]);
     expect(evaluateResearchCommand(state, 1, [enemyTc], 'feudal-age')).toMatchObject({ visible: false, canResearch: false });
@@ -278,7 +279,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     lockedRules.civilization.unavailable.technologies.push(101);
     const lockedCiv = createGame(392, lockedRules);
     const tc = findOwned(lockedCiv, 1, 'town-center');
-    lockedCiv.players[1].food = 1000;
+    playerFor(lockedCiv, 1).food = 1000;
     expect(researchCommandsForSelection(lockedCiv, 1, [tc]).find(d => d.id === 'research-feudal-age')).toBeUndefined();
     expect(evaluateResearchCommand(lockedCiv, 1, [tc], 'feudal-age')).toMatchObject({ visible: false, canResearch: false });
   });
@@ -287,7 +288,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     const rules = importedStyleRules({ incaStyle: false });
     const state = createGame(392, rules);
     const tc = findOwned(state, 1, 'town-center');
-    state.players[1].food = 500;
+    playerFor(state, 1).food = 500;
     activateAutomaticTechnologies(state);
 
     // 0 qualifying buildings -> disabled, lists qualifying buildings (not Settlement).
@@ -319,21 +320,21 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     // Adding a Mill satisfies node 110 -> node 120 -> node 659.
     addCompletedBuilding(state, 1, 'mill', 28, 15);
     activateAutomaticTechnologies(state);
-    state.players[1].food = 300;
+    playerFor(state, 1).food = 300;
     feudal = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-feudal-age')!;
     expect(feudal.enabled).toBe(false);
     expect(feudal.tooltip.statusLines).toEqual(['Need 200 more food (300/500)']);
 
-    state.players[1].food = 500;
+    playerFor(state, 1).food = 500;
     feudal = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-feudal-age')!;
     expect(feudal.enabled).toBe(true);
     expect(feudal.tooltip.statusLines).toBeUndefined();
 
     // Castle Age -> Imperial Age: shows Castle (0/1) or 2 Castle-age buildings (0/2 -> 1/2 -> unlocked by Castle).
-    state.players[1].age = 2;
-    state.players[1].researched.push('feudal-age', 'castle-age');
-    state.players[1].food = 1000;
-    state.players[1].gold = 800;
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).researched.push('feudal-age', 'castle-age');
+    playerFor(state, 1).food = 1000;
+    playerFor(state, 1).gold = 800;
     activateAutomaticTechnologies(state);
     let imperial = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-imperial-age')!;
     expect(imperial.enabled).toBe(false);
@@ -354,8 +355,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     expect(imperial.enabled).toBe(true);
 
     // At Imperial Age (max age): no age button offered.
-    state.players[1].age = 3;
-    state.players[1].researched.push('imperial-age');
+    playerFor(state, 1).age = 3;
+    playerFor(state, 1).researched.push('imperial-age');
     expect(researchCommandsForSelection(state, 1, [tc]).some(d => d.id.endsWith('-age'))).toBe(false);
   });
 
@@ -363,7 +364,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     const rules = importedStyleRules({ incaStyle: true });
     const state = createGame(392, rules);
     const tc = findOwned(state, 1, 'town-center');
-    state.players[1].food = 500;
+    playerFor(state, 1).food = 500;
     activateAutomaticTechnologies(state);
 
     let feudal = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-feudal-age')!;
@@ -382,8 +383,8 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     expect(feudal.enabled).toBe(true);
 
     // In Feudal Age, Castle prerequisites omit unavailable Stable.
-    state.players[1].age = 1;
-    state.players[1].researched.push('feudal-age');
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).researched.push('feudal-age');
     activateAutomaticTechnologies(state);
     const castle = researchCommandsForSelection(state, 1, [tc]).find(d => d.id === 'research-castle-age')!;
     expect(castle.enabled).toBe(false);
@@ -394,7 +395,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
   it('gates hotkey dispatch on enabled state so disabled next age cannot fire via hotkey', () => {
     const state = createGame(392, importedStyleRules());
     const tc = findOwned(state, 1, 'town-center');
-    state.players[1].food = 500;
+    playerFor(state, 1).food = 500;
     activateAutomaticTechnologies(state);
 
     const buildCommands = () => researchCommandsForSelection(state, 1, [tc]).map(d => ({
@@ -429,7 +430,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     // Britons Dark -> Feudal
     const britons = createGame(392, rules, { 1: 'britons', 2: 'britons' });
     const btc = findOwned(britons, 1, 'town-center');
-    britons.players[1].food = 500;
+    playerFor(britons, 1).food = 500;
     activateAutomaticTechnologies(britons);
     const bFeudal = researchCommandsForSelection(britons, 1, [btc]).find(d => d.id === 'research-feudal-age')!;
     expect(bFeudal.slot).toBe(11);
@@ -440,7 +441,7 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     // Incas Dark -> Feudal (Settlement available, Mill/Lumber/Mining unavailable)
     const incas = createGame(392, rules, { 1: 'incas', 2: 'britons' });
     const itc = findOwned(incas, 1, 'town-center');
-    incas.players[1].food = 500;
+    playerFor(incas, 1).food = 500;
     activateAutomaticTechnologies(incas);
     const iFeudalLocked = researchCommandsForSelection(incas, 1, [itc]).find(d => d.id === 'research-feudal-age')!;
     expect(iFeudalLocked.enabled).toBe(false);
@@ -453,10 +454,10 @@ describe('next-age visibility, prerequisites, and research gating (#392)', () =>
     // Byzantines Castle -> Imperial keeps real discounted cost (670 food, 536 gold)
     const byz = createGame(392, rules, { 1: 'byzantines', 2: 'britons' });
     const byzTc = findOwned(byz, 1, 'town-center');
-    byz.players[1].age = 2;
-    byz.players[1].researched.push('feudal-age', 'castle-age');
-    byz.players[1].food = 500;
-    byz.players[1].gold = 500;
+    playerFor(byz, 1).age = 2;
+    playerFor(byz, 1).researched.push('feudal-age', 'castle-age');
+    playerFor(byz, 1).food = 500;
+    playerFor(byz, 1).gold = 500;
     activateAutomaticTechnologies(byz);
     const byzImp = researchCommandsForSelection(byz, 1, [byzTc]).find(d => d.id === 'research-imperial-age')!;
     expect(byzImp.tooltip.costs).toEqual([
@@ -995,8 +996,8 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
 
   it('locks dependent villager build buttons with in-game prerequisite tooltip, zero native title, and intact rulesHash (#405)', () => {
     const state = createGame(405, importedStyleRules());
-    state.players[1].age = 2;
-    state.players[1].wood = 100; // 75 wood short of 175-wood Archery Range / Stable / Market
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).wood = 100; // 75 wood short of 175-wood Archery Range / Stable / Market
 
     // Archery Range is locked before Barracks; Barracks itself stays enabled even when wood is short (#70).
     expect(evaluateBuildCommand(state, 1, 'barracks')).toEqual({ enabled: true });
@@ -1051,7 +1052,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
         statusKind: evaluation.statusKind,
         tooltip: {
           title: `Build ${kind}`,
-          costs: costEntriesFor(building.cost, state.players[1]),
+          costs: costEntriesFor(building.cost, playerFor(state, 1)),
           statusTone: evaluation.statusTone,
           statusLines: evaluation.statusLines,
           stats: buildingHelpStats(building),
@@ -1089,7 +1090,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
 
     // Inca Market names Settlement (not Mill).
     const incaState = createGame(405, importedStyleRules({ incaStyle: true }));
-    incaState.players[1].age = 1;
+    playerFor(incaState, 1).age = 1;
     expect(describeBuildingPrerequisites(incaState, 1, 'market')).toEqual(['Requires: Settlement (0/1)']);
 
     // If local imported manifest is present, rulesFromManifest mirrors the manifest's requiresBuildings presence
@@ -1102,8 +1103,8 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
       expect(Object.hasOwn(imported.buildings['archery-range'], 'requiresBuildings'))
         .toBe(Object.hasOwn(manifest.entities['archery-range'], 'requiresBuildings'));
       const liveMatch = createGame(405, imported, { 1: 'britons', 2: 'incas' });
-      liveMatch.players[1].age = 2;
-      liveMatch.players[2].age = 2;
+      playerFor(liveMatch, 1).age = 2;
+      playerFor(liveMatch, 2).age = 2;
       expect(describeBuildingPrerequisites(liveMatch, 1, 'archery-range')).toEqual(['Requires: Barracks (0/1)']);
       expect(describeBuildingPrerequisites(liveMatch, 1, 'market')).toEqual(['Requires: Mill (0/1)']);
       expect(describeBuildingPrerequisites(liveMatch, 1, 'farm')).toEqual(['Requires: Mill (0/1)']);
@@ -1191,10 +1192,10 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
     for (const civ of ['britons', 'incas'] as const) {
       const state = createGame(410, rules, { 1: civ, 2: 'britons' });
       const civRules = state.rules.civilizations?.[civ] ?? state.rules;
-      state.players[1].food = 50;
-      state.players[1].wood = 50;
-      state.players[1].gold = 50;
-      state.players[1].stone = 50;
+      playerFor(state, 1).food = 50;
+      playerFor(state, 1).wood = 50;
+      playerFor(state, 1).gold = 50;
+      playerFor(state, 1).stone = 50;
 
       for (const [unitKey, unit] of Object.entries(civRules.units)) {
         if (!unit.trainedAt) continue;
@@ -1205,7 +1206,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
         expect(displayName(unitKey), `${civ} unit ${unitKey} fallback`).not.toMatch(rawIdPattern);
         const parsed = parseHelpMarkup(entityText?.help, `Train ${name}`, unit.cost);
         const stats = unitHelpStats(unit);
-        const costs = costEntriesFor(unit.cost, state.players[1]);
+        const costs = costEntriesFor(unit.cost, playerFor(state, 1));
         for (const text of [name, ...parsed.body, ...parsed.upgrades, ...stats.map(s => s.value)]) {
           expect(text, `${civ} unit ${unitKey}`).not.toMatch(floatTailPattern);
           expect(text, `${civ} unit ${unitKey}`).not.toMatch(/<[a-z_/]/i);
@@ -1213,7 +1214,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
         }
         for (const entry of costs) {
           expect(Number.isInteger(entry.amount)).toBe(true);
-          expect(entry.short).toBe(state.players[1][entry.resource] < unit.cost[entry.resource]);
+          expect(entry.short).toBe(playerFor(state, 1)[entry.resource] < unit.cost[entry.resource]);
         }
       }
 
@@ -1245,7 +1246,7 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
         const prereqs = describeTechnologyPrerequisites(state, 1, tech, k =>
           displayName(k, manifest.entities[k]?.text?.name));
         const parsed = parseHelpMarkup(tech.help, `Research ${tech.name}`, tech.cost);
-        const shortfalls = resourceShortfallLines(tech.cost, state.players[1]);
+        const shortfalls = resourceShortfallLines(tech.cost, playerFor(state, 1));
         for (const text of [tech.name, ...prereqs, ...shortfalls, ...parsed.body, ...parsed.upgrades]) {
           expect(text, `${civ} tech ${tKey}`).not.toMatch(floatTailPattern);
           expect(text, `${civ} tech ${tKey}`).not.toMatch(rawIdPattern);

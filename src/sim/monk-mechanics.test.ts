@@ -5,6 +5,7 @@ import { applyCommand, canHealUnit, createGame, stepGame } from './game';
 import { canConvert, rechargeFaith } from './monastery';
 import { addRelic } from './relics';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 function spawnUnit(state: GameState, kind: UnitKind, owner: PlayerId, x: number, y: number, hp?: number): Entity {
   const rules = state.rules.units[kind];
@@ -110,8 +111,8 @@ describe('monk healing, conversion, and relic lifecycle audit', () => {
 
     // Convert enemy knight and verify exact population transfer.
     stepGame(state); // sync initial population
-    const pop1Before = state.players[1].population;
-    const pop2Before = state.players[2].population;
+    const pop1Before = playerFor(state, 1).population;
+    const pop2Before = playerFor(state, 2).population;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [monk.id], target: enemyKnight.position, targetId: enemyKnight.id,
     }).ok).toBe(true);
@@ -119,9 +120,9 @@ describe('monk healing, conversion, and relic lifecycle audit', () => {
     for (let i = 0; i < 20 * TICKS_PER_SECOND && enemyKnight.owner === 2; i++) stepGame(state);
     expect(enemyKnight.owner).toBe(1);
     expect(monk.faith).toBeLessThan(100);
-    expect(state.players[1].population).toBe(pop1Before + 1);
-    expect(state.players[2].population).toBe(pop2Before - 1);
-    expect(state.players[2].population).toBeGreaterThanOrEqual(0);
+    expect(playerFor(state, 1).population).toBe(pop1Before + 1);
+    expect(playerFor(state, 2).population).toBe(pop2Before - 1);
+    expect(playerFor(state, 2).population).toBeGreaterThanOrEqual(0);
   });
 
   it('drops carried relic cleanly on walkable ground when monk dies, and trickles gold inside a Monastery', () => {
@@ -156,9 +157,9 @@ describe('monk healing, conversion, and relic lifecycle audit', () => {
     for (let i = 0; i < 20 * TICKS_PER_SECOND && !monastery.relics?.length; i++) stepGame(state);
     expect(monastery.relics?.map(r => r.id)).toEqual([relic.id]);
 
-    const goldBefore = state.players[1].gold;
+    const goldBefore = playerFor(state, 1).gold;
     for (let i = 0; i < 20 * TICKS_PER_SECOND; i++) stepGame(state);
-    expect(state.players[1].gold).toBeGreaterThan(goldBefore);
-    expect(Number.isFinite(state.players[1].gold)).toBe(true);
+    expect(playerFor(state, 1).gold).toBeGreaterThan(goldBefore);
+    expect(Number.isFinite(playerFor(state, 1).gold)).toBe(true);
   });
 });

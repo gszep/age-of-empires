@@ -6,6 +6,7 @@ import { observe } from './observe';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, GameState } from './types';
 import { herdingComparison } from './test-helpers/herding';
+import { playerFor } from './army-teams';
 
 function fixture() {
   const state = createGame(136);
@@ -17,7 +18,7 @@ function fixture() {
     position: { x: home.position.x + 8, y: home.position.y }, hp: rule.hp, maxHp: rule.hp,
     radius: rule.radius, amount: rule.foodAmount, resourceKind: 'food', order: { kind: 'idle' }, activity: 'idle' };
   state.entities.push(sheep);
-  Object.assign(state.players[1], { food: 0, wood: 0, gold: 0, stone: 0 });
+  Object.assign(playerFor(state, 1), { food: 0, wood: 0, gold: 0, stone: 0 });
   return { state, home, sheep };
 }
 
@@ -48,7 +49,7 @@ describe('AI livestock return (#136)', () => {
     const { state, home, sheep } = fixture();
     const clone = JSON.parse(JSON.stringify(state)) as GameState;
     let clock = 0;
-    for (let tick = 0; tick < 2000 && state.players[1].food === 0; tick++) {
+    for (let tick = 0; tick < 2000 && playerFor(state, 1).food === 0; tick++) {
       stepGame(state); stepGame(clone); clock += TICK_SECONDS;
       if (clock >= 0.5) {
         for (const game of [state, clone]) for (const c of exampleAiCommands(JSON.parse(JSON.stringify(observe(game, 1))))) {
@@ -59,7 +60,7 @@ describe('AI livestock return (#136)', () => {
       if (sheep.dead) expect(Math.hypot(sheep.position.x - home.position.x, sheep.position.y - home.position.y)).toBeLessThanOrEqual(2.5);
     }
     expect(sheep.dead).toBe(true);
-    expect(state.players[1].food).toBeGreaterThan(0);
+    expect(playerFor(state, 1).food).toBeGreaterThan(0);
     expect(synchronizationHash(state)).toBe(synchronizationHash(clone));
   });
 });

@@ -7,6 +7,7 @@ import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const rules = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -30,7 +31,7 @@ function arena(age = 2, source = rules) {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
   activateAutomaticTechnologies(s); return s;
 }
 function home(s: GameState, kind: BuildingKind, owner: PlayerId = 1, x = 20, y = 20) {
@@ -53,7 +54,7 @@ function order(s: GameState, actor: Entity, target: Entity) {
 }
 function research(s: GameState, building: Entity, tech: string) {
   expect(applyCommand(s, { kind: 'research', player: building.owner as PlayerId, buildingId: building.id, tech }), tech).toEqual({ ok: true });
-  until(s, () => s.players[building.owner as PlayerId].researched.includes(tech));
+  until(s, () => playerFor(s, building.owner as PlayerId).researched.includes(tech));
 }
 function train(s: GameState, building: Entity, kind: UnitKind) {
   const first = s.nextId;
@@ -110,10 +111,10 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
     for (let i = 0; i < 10 * TICKS_PER_SECOND; i++) stepGame(s);
     expect(extracted(0) - before[0]).toBeCloseTo(.39 * 1.15 * 10, 5);
     expect(extracted(1) - before[1]).toBeCloseTo(.39 * 10, 5);
-    const banks = [s.players[1].wood, s.players[2].wood];
-    until(s, () => s.players[1].wood > banks[0] || s.players[2].wood > banks[1], 1600);
-    expect(s.players[1].wood - banks[0]).toBe(10); expect(s.players[2].wood - banks[1]).toBe(0);
-    until(s, () => s.players[2].wood > banks[1], 400); expect(s.players[2].wood - banks[1]).toBe(10);
+    const banks = [playerFor(s, 1).wood, playerFor(s, 2).wood];
+    until(s, () => playerFor(s, 1).wood > banks[0] || playerFor(s, 2).wood > banks[1], 1600);
+    expect(playerFor(s, 1).wood - banks[0]).toBe(10); expect(playerFor(s, 2).wood - banks[1]).toBe(0);
+    until(s, () => playerFor(s, 2).wood > banks[1], 400); expect(playerFor(s, 2).wood - banks[1]).toBe(10);
     continuation(s, 100);
   });
 
@@ -131,7 +132,7 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
     });
     for (let age = 0; age <= 3; age++) {
       if (age) for (const side of sides) research(s, side.tc, ['feudal-age', 'castle-age', 'imperial-age'][age - 1]);
-      expect([s.players[1].age, s.players[2].age]).toEqual([age, age]);
+      expect([playerFor(s, 1).age, playerFor(s, 2).age]).toEqual([age, age]);
       for (const { owner, tc, barracks, old, inside } of sides) {
         expect(applyCommand(s, { kind: 'ungarrison', player: owner, buildingId: tc.id }).ok).toBe(true);
         const fresh = train(s, barracks, 'militia');
@@ -174,12 +175,12 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
     const s = arena(), shops = [home(s, 'siege-workshop'), home(s, 'siege-workshop', 2, 80, 20)];
     const first = s.nextId, start = s.tick;
     for (const b of shops) {
-      const owner = b.owner as PlayerId, bank = { ...s.players[owner] };
+      const owner = b.owner as PlayerId, bank = { ...playerFor(s, owner) };
       const cmd = { kind: 'train' as const, player: owner, buildingId: b.id, unit: 'mangonel' as const };
       expect(applyCommand(s, cmd).ok).toBe(true);
-      expect(bank.wood - s.players[owner].wood).toBe(160); expect(bank.gold - s.players[owner].gold).toBe(135);
+      expect(bank.wood - playerFor(s, owner).wood).toBe(160); expect(bank.gold - playerFor(s, owner).gold).toBe(135);
       expect(applyCommand(s, { kind: 'cancel-train', player: owner, buildingId: b.id }).ok).toBe(true);
-      expect(s.players[owner].wood).toBe(bank.wood); expect(s.players[owner].gold).toBe(bank.gold);
+      expect(playerFor(s, owner).wood).toBe(bank.wood); expect(playerFor(s, owner).gold).toBe(bank.gold);
       expect(applyCommand(s, cmd).ok).toBe(true);
     }
     continuation(s, 100);
@@ -196,16 +197,16 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
   });
 
   it('trains, promotes wounded/garrisoned Woad Raiders and preserves captured speed across JSON', () => {
-    const s = arena(2), castle = home(s, 'castle'), bank = { ...s.players[1] }, start = s.tick;
+    const s = arena(2), castle = home(s, 'castle'), bank = { ...playerFor(s, 1) }, start = s.tick;
     const a = train(s, castle, 'dat-unit-232');
     expect(s.tick - start).toBe(10 * TICKS_PER_SECOND);
-    expect(bank.food - s.players[1].food).toBe(70); expect(bank.gold - s.players[1].gold).toBe(25);
+    expect(bank.food - playerFor(s, 1).food).toBe(70); expect(bank.gold - playerFor(s, 1).gold).toBe(25);
     expect(a.hp).toBe(70); a.position = { x: 40, y: 40 }; walk(s, a, 1.17 * speedFactors[2]); a.hp -= 9;
     const inside = unit(s, 'dat-unit-232', 1, 20, 23); order(s, inside, castle); until(s, () => !!castle.garrison?.length);
     expect(applyCommand(s, { kind: 'research', player: 1, buildingId: castle.id, tech: 'elite-woad-raider' }).ok).toBe(false);
     research(s, s.entities.find(e => e.owner === 1 && e.kind === 'town-center')!, 'imperial-age');
-    const before = { ...s.players[1] }; research(s, castle, 'elite-woad-raider');
-    expect(before.food - s.players[1].food).toBe(1000); expect(before.gold - s.players[1].gold).toBe(800);
+    const before = { ...playerFor(s, 1) }; research(s, castle, 'elite-woad-raider');
+    expect(before.food - playerFor(s, 1).food).toBe(1000); expect(before.gold - playerFor(s, 1).gold).toBe(800);
     expect(a.kind).toBe('dat-unit-534'); expect(a.maxHp).toBe(85); expect(a.hp).toBe(76);
     expect(castle.garrison![0].kind).toBe('dat-unit-534'); expect(castle.garrison![0].hp).toBe(85);
     expect(train(s, castle, 'dat-unit-534').hp).toBe(85);
@@ -224,8 +225,8 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
     if (kind === 'castle' || kind === 'watch-tower') {
       shooters.push(home(s, kind, 1, 40, 40), home(s, kind, 2, 80, 40));
     }
-    const before = { ...s.players[1] }; research(s, castle, 'stronghold');
-    expect(before.food - s.players[1].food).toBe(250); expect(before.gold - s.players[1].gold).toBe(200);
+    const before = { ...playerFor(s, 1) }; research(s, castle, 'stronghold');
+    expect(before.food - playerFor(s, 1).food).toBe(250); expect(before.gold - playerFor(s, 1).gold).toBe(200);
     for (const owner of [1, 2] as const) {
       const x = owner === 1 ? 40 : 80;
       const b = shooters[owner - 1] ?? home(s, kind, owner, x, 40);
@@ -319,7 +320,7 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
     expect(buildingRulesFor(s, 1, 'castle').conversionImmune).toBe(true);
     castle.convertedBuildingRules = structuredClone(buildingRulesFor(s, 1, 'castle'));
     castle.owner = 2;
-    expect(s.players[2].researched).not.toContain('stronghold');
+    expect(playerFor(s, 2).researched).not.toContain('stronghold');
     expect(buildingRulesFor(s, 2, 'castle').healingAura).toBeUndefined();
     expect(castle.convertedBuildingRules.healingAura?.hitPointsPerSecond).toBe(.5);
     const former = unit(s, 'militia', 1, 34, 40), current = unit(s, 'militia', 2, 46, 40);
@@ -339,8 +340,8 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
       const own = unit(s, kind, 1, 40, 40 + i * 5), rival = unit(s, kind, 2, 80, 40 + i * 5);
       expect(own.hp).toBe(hp); own.hp -= 7; return { own, rival, hp };
     });
-    const infantry = unit(s, 'militia', 1, 50, 80), before = { ...s.players[1] }; research(s, castle, 'furor-celtica');
-    expect(before.food - s.players[1].food).toBe(750); expect(before.gold - s.players[1].gold).toBe(450);
+    const infantry = unit(s, 'militia', 1, 50, 80), before = { ...playerFor(s, 1) }; research(s, castle, 'furor-celtica');
+    expect(before.food - playerFor(s, 1).food).toBe(750); expect(before.gold - playerFor(s, 1).gold).toBe(450);
     for (const { own, rival, hp } of pairs) { expect(own.maxHp).toBe(hp * 1.4); expect(own.hp).toBe(hp * 1.4 - 7); expect(rival.maxHp).toBe(hp); }
     expect(infantry.maxHp).toBe(40); expect(train(s, shop, 'mangonel').maxHp).toBe(70);
     expect(train(s, castle, 'trebuchet').maxHp).toBe(210); continuation(s, 40);

@@ -6,6 +6,7 @@ import { buildingRulesFor, unitRulesFor } from './rules';
 import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, EntityKind, GameState, PlayerId, Point, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const manifestPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const manifest = existsSync(manifestPath)
@@ -21,7 +22,7 @@ function fixture(rules: GameRules, kind: UnitKind = 'mangonel') {
   const state = createGame(278, structuredClone(rules));
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const player of [1, 2] as const) state.players[player].age = 3;
+  for (const player of [1, 2] as const) playerFor(state, player).age = 3;
   activateAutomaticTechnologies(state);
   const put = (kind: EntityKind, x: number, y: number, owner: PlayerId = 1): Entity => {
     if (kind === 'resource' || kind === 'relic') throw new Error('unit/building fixture');
@@ -199,7 +200,7 @@ it.skipIf(!owned)('checks the led impact area for a moving target, not only its 
     state.entities = state.entities.filter(e => e.id !== target.id);
     friend.position = { x: 48.5, y: 42.5 };
     const cart = put('trade-cart', 48.5, 40.5, 2);
-    if (ballistics) state.players[1].researched.push('ballistics');
+    if (ballistics) playerFor(state, 1).researched.push('ballistics');
     order(state, cart, { x: 48.5, y: 50.5 });
     run(state, 1); // Establish movement through a public order before either shot.
     if (explicit) order(state, siege, cart);

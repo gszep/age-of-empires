@@ -1,6 +1,6 @@
 import { MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import type { GameRules } from './sim/data';
-import { hasSeat } from './sim/army-teams';
+import { hasSeat, playerFor } from './sim/army-teams';
 import { createGame, GameSetupError } from './sim/game';
 import type { GameState, PlayerId } from './sim/types';
 
@@ -42,7 +42,7 @@ export function humanSeatsForLive(controlledSeats: Iterable<PlayerId> = []): Pla
 export function launchHumanGame(setup: MatchSetup, rules: GameRules, seats: readonly PlayerId[] = [1]) {
   const launched = launchGame(setup, rules);
   for (const seat of seats) {
-    if (hasSeat(launched.state.players, seat)) launched.state.players[seat].autoReseedFarms = true;
+    if (hasSeat(launched.state.players, seat)) playerFor(launched.state, seat).autoReseedFarms = true;
   }
   return launched;
 }

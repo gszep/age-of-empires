@@ -32,6 +32,7 @@ import { rulesForPlayer } from './civilizations';
 import { checksumState } from './checksum';
 import { updateVisibility } from './visibility';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const eff = (
   unit: string,
@@ -898,7 +899,7 @@ function createMatch(): GameState {
   state.terrain.fill(0);
   state.elevation.fill(0);
   for (const owner of [1, 2] as const) {
-    Object.assign(state.players[owner], { food: 50000, wood: 50000, gold: 50000, stone: 50000 });
+    Object.assign(playerFor(state, owner), { food: 50000, wood: 50000, gold: 50000, stone: 50000 });
   }
   updateVisibility(state);
   return state;
@@ -959,7 +960,7 @@ function researchViaBuilding(state: GameState, owner: PlayerId, techKey: string)
   });
   const ticks = Math.ceil(tech.researchSeconds * 20) + 2;
   run(state, ticks);
-  expect(state.players[owner].researched).toContain(techKey);
+  expect(playerFor(state, owner).researched).toContain(techKey);
 }
 
 function trainUnitAt(state: GameState, owner: PlayerId, buildingKind: BuildingKind, unitKind: UnitKind, x: number, y: number): Entity {
@@ -1006,13 +1007,13 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
     britonVillager.position = { x: 32, y: 35 };
     updateVisibility(state);
     expect(placementLegal(state, 'town-center', site, 'x', 1).ok).toBe(true);
-    const woodBefore = state.players[1].wood;
-    const stoneBefore = state.players[1].stone;
+    const woodBefore = playerFor(state, 1).wood;
+    const stoneBefore = playerFor(state, 1).stone;
     expect(
       applyCommand(state, { kind: 'build', player: 1, building: 'town-center', builderIds: [britonVillager.id], target: site }),
     ).toEqual({ ok: true });
-    expect(woodBefore - state.players[1].wood).toBe(138);
-    expect(stoneBefore - state.players[1].stone).toBe(100);
+    expect(woodBefore - playerFor(state, 1).wood).toBe(138);
+    expect(stoneBefore - playerFor(state, 1).stone).toBe(100);
 
     // JSON save/reload + repeated activateAutomaticTechnologies never doubles shepherd rate or TC wood discount.
     const reloaded = JSON.parse(JSON.stringify(state)) as GameState;
@@ -1202,8 +1203,8 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
 
   it('grants Inca +10 pop Houses and Settlements and -15% stone buildings without leaking to Britons or doubling across JSON reload', () => {
     const state = createMatch();
-    const britonStartCap = state.players[1].populationCap;
-    const incaStartCap = state.players[2].populationCap;
+    const britonStartCap = playerFor(state, 1).populationCap;
+    const incaStartCap = playerFor(state, 2).populationCap;
 
     expect(buildingRulesFor(state, 1, 'house').popSupport).toBe(5);
     expect(buildingRulesFor(state, 2, 'house').popSupport).toBe(10);
@@ -1227,40 +1228,40 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
     const buildAndFinish = (building: BuildingKind, x: number, y: number): Entity => {
       builder.position = { x: x - 1.5, y };
       expect(placementLegal(state, building, { x, y }, 'x', 2).ok).toBe(true);
-      const stoneBefore = state.players[2].stone;
+      const stoneBefore = playerFor(state, 2).stone;
       expect(
         applyCommand(state, { kind: 'build', player: 2, building, builderIds: [builder.id], target: { x, y } }),
       ).toEqual({ ok: true });
       const site = state.entities.at(-1)!;
       for (let i = 0; i < 60 && site.buildProgress !== undefined; i++) stepGame(state);
       expect(site.buildProgress).toBeUndefined();
-      expect(stoneBefore - state.players[2].stone).toBe(buildingRulesFor(state, 2, building).cost.stone);
+      expect(stoneBefore - playerFor(state, 2).stone).toBe(buildingRulesFor(state, 2, building).cost.stone);
       return site;
     };
 
     const house = buildAndFinish('house', 70, 50);
-    expect(state.players[2].populationCap).toBe(incaStartCap + 10);
+    expect(playerFor(state, 2).populationCap).toBe(incaStartCap + 10);
     const settlement = buildAndFinish('settlement', 76, 50);
-    expect(state.players[2].populationCap).toBe(incaStartCap + 20);
+    expect(playerFor(state, 2).populationCap).toBe(incaStartCap + 20);
     buildAndFinish('watch-tower', 82, 50);
     buildAndFinish('castle', 88, 56);
-    expect(state.players[2].populationCap).toBe(incaStartCap + 40); // +20 Castle popSupport
-    expect(state.players[1].populationCap).toBe(britonStartCap);
+    expect(playerFor(state, 2).populationCap).toBe(incaStartCap + 40); // +20 Castle popSupport
+    expect(playerFor(state, 1).populationCap).toBe(britonStartCap);
 
     // JSON save/reload preserves populationCap and discounted costs without double-applying +5 pop or 0.85 stone.
     const reloaded = JSON.parse(JSON.stringify(state)) as GameState;
     activateAutomaticTechnologies(reloaded);
     recalculatePopulation(reloaded);
-    expect(reloaded.players[2].populationCap).toBe(incaStartCap + 40);
+    expect(playerFor(reloaded, 2).populationCap).toBe(incaStartCap + 40);
     expect(buildingRulesFor(reloaded, 2, 'castle').cost.stone).toBe(553);
     expect(buildingRulesFor(reloaded, 2, 'house').popSupport).toBe(10);
     expect(buildingRulesFor(reloaded, 2, 'settlement').popSupport).toBe(10);
 
     // Deleting the Settlement & House removes 10 popSupport each immediately.
     expect(applyCommand(reloaded, { kind: 'delete', player: 2, entityIds: [settlement.id] })).toEqual({ ok: true });
-    expect(reloaded.players[2].populationCap).toBe(incaStartCap + 30);
+    expect(playerFor(reloaded, 2).populationCap).toBe(incaStartCap + 30);
     expect(applyCommand(reloaded, { kind: 'delete', player: 2, entityIds: [house.id] })).toEqual({ ok: true });
-    expect(reloaded.players[2].populationCap).toBe(incaStartCap + 20);
+    expect(playerFor(reloaded, 2).populationCap).toBe(incaStartCap + 20);
   });
 
   it('applies Blacksmith infantry attack and armor to Inca Villagers only from Castle Age onward regardless of research order and across JSON reload', () => {
@@ -1440,11 +1441,11 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
 
   it('prevents stat doubling on duplicate deserialized researched keys and guards against non-finite tech effect amounts', () => {
     const state = createMatch();
-    state.players[1].age = 3;
-    state.players[2].age = 3;
+    playerFor(state, 1).age = 3;
+    playerFor(state, 2).age = 3;
     activateAutomaticTechnologies(state);
-    state.players[1].researched.push('fletching', 'bodkin-arrow', 'bracer', 'yeomen', 'warwolf');
-    state.players[2].researched.push('forging', 'scale-mail-armor', 'andean-sling', 'fabric-shields');
+    playerFor(state, 1).researched.push('fletching', 'bodkin-arrow', 'bracer', 'yeomen', 'warwolf');
+    playerFor(state, 2).researched.push('forging', 'scale-mail-armor', 'andean-sling', 'fabric-shields');
     activateAutomaticTechnologies(state);
 
     const cleanLongbow = structuredClone(unitRulesFor(state, 1, 'elite-longbowman'));
@@ -1461,7 +1462,7 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
 
     // Simulate a corrupted/duplicated JSON save array containing repeated automatic and paid tech keys.
     const duplicated = JSON.parse(JSON.stringify(state)) as GameState;
-    duplicated.players[1].researched.push(
+    playerFor(duplicated, 1).researched.push(
       'automatic-383',
       'automatic-381',
       'automatic-382',
@@ -1470,7 +1471,7 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
       'yeomen',
       'warwolf',
     );
-    duplicated.players[2].researched.push(
+    playerFor(duplicated, 2).researched.push(
       'automatic-495',
       'automatic-519',
       'automatic-158',
@@ -1508,7 +1509,7 @@ describe('Britons & Inca tech-stacking, unique techs, and JSON save/reload non-d
         { resource: 'farmFoodAmount', operation: 'add', amount: Number.NaN },
       ],
     };
-    duplicated.players[1].researched.push('nan-fixture');
+    playerFor(duplicated, 1).researched.push('nan-fixture');
     expect(unitRulesFor(duplicated, 1, 'elite-longbowman').range).toBe(cleanLongbow.range);
     expect(attackAmount(unitRulesFor(duplicated, 1, 'elite-longbowman').attacks, 3)).toBe(
       attackAmount(cleanLongbow.attacks, 3),

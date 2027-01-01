@@ -4,6 +4,7 @@ import { TICKS_PER_SECOND, type ContentManifest } from './data';
 import { applyCommand, buildingFootprint, createGame, placementLegal, stepGame } from './game';
 import type { Entity, GameState } from './types';
 import { MANIFEST_PATH, importedRules, run, villagerOf } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('construction', () => {
@@ -64,11 +65,11 @@ describe('construction', () => {
     clearArea(state, { x: 16, y: 9 }, 2);
     const villager = villagerOf(state);
     villager.position = { x: 15, y: 9 };
-    const capBefore = state.players[1].populationCap;
+    const capBefore = playerFor(state, 1).populationCap;
     applyCommand(state, { kind: 'build', player: 1, builderIds: [villager.id], building: 'house', target: { x: 16, y: 9 } });
-    expect(state.players[1].populationCap).toBe(capBefore);
+    expect(playerFor(state, 1).populationCap).toBe(capBefore);
     run(state, 20 * 40);
-    expect(state.players[1].populationCap).toBe(capBefore + state.rules.buildings.house.popSupport);
+    expect(playerFor(state, 1).populationCap).toBe(capBefore + state.rules.buildings.house.popSupport);
   });
 
   it('queues multiple building commands to the same builders, completing separated foundations in order and then taking a Shift-queued gather (#290, #406)', () => {
@@ -155,7 +156,7 @@ describe('palisade walls', () => {
     // builders have to carry on down it. Left to the raw command each new
     // foundation would steal them from the last and nine would never rise.
     const state = createGame(71);
-    state.players[1].wood = 200;
+    playerFor(state, 1).wood = 200;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     const half = state.rules.buildings['palisade-wall'].radius;
 
@@ -193,7 +194,7 @@ describe('palisade walls', () => {
 
   it('turns a gate to the axis it was placed on, and charges the DAT price', () => {
     const state = createGame(72);
-    state.players[1].wood = 200;
+    playerFor(state, 1).wood = 200;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
     // Two tiles by one, so a legal spot has to be searched for either way round.
@@ -207,12 +208,12 @@ describe('palisade walls', () => {
     }
     expect(placed, 'somewhere to put a gate').toBeDefined();
 
-    const before = state.players[1].wood;
+    const before = playerFor(state, 1).wood;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: builders, building: 'palisade-gate',
       target: placed!.target, orientation: 'x',
     }).ok).toBe(true);
-    expect(before - state.players[1].wood).toBe(state.rules.buildings['palisade-gate'].cost.wood);
+    expect(before - playerFor(state, 1).wood).toBe(state.rules.buildings['palisade-gate'].cost.wood);
 
     const gate = state.entities.find(e => e.kind === 'palisade-gate')!;
     expect(gate.footprint).toEqual({ x: 1, y: 0.5 });
@@ -228,7 +229,7 @@ describe('palisade walls', () => {
     // The gate is a different kind from the wall either side of it, but one
     // drag placed the lot, so it is the same line to whoever is building it.
     const state = createGame(73);
-    state.players[1].wood = 300;
+    playerFor(state, 1).wood = 300;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
     // A wall centre sits on a tile, a gate centre on the corner between the two

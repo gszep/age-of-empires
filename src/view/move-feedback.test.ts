@@ -3,6 +3,7 @@ import { addNode, applyCommand, createGame, planContextCommand, resolveUnitOrder
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity } from '../sim/types';
 import { hasGroundMove } from './move-feedback';
+import { visibilityFor } from '../sim/army-teams';
 
 describe('move feedback uses actual planned unit orders', () => {
   it('uses the public command target filter for remembered, vanished Gaia', () => {
@@ -11,7 +12,7 @@ describe('move feedback uses actual planned unit orders', () => {
     const tree = addNode(game, 'tree', { x: 35, y: 35 });
     tree.dead = true;
     tree.amount = 0; // An exhausted remembered node, not a still-gatherable carcass.
-    game.visibility[1].memory[tree.id] = { id: tree.id, kind: tree.kind, owner: 0,
+    visibilityFor(game, 1).memory[tree.id] = { id: tree.id, kind: tree.kind, owner: 0,
       x: 35, y: 35, hp: 1, maxHp: 1, lastSeenAt: 0 };
     const command = planContextCommand(game, 1, [worker], tree.position, tree)!;
     expect(hasGroundMove(game, command, [worker])).toBe(true);

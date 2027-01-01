@@ -4,6 +4,7 @@ import { exampleAiCommands } from '../ai';
 import { applyCommand, createGame, stepGame } from '../game';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS, type GameRules } from '../data';
 import { observe } from '../observe';
+import { playerFor } from '../army-teams';
 
 export function herdingComparison(seeds: number[]) {
   const modes: [string, GameRules][] = [['fallback', FALLBACK_RULES]];
@@ -16,8 +17,8 @@ export function herdingComparison(seeds: number[]) {
         const state = createGame(seed, rules);
         let banked = 0, clock = 0;
         for (let tick = 0; tick < 240 / TICK_SECONDS; tick++) {
-          const before = state.players[2].food;
-          stepGame(state); banked += Math.max(0, state.players[2].food - before);
+          const before = playerFor(state, 2).food;
+          stepGame(state); banked += Math.max(0, playerFor(state, 2).food - before);
           clock += TICK_SECONDS;
           if (clock >= 0.5) {
             for (const command of exampleAiCommands(observe(state, 2), { herding })) applyCommand(state, command);

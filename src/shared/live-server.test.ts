@@ -18,6 +18,7 @@ import type { Strategy } from '../headless/runner';
 import { MatchGrant } from '../agents/protocol';
 import { opencodeStrategy } from '../headless/opencode-strategy';
 import { OpenCodeClient } from '../headless/opencode-client';
+import { playerFor } from '../sim/army-teams';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -255,9 +256,9 @@ describe('private shared host with live P2', () => {
     await mirror.wait('tick', p => p.tick === snapshot.state.tick);
     expect(one.replayErrors).toEqual([]); expect(mirror.replayErrors).toEqual([]);
     expect(synchronizationHash(mirror.replica!)).toBe(synchronizationHash(snapshot.state));
-    expect(snapshot.state.players[2].researched).not.toContain('forged');
+    expect(playerFor(snapshot.state, 2).researched).not.toContain('forged');
     expect(snapshot.state.entities.some(e => e.hp === -123)).toBe(false);
-    expect(snapshot.state.players[2].food).toBe(FALLBACK_RULES.startingResources.food - FALLBACK_RULES.units.villager.cost.food);
+    expect(playerFor(snapshot.state, 2).food).toBe(FALLBACK_RULES.startingResources.food - FALLBACK_RULES.units.villager.cost.food);
     expect(statuses.some(s => s.phase === 'received')).toBe(true);
     expect(stop).toHaveBeenCalledTimes(1);
   });

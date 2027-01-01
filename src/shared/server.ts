@@ -9,7 +9,7 @@ import { launchSeed, validGameMode, validMatchSetup } from '../match-setup';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
-import { assertSeatInvariant, sameSide, teamOfSeat } from '../sim/army-teams';
+import { assertSeatInvariant, playerFor, sameSide, teamOfSeat } from '../sim/army-teams';
 import { FlareRateLimiter, validateFlareCoords } from './flare';
 import { validateCommand } from '../protocol/validate';
 import { observe, describeObservation } from '../sim/observe';
@@ -127,10 +127,10 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         try { assertSeatInvariant(saved.state, true); }
         catch { throw new SharedCheckpointError(checkpoint, 'has an invalid seat reference'); }
         match = new SharedMatch({ ...saved.state, rules }, undefined, controllers);
-        if (profile1 && match.state.players[1].civilization !== profile1) {
+        if (profile1 && playerFor(match.state, 1).civilization !== profile1) {
           throw new SharedCheckpointError(checkpoint, 'uses an incompatible live player 1 civilization');
         }
-        if (profile2 && match.state.players[2].civilization !== profile2) {
+        if (profile2 && playerFor(match.state, 2).civilization !== profile2) {
           throw new SharedCheckpointError(checkpoint, 'uses an incompatible live player 2 civilization');
         }
         match.settings = saved.settings;

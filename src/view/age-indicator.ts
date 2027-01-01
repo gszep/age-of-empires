@@ -9,6 +9,7 @@
 
 import { AGE_NAMES, TICK_SECONDS } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
+import { playerFor } from '../sim/army-teams';
 import { researchSecondsFor, technologyRequirementsMet } from '../sim/technologies';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 import { describeTechnologyPrerequisites } from './command-help';
@@ -28,7 +29,7 @@ export interface AgeAdvanceInfo {
  * Age advance (Feudal / Castle / Imperial) and compute clamped `[0..99]%` progress.
  */
 export function activeAgeAdvance(state: ReadonlyGameState, owner: PlayerId): AgeAdvanceInfo | undefined {
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (!player) return undefined;
   const rules = rulesForPlayer(state as GameState, owner);
   for (const entity of state.entities) {
@@ -77,7 +78,7 @@ export function formatAgeBannerText(
  * own `owner` only — never inspects enemy buildings or research).
  */
 export function formatAgeBannerTooltip(state: ReadonlyGameState, owner: PlayerId): string {
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (!player) return 'Dark Age';
   const currentAgeName = AGE_NAMES[player.age] ?? 'Dark Age';
   const advancing = activeAgeAdvance(state, owner);

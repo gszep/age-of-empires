@@ -10,6 +10,7 @@ import type { GameState } from '../sim/types';
 import { completeWonder, WONDER_VICTORY_TICKS } from '../sim/wonder';
 import { siphonsReplayRules } from '../headless/siphons-replay.fixture';
 import { trebuchetReplayRules } from '../headless/trebuchet-replay.fixture';
+import { playerFor } from '../sim/army-teams';
 
 function follow(host: SharedMatch, ...clients: GameState[]): void {
   const message = JSON.parse(JSON.stringify(host.advance())) as ReturnType<SharedMatch['advance']>;
@@ -56,11 +57,11 @@ describe('one household match', () => {
       host.restart(setup.seed, setup.map, undefined, undefined, undefined, undefined, setup.randomSeed);
       const guest = JSON.parse(JSON.stringify(host.snapshot()));
       expect(guest.setup).toMatchObject(setup);
-      expect(guest.state.players[1].autoReseedFarms).toBe(true);
-      expect(guest.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(guest.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(guest.state, 2).autoReseedFarms).toBe(true);
       const expected = createGame(guest.setup.seed);
-      expected.players[1].autoReseedFarms = true;
-      expected.players[2].autoReseedFarms = true;
+      playerFor(expected, 1).autoReseedFarms = true;
+      playerFor(expected, 2).autoReseedFarms = true;
       expect(synchronizationHash(guest.state)).toBe(synchronizationHash(expected));
       return guest.setup;
     };
@@ -81,11 +82,11 @@ describe('one household match', () => {
     }
     host.restart(7, 'black-forest');
     expect(host.state.mapgenVersion).toBe(5);
-    expect(host.state.players[1].autoReseedFarms).toBe(true);
-    expect(host.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(host.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(host.state, 2).autoReseedFarms).toBe(true);
     const expected = createGame(7, undefined, undefined, 'black-forest');
-    expected.players[1].autoReseedFarms = true;
-    expected.players[2].autoReseedFarms = true;
+    playerFor(expected, 1).autoReseedFarms = true;
+    playerFor(expected, 2).autoReseedFarms = true;
     expect(synchronizationHash(host.state)).toBe(synchronizationHash(expected));
   });
   it.each([0, 2] as const)('preserves Islands fish generation %s over two-client JSON/rejoin; restart uses current', version => {
@@ -102,11 +103,11 @@ describe('one household match', () => {
     }
     host.restart(95, 'islands');
     expect(host.state.mapgenVersion).toBe(2);
-    expect(host.state.players[1].autoReseedFarms).toBe(true);
-    expect(host.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(host.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(host.state, 2).autoReseedFarms).toBe(true);
     const expected = createGame(95, undefined, undefined, 'islands');
-    expected.players[1].autoReseedFarms = true;
-    expected.players[2].autoReseedFarms = true;
+    playerFor(expected, 1).autoReseedFarms = true;
+    playerFor(expected, 2).autoReseedFarms = true;
     expect(synchronizationHash(host.state)).toBe(synchronizationHash(expected));
   });
 
@@ -230,21 +231,21 @@ describe('one household match', () => {
   it('defaults auto-reseed for both seats on non-live restart and only P1 on live restart (#394)', () => {
     const shared = new SharedMatch(createGame(42));
     shared.restart(394, 'arabia');
-    expect(shared.state.players[1].autoReseedFarms).toBe(true);
-    expect(shared.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(shared.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(shared.state, 2).autoReseedFarms).toBe(true);
     const expectedBoth = createGame(394);
-    expectedBoth.players[1].autoReseedFarms = true;
-    expectedBoth.players[2].autoReseedFarms = true;
+    playerFor(expectedBoth, 1).autoReseedFarms = true;
+    playerFor(expectedBoth, 2).autoReseedFarms = true;
     expect(synchronizationHash(shared.state)).toBe(synchronizationHash(expectedBoth));
 
     const controller = new LiveController({ createStrategy: () => ({ decide: () => [] }) });
     try {
       const live = new SharedMatch(createGame(42), undefined, controller);
       live.restart(394, 'arabia');
-      expect(live.state.players[1].autoReseedFarms).toBe(true);
-      expect(live.state.players[2].autoReseedFarms).toBeUndefined();
+      expect(playerFor(live.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(live.state, 2).autoReseedFarms).toBeUndefined();
       const expectedLive = createGame(394);
-      expectedLive.players[1].autoReseedFarms = true;
+      playerFor(expectedLive, 1).autoReseedFarms = true;
       expect(synchronizationHash(live.state)).toBe(synchronizationHash(expectedLive));
     } finally { controller.stop(); }
   });
@@ -270,8 +271,8 @@ describe('one household match', () => {
     }
     expect(rejected).toEqual([]);
     for (const state of [host.state, ...clients]) {
-      expect(state.players[1].autoReseedFarms).toBe(false);
-      expect(state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(state, 1).autoReseedFarms).toBe(false);
+      expect(playerFor(state, 2).autoReseedFarms).toBe(true);
       expect(synchronizationHash(state)).toBe(synchronizationHash(host.state));
     }
   });

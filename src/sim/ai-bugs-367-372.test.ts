@@ -5,6 +5,7 @@ import { addNode, applyCommand, createGame, placementLegal, stepGame } from './g
 import { observe } from './observe';
 import { FALLBACK_RULES } from './data';
 import type { BuildingKind, Entity, GameState, PlayerId } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function rulesWithWishTechs() {
   const rules = structuredClone(FALLBACK_RULES);
@@ -27,9 +28,9 @@ function flatFixture(seed = 367, player: PlayerId = 1) {
   state.entities = state.entities.filter(e => e.owner !== 0);
   state.terrain.fill(0);
   state.elevation.fill(0);
-  state.visibility[player].visible.fill(1);
-  state.visibility[player].explored.fill(1);
-  state.visibility[player].memory = {};
+  visibilityFor(state, player).visible.fill(1);
+  visibilityFor(state, player).explored.fill(1);
+  visibilityFor(state, player).memory = {};
   const tc = state.entities.find(e => e.owner === player && e.kind === 'town-center')!;
   const placeBuilding = (kind: BuildingKind, x: number, y: number, extra: Partial<Entity> = {}) => {
     const rule = state.rules.buildings[kind];
@@ -59,7 +60,7 @@ describe('#367: WISH_LIST research age eligibility', () => {
     placeBuilding('archery-range', tc.position.x + 4, tc.position.y + 6);
     placeBuilding('blacksmith', tc.position.x - 5, tc.position.y + 6);
     placeBuilding('blacksmith', tc.position.x - 5, tc.position.y + 6);
-    Object.assign(state.players[1], {
+    Object.assign(playerFor(state, 1), {
       age: 1,
       food: 400,
       wood: 300,
@@ -75,7 +76,7 @@ describe('#367: WISH_LIST research age eligibility', () => {
     expect(applyCommand(structuredClone(state), altResearch!).ok).toBe(true);
 
     // Once all Feudal techs are done, Crossbowman must NOT be requested repeatedly in Feudal.
-    state.players[1].researched.push('fletching');
+    playerFor(state, 1).researched.push('fletching');
     for (let step = 0; step < 5; step++) {
       state.tick = step * 60;
       const cmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
@@ -83,8 +84,8 @@ describe('#367: WISH_LIST research age eligibility', () => {
     }
 
     // Once Castle Age is reached, Crossbowman is immediately requested and legal.
-    state.players[1].age = 2;
-    state.players[1].researched.push('castle-age');
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).researched.push('castle-age');
     const castleCmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     const xbow = castleCmds.find(c => c.kind === 'research' && c.tech === 'crossbowman');
     expect(xbow).toBeDefined();
@@ -104,13 +105,13 @@ describe('#368: Barracks placement fallback when nominal five sites are blocked'
     placeBuilding('lumber-camp', tc.position.x + 15, tc.position.y);
     placeBuilding('house', tc.position.x + 15, tc.position.y + 4);
     placeBuilding('house', tc.position.x + 15, tc.position.y + 8);
-    Object.assign(state.players[1], { age: 1, researched: ['feudal-age', 'loom'], wood: 300, food: 450, gold: 100, populationCap: 15 });
+    Object.assign(playerFor(state, 1), { age: 1, researched: ['feudal-age', 'loom'], wood: 300, food: 450, gold: 100, populationCap: 15 });
     for (const [dx, dy] of [...BARRACKS_OFFSETS, ...EXTRA_OFFSETS]) {
       addNode(state, 'tree', { x: Math.round(tc.position.x + dx), y: Math.round(tc.position.y + dy) });
     }
     stepGame(state);
-    state.visibility[1].visible.fill(1);
-    state.visibility[1].explored.fill(1);
+    visibilityFor(state, 1).visible.fill(1);
+    visibilityFor(state, 1).explored.fill(1);
 
     const firstCmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     const barracksBuild = firstCmds.find(c => c.kind === 'build' && c.building === 'barracks');
@@ -143,9 +144,9 @@ describe('#368: Barracks placement fallback when nominal five sites are blocked'
   it('refuses to build a barracks on unexplored ground', () => {
     const { state, tc, placeBuilding } = flatFixture(368, 1);
     placeBuilding('lumber-camp', tc.position.x + 15, tc.position.y);
-    Object.assign(state.players[1], { wood: 300, food: 300, populationCap: 20 });
-    state.visibility[1].visible.fill(0);
-    state.visibility[1].explored.fill(0);
+    Object.assign(playerFor(state, 1), { wood: 300, food: 300, populationCap: 20 });
+    visibilityFor(state, 1).visible.fill(0);
+    visibilityFor(state, 1).explored.fill(0);
     const cmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     expect(cmds.some(c => c.kind === 'build' && c.building === 'barracks')).toBe(false);
   });
@@ -180,7 +181,7 @@ describe('#369: Rounded public positions vs near-boundary farm placement', () =>
     placeBuilding('mill', 90, 64);
     placeBuilding('barracks', 99, 76);
     placeBuilding('mining-camp', 97.4950386549871, 70.1414670680291);
-    Object.assign(state.players[2], { age: 1, food: 50, wood: 300, populationCap: 50 });
+    Object.assign(playerFor(state, 2), { age: 1, food: 50, wood: 300, populationCap: 50 });
 
     for (let step = 0; step < 10; step++) {
       state.tick = step * 60;
@@ -198,7 +199,7 @@ describe('#372: Cumulative same-batch affordability across research and training
     const { state, tc, placeBuilding } = flatFixture(4973, 1);
     placeBuilding('lumber-camp', tc.position.x + 12, tc.position.y);
     placeBuilding('barracks', tc.position.x + 1, tc.position.y + 5);
-    Object.assign(state.players[1], {
+    Object.assign(playerFor(state, 1), {
       age: 3,
       food: 51,
       wood: 300,
@@ -212,16 +213,16 @@ describe('#372: Cumulative same-batch affordability across research and training
     expect(trainsTight.map(c => c.unit)).toEqual(['villager']);
     const tightState = structuredClone(state);
     for (const c of tight) expect(applyCommand(tightState, c).ok).toBe(true);
-    expect(tightState.players[1].food).toBe(1);
+    expect(playerFor(tightState, 1).food).toBe(1);
 
     // Funded control: 141 food pays for both villager (50) and man-at-arms (50), leaving 41.
-    state.players[1].food = 141;
+    playerFor(state, 1).food = 141;
     const funded = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     const trainsFunded = funded.filter(c => c.kind === 'train');
     expect(trainsFunded.map(c => c.unit)).toEqual(['villager', 'man-at-arms']);
     const fundedState = structuredClone(state);
     for (const c of funded) expect(applyCommand(fundedState, c).ok).toBe(true);
-    expect(fundedState.players[1].food).toBe(41);
+    expect(playerFor(fundedState, 1).food).toBe(41);
   });
 
   it('accounts for research gold/food before subsequent military training in the same batch', () => {
@@ -230,7 +231,7 @@ describe('#372: Cumulative same-batch affordability across research and training
     placeBuilding('barracks', tc.position.x + 1, tc.position.y + 5);
     placeBuilding('archery-range', tc.position.x + 4, tc.position.y + 6);
     placeBuilding('blacksmith', tc.position.x - 5, tc.position.y + 6);
-    Object.assign(state.players[1], {
+    Object.assign(playerFor(state, 1), {
       age: 2,
       food: 584,
       wood: 300,
@@ -245,15 +246,15 @@ describe('#372: Cumulative same-batch affordability across research and training
     expect(mixed.filter(c => c.kind === 'train').map(c => c.unit)).toEqual(['villager']);
     const mixedState = structuredClone(state);
     for (const c of mixed) expect(applyCommand(mixedState, c).ok).toBe(true);
-    expect(mixedState.players[1].gold).toBe(5);
+    expect(playerFor(mixedState, 1).gold).toBe(5);
 
     // Funded control: with 200G, research (100G) + villager + man-at-arms (20G) + archer (45G) all succeed (35G left).
-    state.players[1].gold = 200;
+    playerFor(state, 1).gold = 200;
     const funded = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     expect(funded.filter(c => c.kind === 'research').map(c => c.tech)).toEqual(['crossbowman']);
     expect(funded.filter(c => c.kind === 'train').map(c => c.unit)).toEqual(['villager', 'man-at-arms', 'archer']);
     const fundedState = structuredClone(state);
     for (const c of funded) expect(applyCommand(fundedState, c).ok).toBe(true);
-    expect(fundedState.players[1].gold).toBe(35);
+    expect(playerFor(fundedState, 1).gold).toBe(35);
   });
 });

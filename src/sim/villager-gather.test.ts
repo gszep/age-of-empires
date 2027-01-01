@@ -6,6 +6,7 @@ import { checksumState } from './checksum';
 import { observe } from './observe';
 import { validateObservation } from '../protocol/validate';
 import type { Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 const manifestPath = 'public/imported/aoe2/manifest.json';
 const imported = existsSync(manifestPath) ? rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8'))) : undefined;
@@ -59,27 +60,27 @@ describe.each(modes)('%s villager tasks (#132)', (_mode, rules) => {
     const { state, worker, node } = fixture(rules, task);
     const resource = node.resourceKind!;
     const amount = node.amount!;
-    const before = state.players[1][resource];
+    const before = playerFor(state, 1)[resource];
     // Just past the fifth resource, still below every task's capacity.
     const ticks = Math.ceil(5.1 / rate / 0.05);
     for (let i = 0; i < ticks; i++) stepGame(state);
     expect(amount - node.amount!).toBe(5);
     expect(worker.carrying?.amount).toBe(5);
     expect(validateObservation(observe(state, 1))).toBe(true);
-    until(state, () => state.players[1][resource] > before);
-    expect(state.players[1][resource] - before).toBe(capacity);
+    until(state, () => playerFor(state, 1)[resource] > before);
+    expect(playerFor(state, 1)[resource] - before).toBe(capacity);
     expect(amount - node.amount!).toBe(capacity);
   });
 
   it('banks a full hunter load even after the carcass is removed, across JSON reload', () => {
     const { state, worker, node } = fixture(rules, 'hunter');
     node.amount = 35;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     until(state, () => !state.entities.some(e => e.id === node.id));
     expect(worker.carrying?.amount).toBe(35);
     const replay = JSON.parse(JSON.stringify(state)) as GameState;
     for (let i = 0; i < 400; i++) { stepGame(state); stepGame(replay); }
-    expect(state.players[1].food - before).toBe(35);
+    expect(playerFor(state, 1).food - before).toBe(35);
     expect(checksumState(replay)).toBe(checksumState(state));
   });
 
@@ -88,14 +89,14 @@ describe.each(modes)('%s villager tasks (#132)', (_mode, rules) => {
     if (change === 'depletion') node.amount = 20;
     const berries = addNode(state, 'berries', { x: node.position.x, y: node.position.y + 3 });
     until(state, () => worker.carrying?.amount === 20);
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     if (change === 'order') {
       applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id], target: berries.position, targetId: berries.id });
     }
-    until(state, () => state.players[1].food > before);
-    expect(state.players[1].food - before).toBe(20);
-    until(state, () => state.players[1].food > before + 20);
-    expect(state.players[1].food - before).toBe(30);
+    until(state, () => playerFor(state, 1).food > before);
+    expect(playerFor(state, 1).food - before).toBe(20);
+    until(state, () => playerFor(state, 1).food > before + 20);
+    expect(playerFor(state, 1).food - before).toBe(30);
   });
 });
 
@@ -105,12 +106,12 @@ describe.skipIf(!imported)('imported task-specific technology effects', () => {
     manifest.entities['villager-hunter'].gather!.ratePerSecond = 0.6;
     manifest.entities['villager-hunter'].gather!.capacity = 17;
     const { state, worker, node } = fixture(rulesFromManifest(manifest), 'hunter');
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     const amount = node.amount!;
     for (let i = 0; i < 210; i++) stepGame(state);
     expect(worker.carrying?.amount).toBe(6);
-    until(state, () => state.players[1].food > before);
-    expect(state.players[1].food - before).toBe(17);
+    until(state, () => playerFor(state, 1).food > before);
+    expect(playerFor(state, 1).food - before).toBe(17);
     expect(amount - node.amount!).toBe(17);
   });
 
@@ -118,7 +119,7 @@ describe.skipIf(!imported)('imported task-specific technology effects', () => {
     for (const task of ['lumberjack', 'farmer'] as const) {
       const { state, node } = fixture(imported!, task);
       expect(state.rules.technologies['double-bit-axe']).toBeDefined();
-      state.players[1].researched = ['double-bit-axe'];
+      playerFor(state, 1).researched = ['double-bit-axe'];
       const amount = node.amount!;
       for (let i = 0; i < 220; i++) stepGame(state);
       expect(amount - node.amount!).toBe(5); // floor(11×0.39×1.2), floor(11×0.53)
@@ -135,11 +136,11 @@ describe.skipIf(!imported)('imported task-specific technology effects', () => {
   ] as [VillagerGatherTask, string[], number][])('%s with %s banks %s', (task, techs, expected) => {
     const { state, node } = fixture(imported!, task);
     for (const tech of techs) expect(state.rules.technologies[tech], tech).toBeDefined();
-    state.players[1].researched = techs;
-    const before = state.players[1].food;
+    playerFor(state, 1).researched = techs;
+    const before = playerFor(state, 1).food;
     const amount = node.amount!;
-    until(state, () => state.players[1].food > before);
-    expect(state.players[1].food - before).toBe(expected);
+    until(state, () => playerFor(state, 1).food > before);
+    expect(playerFor(state, 1).food - before).toBe(expected);
     expect(amount - node.amount!).toBe(expected);
   });
 });

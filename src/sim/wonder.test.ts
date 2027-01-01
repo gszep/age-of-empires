@@ -5,6 +5,7 @@ import { completeWonder, wonderCountdowns, WONDER_VICTORY_TICKS, WONDER_YEAR_TIC
 import { checksumState } from './checksum';
 import { runMatch, replayRecord } from '../headless/runner';
 import { validateMatchConfig, validateMatchRecord } from '../protocol/validate';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture(enabled = true) {
   const rules = structuredClone(FALLBACK_RULES);
@@ -14,11 +15,11 @@ function fixture(enabled = true) {
   const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e.id === worker.id);
   state.terrain.fill(0); state.elevation.fill(0);
-  state.visibility[1].explored.fill(1); state.visibility[2].explored.fill(1);
+  visibilityFor(state, 1).explored.fill(1); visibilityFor(state, 2).explored.fill(1);
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 10.5, y: 10.5 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 90.5, y: 90.5 };
   worker.position = { x: 20, y: 20 };
-  Object.assign(state.players[1], { age: 3, wood: 10000, gold: 10000, stone: 10000 });
+  Object.assign(playerFor(state, 1), { age: 3, wood: 10000, gold: 10000, stone: 10000 });
   return { state, worker };
 }
 function build(f: ReturnType<typeof fixture>, x = 26.5) {
@@ -36,7 +37,7 @@ describe('opt-in Wonder victory', () => {
     const f = fixture(), { state } = f;
     expect(state.wonderCountdowns).toBeUndefined();
     const site = build(f);
-    expect(state.players[1]).toMatchObject({ wood: 9000, gold: 9000, stone: 9000 });
+    expect(playerFor(state, 1)).toMatchObject({ wood: 9000, gold: 9000, stone: 9000 });
     const timer = state.wonderCountdowns![0];
     expect(timer).toEqual({ entityId: site.id, owner: 1, finishTick: state.tick + 20000 });
     expect(WONDER_YEAR_TICKS).toBe(100);

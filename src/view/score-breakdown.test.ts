@@ -5,6 +5,7 @@ import { createGame } from '../sim/game';
 import { calculateScore } from '../sim/score';
 import type { BuildingKind, Entity, GameState, PlayerId } from '../sim/types';
 import { Hud, matchScoreRows } from './hud';
+import { playerFor } from '../sim/army-teams';
 import {
   attachScoreBreakdownTooltips,
   canViewScoreBreakdown,
@@ -133,13 +134,13 @@ describe('AoE2:DE fog-safe live scoreboard sub-score breakdown tooltips', () => 
   it('exposes Military, Economy, Tech, and Society sub-scores for own seat while hiding enemy sub-scores in 1v1', () => {
     const state = createGame(359, FALLBACK_RULES);
     // Give P1 and P2 distinct non-zero Military, Economy, Tech, and Society sub-scores
-    state.players[1].scoreKilledValue = 85;
-    state.players[1].scoreSpentOnResearch = 300;
+    playerFor(state, 1).scoreKilledValue = 85;
+    playerFor(state, 1).scoreSpentOnResearch = 300;
     addBuilding(state, 1, 'castle', 30, 30);
 
-    state.players[2].scoreKilledValue = 444;
-    state.players[2].food = 9990;
-    state.players[2].scoreSpentOnResearch = 1500;
+    playerFor(state, 2).scoreKilledValue = 444;
+    playerFor(state, 2).food = 9990;
+    playerFor(state, 2).scoreSpentOnResearch = 1500;
     addBuilding(state, 2, 'wonder', 80, 80);
 
     expect(canViewScoreBreakdown(state, 1, 1)).toBe(true);
@@ -181,8 +182,8 @@ describe('AoE2:DE fog-safe live scoreboard sub-score breakdown tooltips', () => 
       { id: 3, team: 2, civ: FALLBACK_RULES.civilization.key },
       { id: 4, team: 2, civ: FALLBACK_RULES.civilization.key },
     ]);
-    state.players[2]!.scoreKilledValue = 120;
-    state.players[3]!.scoreKilledValue = 777;
+    playerFor(state, 2)!.scoreKilledValue = 120;
+    playerFor(state, 3)!.scoreKilledValue = 777;
     state.armies!.seats[3].defeated = true; // seat 4 defeated
 
     // Seat 1 (Team 1) can inspect own (1) and ally (2), never enemies (3, 4)

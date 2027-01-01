@@ -19,7 +19,7 @@ import { checksumState } from './sim/checksum';
 import { createReplayGame, validRecordedMapgen } from './sim/replay';
 import type { MatchRecord } from './protocol/types';
 import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, UnitKind } from './sim/types';
-import { hasSeat, hostileTarget, visibilityFor } from './sim/army-teams';
+import { hasSeat, hostileTarget, visibilityFor, playerFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
 import { contextTargets, marqueeSelectEntities, pickTarget, rallyFlagPosition, spriteHitBoxes, type ClickTarget } from './view/selection';
@@ -286,7 +286,7 @@ if (shared?.spectator) {
 }
 visibilityFor(game, localPlayer);
 const playerRules = (owner: Entity['owner'] = localPlayer): GameRules => rulesForPlayer(game, owner);
-const civilizationForOwner = (owner: number) => hasSeat(game.players, owner) ? game.players[owner].civilization : undefined;
+const civilizationForOwner = (owner: number) => hasSeat(game.players, owner) ? playerFor(game, owner).civilization : undefined;
 const importedEntity = (key: string, owner: number = localPlayer) => {
   const civ = civilizationForOwner(owner);
   return assets?.entities[`civilizations/${civ}/${key}`] ?? assets?.entities[key];
@@ -723,7 +723,7 @@ function setSpectatorPerspective(next: SpectatorPerspective): void {
     fog = view.createFog(game, localPlayer);
     scene.add(fog.mesh);
     fog.update(game);
-    shownAge = game.players[localPlayer].age;
+    shownAge = playerFor(game, localPlayer).age;
     knownOwnUnits = new Set();
     lastAnnouncedNextId = game.nextId;
     cueWatcher = createCueWatcher();
@@ -1057,7 +1057,7 @@ function setReplayPov(pov: ReplayPov): void {
       fog.dispose();
       fog = view.createFog(game, localPlayer);
       scene.add(fog.mesh);
-      shownAge = game.players[localPlayer].age;
+      shownAge = playerFor(game, localPlayer).age;
       knownOwnUnits = new Set();
       fallowFarms.reset();
       cueWatcher = createCueWatcher();
@@ -1145,7 +1145,7 @@ function applyPreferences(value: Preferences): void {
 }
 
 function matchClockSnapshot() {
-  const player = game.players[localPlayer];
+  const player = playerFor(game, localPlayer);
   const setting = GAME_SPEEDS[speedIndex] ?? GAME_SPEEDS[0];
   return {
     elapsedSeconds: gameTimeSeconds(game),
@@ -1275,7 +1275,7 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
     }
     return shared.send({ ...setup, type: 'restart' });
   }
-  const sides = setup.civilizations ?? { 1: game.players[1].civilization, 2: game.players[2].civilization };
+  const sides = setup.civilizations ?? { 1: playerFor(game, 1).civilization, 2: playerFor(game, 2).civilization };
   if (setup.preset === '2v1' || setup.preset === '2v2') {
     const seats = buildCoopSeats(setup.preset, sides[1], sides[2]);
     let nextState: GameState;
@@ -1290,7 +1290,7 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
       hud.showPopup(error instanceof Error ? error.message : String(error));
       return false;
     }
-    nextState.players[1].autoReseedFarms = true;
+    playerFor(nextState, 1).autoReseedFarms = true;
     replay = undefined;
     activeCampaign = undefined;
     clearSession();
@@ -1349,7 +1349,7 @@ function resetMatchView(): void {
     shared ? 'shared multiplayer resign is not yet available' : 'resign is unavailable in this mode');
   hud.setExportReplayEnabled(!game.armies && !shared && !replay);
   announcedDefeats = new Set(defeatedSeats(game));
-  shownAge = game.players[localPlayer].age;
+  shownAge = playerFor(game, localPlayer).age;
   knownOwnUnits = new Set();
   fallowFarms.reset();
   cueWatcher = createCueWatcher();
@@ -1428,7 +1428,7 @@ function runUiCommand(id: string, shift = false): void {
     return;
   }
   if (id === 'techtree') {
-    const ownCiv = game.players[localPlayer].civilization;
+    const ownCiv = playerFor(game, localPlayer).civilization;
     const tree = uiAssets?.techTrees?.[ownCiv];
     if (tree && uiAssets?.techTreeLayout) {
       hud.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings, ownCiv, Object.keys(uiAssets.techTrees!)));
@@ -1612,7 +1612,7 @@ function runUiCommand(id: string, shift = false): void {
     if (!venue) return;
     applyCommand(game, {
       kind: 'reseed', player: localPlayer, buildingId: venue.id,
-      enabled: !(game.players[localPlayer].autoReseedFarms === true),
+      enabled: !(playerFor(game, localPlayer).autoReseedFarms === true),
     });
     return;
   }
@@ -2182,7 +2182,7 @@ addEventListener('keydown', event => {
     return;
   }
   if (key === 'F2') {
-    const ownCiv = game.players[localPlayer].civilization;
+    const ownCiv = playerFor(game, localPlayer).civilization;
     const tree = uiAssets?.techTrees?.[ownCiv];
     if (tree && uiAssets?.techTreeLayout) {
       hud.techtree.show(techTreeModel(tree, game, localPlayer, uiAssets.techTreeStrings, ownCiv, Object.keys(uiAssets.techTrees!)));
@@ -2464,7 +2464,7 @@ function currentCommands(): CommandButton[] {
   if (isSpectatorMode()) return [];
   const rules = playerRules();
   const selection = ownSelected();
-  const player = game.players[localPlayer];
+  const player = playerFor(game, localPlayer);
   const buttons: CommandButton[] = [];
   let ungarrisonActionId: number | undefined;
   const selectedMarket = selection.find(e => e.kind === 'market' && e.buildProgress === undefined);
@@ -2820,7 +2820,7 @@ function currentCommands(): CommandButton[] {
     const training = producer && button.id.startsWith('train-')
       ? trainingAt(unitRulesFor(game, localPlayer, button.id.slice(6) as UnitKind), producer.kind) : undefined;
     const hotkeyCommand = training?.index ? `${button.id}@${training.index}` : button.id;
-    const binding = resolveCommandBinding(profile, game.players[localPlayer].civilization, hotkeyCommand,
+    const binding = resolveCommandBinding(profile, playerFor(game, localPlayer).civilization, hotkeyCommand,
       button.hotkey ?? (preferences.hotkeys === 'definitive' ? gridKey(index + 1) : undefined),
       actions[button.id],
       button.id.startsWith('exchange-') ? `MARKET_${button.id.slice(9).replaceAll('-', '_').toUpperCase()}`
@@ -2874,7 +2874,7 @@ const trainableAt = (building: BuildingKind): UnitKind[] => {
 function resourceStatus(): ResourceStatus {
   const rules = playerRules();
   const { workers, villagers, idle } = countResourceWorkers(game, localPlayer);
-  const age = game.players[localPlayer].age;
+  const age = playerFor(game, localPlayer).age;
   const imported = assets?.ages[age];
   // `eras.json` names the shield `ShieldDarkAge`; the material table spells
   // the button's normal state `ButtonsShieldDark-AgeNormal`.
@@ -2944,7 +2944,7 @@ function seatNames(rows: ScoreRow[]) {
 
 function productionItems(): ProductionItem[] {
   const items: ProductionItem[] = [];
-  const self = game.players[localPlayer];
+  const self = playerFor(game, localPlayer);
   for (const entity of game.entities) {
     if (entity.owner !== localPlayer || entity.dead) continue;
     if (entity.researching) {
@@ -3076,7 +3076,7 @@ function selectionInfo(): SelectionInfo | undefined {
     const status = formatQueueItemStatus(entity.training, totalSeconds);
     progress = {
       label: entity.training.remainingTicks <= 0
-        ? game.players[localPlayer].population >= populationLimitFor(game, localPlayer)
+        ? playerFor(game, localPlayer).population >= populationLimitFor(game, localPlayer)
           ? messages.productionHoused ?? 'Population limit reached.'
           : messages.needMoreHouses ?? 'You need to build more houses.'
         : `${messages.creating ?? 'Creating'} ${status.label}`,
@@ -3085,7 +3085,7 @@ function selectionInfo(): SelectionInfo | undefined {
     };
   }
   const reseedQueued = entity.owner === localPlayer && entity.buildProgress === undefined
-    && offersFarmReseed(entity.kind, game) ? (game.players[localPlayer].reseedQueue ?? 0) : 0;
+    && offersFarmReseed(entity.kind, game) ? (playerFor(game, localPlayer).reseedQueue ?? 0) : 0;
   const iconIndex = view.portraitIconId(assets, game, entity);
   const category = isUnit(entity.kind) ? 'Units' : 'Buildings';
   return {
@@ -3222,7 +3222,7 @@ function syncScene(time: number): void {
   // Remembered entities render as whole, dimmed static snapshots. Ground fog
   // sits beneath bodies, so it cannot cut through their crowns and roofs.
   // A revealed board draws the real entities, so the snapshots stand down.
-  for (const remembered of revealMap ? [] : Object.values(game.visibility[localPlayer].memory)) {
+  for (const remembered of revealMap ? [] : Object.values(visibilityFor(game, localPlayer).memory)) {
     if (isTileVisible(game, localPlayer, remembered.x, remembered.y)) continue;
     const key = `m${remembered.id}`;
     wanted.add(key);
@@ -3376,7 +3376,7 @@ function syncScene(time: number): void {
     hud.showMessage(formatWorldAlert(alert, displayName));
   }
   if (cuesStarted) {
-    for (const key of game.players[localPlayer].researched.slice(researchedBefore)) {
+    for (const key of playerFor(game, localPlayer).researched.slice(researchedBefore)) {
       const tech = playerRules(localPlayer).technologies[key as TechKey];
       if (!tech) continue;
       const name = tech.name;
@@ -3602,7 +3602,7 @@ let previous = performance.now();
 let accumulator = 0;
 let hudClock = 0;
 let announcedDefeats = new Set(defeatedSeats(game));
-let shownAge = game.players[localPlayer].age;
+let shownAge = playerFor(game, localPlayer).age;
 
 /** One owner for the match result, including start-screen return and HUD
  * rebuilds. Same-map recovery replaces the snapshot, not the match. */
@@ -3635,8 +3635,8 @@ renderer.setAnimationLoop(now => {
   previous = now;
   panCamera(elapsed);
 
-  if (game.players[localPlayer].age !== shownAge) {
-    shownAge = game.players[localPlayer].age;
+  if (playerFor(game, localPlayer).age !== shownAge) {
+    shownAge = playerFor(game, localPlayer).age;
     hud.showMessage(`Advancing to the ${AGE_NAMES[shownAge]}`);
   }
 
@@ -3712,7 +3712,7 @@ renderer.setAnimationLoop(now => {
     const rows = scoreRows();
     const names = seatNames(rows);
     if (hud.diplomacy.open) hud.diplomacy.update(diplomacyModel(game, localPlayer, rows, isSpectatorMode()));
-    const ownCiv = game.players[localPlayer].civilization;
+    const ownCiv = playerFor(game, localPlayer).civilization;
     const viewedCiv = hud.techtree.open && hud.techtree.viewedCiv ? hud.techtree.viewedCiv : ownCiv;
     const tree = uiAssets?.techTrees?.[viewedCiv] ?? uiAssets?.techTrees?.[ownCiv];
     const treeEnabled = Boolean(uiAssets?.techTrees?.[ownCiv] && uiAssets?.techTreeLayout);

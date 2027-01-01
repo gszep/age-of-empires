@@ -15,6 +15,7 @@ import { AgentMatchHost, type AgentMatchSpec } from '../host';
 import type { AgentMatchEvent, AgentMatchSnapshot } from '../protocol';
 import { AgentsClient, AgentsClientError } from './agents-client';
 import { MatchView } from './match-view';
+import { playerFor } from '../../sim/army-teams';
 
 const seed = 12;
 const base = createGame(seed);
@@ -442,7 +443,7 @@ function fakeSnapshot(): AgentMatchSnapshot {
     status: 'running',
     start: {
       seed,
-      civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
+      civilizations: { 1: playerFor(state, 1).civilization, 2: playerFor(state, 2).civilization },
       map: 'arabia',
       mode: 'random-map',
       mapgenVersion: state.mapgenVersion,

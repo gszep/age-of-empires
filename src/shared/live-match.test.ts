@@ -7,6 +7,7 @@ import { synchronizationHash } from './checksum';
 import type { Command, GameState } from '../sim/types';
 import type { StrategyInputMessage } from '../protocol/types';
 import { TICK_SECONDS } from '../sim/data';
+import { playerFor } from '../sim/army-teams';
 
 function input(match: SharedMatch): StrategyInputMessage {
   return { type: 'observation', observation: observe(match.state, 2), text: '', rejected: [] };
@@ -21,7 +22,7 @@ describe('live P2 authoritative integration', () => {
       decide: (input): Command[] => { inputs.push(input); return [train(match.state, 2)]; },
     }) });
     const match = new SharedMatch(createGame(374), undefined, controller);
-    match.state.players[2].food = 0;
+    playerFor(match.state, 2).food = 0;
     match.state.tick = 10;
     await controller.requestDecision(input(match), 10, 0);
     const refused = train(match.state, 2);
@@ -50,7 +51,7 @@ describe('live P2 authoritative integration', () => {
     const pending = new Promise<Command[]>(yes => { resolve = yes; });
     const controller = new LiveController({ createStrategy: () => ({ decide: () => pending }) });
     const match = new SharedMatch(createGame(374), undefined, controller);
-    match.state.players[2].food = match.state.rules.units.villager.cost.food;
+    playerFor(match.state, 2).food = match.state.rules.units.villager.cost.food;
     const clients: GameState[] = [1, 2].map(() => JSON.parse(JSON.stringify(match.state)));
     const follow = () => {
       const message: ReturnType<SharedMatch['advance']> = JSON.parse(JSON.stringify(match.advance()));
@@ -72,7 +73,7 @@ describe('live P2 authoritative integration', () => {
     // Failed semantic commands are omitted; the ordered batch cannot spend
     // the same food twice. Later commands see the first command's payment.
     resolve([{ ...agent, buildingId: -1 }, agent, agent]); await decision;
-    expect(match.state.players[2].food).toBe(clients[0].players[2].food);
+    expect(playerFor(match.state, 2).food).toBe(playerFor(clients[0], 2).food);
     expect(follow().commands).toEqual([agent]);
     expect(reject).not.toHaveBeenCalled();
     for (let i = 6; i < 520; i++) follow();

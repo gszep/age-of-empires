@@ -10,6 +10,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { SharedMatch } from '../shared/match';
 import { contextCursor } from '../view/cursors';
 import type { Command, Entity, EntityKind, GameState, PlayerId } from './types';
+import { playerFor } from './army-teams';
 
 const modes: [string, GameRules][] = [['fallback', FALLBACK_RULES]];
 const path = process.env.SPECIALIST_CONTENT ?? 'public/imported/aoe2/manifest.json';
@@ -25,7 +26,7 @@ function fixture(rules: GameRules) {
   const state = createGame(161, structuredClone(rules));
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const player of [1, 2] as const) Object.assign(state.players[player], { age: 2, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+  for (const player of [1, 2] as const) Object.assign(playerFor(state, player), { age: 2, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
   activateAutomaticTechnologies(state);
   const put = (kind: EntityKind, x = 50.5, y = 50.5, owner: PlayerId = 1): Entity => {
     if (kind === 'resource' || kind === 'relic') throw new Error('unit/building fixture only');
@@ -55,11 +56,11 @@ describe.each(modes)('%s specialists', (_mode, rules) => {
     const { state, put } = fixture(rules);
     const rule = state.rules.units[kind];
     const producer = put(rule.trainedAt);
-    const before = state.players[1].gold;
+    const before = playerFor(state, 1).gold;
     const command = { kind: 'train', player: 1, buildingId: producer.id, unit: kind } as const;
     expect(validateCommand(command)).toBe(true);
     expect(applyCommand(state, command).ok).toBe(true);
-    expect(state.players[1].gold).toBe(before - rule.cost.gold);
+    expect(playerFor(state, 1).gold).toBe(before - rule.cost.gold);
     until(state, () => state.entities.some(e => e.kind === kind));
     updateVisibility(state);
     expect(validateObservation(observe(state, 1))).toBe(true);
@@ -272,8 +273,8 @@ describe.each(modes)('%s specialists', (_mode, rules) => {
     state.rules.units['battering-ram'].datId = 35;
     state.rules.civilization.unavailable.units.push(1258);
     const workshop = put('siege-workshop');
-    const gold = state.players[1].gold;
+    const gold = playerFor(state, 1).gold;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: workshop.id, unit: 'battering-ram' }).ok).toBe(false);
-    expect(state.players[1].gold).toBe(gold);
+    expect(playerFor(state, 1).gold).toBe(gold);
   });
 });

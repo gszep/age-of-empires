@@ -11,7 +11,7 @@
  */
 
 import { AGE_NAMES } from '../sim/data';
-import { occupiedSeats } from '../sim/army-teams';
+import { occupiedSeats, playerFor } from '../sim/army-teams';
 import { rulesForPlayer } from '../sim/civilizations';
 import type { GameState, PlayerId } from '../sim/types';
 import { defeatedSeats } from './cues';
@@ -113,7 +113,7 @@ export class MatchEventFeedTracker {
     }
 
     // 2. Own technology research completions ONLY (never inspect enemy tech!).
-    const own = state.players[viewer];
+    const own = playerFor(state, viewer);
     if (own) {
       const rules = rulesForPlayer(state, viewer);
       for (const techKey of own.researched) {
@@ -164,7 +164,7 @@ export class MatchEventFeedTracker {
     for (const seat of seats) {
       this.knownAges.set(seat, state.players[seat]?.age ?? 0);
     }
-    const own = state.players[viewer];
+    const own = playerFor(state, viewer);
     if (own) {
       for (const techKey of own.researched) this.knownOwnResearched.add(techKey);
     }

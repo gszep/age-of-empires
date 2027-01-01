@@ -5,6 +5,7 @@ import { FALLBACK_RULES } from './data';
 import { createGame, placementLegal, stepGame } from './game';
 import { buildNavGrid, findPath } from './nav';
 import type { Entity, GameState, PlayerId } from './types';
+import { visibilityFor } from './army-teams';
 
 const CIV = FALLBACK_RULES.civilization.key;
 
@@ -61,9 +62,9 @@ function assertHistoricalCoopInvariants(
   // Allied vision: Team 1 seats share live visibility of each other's TCs,
   // while Team 2's TC starts hidden in fog.
   const tileOf = (e: Entity) => Math.floor(e.position.y) * state.width + Math.floor(e.position.x);
-  expect(state.visibility[1].visible[tileOf(townCenterOf(state, 2))]).toBe(1);
-  expect(state.visibility[2].visible[tileOf(townCenterOf(state, 1))]).toBe(1);
-  expect(state.visibility[1].visible[tileOf(townCenterOf(state, 3))]).toBe(0);
+  expect(visibilityFor(state, 1).visible[tileOf(townCenterOf(state, 2))]).toBe(1);
+  expect(visibilityFor(state, 2).visible[tileOf(townCenterOf(state, 1))]).toBe(1);
+  expect(visibilityFor(state, 1).visible[tileOf(townCenterOf(state, 3))]).toBe(0);
 
   // Fair opening resources near every TC: food (berries/sheep), wood, gold, stone.
   for (const seat of seats) {

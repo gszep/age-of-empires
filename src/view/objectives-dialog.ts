@@ -1,4 +1,4 @@
-import { sameSide, seatValue } from '../sim/army-teams';
+import { sameSide, seatValue, visibilityFor } from '../sim/army-teams';
 import { evaluateScenarioObjectives, type HistoricalScenarioId } from '../sim/historical-scenarios';
 import { WONDER_YEARS } from '../sim/wonder';
 import type { PlayerId, ReadonlyGameState, SeatMap } from '../sim/types';
@@ -113,7 +113,7 @@ export function buildObjectivesBriefing(
 
   // Own Monastery Relics: show only when the local player holds relics or has
   // explored/seen a relic on the map (zero hidden enemy fog peeking).
-  const vis = state.visibility[player];
+  const vis = visibilityFor(state, player);
   let ownRelics = 0;
   let knownRelicExists = false;
   for (const e of state.entities) {

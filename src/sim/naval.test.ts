@@ -7,6 +7,7 @@ import {
 import { isOpenWater } from './mapgen';
 import { chooseAnimation } from '../view/sprites';
 import type { Entity, GameState, Point } from './types';
+import { playerFor } from './army-teams';
 
 /** An Islands board with player 1's villagers and town center to hand. */
 const islands = (seed = 2): GameState => createGame(seed, FALLBACK_RULES, undefined, 'islands');
@@ -40,7 +41,7 @@ function dockSpot(state: GameState): Point {
 
 /** A finished dock on the home shore, with the wood to pay for it. */
 function dockFor(state: GameState): Entity {
-  state.players[1].wood = 1000;
+  playerFor(state, 1).wood = 1000;
   const villager = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
   const at = dockSpot(state);
   expect(applyCommand(state, {
@@ -86,7 +87,7 @@ describe('W4, the dock', () => {
   it('is built by a villager and trains a fishing ship that appears on the water', () => {
     const state = islands();
     const dock = dockFor(state);
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'fishing-ship' })).toEqual({ ok: true });
     let ship: Entity | undefined;
     for (let i = 0; i < 2000 && !ship; i++) {
@@ -144,7 +145,7 @@ describe('W5, the fishing ship and the fish', () => {
   ))('works $kind ($mode) to exhaustion, banks the food at the dock, and never leaves the water', ({ kind, rules }) => {
     const state = createGame(2, rules, undefined, 'islands');
     const dock = dockFor(state);
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'fishing-ship' });
     let ship: Entity | undefined;
     for (let i = 0; i < 2000 && !ship; i++) {
@@ -170,11 +171,11 @@ describe('W5, the fishing ship and the fish', () => {
       kind: 'order', player: 1, entityIds: [ship!.id], target: fish.position, targetId: fish.id,
     })).toEqual({ ok: true });
     expect(ship!.order).toEqual({ kind: 'gather', targetId: fish.id });
-    const foodBefore = state.players[1].food;
+    const foodBefore = playerFor(state, 1).food;
     let banked = 0;
     for (let i = 0; i < 12_000 && banked < 20; i++) {
       stepGame(state);
-      banked = state.players[1].food - foodBefore;
+      banked = playerFor(state, 1).food - foodBefore;
       expect(isOpenWater(tileAt(state, ship!.position)), `tick ${i}: ship on ${tileAt(state, ship!.position)}`).toBe(true);
     }
     // Two trips of a fifteen-hold bank the twenty; the second trip may
@@ -211,9 +212,9 @@ describe('W5, the fishing ship and the fish', () => {
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id], target: fish.position, targetId: fish.id,
     })).toEqual({ ok: true });
-    const foodBefore = state.players[1].food;
+    const foodBefore = playerFor(state, 1).food;
     let worked = false;
-    for (let i = 0; i < 6000 && state.players[1].food - foodBefore < 5; i++) {
+    for (let i = 0; i < 6000 && playerFor(state, 1).food - foodBefore < 5; i++) {
       stepGame(state);
       // Once the fish is spent the villager carries on to the nearest food,
       // which may be a bush; only the fish itself is the fisherman's work.
@@ -226,7 +227,7 @@ describe('W5, the fishing ship and the fish', () => {
     expect(worked).toBe(true);
     // The five off the fish, plus whatever the bush after it filled the
     // basket with before the walk home.
-    expect(state.players[1].food - foodBefore).toBeGreaterThanOrEqual(5);
+    expect(playerFor(state, 1).food - foodBefore).toBeGreaterThanOrEqual(5);
     expect(state.entities.find(e => e.id === fish.id)?.amount ?? 0).toBe(0);
   });
 });

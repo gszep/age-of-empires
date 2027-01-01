@@ -6,6 +6,7 @@ import { SharedMatch } from '../shared/match';
 import { validateCommand, validateObservation } from '../protocol/validate';
 import { observe } from './observe';
 import { updateVisibility } from './visibility';
+import { playerFor } from './army-teams';
 
 it('refuses disabled profile selection before replacing a shared match', () => {
   const rules = structuredClone(FALLBACK_RULES);
@@ -27,7 +28,7 @@ describe.skipIf(!manifest?.civilizations?.franks)('owned Briton / Frank roster',
     const state = createGame(122, rules, { 1: civ, 2: 'britons' });
     state.entities = state.entities.filter(e => e.owner !== 0);
     state.terrain.fill(0); state.elevation.fill(0);
-    Object.assign(state.players[1], { age: 2, wood: 5000, gold: 5000 });
+    Object.assign(playerFor(state, 1), { age: 2, wood: 5000, gold: 5000 });
     const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     worker.position = { x: 40, y: 39 };
     const b = (civ === 'franks' ? rules.civilizations!.franks : rules).buildings['siege-workshop'];
@@ -55,7 +56,7 @@ describe.skipIf(!manifest?.civilizations?.franks)('owned Briton / Frank roster',
     state.entities = state.entities.filter(entity => entity.owner !== 0);
     state.terrain.fill(0); state.elevation.fill(0);
     for (const owner of [1, 2] as const) {
-      Object.assign(state.players[owner], { age: 3, wood: 5000, food: 5000, gold: 5000, stone: 5000 });
+      Object.assign(playerFor(state, owner), { age: 3, wood: 5000, food: 5000, gold: 5000, stone: 5000 });
       const castle = { id: state.nextId++, kind: 'castle' as const, owner,
         position: { x: owner * 25, y: 40 }, hp: 4800, maxHp: 4800, radius: 2,
         activity: 'idle' as const, order: { kind: 'idle' as const } };
@@ -63,12 +64,12 @@ describe.skipIf(!manifest?.civilizations?.franks)('owned Briton / Frank roster',
       const allowed = trainableUnitsAt(state, owner, 'castle');
       expect(allowed.includes('longbowman')).toBe(owner === 1);
       expect(allowed.includes('dat-unit-281')).toBe(owner === 2);
-      const gold = state.players[owner].gold;
+      const gold = playerFor(state, owner).gold;
       expect(validateCommand({ kind: 'train', player: owner, buildingId: castle.id, unit: 'dat-unit-281' })).toBe(true);
       expect(applyCommand(state, { kind: 'train', player: owner, buildingId: castle.id, unit: 'dat-unit-999999' }).ok).toBe(false);
       expect(applyCommand(state, { kind: 'train', player: owner, buildingId: castle.id,
         unit: owner === 1 ? 'dat-unit-281' : 'longbowman' }).ok).toBe(false);
-      expect(state.players[owner].gold).toBe(gold);
+      expect(playerFor(state, owner).gold).toBe(gold);
       if (owner === 2) expect(applyCommand(state, { kind: 'train', player: owner, buildingId: castle.id,
         unit: 'dat-unit-281' }).ok).toBe(true);
     }
@@ -86,6 +87,6 @@ describe.skipIf(!manifest?.civilizations?.franks)('owned Briton / Frank roster',
     expect(validateObservation(observe(state, 2))).toBe(true);
     const match = new SharedMatch(JSON.parse(JSON.stringify(state)));
     match.restart(123, 'arabia');
-    expect(match.state.players[2].civilization).toBe('franks');
+    expect(playerFor(match.state, 2).civilization).toBe('franks');
   });
 });

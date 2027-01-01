@@ -207,7 +207,7 @@ export function observe(state: GameState, player: PlayerId): SimulationObservati
     version: PROTOCOL_VERSION,
     // Every occupied seat, ascending: legacy observations still carry
     // exactly seats 1 and 2; an army match (#374) scores all its seats.
-    scores: seatRecords(seats, seat => allScores[seat].total),
+    scores: seatRecords(seats, seat => seatValue(allScores, seat).total),
     mode: state.mode ?? 'random-map',
     time: Math.round(state.tick * TICK_SECONDS * 100) / 100,
     player,

@@ -3,6 +3,7 @@ import { elevationAt, elevationDamageMultiplier } from './elevation';
 import { addNode, applyCommand, computeDamage, createGame, stepGame } from './game';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
 import { updateVisibility } from './visibility';
+import { playerFor } from './army-teams';
 
 const BASE_BATTLEFIELD: GameState = (() => {
   const state = createGame(324);
@@ -66,8 +67,8 @@ function enableBallistics(state: GameState, owner: 1 | 2): void {
     ...state.rules.technologies.loom,
     effects: [{ unit: 'arrow', attribute: 'leadsTarget', operation: 'set', amount: 1 }],
   };
-  if (!state.players[owner].researched.includes('ballistics')) {
-    state.players[owner].researched.push('ballistics');
+  if (!playerFor(state, owner).researched.includes('ballistics')) {
+    playerFor(state, owner).researched.push('ballistics');
   }
 }
 
@@ -255,7 +256,7 @@ describe('Ballistics target-velocity lead prediction and projectile edge safety'
       target: { ...doomed.position }, targetId: doomed.id,
     }).ok).toBe(true);
     stepUntil(state, () => doomed.dead);
-    const killedScoreAfterFirstDeath = state.players[1].scoreKilledValue ?? 0;
+    const killedScoreAfterFirstDeath = playerFor(state, 1).scoreKilledValue ?? 0;
     expect(killedScoreAfterFirstDeath).toBeGreaterThan(0);
 
     // Place a living enemy directly on `aimedAt` while the arrow is still in flight:
@@ -263,7 +264,7 @@ describe('Ballistics target-velocity lead prediction and projectile edge safety'
     // Advance until the in-flight arrow lands at `aim`: `doomed` is not killed a
     // second time, and the living bystander standing on `aim` absorbs the arrow.
     stepUntil(state, () => state.projectiles.length === 0);
-    expect(state.players[1].scoreKilledValue).toBe(killedScoreAfterFirstDeath);
+    expect(playerFor(state, 1).scoreKilledValue).toBe(killedScoreAfterFirstDeath);
     expect(bystanderAtLanding.hp).toBeLessThan(bystanderAtLanding.maxHp);
 
     // Zero-speed projectile with Ballistics active resolves cleanly on the next
@@ -330,7 +331,7 @@ describe('Mangonel / Onager / Trebuchet splash area damage safety', () => {
     expect(primary.dead).toBe(true);
     expect(splashVictim.dead).toBe(true);
     // Exactly 2 enemy militia killed -> credited once each, never double-counted.
-    expect(state.players[1].scoreKilledValue).toBe(militiaValue * 2);
+    expect(playerFor(state, 1).scoreKilledValue).toBe(militiaValue * 2);
     expect(uphillHouse.hp).toBeLessThan(uphillHouse.maxHp);
     expect(friendlyBystander.hp).toBeLessThan(friendlyBystander.maxHp);
     expect(tree.amount).toBeGreaterThan(0);
@@ -342,13 +343,13 @@ describe('Mangonel / Onager / Trebuchet splash area damage safety', () => {
     const onager = spawnUnit(state, 'onager', 1, 40.5, 42.5);
     state.rules.units.onager.abilityFlags = 8;
     state.rules.units.onager.accuracyPercent = 100;
-    const woodBefore = state.players[1].wood;
+    const woodBefore = playerFor(state, 1).wood;
     expect(applyCommand(state, {
       kind: 'attack-ground', player: 1, entityIds: [onager.id],
       target: { ...tree.position },
     }).ok).toBe(true);
     stepUntil(state, () => (tree.amount ?? 0) === 0 || tree.dead === true, 400);
-    expect(state.players[1].wood).toBe(woodBefore);
+    expect(playerFor(state, 1).wood).toBe(woodBefore);
     expect(gold.amount).toBeGreaterThan(0);
     expect(relic.hp).toBe(1);
   });

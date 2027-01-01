@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import puppeteer from 'puppeteer';
 import { FALLBACK_RULES, rulesFromManifest, type ContentManifest } from '../../src/sim/data';
 import { applyCommand, createGame, stepGame } from '../../src/sim/game';
+import { playerFor } from '../../src/sim/army-teams';
 import type { Entity } from '../../src/sim/types';
 
 const ROOT = join(import.meta.dirname, '../..');
@@ -23,7 +24,7 @@ const rules = existsSync(MANIFEST)
   : FALLBACK_RULES;
 
 const state = createGame(11, rules);
-state.players[1].age = 3;
+playerFor(state, 1).age = 3;
 const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
 const put = (kind: Entity['kind'], owner: 1 | 2, dx: number, dy: number, hp = 0) => {
   const r = (rules.buildings as Record<string, { hp: number; radius: number }>)[kind]

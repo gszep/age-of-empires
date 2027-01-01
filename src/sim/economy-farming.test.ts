@@ -5,6 +5,7 @@ import { applyCommand, createGame, farmFoodAmountFor, placementLegal, rulesForPl
 import type { Entity, GameState } from './types';
 import { importedRules, run, villagerOf, freeSpot } from './test-helpers/economy';
 import { trySoloLaunch } from '../launch-game';
+import { playerFor } from './army-teams';
 
 /** A completed Mill (or Inca Settlement) satisfies the farm prerequisite (#405). */
 function ensureMill(state: GameState, owner: 1 | 2 = 1): Entity {
@@ -54,9 +55,9 @@ describe('the mill technologies', () => {
   it.skipIf(!importedRules)('adds the DAT\'s food to every farm sown after it', () => {
     const state = createGame(88, importedRules);
     expect(farmFoodAmountFor(state, 1)).toBe(175);
-    state.players[1].researched.push('horse-collar');
+    playerFor(state, 1).researched.push('horse-collar');
     expect(farmFoodAmountFor(state, 1)).toBe(250);
-    state.players[1].researched.push('heavy-plow');
+    playerFor(state, 1).researched.push('heavy-plow');
     expect(farmFoodAmountFor(state, 1)).toBe(375);
     // The other player has researched nothing and gets nothing.
     expect(farmFoodAmountFor(state, 2)).toBe(175);
@@ -66,8 +67,8 @@ describe('the mill technologies', () => {
     const state = createGame(89, importedRules);
     const villager = villagerOf(state);
     ensureMill(state);
-    state.players[1].wood = 500;
-    state.players[1].researched.push('horse-collar');
+    playerFor(state, 1).wood = 500;
+    playerFor(state, 1).researched.push('horse-collar');
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm',
       target: freeSpot(state, 'farm', villager.position),
@@ -81,7 +82,7 @@ describe('the mill technologies', () => {
   it.skipIf(!importedRules)('replays identically across the research', () => {
     const play = () => {
       const state = createGame(90, importedRules);
-      state.players[1].researched.push('horse-collar');
+      playerFor(state, 1).researched.push('horse-collar');
       for (let i = 0; i < 400; i++) stepGame(state);
       return checksumState(state);
     };
@@ -97,7 +98,7 @@ describe('sowing a fallow farm again', () => {
   // asked for. What it removes is the clicking, not the sixty wood.
   const millFor = (state: GameState): Entity => {
     const villager = villagerOf(state);
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     const at = freeSpot(state, 'mill', villager.position);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'mill', target: at,
@@ -111,7 +112,7 @@ describe('sowing a fallow farm again', () => {
   const nearlySpentFarm = (state: GameState): { farm: Entity; villager: Entity } => {
     const villager = villagerOf(state);
     ensureMill(state);
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm',
       target: freeSpot(state, 'farm', villager.position),
@@ -129,13 +130,13 @@ describe('sowing a fallow farm again', () => {
   it('is off until a mill is asked for it', () => {
     const state = createGame(92);
     const mill = millFor(state);
-    expect(state.players[1].autoReseedFarms).toBeFalsy();
+    expect(playerFor(state, 1).autoReseedFarms).toBeFalsy();
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(true);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(true);
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: false }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(false);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(false);
     // Only at a mill, and only at one of your own.
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: tc.id, enabled: true }).ok)
@@ -163,14 +164,14 @@ describe('sowing a fallow farm again', () => {
     applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true });
     const { farm, villager } = nearlySpentFarm(state);
     const where = { ...farm.position };
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     for (let i = 0; i < 600 && !farm.dead; i++) stepGame(state);
     expect(farm.dead).toBe(true);
     run(state, 5);
     const sown = state.entities.find(
       e => e.kind === 'farm' && !e.dead && Math.abs(e.position.x - where.x) < 0.01);
     expect(sown, 'a new farm where the old one stood').toBeDefined();
-    expect(state.players[1].wood).toBe(wood - FALLBACK_RULES.buildings.farm.cost.wood);
+    expect(playerFor(state, 1).wood).toBe(wood - FALLBACK_RULES.buildings.farm.cost.wood);
     // And the villager who emptied it is the one putting it back.
     expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
   });
@@ -181,12 +182,12 @@ describe('sowing a fallow farm again', () => {
     applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true });
     const { farm } = nearlySpentFarm(state);
     const where = { ...farm.position };
-    state.players[1].wood = FALLBACK_RULES.buildings.farm.cost.wood - 1;
+    playerFor(state, 1).wood = FALLBACK_RULES.buildings.farm.cost.wood - 1;
     for (let i = 0; i < 600 && !farm.dead; i++) stepGame(state);
     run(state, 40);
     expect(state.entities.some(
       e => e.kind === 'farm' && !e.dead && Math.abs(e.position.x - where.x) < 0.01)).toBe(false);
-    expect(state.players[1].wood).toBe(FALLBACK_RULES.buildings.farm.cost.wood - 1);
+    expect(playerFor(state, 1).wood).toBe(FALLBACK_RULES.buildings.farm.cost.wood - 1);
   });
 
   it('replays identically with the option on', () => {
@@ -204,7 +205,7 @@ describe('sowing a fallow farm again', () => {
   /** A finished settlement, usable for Inca reseed. */
   const settlementFor = (state: GameState): Entity => {
     const villager = villagerOf(state);
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     const at = freeSpot(state, 'settlement', villager.position);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'settlement', target: at,
@@ -218,13 +219,13 @@ describe('sowing a fallow farm again', () => {
     const state = createGame(95, importedRules, { 1: 'incas', 2: 'britons' });
     const settlement = settlementFor(state);
     expect(rulesForPlayer(state, 1).buildings.mill.buildable).toBe(false);
-    expect(state.players[1].autoReseedFarms).toBeFalsy();
+    expect(playerFor(state, 1).autoReseedFarms).toBeFalsy();
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: settlement.id, enabled: true }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(true);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(true);
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: settlement.id, enabled: false }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(false);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(false);
     // Other building kinds and another player's venue are rejected.
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: tc.id, enabled: true }).ok)
@@ -232,7 +233,7 @@ describe('sowing a fallow farm again', () => {
     expect(applyCommand(state, { kind: 'reseed', player: 2, buildingId: settlement.id, enabled: true }).ok)
       .toBe(false);
     // Under-construction settlement is rejected.
-    state.players[1].wood = 1000;
+    playerFor(state, 1).wood = 1000;
     const villager = villagerOf(state);
     const at = freeSpot(state, 'settlement', villager.position);
     expect(applyCommand(state, {
@@ -245,8 +246,8 @@ describe('sowing a fallow farm again', () => {
     settlement.dead = true;
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: settlement.id, enabled: true }).ok)
       .toBe(false);
-    expect(state.players[1].autoReseedFarms).toBe(false);
-    expect(state.players[2].autoReseedFarms).toBeFalsy();
+    expect(playerFor(state, 1).autoReseedFarms).toBe(false);
+    expect(playerFor(state, 2).autoReseedFarms).toBeFalsy();
   });
 
   it.skipIf(!importedRules)('a fallow farm is re-sown after reseeding is enabled at a Settlement', () => {
@@ -256,7 +257,7 @@ describe('sowing a fallow farm again', () => {
       .toEqual({ ok: true });
     const { farm, villager } = nearlySpentFarm(state);
     const where = { ...farm.position };
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     for (let i = 0; i < 600 && !farm.dead; i++) stepGame(state);
     expect(farm.dead).toBe(true);
     run(state, 5);
@@ -264,7 +265,7 @@ describe('sowing a fallow farm again', () => {
       e => e.kind === 'farm' && e.owner === 1 && !e.dead
         && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01);
     expect(sown, 'a new farm where the old one stood').toBeDefined();
-    expect(state.players[1].wood).toBe(wood - rulesForPlayer(state, 1).buildings.farm.cost.wood);
+    expect(playerFor(state, 1).wood).toBe(wood - rulesForPlayer(state, 1).buildings.farm.cost.wood);
     expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
   });
 });
@@ -274,7 +275,7 @@ describe('farms', () => {
     const state = createGame();
     const villager = villagerOf(state);
     ensureMill(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: freeSpot(state, 'farm', villager.position),
     })).toEqual({ ok: true });
@@ -300,7 +301,7 @@ describe('farms', () => {
     const state = createGame(393);
     const villager = villagerOf(state);
     ensureMill(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     const spot = freeSpot(state, 'farm', villager.position);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: spot,
@@ -338,16 +339,16 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const launched = trySoloLaunch({ map: 'arabia', seed }, FALLBACK_RULES, message => {
       throw new Error(`unexpected launch error: ${message}`);
     })!;
-    expect(launched.state.players[1].autoReseedFarms).toBe(true);
-    expect(launched.state.players[2].autoReseedFarms).toBeUndefined();
+    expect(playerFor(launched.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(launched.state, 2).autoReseedFarms).toBeUndefined();
     return launched.state;
   };
 
   const buildCompleteFarm = (state: GameState, villager: Entity, around = villager.position): Entity => {
     ensureMill(state);
-    const woodBefore = state.players[1].wood;
+    const woodBefore = playerFor(state, 1).wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
-    if (state.players[1].wood < price) state.players[1].wood = price;
+    if (playerFor(state, 1).wood < price) playerFor(state, 1).wood = price;
     const target = freeSpot(state, 'farm', around);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target,
@@ -355,20 +356,20 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const farm = state.entities.filter(e => e.kind === 'farm' && e.owner === 1 && !e.dead).at(-1)!;
     for (let i = 0; i < 4000 && farm.buildProgress !== undefined; i++) stepGame(state);
     expect(farm.buildProgress).toBeUndefined();
-    state.players[1].wood = woodBefore;
+    playerFor(state, 1).wood = woodBefore;
     return farm;
   };
 
   const buildCompleteMill = (state: GameState, villager: Entity): Entity => {
-    const woodBefore = state.players[1].wood;
-    state.players[1].wood = Math.max(woodBefore, 500);
+    const woodBefore = playerFor(state, 1).wood;
+    playerFor(state, 1).wood = Math.max(woodBefore, 500);
     const target = freeSpot(state, 'mill', villager.position);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'mill', target,
     })).toEqual({ ok: true });
     const mill = state.entities.find(e => e.kind === 'mill' && e.owner === 1 && !e.dead)!;
     mill.buildProgress = undefined;
-    state.players[1].wood = woodBefore;
+    playerFor(state, 1).wood = woodBefore;
     return mill;
   };
 
@@ -379,7 +380,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const farm = buildCompleteFarm(state, villager);
     const where = { ...farm.position };
     farm.amount = 1;
-    state.players[1].wood = price;
+    playerFor(state, 1).wood = price;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
     })).toEqual({ ok: true });
@@ -390,7 +391,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
       e => e.kind === 'farm' && e.owner === 1 && !e.dead
         && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01);
     expect(sown).toHaveLength(1);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
     expect(villager.order).toEqual({ kind: 'build', targetId: sown[0].id });
   });
 
@@ -401,7 +402,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const farm = buildCompleteFarm(state, villager);
     const where = { ...farm.position };
     farm.amount = 1;
-    state.players[1].wood = price - 1;
+    playerFor(state, 1).wood = price - 1;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
     })).toEqual({ ok: true });
@@ -411,7 +412,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     expect(state.entities.some(
       e => e.kind === 'farm' && e.owner === 1 && !e.dead
         && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01)).toBe(false);
-    expect(state.players[1].wood).toBe(price - 1);
+    expect(playerFor(state, 1).wood).toBe(price - 1);
   });
 
   it('reseeds only one of two simultaneously depleting plots when wood covers one', () => {
@@ -429,7 +430,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     v2.position = { ...farm2.position };
     v1.carrying = undefined;
     v2.carrying = undefined;
-    state.players[1].wood = price;
+    playerFor(state, 1).wood = price;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [v1.id], target: farm1.position, targetId: farm1.id,
     })).toEqual({ ok: true });
@@ -448,7 +449,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const replacementFarms = state.entities.filter(
       e => e.kind === 'farm' && e.owner === 1 && !e.dead && e.id !== farm1.id && e.id !== farm2.id);
     expect(replacementFarms).toHaveLength(1);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
     const builders = [v1, v2].filter(v => v.order.kind === 'build' && v.order.targetId === replacementFarms[0].id);
     expect(builders).toHaveLength(1);
   });
@@ -460,12 +461,12 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     const mill = buildCompleteMill(state, v2);
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: false }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(false);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(false);
 
     const farm1 = buildCompleteFarm(state, v1);
     const where1 = { ...farm1.position };
     farm1.amount = 1;
-    state.players[1].wood = price * 4;
+    playerFor(state, 1).wood = price * 4;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [v1.id], target: farm1.position, targetId: farm1.id,
     })).toEqual({ ok: true });
@@ -475,16 +476,16 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     expect(state.entities.some(
       e => e.kind === 'farm' && e.owner === 1 && !e.dead
         && Math.hypot(e.position.x - where1.x, e.position.y - where1.y) < 0.01)).toBe(false);
-    expect(state.players[1].wood).toBe(price * 4);
+    expect(playerFor(state, 1).wood).toBe(price * 4);
 
     // Toggle back ON: next depleting farm reseeds and pays once.
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true }))
       .toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(true);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(true);
     const farm2 = buildCompleteFarm(state, v1);
     const where2 = { ...farm2.position };
     farm2.amount = 1;
-    state.players[1].wood = price * 4;
+    playerFor(state, 1).wood = price * 4;
     expect(applyCommand(state, {
       kind: 'order', player: 1, entityIds: [v1.id], target: farm2.position, targetId: farm2.id,
     })).toEqual({ ok: true });
@@ -495,7 +496,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
       e => e.kind === 'farm' && e.owner === 1 && !e.dead
         && Math.hypot(e.position.x - where2.x, e.position.y - where2.y) < 0.01);
     expect(sown).toHaveLength(1);
-    expect(state.players[1].wood).toBe(price * 3);
+    expect(playerFor(state, 1).wood).toBe(price * 3);
     expect(v1.order).toEqual({ kind: 'build', targetId: sown[0].id });
   });
 });
@@ -537,8 +538,8 @@ describe('the plot a farmer walked home from (#410)', () => {
    * farm in the same tick. */
   const stagedFarm = (state: GameState, where: { x: number; y: number }): { farm: Entity; villager: Entity } => {
     const villager = villagerOf(state);
-    state.players[1].wood = 1000;
-    state.players[1].autoReseedFarms = true;
+    playerFor(state, 1).wood = 1000;
+    playerFor(state, 1).autoReseedFarms = true;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: where,
     })).toEqual({ ok: true });
@@ -575,7 +576,7 @@ describe('the plot a farmer walked home from (#410)', () => {
     const where = outerSpot(state);
     completedMill(state, where);
     const { farm, villager } = stagedFarm(state, where);
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
 
     for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
@@ -591,7 +592,7 @@ describe('the plot a farmer walked home from (#410)', () => {
     let sown: Entity | undefined;
     for (let i = 0; i < 3000 && !(sown = sownAt(state, where)); i++) stepGame(state);
     expect(sown, 'the fallow plot is sown again from the remembered position').toBeDefined();
-    expect(state.players[1].wood).toBe(wood - price);
+    expect(playerFor(state, 1).wood).toBe(wood - price);
     expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
 
     for (let i = 0; i < 6000 && sown!.buildProgress !== undefined; i++) stepGame(state);
@@ -638,18 +639,18 @@ describe('the plot a farmer walked home from (#410)', () => {
     const { farm, villager } = stagedFarm(state, where);
     for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
     expect(farm.dead).toBe(true);
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
-    state.players[1].wood = price - 1;
+    playerFor(state, 1).wood = price - 1;
     run(state, 3 * 20 + 10);
     expect(state.entities.some(e => e.id === farm.id)).toBe(false);
     // The farmer walks back to its fallow field and waits there, as the
     // reference's does; when the wood arrives the plot is sown and paid once.
-    state.players[1].wood = wood;
+    playerFor(state, 1).wood = wood;
     let sown: Entity | undefined;
     for (let i = 0; i < 3000 && !(sown = sownAt(state, where)); i++) stepGame(state);
     expect(sown, 'the wait for wood ends in the reseed').toBeDefined();
-    expect(state.players[1].wood).toBe(wood - price);
+    expect(playerFor(state, 1).wood).toBe(wood - price);
     expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
   });
 
@@ -659,8 +660,8 @@ describe('the plot a farmer walked home from (#410)', () => {
     // bounded wait is the whole story.
     state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
     const villager = villagerOf(state);
-    state.players[1].autoReseedFarms = true;
-    state.players[1].wood = 0;
+    playerFor(state, 1).autoReseedFarms = true;
+    playerFor(state, 1).wood = 0;
     villager.position = { x: 30.5, y: 30.5 };
     villager.order = { kind: 'gather', targetId: 987654 };
     villager.fallowFarm = { x: 30.5, y: 30.5 };
@@ -679,8 +680,8 @@ describe('the plot a farmer walked home from (#410)', () => {
     const state = createGame(416);
     state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
     const villager = villagerOf(state);
-    state.players[1].autoReseedFarms = true;
-    state.players[1].wood = 500;
+    playerFor(state, 1).autoReseedFarms = true;
+    playerFor(state, 1).wood = 500;
     villager.position = { x: 30.5, y: 30.5 };
     villager.order = { kind: 'gather', targetId: 987655 };
     villager.fallowFarm = { x: 30.5, y: 30.5 };
@@ -689,12 +690,12 @@ describe('the plot a farmer walked home from (#410)', () => {
     state.entities.push({ id: state.nextId++, kind: 'house', owner: 1, position: { x: 30.5, y: 30.5 },
       hp: houseRules.hp, maxHp: houseRules.hp, radius: houseRules.radius, activity: 'idle', order: { kind: 'idle' } });
     completedMill(state, { x: 30.5, y: 30.5 });
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     run(state, 10);
     expect(villager.order.kind).toBe('idle');
     expect(villager.fallowFarm).toBeUndefined();
     expect(sownAt(state, { x: 30.5, y: 30.5 })).toBeUndefined();
-    expect(state.players[1].wood).toBe(wood);
+    expect(playerFor(state, 1).wood).toBe(wood);
   });
 
   it('formats up to 18 keep the in-place corpse reseed of a near farm', () => {
@@ -708,14 +709,14 @@ describe('the plot a farmer walked home from (#410)', () => {
     const where = freeSpot(state, 'farm', tc.position);
     completedMill(state, where);
     const { farm, villager } = stagedFarm(state, where);
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
     for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
     expect(farm.dead).toBe(true);
     let sown: Entity | undefined;
     for (let i = 0; i < 600 && !(sown = sownAt(state, where)); i++) stepGame(state);
     expect(sown, 'the corpse window outlasts the near banking walk').toBeDefined();
-    expect(state.players[1].wood).toBe(wood - price);
+    expect(playerFor(state, 1).wood).toBe(wood - price);
     expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
     for (let i = 0; i < 6000 && sown!.buildProgress !== undefined; i++) stepGame(state);
     expect(sown!.buildProgress).toBeUndefined();
@@ -729,9 +730,9 @@ describe('the plot a farmer walked home from (#410)', () => {
     const { farm, villager } = stagedFarm(state, where);
     for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
     expect(farm.dead).toBe(true);
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
-    state.players[1].wood = price - 1;
+    playerFor(state, 1).wood = price - 1;
     run(state, 3 * 20 + 10);
     expect(state.entities.some(e => e.id === farm.id)).toBe(false);
     // Unpayable wood has the farmer committed to the plot -- walking home
@@ -740,12 +741,12 @@ describe('the plot a farmer walked home from (#410)', () => {
     // The player switches auto-reseeding off: the memory and its retry wait
     // end, and the worker goes back to the ordinary search instead of
     // stalking an un-reseeded plot.
-    state.players[1].autoReseedFarms = false;
+    playerFor(state, 1).autoReseedFarms = false;
     for (let i = 0; i < 3000 && villager.fallowFarm !== undefined; i++) stepGame(state);
     expect(villager.fallowFarm).toBeUndefined();
     expect(villager.fallowRetryTicks).toBeUndefined();
     // Wood arriving changes nothing now: the plot was released.
-    state.players[1].wood = wood;
+    playerFor(state, 1).wood = wood;
     run(state, 200);
     expect(sownAt(state, where)).toBeUndefined();
     expect(villager.order.kind).not.toBe('build');

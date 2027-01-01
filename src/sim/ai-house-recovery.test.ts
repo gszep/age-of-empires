@@ -6,6 +6,7 @@ import { checksumState } from './checksum';
 import { validateObservation } from '../protocol/validate';
 import { PROTOCOL_VERSION } from '../protocol/types';
 import type { Entity, GameState, Point } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture() {
   const state = createGame(146);
@@ -38,7 +39,7 @@ describe('AI house completion (#146)', () => {
     expect(own.version).toBe(PROTOCOL_VERSION);
     expect(validateObservation(own)).toBe(true);
     expect(own.entities.find((e: Entity) => e.id === workers[0].id).buildTargetId).toBe(house.id);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     expect(observe(state, 2).entities.find(e => e.id === workers[0].id)).not.toHaveProperty('buildTargetId');
     applyCommand(state, { kind: 'stop', player: 1, entityIds: [workers[0].id] });
     expect(observe(state, 1).entities.find(e => e.id === workers[0].id)).not.toHaveProperty('buildTargetId');
@@ -47,11 +48,11 @@ describe('AI house completion (#146)', () => {
   it.each(['stop', 'delete'] as const)('resumes an abandoned paid house after builder %s, even with no wood', action => {
     const { state, workers, house } = fixture();
     applyCommand(state, { kind: action, player: 1, entityIds: [workers[0].id] });
-    state.players[1].wood = 0;
-    state.players[1].food = 0;
+    playerFor(state, 1).wood = 0;
+    playerFor(state, 1).food = 0;
     finishWithAi(state, [house]);
-    expect(state.players[1].populationCap).toBe(10);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).populationCap).toBe(10);
+    expect(playerFor(state, 1).wood).toBe(0);
     expect(state.entities.filter(e => e.kind === 'house')).toHaveLength(1);
   });
 
@@ -60,7 +61,7 @@ describe('AI house completion (#146)', () => {
     applyCommand(state, { kind: 'stop', player: 1, entityIds: [workers[0].id] });
     house.buildProgress = 0.9999999999999961;
     expect(observe(state, 1).entities.find(e => e.id === house.id)?.buildProgress).toBe(1);
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     finishWithAi(state, [house]);
   });
 
@@ -69,7 +70,7 @@ describe('AI house completion (#146)', () => {
     const second = build(workers[1], { x: home.position.x - 6, y: home.position.y + 4 });
     // Its builder has a long walk, passing nearer the first house en route.
     workers[1].position = { x: home.position.x + 12, y: home.position.y + 4 };
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     const commands = decide(state);
     expect(commands.filter(c => c.kind === 'order' && [house.id, second.id].includes(c.targetId ?? -1))).toEqual([]);
     finishWithAi(state, [house, second]);
@@ -82,7 +83,7 @@ describe('AI house completion (#146)', () => {
     addNode(state, 'berries', { x: home.position.x + 3, y: home.position.y });
     addNode(state, 'tree', { x: home.position.x - 3, y: home.position.y });
     stepGame(state);
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     const commands = decide(state);
     const assigned = commands.filter(c => c.kind === 'order' && [house.id, second.id].includes(c.targetId ?? -1));
     expect(assigned).toHaveLength(2);
@@ -103,7 +104,7 @@ describe('AI house completion (#146)', () => {
       position: { ...home.position }, hp: infantry.hp, maxHp: infantry.hp, radius: infantry.radius,
       activity: 'idle', order: { kind: 'idle' } });
     state.entities = state.entities.filter(e => e.owner !== 2 || e.kind === 'town-center');
-    state.visibility[1].visible.fill(1);
+    visibilityFor(state, 1).visible.fill(1);
     const commands = decide(state);
     for (const command of commands) applyCommand(state, command);
     expect(workers[1].order).toEqual({ kind: 'build', targetId: house.id });
@@ -113,7 +114,7 @@ describe('AI house completion (#146)', () => {
   it('replays resumed houses deterministically from a JSON snapshot', () => {
     const { state, workers, house } = fixture();
     applyCommand(state, { kind: 'stop', player: 1, entityIds: [workers[0].id] });
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     const replay = JSON.parse(JSON.stringify(state)) as GameState;
     finishWithAi(state, [house]);
     finishWithAi(replay, [replay.entities.find(e => e.id === house.id)!]);

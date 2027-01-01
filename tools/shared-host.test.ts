@@ -5,6 +5,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { OpenCodeClient, type OpenCodeTransport } from '../src/headless/opencode-client';
+import { playerFor } from '../src/sim/army-teams';
 import { LiveCanaryPeer, until } from '../src/shared/live-canary-harness';
 import { SHARED_VERSION } from '../src/shared/protocol';
 import { startSharedHost } from './shared-host.mts';
@@ -206,7 +207,7 @@ it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with 
   revoked = mode === 'before join';
   const p1 = await host.connect(1);
   const snapshot = await p1.request(join, 'snapshot');
-  expect(snapshot.state.players[2].civilization).toBe('britons');
+  expect(playerFor(snapshot.state, 2).civilization).toBe('britons');
   if (!revoked) {
     await until('Grove strategic review', () => generateText.mock.calls.length === 1);
     const [{ prompt, model }] = generateText.mock.calls[0];

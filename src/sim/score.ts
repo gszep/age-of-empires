@@ -2,7 +2,7 @@
  * This is inferred, not calibrated against the native DE score table. */
 import { isBuilding, isUnit, type Cost } from './data';
 import { buildingRulesForEntity, unitRulesForEntity } from './rules';
-import type { DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState } from './types';
+import type { DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, SeatMap } from './types';
 import { hasSeat, occupiedSeats, seatRecords, seatValue } from './army-teams';
 import { getSpatialEntities } from './visibility';
 
@@ -21,7 +21,7 @@ export function teamScores(state: ReadonlyGameState): Partial<Record<number, num
   if (state.armies) {
     const scores = calculateAllScores(state);
     for (const { id, team } of state.armies.seats) {
-      totals[team] = (totals[team] ?? 0) + scores[id].total;
+      totals[team] = (totals[team] ?? 0) + seatValue(scores, id).total;
     }
   }
   return totals;
@@ -96,7 +96,7 @@ export function calculateScore(state: ReadonlyGameState, player: PlayerId): Scor
 /** Single-pass multi-seat scoring (#386): visits the world entity list once in
  * exact depth-first order so every seat's IEEE-754 accumulator sequence is
  * bit-for-bit identical to calling `calculateScore(state, seat)` individually. */
-export function calculateAllScores(state: ReadonlyGameState): Record<PlayerId, ScoreBreakdown> {
+export function calculateAllScores(state: ReadonlyGameState): SeatMap<ScoreBreakdown> {
   const seats = occupiedSeats(state);
   const economy: Partial<Record<PlayerId, number>> = {};
   const society: Partial<Record<PlayerId, number>> = {};

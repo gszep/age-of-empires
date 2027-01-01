@@ -11,10 +11,11 @@ import { buildNavGrid, distance, isBlocked, tileOf } from './nav';
 import { rulesForPlayer } from './civilizations';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
 import type { Entity, GameState, PlayerId, Point, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function exploredCount(state: GameState, player: PlayerId = 1): number {
   let count = 0;
-  for (const cell of state.visibility[player].explored) count += cell;
+  for (const cell of visibilityFor(state, player).explored) count += cell;
   return count;
 }
 
@@ -81,7 +82,7 @@ describe('Auto Scout (#387)', () => {
       expect(observedOwn.activity).toBe('moving');
 
       // Make P1's scout visible to P2 and verify order/activity stay private.
-      state.visibility[2].visible.fill(1);
+      visibilityFor(state, 2).visible.fill(1);
       const enemyObs = observe(state, 2);
       expect(validateObservation(enemyObs), explain(validateObservation)).toBe(true);
       const observedByEnemy = enemyObs.entities.find(e => e.id === scout.id)!;
@@ -179,7 +180,7 @@ describe('Auto Scout (#387)', () => {
       for (let y = 0; y < state.height; y++) {
         for (let x = 0; x < state.width; x++) {
           if (Math.hypot(x + 0.5 - scout.position.x, y + 0.5 - scout.position.y) > 10) {
-            state.visibility[1].explored[y * state.width + x] = 1;
+            visibilityFor(state, 1).explored[y * state.width + x] = 1;
           }
         }
       }
@@ -209,9 +210,9 @@ describe('Auto Scout (#387)', () => {
   describe('eligible units, trained scouts and multi-unit selection', () => {
     it('works on a freshly trained Scout Cavalry, Light Cavalry, and Inca Champi Scout', () => {
       const state = createGame(7);
-      state.players[1].age = 2;
-      state.players[1].food = 1000;
-      state.players[1].wood = 1000;
+      playerFor(state, 1).age = 2;
+      playerFor(state, 1).food = 1000;
+      playerFor(state, 1).wood = 1000;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       const stablePos = findPassableTileNear(state, tc.position, 4, 8, 1);
       const stableRules = state.rules.buildings.stable;
@@ -428,7 +429,7 @@ describe('Auto Scout (#387)', () => {
       for (let y = 0; y < b.height; y++) {
         for (let x = 0; x < b.width; x++) {
           const idx = y * b.width + x;
-          if (b.visibility[1].explored[idx] === 1) continue;
+          if (visibilityFor(b, 1).explored[idx] === 1) continue;
           const distFromScout = Math.hypot(x + 0.5 - scoutOf(b, 1).position.x, y + 0.5 - scoutOf(b, 1).position.y);
           if (distFromScout > 25) {
             unseenIds.push(idx);
@@ -467,7 +468,7 @@ describe('Auto Scout (#387)', () => {
     it('stops cleanly when already fully explored or when an enclosed pocket is finished', () => {
       // Case 1: Map already 100% explored -> stays idle immediately.
       const full = createGame(7);
-      full.visibility[1].explored.fill(1);
+      visibilityFor(full, 1).explored.fill(1);
       const fullScout = scoutOf(full, 1);
       expect(applyCommand(full, { kind: 'auto-scout', player: 1, entityIds: [fullScout.id] })).toEqual({ ok: true });
       expect(fullScout.order.kind).toBe('idle');
@@ -489,8 +490,8 @@ describe('Auto Scout (#387)', () => {
       tc1.position = { x: cx + 0.5, y: cy + 0.5 };
       scout.position = { x: cx + 2.5, y: cy + 0.5 };
       // Re-zero P1 exploration and re-seed from current positions.
-      boxed.visibility[1].explored.fill(0);
-      boxed.visibility[1].memory = {};
+      visibilityFor(boxed, 1).explored.fill(0);
+      visibilityFor(boxed, 1).memory = {};
       const wallRules = boxed.rules.buildings['palisade-wall'];
       const r = 8;
       for (let d = -r; d <= r; d++) {

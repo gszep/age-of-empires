@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { skinRoll } from '../../src/view/skins.ts';
+import { playerFor } from '../../src/sim/army-teams';
 import { createCompactDarkAgeBoard, runEarnedFeudalAudit } from './earned-age.mjs';
 import {
   CANONICAL_CAPTURE_SPECS,
@@ -565,7 +566,7 @@ describe('earned Dark -> Feudal progression and #371 single-tick jump audit', ()
 
   it('earns Feudal Age from real starting resources with 0 single-tick >0.20-tile jumps', () => {
     const board = structuredClone(templateBoard);
-    expect(board.players[1]).toMatchObject({ age: 0, food: 200, wood: 200, gold: 100, stone: 0 });
+    expect(playerFor(board, 1)).toMatchObject({ age: 0, food: 200, wood: 200, gold: 100, stone: 0 });
 
     const audit = runEarnedFeudalAudit(board, { maxTicks: 16000, decideEveryTicks: 30 });
     expect(audit.progressionDetail).toContain('reached age 1');
@@ -601,7 +602,7 @@ describe('earned Dark -> Feudal progression and #371 single-tick jump audit', ()
     const cheatedAudit = runEarnedFeudalAudit(cheated, {
       maxTicks: 40,
       driver(state) {
-        if (state.tick === 0) state.players[1].food += 500;
+        if (state.tick === 0) playerFor(state, 1).food += 500;
         return [];
       },
     });

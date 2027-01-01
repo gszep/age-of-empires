@@ -19,6 +19,7 @@ import { contextTargets, pickTarget } from './selection';
 import { createCueWatcher, pollCues, RESEED_GRACE } from './cues';
 import { fillScatter } from './scatter';
 import { fakeAssets } from './test-helpers/sprite-assets';
+import { playerFor, visibilityFor } from '../sim/army-teams';
 
 function farmAssets(withDeadTerrain = false) {
   const assets = fakeAssets();
@@ -56,8 +57,8 @@ function flatBoard(seed = 393): GameState {
       hp: rules.hp, maxHp: rules.hp, radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
     });
   }
-  state.players[1].wood = 1000;
-  state.players[2].wood = 1000;
+  playerFor(state, 1).wood = 1000;
+  playerFor(state, 2).wood = 1000;
   updateVisibility(state);
   return state;
 }
@@ -221,7 +222,7 @@ describe('spent / fallow farm rendering (#393)', () => {
     // Auto-reseed WITH wood: replacement farm foundation clears the fallow plot immediately
     // and never resurrects even if the new foundation is later deleted.
     const funded = flatBoard(396);
-    funded.players[1].autoReseedFarms = true;
+    playerFor(funded, 1).autoReseedFarms = true;
     const { farm: oldFarm } = buildNearlySpentFarm(funded, 1);
     const tracker = new FallowFarmTracker();
     const cueWatcher = createCueWatcher();
@@ -251,9 +252,9 @@ describe('spent / fallow farm rendering (#393)', () => {
 
     // Auto-reseed WITHOUT enough wood: stays fallow AND farm_depleted cue still fires!
     const broke = flatBoard(397);
-    broke.players[1].autoReseedFarms = true;
+    playerFor(broke, 1).autoReseedFarms = true;
     const { farm: unseeded } = buildNearlySpentFarm(broke, 1);
-    broke.players[1].wood = FALLBACK_RULES.buildings.farm.cost.wood - 1;
+    playerFor(broke, 1).wood = FALLBACK_RULES.buildings.farm.cost.wood - 1;
     const brokeTracker = new FallowFarmTracker();
     const brokeCues = createCueWatcher();
     pollCues(brokeCues, broke, 1, gameTimeSeconds(broke));
@@ -301,7 +302,7 @@ describe('spent / fallow farm rendering (#393)', () => {
 
     // 1) Enemy farm in unexplored dark depletes -> Player 1 sees NOTHING.
     const idx = Math.floor(enemyFarm.position.y) * state.width + Math.floor(enemyFarm.position.x);
-    expect(state.visibility[1].explored[idx]).toBe(0);
+    expect(visibilityFor(state, 1).explored[idx]).toBe(0);
     for (let i = 0; i < 400 && !enemyFarm.dead; i++) stepGame(state);
     expect(enemyFarm.dead).toBe(true);
     expect(p1Tracker.sync(state, 1, false, gameTimeSeconds(state))).toEqual([]);
@@ -320,7 +321,7 @@ describe('spent / fallow farm rendering (#393)', () => {
     };
     state2.entities.push(scout);
     updateVisibility(state2);
-    expect(state2.visibility[1].memory[scoutedFarm.id]).toBeDefined();
+    expect(visibilityFor(state2, 1).memory[scoutedFarm.id]).toBeDefined();
 
     // Scout walks far away so the enemy farm is explored-but-unseen in fog.
     scout.position = { x: 2, y: 2 };
@@ -328,7 +329,7 @@ describe('spent / fallow farm rendering (#393)', () => {
     const p1FogTracker = new FallowFarmTracker();
     for (let i = 0; i < 400 && !scoutedFarm.dead; i++) stepGame(state2);
     expect(scoutedFarm.dead).toBe(true);
-    expect(state2.visibility[1].memory[scoutedFarm.id]).toBeDefined();
+    expect(visibilityFor(state2, 1).memory[scoutedFarm.id]).toBeDefined();
     expect(p1FogTracker.sync(state2, 1, false, gameTimeSeconds(state2))).toEqual([]);
 
     // 3) Enemy farm depletes IN SIGHT of scout -> recorded -> scout walks away (stays visible

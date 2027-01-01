@@ -21,6 +21,7 @@ import { SharedMatch } from './match';
 import { sharedMatchPlugin, type SharedLiveOptions } from './server';
 import { SharedClient, connectSharedMatch } from './client';
 import { LiveCanaryPeer, until } from './live-canary-harness';
+import { playerFor } from '../sim/army-teams';
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -262,8 +263,8 @@ describe('agents=2 dual-seat OpenCode wiring and spectator mode (#352)', () => {
 
       // Restart preserves 0-human-seat checksum parity (autoReseedFarms undefined on both seats).
       match.restart(77, 'arabia');
-      expect(match.state.players[1].autoReseedFarms).toBeUndefined();
-      expect(match.state.players[2].autoReseedFarms).toBeUndefined();
+      expect(playerFor(match.state, 1).autoReseedFarms).toBeUndefined();
+      expect(playerFor(match.state, 2).autoReseedFarms).toBeUndefined();
       expect(checksumState(match.state)).toBe(checksumState(createGame(77)));
     } finally {
       c1.stop();
@@ -344,8 +345,8 @@ describe('agents=2 dual-seat OpenCode wiring and spectator mode (#352)', () => {
     // Connect a spectator socket and verify live model-vs-model execution + read-only command refusal.
     const spectator = await host.connectRaw('?spectator=1');
     const snap = await spectator.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-    expect(snap.state.players[1].autoReseedFarms).toBeUndefined();
-    expect(snap.state.players[2].autoReseedFarms).toBeUndefined();
+    expect(playerFor(snap.state, 1).autoReseedFarms).toBeUndefined();
+    expect(playerFor(snap.state, 2).autoReseedFarms).toBeUndefined();
 
     // Hostile spectator command over raw WebSocket is refused by server.
     const tc1 = snap.state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.id;

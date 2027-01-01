@@ -16,6 +16,7 @@ import { validMatchSetup } from '../match-setup';
 import { buildNavGrid, findPath } from './nav';
 import { cachedGame } from './test-helpers/game-cache';
 import type { Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 // Recorded starts, replayed to later callers (src/sim/test-helpers/game-cache):
 // - black-forest generation labels 0–2 alias one byte-identical board
@@ -184,33 +185,33 @@ describe('King survival and temporary Treason', () => {
     const monk = spawn(s, 'monk', 2, 36.5, 40.5);
     order(s, monk, ship); for (let i = 0; i < 500 && ship.owner !== 2; i++) stepGame(s);
     expect(ship.owner).toBe(2); expect(tower.owner).toBe(1); expect(k.owner).toBe(1);
-    expect(s.players[1].population).toBe(13); // ten villagers, scout, King and tower still aboard
-    expect(s.players[2].population).toBe(14); // original twelve + monk + captured ship
+    expect(playerFor(s, 1).population).toBe(13); // ten villagers, scout, King and tower still aboard
+    expect(playerFor(s, 2).population).toBe(14); // original twelve + monk + captured ship
     expect(livingKings(s).find(e => e.id === k.id)?.position).toEqual(ship.position);
-    s.players[2].gold = 800;
+    playerFor(s, 2).gold = 800;
     expect(applyCommand(s, { kind: 'treason', player: 2, castleId: castle(s, 2).id }).ok).toBe(true);
     expect(treasonMarkers(s, 2).find(e => e.id === k.id)?.position).toEqual(ship.position);
     expect(applyCommand(s, { kind: 'delete', player: 2, entityIds: [ship.id] }).ok).toBe(true); stepGame(s);
     expect(s.winner).toBe(2);
-    expect(s.players[1].population).toBe(11); expect(s.players[2].population).toBe(13);
+    expect(playerFor(s, 1).population).toBe(11); expect(playerFor(s, 2).population).toBe(13);
   });
   it('refuses direct conversion, pays per use without a research journal or fog reveal, expires and continues through JSON', () => {
     const s = combatGame(), target = king(s, 2), monk = spawn(s, 'monk', 1, target.position.x - 2, target.position.y);
     order(s, monk, target); expect(monk.order.kind).toBe('move');
     // Remove the sight fixture and let tick-1 opening herd claims settle before measuring what Treason alone reveals.
     s.entities = s.entities.filter(e => e.id !== monk.id); stepGame(s); updateVisibility(s);
-    const visible = [...s.visibility[1].visible]; s.players[1].gold = 900;
+    const visible = [...visibilityFor(s, 1).visible]; playerFor(s, 1).gold = 900;
     const command = { kind: 'treason' as const, player: 1 as const, castleId: castle(s, 1).id };
     expect(validateCommand(command)).toBe(true);
     const copy = JSON.parse(JSON.stringify(s)) as GameState;
     for (const state of [s, copy]) {
       expect(applyCommand(state, command)).toEqual({ ok: true }); run(state, 40);
       expect(applyCommand(state, command)).toEqual({ ok: true });
-      expect(state.players[1].gold).toBe(100);
-      expect(state.players[1].researched).not.toContain('treason'); expect(state.players[1].researched).not.toContain('spies');
+      expect(playerFor(state, 1).gold).toBe(100);
+      expect(playerFor(state, 1).researched).not.toContain('treason'); expect(playerFor(state, 1).researched).not.toContain('spies');
       expect(castle(state, 1).researching).toBeUndefined();
       expect(state.treasonUntil?.[1]).toBe(state.tick + TREASON_TICKS);
-      expect([...state.visibility[1].visible]).toEqual(visible);
+      expect([...visibilityFor(state, 1).visible]).toEqual(visible);
       expect(observe(state, 1).treason?.kings).toHaveLength(1);
       expect(observe(state, 2).treason?.kings).toHaveLength(0);
       expect(validateObservation(observe(state, 1))).toBe(true);

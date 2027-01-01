@@ -17,6 +17,7 @@ import {
   tributeFee,
 } from './market';
 import type { BuildingKind, Command, Entity, GameState, PlayerId } from './types';
+import { playerFor } from './army-teams';
 
 function coopRules(): GameRules {
   const britons = structuredClone(FALLBACK_RULES);
@@ -49,7 +50,7 @@ function finishResearch(state: GameState, player: PlayerId, buildingId: number, 
   expect(applyCommand(state, { kind: 'research', player, buildingId, tech }).ok).toBe(true);
   const ticks = Math.ceil(state.rules.technologies[tech].researchSeconds * 20) + 2;
   for (let i = 0; i < ticks; i++) stepGame(state);
-  expect(state.players[player].researched).toContain(tech);
+  expect(playerFor(state, player).researched).toContain(tech);
 }
 
 /** Pure DOM element stub for testing DiplomacyDialog with zero innerHTML and zero browser globals. */
@@ -192,7 +193,7 @@ describe('authoritative co-op tribute command and AoE2:DE tax rules', () => {
       { id: 2, team: 1, civ: 'incas' },
       { id: 4, team: 2, civ: 'britons' },
     ]);
-    Object.assign(state.players[1], { age: 3, food: 3000, wood: 3000, gold: 3000, stone: 3000 });
+    Object.assign(playerFor(state, 1), { age: 3, food: 3000, wood: 3000, gold: 3000, stone: 3000 });
 
     // Without a completed owned Market, tribute is refused cleanly with zero state mutation.
     const foundation = addBuilding(state, 'market', 1, 30, 30, 0.75);
@@ -206,8 +207,8 @@ describe('authoritative co-op tribute command and AoE2:DE tax rules', () => {
     expect(tributeFee(state, 1, 100)).toBe(30);
     expect(tributeFee(state, 1, 500)).toBe(150);
 
-    const p2Food0 = state.players[2].food;
-    const p1Food0 = state.players[1].food;
+    const p2Food0 = playerFor(state, 2).food;
+    const p1Food0 = playerFor(state, 1).food;
     const resolvedBase = resolveTributeTransfers(state, {
       kind: 'tribute', player: 1, to: 2, resource: 'food', amount: SHIFT_TRIBUTE_STEP,
     });
@@ -219,30 +220,30 @@ describe('authoritative co-op tribute command and AoE2:DE tax rules', () => {
     });
     expect(applyCommand(state, { kind: 'tribute', player: 1, to: 2, resource: 'food', amount: SHIFT_TRIBUTE_STEP }))
       .toEqual({ ok: true });
-    expect(p1Food0 - state.players[1].food).toBe(650);
-    expect(state.players[2].food - p2Food0).toBe(500);
+    expect(p1Food0 - playerFor(state, 1).food).toBe(650);
+    expect(playerFor(state, 2).food - p2Food0).toBe(500);
 
     // Coinage reduces tax to 20% (100 -> 120 paid).
     finishResearch(state, 1, foundation.id, 'coinage');
     expect(tributeFee(state, 1, 100)).toBe(20);
-    const p1Gold1 = state.players[1].gold;
-    const p2Gold1 = state.players[2].gold;
+    const p1Gold1 = playerFor(state, 1).gold;
+    const p2Gold1 = playerFor(state, 2).gold;
     expect(applyCommand(state, { kind: 'tribute', player: 1, to: 2, resource: 'gold', amount: 100 }))
       .toEqual({ ok: true });
-    expect(p1Gold1 - state.players[1].gold).toBe(120);
-    expect(state.players[2].gold - p2Gold1).toBe(100);
+    expect(p1Gold1 - playerFor(state, 1).gold).toBe(120);
+    expect(playerFor(state, 2).gold - p2Gold1).toBe(100);
 
     // Banking reduces tax to 0% (500 -> 500 paid) and stays deterministic across JSON replays.
     finishResearch(state, 1, foundation.id, 'banking');
     expect(tributeFee(state, 1, 500)).toBe(0);
     const clone = structuredClone(state);
     const cmd: Command = { kind: 'tribute', player: 1, to: 2, resource: 'stone', amount: 500 };
-    const p1Stone = state.players[1].stone;
-    const p2Stone = state.players[2].stone;
+    const p1Stone = playerFor(state, 1).stone;
+    const p2Stone = playerFor(state, 2).stone;
     expect(applyCommand(state, cmd)).toEqual({ ok: true });
     expect(applyCommand(clone, JSON.parse(JSON.stringify(cmd)))).toEqual({ ok: true });
-    expect(p1Stone - state.players[1].stone).toBe(500);
-    expect(state.players[2].stone - p2Stone).toBe(500);
+    expect(p1Stone - playerFor(state, 1).stone).toBe(500);
+    expect(playerFor(state, 2).stone - p2Stone).toBe(500);
     expect(checksumState(clone)).toBe(checksumState(state));
   });
 
@@ -254,8 +255,8 @@ describe('authoritative co-op tribute command and AoE2:DE tax rules', () => {
       { id: 5, team: 2, civ: 'britons' },
     ]);
     addBuilding(state, 'market', 1, 30, 30);
-    state.players[1].wood = 25_000;
-    state.players[1].gold = 129; // 1 short of 100 + 30% tax
+    playerFor(state, 1).wood = 25_000;
+    playerFor(state, 1).gold = 129; // 1 short of 100 + 30% tax
 
     // maximumTribute caps single transfers at MAX_TRIBUTE_AMOUNT (10,000) even with 25,000 banked.
     expect(maximumTribute(state, 1, 'wood')).toBe(MAX_TRIBUTE_AMOUNT);
@@ -367,7 +368,7 @@ describe('zero-innerHTML Diplomacy & Tribute modal in 1v1 and 2v3 co-op', () => 
       { id: 4, team: 2, civ: 'incas' },
       { id: 5, team: 2, civ: 'britons' },
     ]);
-    Object.assign(state.players[1], { food: 2000, wood: 1500, gold: 1000, stone: 800 });
+    Object.assign(playerFor(state, 1), { food: 2000, wood: 1500, gold: 1000, stone: 800 });
 
     const confirmed: { draft: TributeDraft; recipient: PlayerId }[] = [];
     const { dialog, dialogEl, root, opener } = mountDiplomacy((draft, recipient) => {
@@ -412,16 +413,16 @@ describe('zero-innerHTML Diplomacy & Tribute modal in 1v1 and 2v3 co-op', () => 
       .toBe('Pending tribute to Artemis: 100 wood, 500 food (tax 30%: +180)');
 
     // Confirm executes atomic transfer and closes dialog, restoring focus.
-    const p2FoodBefore = state.players[2].food;
-    const p2WoodBefore = state.players[2].wood;
+    const p2FoodBefore = playerFor(state, 2).food;
+    const p2WoodBefore = playerFor(state, 2).wood;
     clickNode(dialogEl, dialogEl.querySelector('[data-diplomacy-confirm]')!);
     expect(dialog.open).toBe(false);
     expect(opener.focus).toHaveBeenCalledOnce();
     expect(confirmed).toEqual([{ draft: { wood: 100, food: 500 }, recipient: 2 }]);
-    expect(state.players[2].wood - p2WoodBefore).toBe(100);
-    expect(state.players[2].food - p2FoodBefore).toBe(500);
-    expect(state.players[1].wood).toBe(1500 - 130);
-    expect(state.players[1].food).toBe(2000 - 650);
+    expect(playerFor(state, 2).wood - p2WoodBefore).toBe(100);
+    expect(playerFor(state, 2).food - p2FoodBefore).toBe(500);
+    expect(playerFor(state, 1).wood).toBe(1500 - 130);
+    expect(playerFor(state, 1).food).toBe(2000 - 650);
 
     // Hotkey isolation + Escape / F7 close without paying uncommitted draft.
     const leaked: string[] = [];
@@ -438,12 +439,12 @@ describe('zero-innerHTML Diplomacy & Tribute modal in 1v1 and 2v3 co-op', () => 
     expect(leaked).toEqual([]);
     expect(dialog.open).toBe(true);
 
-    const goldBeforeEsc = state.players[1].gold;
+    const goldBeforeEsc = playerFor(state, 1).gold;
     const esc = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key: 'Escape' });
     dialog.element.dispatchEvent(esc);
     expect(esc.defaultPrevented).toBe(true);
     expect(dialog.open).toBe(false);
-    expect(state.players[1].gold).toBe(goldBeforeEsc);
+    expect(playerFor(state, 1).gold).toBe(goldBeforeEsc);
     expect(leaked).toEqual([]);
   });
 });

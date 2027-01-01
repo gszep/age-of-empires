@@ -6,6 +6,7 @@ import { buildingRulesFor, unitRulesFor } from './rules';
 import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function chase(kind: 'scout-cavalry' | 'archer' = 'scout-cavalry') {
   const state = createGame(91);
@@ -22,7 +23,7 @@ function chase(kind: 'scout-cavalry' | 'archer' = 'scout-cavalry') {
     state.rules = structuredClone(state.rules);
     state.rules.technologies.ballistics = { ...state.rules.technologies.loom,
       effects: [{ unit: 'arrow', attribute: 'leadsTarget', operation: 'set', amount: 1 }] };
-    state.players[2].researched.push('ballistics');
+    playerFor(state, 2).researched.push('ballistics');
   }
   expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [prey.id],
     target: { x: 100.5, y: 60.5 } }).ok).toBe(true);
@@ -219,8 +220,8 @@ function scoreCombatScene(kind: BuildingKind = 'castle') {
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
   state.terrain.fill(0); state.elevation.fill(0);
   for (const id of [1, 2] as const) {
-    Object.assign(state.players[id], { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
-    state.visibility[id].explored.fill(1);
+    Object.assign(playerFor(state, id), { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
+    visibilityFor(state, id).explored.fill(1);
   }
   const militia = unitRulesFor(state, 1, 'militia'), building = buildingRulesFor(state, 2, kind);
   const attacker: Entity = { id: state.nextId++, kind: 'militia', owner: 1,
@@ -340,9 +341,9 @@ function flatArena(seed = 376) {
   state.terrain.fill(0);
   state.elevation.fill(0);
   for (const player of [1, 2] as const) {
-    state.visibility[player].explored.fill(1);
-    state.players[player].age = 3;
-    state.players[player].researched.push('ballistics');
+    visibilityFor(state, player).explored.fill(1);
+    playerFor(state, player).age = 3;
+    playerFor(state, player).researched.push('ballistics');
   }
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 15.5, y: 15.5 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 104.5, y: 104.5 };

@@ -26,6 +26,7 @@ import { describeObservation, observe } from './observe';
 import { matchOver } from './regicide';
 import type { Command, GameState, PlayerId } from './types';
 import { isEntityVisible, isTileExplored, isTileVisible, lineOfSightOf } from './visibility';
+import { playerFor } from './army-teams';
 
 // Synthetic plumbing fixtures for the authored civilisation pairing, not
 // Inca balance data: the importer owns calibration. The keys match the
@@ -54,7 +55,7 @@ it('deals the authored 2v1 board and shares allied vision from tick zero', () =>
   const s = game();
   expect(s.armies!.seats.map(seat => [seat.id, seat.team])).toEqual([[1, 1], [2, 1], [3, 2]]);
   expect(Object.keys(s.players).map(Number)).toEqual([1, 2, 3]);
-  expect([1, 2, 3].map(seat => s.players[seat as PlayerId].civilization)).toEqual(['britons', 'incas', 'britons']);
+  expect([1, 2, 3].map(seat => playerFor(s, seat as PlayerId).civilization)).toEqual(['britons', 'incas', 'britons']);
   assertSeatInvariant(s);
 
   const townOf = (owner: PlayerId) => s.entities.find(e => e.owner === owner && e.kind === 'town-center')!;

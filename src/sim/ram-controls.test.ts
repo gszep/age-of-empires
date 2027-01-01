@@ -6,6 +6,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { observe } from './observe';
 import { validateCommand } from '../protocol/validate';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
+import { visibilityFor } from './army-teams';
 
 const contentPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const importedRules = existsSync(contentPath) ? rulesFromManifest(JSON.parse(readFileSync(contentPath, 'utf8'))) : undefined;
@@ -87,7 +88,7 @@ describe.each(modes)('%s ram input controls (#418)', (_mode, rules) => {
     expect(state.entities.some(e => [archer.id, soldier.id, worker.id].includes(e.id))).toBe(false);
     expect(observe(state, 1).entities.find(e => e.id === ram.id)?.hasGarrison).toBe(true);
     expect(observe(state, 1).entities.find(e => e.id === ram.id)?.garrisoned).toBe(3);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     const seen = observe(state, 2).entities;
     const enemyView = seen.find(e => e.id === ram.id);
     expect(enemyView?.hasGarrison).toBe(true);
@@ -254,7 +255,7 @@ describe.each(modes)('%s ram input controls (#418)', (_mode, rules) => {
 
   it('returns on invalid queued boarding so auto-acquire cannot eat the next waypoint', () => {
     const { state, put } = fixture(rules);
-    state.visibility[1].visible.fill(1);
+    visibilityFor(state, 1).visible.fill(1);
     const ram = put('battering-ram', 8, 0);
     const archer = put('archer', 7, 0);
     const cap = rules.units['battering-ram'].infantryCapacity!;

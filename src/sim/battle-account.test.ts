@@ -11,6 +11,7 @@ import { FALLBACK_RULES } from './data';
 import { applyCommand, stepGame } from './game';
 import { isOpenWater, TERRAIN_BEACH } from './mapgen';
 import { observe } from './observe';
+import { playerFor } from './army-teams';
 
 describe('historical battle-account compiler', () => {
   it('validates shipped Hastings (1066) and Windsor (1216) accounts and fails closed on malformed specs', () => {
@@ -97,9 +98,9 @@ describe('historical battle-account compiler', () => {
     expect(a.placedUnitsBySeat).toEqual({ 1: 5, 2: 5, 3: 7 });
 
     // Every seat starts in Feudal Age (1) with bounded resource deltas and exact population.
-    expect(a.state.players[1].age).toBe(1);
-    expect(a.state.players[1].population).toBe(4 + 5); // 3 vills + 1 scout + 5 guards
-    expect(a.state.players[3].population).toBe(4 + 7); // 3 vills + 1 scout + 7 guards
+    expect(playerFor(a.state, 1).age).toBe(1);
+    expect(playerFor(a.state, 1).population).toBe(4 + 5); // 3 vills + 1 scout + 5 guards
+    expect(playerFor(a.state, 3).population).toBe(4 + 7); // 3 vills + 1 scout + 7 guards
 
     // No placed unit stands on water or beach.
     for (const e of a.state.entities) {
@@ -126,8 +127,8 @@ describe('historical battle-account compiler', () => {
     }
     expect(state.tick).toBe(60);
     for (const seat of [1, 2, 3, 4] as const) {
-      expect(Number.isFinite(state.players[seat].food)).toBe(true);
-      expect(Number.isFinite(state.players[seat].wood)).toBe(true);
+      expect(Number.isFinite(playerFor(state, seat).food)).toBe(true);
+      expect(Number.isFinite(playerFor(state, seat).wood)).toBe(true);
     }
   });
 

@@ -7,6 +7,7 @@
  */
 import { isBuilding } from '../sim/data';
 import { queuedCount, TRAINING_QUEUE_LIMIT, trainableUnitsAt } from '../sim/game';
+import { playerFor } from '../sim/army-teams';
 import { unitRulesFor } from '../sim/rules';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, ResourceKind, UnitKind } from '../sim/types';
 
@@ -33,7 +34,7 @@ export function planTrainBatch(
   if (!producers.length || wanted <= 0) return { commands: [] };
 
   const cost = unitRulesFor(state, owner, unit).cost;
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const remaining: Record<ResourceKind, number> = {
     food: player.food,
     wood: player.wood,

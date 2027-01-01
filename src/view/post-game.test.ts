@@ -3,6 +3,7 @@ import { createGame } from '../sim/game';
 import { createArmyGame } from '../sim/army-scenario';
 import { FALLBACK_RULES } from '../sim/data';
 import { buildPostGameSummary, copyTextToClipboard, formatMatchDuration, renderPostGameSummary } from './post-game';
+import { playerFor } from '../sim/army-teams';
 
 class StubNode extends EventTarget {
   className = '';
@@ -34,11 +35,11 @@ describe('post-game summary & replay/seed report (#postgame)', () => {
     const state = createGame(402, FALLBACK_RULES);
     state.tick = 12_400; // 620s = 10:20
     state.winner = 1;
-    state.players[1].age = 2;
-    state.players[1].food = 512.7;
-    state.players[1].wood = 340.2;
-    state.players[1].gold = 210.9;
-    state.players[1].stone = 125.0;
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).food = 512.7;
+    playerFor(state, 1).wood = 340.2;
+    playerFor(state, 1).gold = 210.9;
+    playerFor(state, 1).stone = 125.0;
 
     const summary = buildPostGameSummary(state, { map: 'arabia', seed: 402, mode: 'random-map' });
     expect(summary.durationLabel).toBe('10:20');

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createGame } from '../sim/game';
 import type { Entity, GameState, Point } from '../sim/types';
 import { contextTargets, marqueeSelectEntities, pickTarget, sameKindOnScreen } from './selection';
+import { visibilityFor } from '../sim/army-teams';
 
 /** A camera that can see a square of the map, so "on screen" is decidable. */
 const window = (half: number, at: Point) => (point: Point) =>
@@ -50,9 +51,9 @@ describe('clicking units on farms (#289)', () => {
   it('respects visibility and allows inspection of visible enemy units over farms', () => {
     const { state, farm, villager } = fixture();
     villager.owner = 2;
-    state.visibility[1].visible.fill(0);
+    visibilityFor(state, 1).visible.fill(0);
     expect(pickTarget(contextTargets(state, 1), farm.position, 'selection')?.id).toBe(farm.id);
-    state.visibility[1].visible[30 * state.width + 30] = 1;
+    visibilityFor(state, 1).visible[30 * state.width + 30] = 1;
     expect(pickTarget(contextTargets(state, 1), farm.position, 'selection')?.id).toBe(villager.id);
     villager.dead = true;
     expect(pickTarget(contextTargets(state, 1), farm.position, 'selection')?.id).toBe(farm.id);

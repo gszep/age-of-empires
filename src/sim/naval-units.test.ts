@@ -6,6 +6,7 @@ import { checksumState } from './checksum';
 import { observe } from './observe';
 import { validateObservation, validateCommand } from '../protocol/validate';
 import type { Entity, GameState, UnitKind, BuildingKind, Point } from './types';
+import { playerFor } from './army-teams';
 
 const path = 'public/imported/aoe2/manifest.json';
 const imported = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -20,12 +21,12 @@ function sea(rules: GameRules) {
     const e: Entity = { id: state.nextId++, kind, owner, position, hp: r.hp, maxHp: r.hp, radius: r.radius,
       activity: 'idle', order: { kind: 'idle' } };
     state.entities.push(e);
-    if (kind in rules.units) state.players[owner].population += rules.units[kind as UnitKind].popCost;
+    if (kind in rules.units) playerFor(state, owner).population += rules.units[kind as UnitKind].popCost;
     return e;
   };
   for (let i = 0; i < 5; i++) add('house', 1, { x: 20 + i * 3, y: 70 });
   const dock = add('dock', 1, { x: 15.5, y: 8.5 });
-  for (const p of [1, 2] as const) Object.assign(state.players[p], { food: 10000, wood: 10000, gold: 10000, stone: 10000, age: 3, populationCap: 30 });
+  for (const p of [1, 2] as const) Object.assign(playerFor(state, p), { food: 10000, wood: 10000, gold: 10000, stone: 10000, age: 3, populationCap: 30 });
   return { state, dock, add };
 }
 function run(state: GameState, ticks: number) { for (let i = 0; i < ticks; i++) stepGame(state); }
@@ -48,7 +49,7 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
       galleon: ['warships', 'heavy-warships'], 'fast-fire-ship': ['warships', 'heavy-warships'],
       'demolition-ship': ['demolition-ship'], 'heavy-demolition-ship': ['demolition-ship', 'heavy-demolition-ship'],
       'cannon-galleon': ['chemistry'] } as Partial<Record<UnitKind, string[]>>;
-    state.players[1].researched = upgrades[kind] ?? [];
+    playerFor(state, 1).researched = upgrades[kind] ?? [];
     const command = { kind: 'train' as const, player: 1 as const, buildingId: dock.id, unit: kind };
     expect(validateCommand(command)).toBe(true);
     expect(applyCommand(state, command)).toEqual({ ok: true });
@@ -67,7 +68,7 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     galley.hp -= 17;
     for (let i = 0; i < 3; i++) expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'galley' }).ok).toBe(true);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: dock.id, tech: 'warships' }).ok).toBe(true);
-    until(state, () => state.players[1].researched.includes('warships'));
+    until(state, () => playerFor(state, 1).researched.includes('warships'));
     expect(galley.kind).toBe('war-galley');
     expect(galley.maxHp - galley.hp).toBe(17);
     expect(fire.kind).toBe('fire-ship'); expect(hulk.kind).toBe('war-hulk');
@@ -87,13 +88,13 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
 
   it('Heavy Warships triggers its automatic Galleon and Fast Fire children, not the unavailable Carrack', () => {
     const { state, dock, add } = sea(rules);
-    state.players[1].researched = ['warships'];
+    playerFor(state, 1).researched = ['warships'];
     const galley = add('war-galley', 1, { x: 25.5, y: 20.5 });
     const fire = add('fire-ship', 1, { x: 28.5, y: 20.5 });
     const hulk = add('war-hulk', 1, { x: 31.5, y: 20.5 });
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'galleon' }).ok).toBe(false);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: dock.id, tech: 'heavy-warships' }).ok).toBe(true);
-    until(state, () => state.players[1].researched.includes('heavy-warships'));
+    until(state, () => playerFor(state, 1).researched.includes('heavy-warships'));
     expect(galley.kind).toBe('galleon'); expect(fire.kind).toBe('fast-fire-ship'); expect(hulk.kind).toBe('war-hulk');
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'galleon' }).ok).toBe(true);
   });
@@ -115,17 +116,17 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     worker.position = { x: 25.5, y: 7.5 };
     worker.carrying = { kind: 'wood', amount: 7 };
-    const before = state.players[1].wood;
+    const before = playerFor(state, 1).wood;
     expect(canGarrison(state, transport, transport)).toBe(false);
     expect(canGarrison(state, add('galley', 1, { x: 26.5, y: 8.5 }), transport)).toBe(false);
     expect(order(state, worker, transport).ok).toBe(true);
     until(state, () => !!transport.garrison?.length, 100);
     expect(state.entities.includes(worker)).toBe(false);
-    expect(state.players[1].wood).toBe(before);
+    expect(playerFor(state, 1).wood).toBe(before);
     const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const hp = worker.maxHp;
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: home.id, tech: 'loom' }).ok).toBe(true);
-    until(state, () => state.players[1].researched.includes('loom'));
+    until(state, () => playerFor(state, 1).researched.includes('loom'));
     expect(worker.maxHp).toBe(hp + 15);
     transport.position = { x: 30.5, y: 20.5 };
     applyCommand(state, { kind: 'ungarrison', player: 1, buildingId: transport.id });
@@ -141,10 +142,10 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     expect(checksumState(replay)).toBe(checksumState(state));
     worker.position = { x: transport.position.x, y: 7.5 };
     order(state, worker, transport); until(state, () => !!transport.garrison?.length, 100);
-    const pop = state.players[1].population;
+    const pop = playerFor(state, 1).population;
     applyCommand(state, { kind: 'delete', player: 1, entityIds: [transport.id] });
     expect(state.entities.includes(worker)).toBe(false);
-    expect(state.players[1].population).toBe(pop - 2);
+    expect(playerFor(state, 1).population).toBe(pop - 2);
   });
 
   it('a fishing ship builds a water-only trap, gathers it exclusively and banks its food', () => {
@@ -161,15 +162,15 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     expect(trap.amount).toBe(700);
     order(state, second, trap);
     expect(second.order.kind).toBe('idle');
-    const before = state.players[1].food;
-    until(state, () => state.players[1].food > before);
-    expect(state.players[1].food - before).toBe(holdOf(state, ship));
+    const before = playerFor(state, 1).food;
+    until(state, () => playerFor(state, 1).food > before);
+    expect(playerFor(state, 1).food - before).toBe(holdOf(state, ship));
     expect(trap.amount).toBe(700 - holdOf(state, ship));
     trap.amount = 1;
     until(state, () => !!trap.dead);
-    const wood = state.players[1].wood;
+    const wood = playerFor(state, 1).wood;
     expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [ship.id], building: 'fish-trap', target }).ok).toBe(true);
-    expect(state.players[1].wood).toBe(wood - 100);
+    expect(playerFor(state, 1).wood).toBe(wood - 100);
     const replacement = state.entities.find(e => e.kind === 'fish-trap' && e.id !== trap.id)!;
     until(state, () => replacement.buildProgress === undefined);
     expect(replacement.amount).toBe(700);
@@ -263,7 +264,7 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
 
   it('boards only twenty passengers from a group order and never boards enemy units', () => {
     const { state, add } = sea(rules);
-    state.players[1].age = 0; // base hold; owned Castle/Imperial bonuses increase it
+    playerFor(state, 1).age = 0; // base hold; owned Castle/Imperial bonuses increase it
     const ship = add('transport-ship', 1, { x: 25.5, y: 8.5 });
     const passengers = Array.from({ length: 21 }, () => add('villager', 1, { x: 25.5, y: 7.5 }));
     const enemy = add('villager', 2, { x: 26.5, y: 7.5 });
@@ -278,16 +279,16 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     const { state, add } = sea(rules);
     const ship = add('trade-cog', 1, { x: 18.5, y: 10.5 });
     const foreign = add('dock', 2, { x: 45.5, y: 8.5 });
-    const before = state.players[1].gold;
+    const before = playerFor(state, 1).gold;
     expect(order(state, ship, foreign).ok).toBe(true);
     expect(ship.order.kind).toBe('trade');
-    until(state, () => state.players[1].gold > before);
+    until(state, () => playerFor(state, 1).gold > before);
   });
 });
 
 it.skipIf(!imported).each([[0,20],[1,20],[2,25],[3,35]])('owned age%s transport holds exactly%s passengers', (age, capacity) => {
   const { state, add } = sea(imported!);
-  state.players[1].age = age;
+  playerFor(state, 1).age = age;
   stepGame(state);
   const ship = add('transport-ship', 1, { x: 25.5, y: 8.5 });
   const passengers = Array.from({ length: capacity + 1 }, () => add('villager', 1, { x: 25.5, y: 7.5 }));

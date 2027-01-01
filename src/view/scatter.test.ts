@@ -4,6 +4,7 @@ import { createGame } from '../sim/game';
 import { TERRAIN_BEACH, TERRAIN_WATER, TERRAIN_WATER_MEDIUM } from '../sim/mapgen';
 import { biomeOf, scatterPlacements, terrainPlantPlacements, createScatter, fillScatter } from './scatter';
 import type { ContentAssets, ImportedTerrain } from './assets';
+import { visibilityFor } from '../sim/army-teams';
 
 describe('the aesthetic scatter', () => {
   const ground = (density = 60): ImportedTerrain => ({ terrainId: 0, name: 'Grass', texture: 'g_grs', image: 'ground.png',
@@ -49,7 +50,7 @@ describe('the aesthetic scatter', () => {
     expect(shadow.scale.x).toBe(4);
     expect(shadow.position.toArray()).toEqual(plant.position.toArray());
     expect(shadow.renderOrder).toBeLessThan(900); // receives ground fog, below bodies
-    const visibility = state.visibility[1]; visibility.explored.fill(1); visibility.visible.fill(1);
+    const visibility = visibilityFor(state, 1); visibility.explored.fill(1); visibility.visible.fill(1);
     fillScatter(group, assets, state);
     expect(group.children.every(c => !c.visible)).toBe(true);
     assets.textures.set('grass.png', new THREE.Texture());
@@ -125,7 +126,7 @@ describe('the aesthetic scatter', () => {
     };
     const scatter = createScatter(state, assets);
     expect(scatter.children.length).toBeGreaterThan(0);
-    const visibility = state.visibility[1];
+    const visibility = visibilityFor(state, 1);
     visibility.explored.fill(0); visibility.visible.fill(0);
     fillScatter(scatter, assets, state);
     expect(scatter.children.every(child => !child.visible)).toBe(true);

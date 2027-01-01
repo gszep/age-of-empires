@@ -21,6 +21,7 @@ import { moveSolidGatherer, solidContext, solidSegmentClear, solidWorkLegal, sol
 import { createReplayGame } from './replay';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
 import type { Entity, GameState, Point } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const SEED = 2989336821;
 /** Villager 0.2 + pile 0.5: the stand-off the acceptance metric uses. */
@@ -128,7 +129,7 @@ it('a worker loaded inside a pile recovers outward over attributed, budget-legal
   const scene = miningScene('gold', { workers: 1 });
   const { state, workers, piles } = scene;
   const pile = piles[0]!;
-  const initialGold = state.players[1].gold;
+  const initialGold = playerFor(state, 1).gold;
   // The exact centre is the worst case: the escape gradient has no direction.
   workers[0]!.position = { ...pile.position };
   order(scene, pile);
@@ -160,13 +161,13 @@ it('a worker loaded inside a pile recovers outward over attributed, budget-legal
   } finally { setLocomotionObserver(previousObserver); }
   expect(cleared).toBeGreaterThan(0);
   expect(cleared).toBeLessThanOrEqual(60);               // recovery is prompt, not a shuffle
-  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - initialGold).toBeGreaterThanOrEqual(10);
 });
 
 it('a forager whose bush runs out continues on another bush, never a nearer farm', () => {
   const scene = miningScene('berries', { cluster: true, workers: 1, amounts: [4, 10000, 10000, 10000] });
   const { state, workers, piles } = scene;
-  const initialFood = state.players[1].food;
+  const initialFood = playerFor(state, 1).food;
   const farmRules = state.rules.buildings.farm;
   const farm = { ...workers[0]!, id: state.nextId++, kind: 'farm', owner: 1, hp: farmRules.hp,
     maxHp: farmRules.hp, radius: farmRules.radius, resourceKind: 'food', amount: 400,
@@ -186,14 +187,14 @@ it('a forager whose bush runs out continues on another bush, never a nearer farm
   }
   expect(retargeted).toBeGreaterThan(0);
   for (let t = retargeted; t < 1400; t++) stepGame(state);
-  expect(state.players[1].food - initialFood).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).food - initialFood).toBeGreaterThanOrEqual(10);
 });
 
 it('a sealed pile hands the worker to a reachable pile of the same family', () => {
   const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
   const { state, workers, piles } = scene;
   const sealed = piles[0]!;
-  const initialGold = state.players[1].gold;
+  const initialGold = playerFor(state, 1).gold;
   // A dense ring of stone piles leaves no standable ground within reach.
   for (let k = 0; k < 12; k++) {
     const angle = k * Math.PI / 6;
@@ -217,7 +218,7 @@ it('a sealed pile hands the worker to a reachable pile of the same family', () =
   }
   expect(handed).toBeGreaterThan(0);
   for (let t = 0; t < 900; t++) stepGame(state);
-  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - initialGold).toBeGreaterThanOrEqual(10);
 });
 
 it('a sealed pile with no alternative parks and keeps the player\'s queued order', () => {
@@ -280,7 +281,7 @@ it.each(['blocked', 'expired'] as const)('%s solid targets yield to a queued cli
 it.each([false, true])('banks a partial load from a sealed target before parking, without remote deposit (exhausted: %s)', exhausted => {
   const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
   const { state, workers, piles, camp } = scene;
-  const worker = workers[0]!, target = piles[0]!, beforeGold = state.players[1].gold;
+  const worker = workers[0]!, target = piles[0]!, beforeGold = playerFor(state, 1).gold;
   for (let k = 0; k < 12; k++) {
     const angle = k * Math.PI / 6;
     state.entities.push({ ...target, id: state.nextId++, node: 'stone', resourceKind: 'stone',
@@ -301,7 +302,7 @@ it.each([false, true])('banks a partial load from a sealed target before parking
     if (load && !worker.carrying) expect(distance(worker.position, camp.position))
       .toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
   }
-  expect(state.players[1].gold - beforeGold).toBe(2);
+  expect(playerFor(state, 1).gold - beforeGold).toBe(2);
   expect(worker.order.kind).toBe('idle');
 });
 
@@ -315,7 +316,7 @@ it('a trapped partial carrier tries a fresh banking route once, then parks with 
   updateVisibility(state);
   order(scene, pile);
   worker.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 2 };
-  const gold = state.players[1].gold;
+  const gold = playerFor(state, 1).gold;
   let triedReturn = false;
   for (let t = 0; t < 250; t++) {
     stepGame(state);
@@ -325,7 +326,7 @@ it('a trapped partial carrier tries a fresh banking route once, then parks with 
   expect(worker.order.kind).toBe('idle');
   expect(worker.solidReturnTarget).toBeUndefined();
   expect(worker.carrying?.amount).toBe(2);
-  expect(state.players[1].gold).toBe(gold);
+  expect(playerFor(state, 1).gold).toBe(gold);
 });
 
 it('shortcuts only clear path segments, never blocked corners or pile discs', () => {
@@ -480,12 +481,12 @@ it('a stalled handoff discards the former route and does not bounce back to the 
   expect(worker.stuckTicks).toBe(0);
   expect(worker.path).toBeUndefined();
   expect(worker.pathGoal).toBeUndefined();
-  const beforeGold = state.players[1].gold;
+  const beforeGold = playerFor(state, 1).gold;
   for (let t = 0; t < 1000; t++) {
     stepGame(state);
     expect(worker.order).toEqual({ kind: 'gather', targetId: next.id });
   }
-  expect(state.players[1].gold - beforeGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - beforeGold).toBeGreaterThanOrEqual(10);
 });
 
 it.each([0, 10])('trapped inside-pile recovery with %i gold yields to a queued command within a bounded window', load => {
@@ -499,7 +500,7 @@ it.each([0, 10])('trapped inside-pile recovery with %i gold yields to a queued c
   updateVisibility(state);
   order(scene, pile);
   if (load) worker.carrying = { kind: 'gold', node: 'gold', amount: load };
-  const before = state.players[1].gold;
+  const before = playerFor(state, 1).gold;
   const queued = { x: pile.position.x + 0.1, y: pile.position.y + 0.1 };
   orderQueueMove(scene, queued);
   let handed = false;
@@ -513,7 +514,7 @@ it.each([0, 10])('trapped inside-pile recovery with %i gold yields to a queued c
   }
   expect(handed).toBe(true);
   expect(worker.carrying?.amount ?? 0).toBe(load);
-  expect(state.players[1].gold).toBe(before);
+  expect(playerFor(state, 1).gold).toBe(before);
 });
 
 it('finds an unsnapped pile boundary without extending the existing work reach', () => {
@@ -526,9 +527,9 @@ it('finds an unsnapped pile boundary without extending the existing work reach',
   expect(slot.point).toBeDefined();
   expect(distance(slot.point!, piles[0]!.position)).toBeLessThanOrEqual(1 + 1e-9);
   order(scene, piles[0]!);
-  const beforeGold = state.players[1].gold;
+  const beforeGold = playerFor(state, 1).gold;
   for (let t = 0; t < 1600; t++) stepGame(state);
-  expect(state.players[1].gold - beforeGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - beforeGold).toBeGreaterThanOrEqual(10);
 });
 
 it.each(['manual', 'automatic'] as const)('a new %s return ignores an exhausted route, not the pile', mode => {
@@ -536,7 +537,7 @@ it.each(['manual', 'automatic'] as const)('a new %s return ignores an exhausted 
     workers: 1, cluster: true, workerAt: () => ({ x: 34.01, y: 66.01 }),
   });
   const { state, workers: [worker], piles, camp } = scene;
-  const before = state.players[1].gold;
+  const before = playerFor(state, 1).gold;
   const amount = mode === 'manual' ? 2 : 10;
   worker.carrying = { kind: 'gold', node: 'gold', amount };
   worker.stuckTicks = 91;
@@ -550,14 +551,14 @@ it.each(['manual', 'automatic'] as const)('a new %s return ignores an exhausted 
     expect(distance(from, worker.position)).toBeLessThanOrEqual(stepBudget(state, worker) + 1e-7);
     for (const pile of piles) expect(distance(worker.position, pile.position)).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
   }
-  expect(state.players[1].gold - before).toBe(amount);
+  expect(playerFor(state, 1).gold - before).toBe(amount);
   expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
 });
 
 it('a depleted bush remains the remembered family after its full load is banked', () => {
   const scene = miningScene('berries', { workers: 1, workerAt: () => ({ x: 33.5, y: 67.21 }), amounts: [10] });
   const { state, workers, piles } = scene;
-  const worker = workers[0]!, old = piles[0]!, beforeFood = state.players[1].food;
+  const worker = workers[0]!, old = piles[0]!, beforeFood = playerFor(state, 1).food;
   const next = { ...old, id: state.nextId++, amount: 10000, position: { x: 32.5, y: 68.5 } };
   const rules = state.rules.buildings.farm;
   const farm = { ...scene.camp, id: state.nextId++, kind: 'farm', hp: rules.hp, maxHp: rules.hp,
@@ -568,7 +569,7 @@ it('a depleted bush remains the remembered family after its full load is banked'
   let banked = false, continued = false;
   for (let t = 0; t < 1600; t++) {
     stepGame(state);
-    if (state.players[1].food > beforeFood) banked = true;
+    if (playerFor(state, 1).food > beforeFood) banked = true;
     expect(worker.order.kind === 'gather' && worker.order.targetId === farm.id).toBe(false);
     if (banked && worker.order.kind === 'gather' && worker.order.targetId === next.id) continued = true;
   }
@@ -580,7 +581,7 @@ it('a depleted bush remains the remembered family after its full load is banked'
 it('recovery from a blocked tile never steps into another blocked tile', () => {
   const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 29.5, y: 65.5 }) });
   const { state, workers, piles } = scene;
-  const initialGold = state.players[1].gold;
+  const initialGold = playerFor(state, 1).gold;
   const tile = (x: number, y: number) => y * state.width + x;
   const waterTiles = [[29, 65], [30, 65], [30, 64], [30, 66]];
   for (const [x, y] of waterTiles) state.terrain[tile(x, y)] = TERRAIN_WATER;
@@ -595,13 +596,13 @@ it('recovery from a blocked tile never steps into another blocked tile', () => {
     const onWater = waterTiles.some(([x, y]) => x === at.x && y === at.y);
     expect(onWater && (at.x !== startTile.x || at.y !== startTile.y)).toBe(false);
   }
-  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - initialGold).toBeGreaterThanOrEqual(10);
 });
 
 it('a standable pose needs standable ground: no gathering from water', () => {
   const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 33.5, y: 67.21 }) });
   const { state, workers, piles } = scene;
-  const initialGold = state.players[1].gold;
+  const initialGold = playerFor(state, 1).gold;
   // The north contact slot's tile is water: disc-legal, ground-illegal.
   state.terrain[67 * state.width + 33] = TERRAIN_WATER;
   updateVisibility(state);
@@ -615,7 +616,7 @@ it('a standable pose needs standable ground: no gathering from water', () => {
     }
   }
   expect(gatheringOnWater).toBe(0);
-  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(state, 1).gold - initialGold).toBeGreaterThanOrEqual(10);
 });
 
 it('slot planning ignores an unseen enemy standing on the nearest slot', () => {
@@ -635,7 +636,7 @@ it('slot planning ignores an unseen enemy standing on the nearest slot', () => {
     // The planner runs before the next visibility refresh. The two controls
     // differ only in knowledge of this unit, not in the chosen ring or IDs.
     const tile = Math.floor(nearest.y) * state.width + Math.floor(nearest.x);
-    state.visibility[1].visible[tile] = hidden ? 0 : 1;
+    visibilityFor(state, 1).visible[tile] = hidden ? 0 : 1;
     expect(isEntityVisible(state, 1, enemy)).toBe(!hidden);
     order(scene, piles[0]!);
     stepGame(state);
@@ -667,7 +668,7 @@ it('v17 keeps anchored control; v19 stands off', () => {
   expect(legacy.workers[0]!.activity).toBe('gathering');   // historical control works from inside the disc
 
   const modern = inside();
-  const initialGold = modern.state.players[1].gold;
+  const initialGold = playerFor(modern.state, 1).gold;
   let worstWhileGathering = Infinity;
   for (let t = 0; t < 900; t++) {
     stepGame(modern.state);
@@ -678,7 +679,7 @@ it('v17 keeps anchored control; v19 stands off', () => {
   }
   expect(worstWhileGathering).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
   expect(Number.isFinite(worstWhileGathering)).toBe(true);
-  expect(modern.state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+  expect(playerFor(modern.state, 1).gold - initialGold).toBeGreaterThanOrEqual(10);
 });
 
 it('a v19 mining match is deterministic through a JSON snapshot', () => {
@@ -717,7 +718,7 @@ it.each(['gold', 'stone', 'berries'] as const)(
     for (let t = 0; t < 800 && (worker.carrying?.amount ?? 0) < 10; t++) stepGame(state);
     expect(worker.carrying?.amount).toBe(10);
     expect(worker.position).toEqual({ x: 34.01, y: 66.01 });
-    const start = state.players[1][resource];
+    const start = playerFor(state, 1)[resource];
     let resumed = false, peakStep = 0, minPile = Infinity, deliveries = 0;
     for (let t = 0; t < 650 && !resumed; t++) {
       const before = { ...worker.position }, load = worker.carrying?.amount;
@@ -730,10 +731,10 @@ it.each(['gold', 'stone', 'berries'] as const)(
         expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
         deliveries++;
       }
-      resumed = state.players[1][resource] - start === 10 && worker.activity === 'gathering';
+      resumed = playerFor(state, 1)[resource] - start === 10 && worker.activity === 'gathering';
     }
     expect(deliveries).toBe(1);
-    expect(state.players[1][resource] - start).toBe(10);
+    expect(playerFor(state, 1)[resource] - start).toBe(10);
     expect(resumed).toBe(true);
     expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
     expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
@@ -743,7 +744,7 @@ it.each(['gold', 'stone', 'berries'] as const)(
 it('every worker banks three real berry-cluster loads in 2600 ticks, including across JSON restore', () => {
   const scene = miningScene('berries', { cluster: true });
   const { state, workers, piles, camp } = scene;
-  const target = piles[0]!, start = state.players[1].food;
+  const target = piles[0]!, start = playerFor(state, 1).food;
   order(scene, target);
   const banked = workers.map(() => 0);
   let minPile = Infinity, minPair = Infinity, peakStep = 0, mostWorking = 0;
@@ -774,7 +775,7 @@ it('every worker banks three real berry-cluster loads in 2600 ticks, including a
     }
   }
   expect(banked).toEqual([3, 3, 3, 3, 3, 3]);
-  expect(state.players[1].food - start).toBe(180);
+  expect(playerFor(state, 1).food - start).toBe(180);
   expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
   expect(minPair).toBeGreaterThanOrEqual(CONTACT - 1e-7);
   expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
@@ -851,7 +852,7 @@ it('banks loads cleanly at an unsnapped drop-off whose rasterized footprint spil
   worker.position = { x: 34.95, y: 66.32 };
   worker.carrying = { kind: 'food', amount: 10, node: 'berries', task: 'forager' };
   worker.order = { kind: 'gather', targetId: pile.id };
-  const startFood = state.players[1].food;
+  const startFood = playerFor(state, 1).food;
   let minPile = Infinity;
   for (let t = 0; t < 120; t++) {
     stepGame(state);
@@ -860,9 +861,9 @@ it('banks loads cleanly at an unsnapped drop-off whose rasterized footprint spil
     const inBox = worker.position.x > mill.position.x - 1 + 1e-6 && worker.position.x < mill.position.x + 1 - 1e-6
       && worker.position.y > mill.position.y - 1 + 1e-6 && worker.position.y < mill.position.y + 1 - 1e-6;
     expect(inBox).toBe(false);
-    if (state.players[1].food >= startFood + 10) break;
+    if (playerFor(state, 1).food >= startFood + 10) break;
   }
-  expect(state.players[1].food).toBe(startFood + 10);
+  expect(playerFor(state, 1).food).toBe(startFood + 10);
   expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
 });
 
@@ -893,7 +894,7 @@ it('co-lumberjacks retargeting with partial wood keep contact spacing and clear 
       target: backTree.position, targetId: backTree.id }).ok).toBe(true);
     const villagers = [v2!, v3!, v4!];
     const budget = stepBudget(state, v2!);
-    const startWood = state.players[1].wood;
+    const startWood = playerFor(state, 1).wood;
     let minGatheringPair = Infinity, minClearance = Infinity, peakStep = 0;
     let restored: GameState | undefined;
     for (let t = 0; t < 1200; t++) {
@@ -917,7 +918,7 @@ it('co-lumberjacks retargeting with partial wood keep contact spacing and clear 
       }
     }
     expect(checksumState(restored!)).toBe(checksumState(state));
-    return { minGatheringPair, minClearance, peakStep, budget, banked: state.players[1].wood - startWood };
+    return { minGatheringPair, minClearance, peakStep, budget, banked: playerFor(state, 1).wood - startWood };
   };
 
   // Format 19 (`solidResourceVersion: 1`) reproduces both #381 failures.
@@ -960,7 +961,7 @@ it('six lumberjacks chop a woodline face and bank loads without clipping trees o
   expect(applyCommand(state, { kind: 'order', player: 1, entityIds: workers.map(w => w.id),
     target: { ...frontMiddle.position }, targetId: frontMiddle.id }).ok).toBe(true);
   const budget = stepBudget(state, workers[0]!);
-  const startWood = state.players[1].wood;
+  const startWood = playerFor(state, 1).wood;
   let badTree = 0, badPair = 0, peakStep = 0;
   for (let t = 0; t < 2200; t++) {
     const before = workers.map(w => ({ ...w.position }));
@@ -978,7 +979,7 @@ it('six lumberjacks chop a woodline face and bank loads without clipping trees o
   expect(badTree).toBe(0);
   expect(badPair).toBe(0);
   expect(peakStep).toBeLessThanOrEqual(budget + 1e-7);
-  expect(state.players[1].wood - startWood).toBeGreaterThanOrEqual(120);
+  expect(playerFor(state, 1).wood - startWood).toBeGreaterThanOrEqual(120);
 });
 
 it('clicking an interior tree across the field walks to the woodline and chops an exposed front tree (#381)', () => {
@@ -986,8 +987,8 @@ it('clicking an interior tree across the field walks to the woodline and chops a
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0);
   state.elevation.fill(0);
-  state.visibility[1].visible.fill(1);
-  state.visibility[1].explored.fill(1);
+  visibilityFor(state, 1).visible.fill(1);
+  visibilityFor(state, 1).explored.fill(1);
   const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   tc.position = { x: 22, y: 60 };
   const vRules = state.rules.units.villager;

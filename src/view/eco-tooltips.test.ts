@@ -3,6 +3,7 @@ import { createGame } from '../sim/game';
 import { FALLBACK_RULES } from '../sim/data';
 import type { Entity } from '../sim/types';
 import { resourceSlotTooltips } from './eco-tooltips';
+import { playerFor } from '../sim/army-teams';
 
 const relicStub = (id: number): Entity => ({
   id,
@@ -19,10 +20,10 @@ const relicStub = (id: number): Entity => ({
 describe('AoE2:DE topbar resource-slot eco-breakdown hover tooltips', () => {
   it('summarizes own gatherers by role, carried amounts, trade carts, and stored relics', () => {
     const state = createGame(42, FALLBACK_RULES);
-    state.players[1].wood = 420;
-    state.players[1].food = 310;
-    state.players[1].gold = 180;
-    state.players[1].stone = 200;
+    playerFor(state, 1).wood = 420;
+    playerFor(state, 1).food = 310;
+    playerFor(state, 1).gold = 180;
+    playerFor(state, 1).stone = 200;
 
     state.entities.push(
       {

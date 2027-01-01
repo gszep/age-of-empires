@@ -3,7 +3,7 @@ import { random01, seedFrom } from './random';
 import { buildNavGrid } from './nav';
 import reference from './refdata/regicide.json';
 import type { Command, Entity, GameState, PlayerId, Point, ReadonlyGameState } from './types';
-import { hasSeat } from './army-teams';
+import { hasSeat, playerFor } from './army-teams';
 
 /** Owned localization28408/41112. Exact lifetime/blink cadence are inferred;
  * the inspected owned text only says “a few seconds” and “flashing X”. */
@@ -39,8 +39,8 @@ export function applyTreason(state: GameState, command: Extract<Command, { kind:
   const castle = state.entities.find(e => e.id === command.castleId && e.owner === command.player
     && e.kind === 'castle' && !e.dead && e.buildProgress === undefined);
   if (!castle) return no('Treason needs an owned completed castle');
-  if (state.players[command.player].gold < TREASON_GOLD) return no('not enough gold');
-  state.players[command.player].gold -= TREASON_GOLD;
+  if (playerFor(state, command.player).gold < TREASON_GOLD) return no('not enough gold');
+  playerFor(state, command.player).gold -= TREASON_GOLD;
   (state.treasonUntil ??= {})[command.player] = state.tick + TREASON_TICKS;
   return { ok: true as const };
 }

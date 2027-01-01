@@ -10,6 +10,7 @@ import { isoToWorld, worldToIso } from './iso';
 import { chooseAnimation, createEntityView, updateEntityView } from './sprites';
 import { fakeAssets, atlas, addTextures } from './test-helpers/sprite-assets';
 import { sharedMotionTime, SlideCounter } from './unit-motion';
+import { playerFor, visibilityFor } from '../sim/army-teams';
 
 function fixture() {
   const state = createGame(91), assets = fakeAssets();
@@ -163,9 +164,9 @@ function flatCombatBoard(seed = 376) {
   state.terrain.fill(0);
   state.elevation.fill(0);
   for (const player of [1, 2] as const) {
-    state.visibility[player].explored.fill(1);
-    state.players[player].age = 3;
-    state.players[player].researched.push('ballistics');
+    visibilityFor(state, player).explored.fill(1);
+    playerFor(state, player).age = 3;
+    playerFor(state, player).researched.push('ballistics');
   }
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 12.5, y: 12.5 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 108.5, y: 108.5 };

@@ -4,6 +4,7 @@ import { addNode, applyCommand, createGame, holdOf, stepGame } from './game';
 import { checksumState } from './checksum';
 import { isEntityVisible } from './visibility';
 import type { Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 function fishery() {
   const state = createGame(87);
@@ -39,16 +40,16 @@ describe('fishing continuation (#87)', () => {
     first.amount = load === 'full' ? holdOf(state, ship) : 1;
     next.amount = 2;
     const total = first.amount + next.amount;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     order();
-    for (let i = 0; i < 6500 && state.players[1].food - before < total; i++) {
+    for (let i = 0; i < 6500 && playerFor(state, 1).food - before < total; i++) {
       stepGame(state);
       const tile = state.terrain[Math.floor(ship.position.y) * state.width + Math.floor(ship.position.x)];
       expect(terrainAllows(state.rules, 13, tile)).toBe(true);
     }
     expect(state.entities.some(e => e.id === first.id)).toBe(false);
-    expect(next.amount, JSON.stringify({ ship, banked: state.players[1].food - before })).toBe(0);
-    expect(state.players[1].food - before).toBe(total);
+    expect(next.amount, JSON.stringify({ ship, banked: playerFor(state, 1).food - before })).toBe(0);
+    expect(playerFor(state, 1).food - before).toBe(total);
   });
 
   it('remembers the ground if another ship empties the node during banking, including a JSON reload', () => {
@@ -79,7 +80,7 @@ describe('fishing continuation (#87)', () => {
   it.each(['empty', 'hidden', 'distant', 'land-food', 'enclosed'] as const)('banks and idles if the remaining supply is %s', situation => {
     const { state, ship, first, next, order } = fishery();
     first.amount = holdOf(state, ship);
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     if (situation === 'empty') next.amount = 0;
     if (situation === 'hidden') next.position = { x: 53.5, y: 22.5 };
     if (situation === 'distant') next.position = { x: 62.5, y: 22.5 };
@@ -98,7 +99,7 @@ describe('fishing continuation (#87)', () => {
     }
     order();
     until(state, () => ship.order.kind === 'idle');
-    expect(state.players[1].food - before).toBe(holdOf(state, ship));
+    expect(playerFor(state, 1).food - before).toBe(holdOf(state, ship));
     expect(next.amount).toBe(situation === 'empty' ? 0 : FALLBACK_RULES.nodes.fish.amount);
     expect(ship.carrying).toBeUndefined();
     expect(ship.fishingPosition).toBeUndefined();

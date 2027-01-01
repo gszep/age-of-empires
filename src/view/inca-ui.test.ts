@@ -30,6 +30,7 @@ import {
   unitHelpStats,
 } from './command-help';
 import { costLabel, displayName } from './names';
+import { playerFor } from '../sim/army-teams';
 
 const ownedManifestPaths = [
   'public/imported/aoe2/manifest.json',
@@ -77,8 +78,8 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     // reciprocally excluded) and 158 discounts the Town Center once a
     // completed TC stands; the reference table is 100->85, 125->106,
     // 650->553, 5->4, 30->26.
-    expect(base.players[1].researched).toContain('automatic-519');
-    expect(base.players[1].researched).toContain('automatic-158');
+    expect(playerFor(base, 1).researched).toContain('automatic-519');
+    expect(playerFor(base, 1).researched).toContain('automatic-158');
 
     const expectedInca: Array<[BuildingKind, string]> = [
       ['town-center', '275 wood, 85 stone'],
@@ -105,9 +106,9 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     }
 
     // Tooltip chips render the same live cost, wood before stone.
-    base.players[1].wood = 400;
-    base.players[1].stone = 200;
-    expect(costEntriesFor(buildingRulesFor(base, 1, 'watch-tower').cost, base.players[1]).map(chip => ({
+    playerFor(base, 1).wood = 400;
+    playerFor(base, 1).stone = 200;
+    expect(costEntriesFor(buildingRulesFor(base, 1, 'watch-tower').cost, playerFor(base, 1)).map(chip => ({
       resource: chip.resource, amount: chip.amount, short: chip.short,
     }))).toEqual([
       { resource: 'wood', amount: 35, short: false },
@@ -117,7 +118,7 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
 
   it('replaces the Mill with the Settlement on the economic page and routes Farm and Market through it', () => {
     const inca = imported.civilizations!.incas;
-    const researched = base.players[1].researched;
+    const researched = playerFor(base, 1).researched;
     // The Inca tree disables Mill/Lumber/Mining Camps and the Stable, and the
     // Settlement takes the Mill's economic slot. Page membership is checked at
     // Castle Age, where every compared building has reached its DAT age gate.
@@ -142,7 +143,7 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     expect(describeBuildingPrerequisites(base, 2, 'farm')).toEqual(['Requires: Mill (0/1)']);
 
     // The locked build command shows the same line, with no invented shortfall.
-    base.players[1].wood = 500;
+    playerFor(base, 1).wood = 500;
     const evaluation = evaluateBuildCommand(base, 1, 'market', displayName);
     expect(evaluation.enabled).toBe(false);
     expect(evaluation.statusKind).toBe('locked');
@@ -190,7 +191,7 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     ]);
     for (const [owner, ladder] of expectedFood) {
       for (const age of [0, 1, 2, 3] as const) {
-        state.players[owner].age = age;
+        playerFor(state, owner).age = age;
         activateAutomaticTechnologies(state);
         expect(unitRulesFor(state, owner, kamayuk).cost.food, `Kamayuk food ${owner}@${age}`).toBe(ladder[age][0]);
         expect(unitRulesFor(state, owner, slinger).cost.food, `Slinger food ${owner}@${age}`).toBe(ladder[age][1]);
@@ -211,7 +212,7 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
 
   it('applies Andean Sling and Fabric Shields to the displayed unit stats', () => {
     const state = createGame(503, imported, SIDES);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     activateAutomaticTechnologies(state);
     const kamayuk = unitHelpStats(unitRulesFor(state, 1, 'dat-unit-879'));
     expect(kamayuk.find(stat => stat.kind === 'armor')?.value).toBe('1');
@@ -221,11 +222,11 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     expect(unitHelpStats(slinger).find(stat => stat.kind === 'pierceAttack')?.value).toBe('4');
 
     // The researched upgrades flow into the same stats the tooltip renders.
-    state.players[1].researched.push('andean-sling');
+    playerFor(state, 1).researched.push('andean-sling');
     const slung = unitRulesFor(state, 1, 'dat-unit-185');
     expect(slung.minRange).toBe(0);
     expect(unitHelpStats(slung).find(stat => stat.kind === 'pierceAttack')?.value).toBe('5');
-    state.players[1].researched.push('fabric-shields');
+    playerFor(state, 1).researched.push('fabric-shields');
     const shielded = unitHelpStats(unitRulesFor(state, 1, 'dat-unit-879'));
     expect(shielded.find(stat => stat.kind === 'armor')?.value).toBe('2');
     expect(shielded.find(stat => stat.kind === 'pierceArmor')?.value).toBe('1');
@@ -234,15 +235,15 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
   it('research commands at the Inca Castle carry the DAT costs, slots and icons', () => {
     const state = createGame(507, imported, SIDES);
     const castle = addCompletedBuilding(state, 1, 'castle');
-    state.players[1].food = 2000;
-    state.players[1].gold = 2000;
+    playerFor(state, 1).food = 2000;
+    playerFor(state, 1).gold = 2000;
 
     // Before Castle Age the Castle Age unique tech is hidden, not locked.
     expect(researchCommandsForSelection(state, 1, [castle], displayName).find(d => d.id === 'research-andean-sling'))
       .toBeUndefined();
 
-    state.players[1].researched.push('feudal-age', 'castle-age');
-    state.players[1].age = 2;
+    playerFor(state, 1).researched.push('feudal-age', 'castle-age');
+    playerFor(state, 1).age = 2;
     activateAutomaticTechnologies(state);
     const andean = researchCommandsForSelection(state, 1, [castle], displayName).find(d => d.id === 'research-andean-sling');
     expect(andean?.label).toBe('Research Andean Sling (200 food, 300 gold)');
@@ -259,8 +260,8 @@ describe.skipIf(!ownedManifestPath)('Inca HUD presentation with the owned import
     expect(researchCommandsForSelection(state, 1, [castle], displayName).find(d => d.id === 'research-elite-kamayuk'))
       .toBeUndefined();
 
-    state.players[1].researched.push('imperial-age');
-    state.players[1].age = 3;
+    playerFor(state, 1).researched.push('imperial-age');
+    playerFor(state, 1).age = 3;
     activateAutomaticTechnologies(state);
     const fabric = researchCommandsForSelection(state, 1, [castle], displayName).find(d => d.id === 'research-fabric-shields');
     expect(fabric?.label).toBe('Research Fabric Shields (600 food, 600 gold)');

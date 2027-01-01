@@ -4,7 +4,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { exampleAiCommands } from './ai';
 import { siegePlan } from './ai-siege';
 import { ARMY_DISABLED_SETTINGS, createArmyGame } from './army-scenario';
-import { assertSeatInvariant } from './army-teams';
+import { assertSeatInvariant, playerFor } from './army-teams';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES } from './data';
 import { addStartingEntity, applyCommand, planContextCommand, stepGame } from './game';
@@ -101,7 +101,7 @@ it('holds automatic catapult fire near an ally; ordered splash hurts both friend
   expect(applyCommand(s, order(engine, target)).ok).toBe(true);
   advance(s, 75);
   for (const victim of [own, ally, target]) expect(victim.dead).toBe(true);
-  expect(s.players[3].scoreKilledValue).toBe(10);
+  expect(playerFor(s, 3).scoreKilledValue).toBe(10);
 });
 
 it('heals and repairs across seats, converts only enemies, and applies an aura to the team', () => {
@@ -233,7 +233,7 @@ it('shares exploration and Spies sight, charges only for enemies, and classifies
   expect(describeObservation(o)).toContain('allies: p3,p4 | enemies: p1,p2');
   expect(o.entities.some(e => e.owner === 1)).toBe(false);
   expect(researchCostFor(s, 3, 'spies').gold).toBe(6 * 200);
-  s.players[3].researched.push('spies');
+  playerFor(s, 3).researched.push('spies');
   updateVisibility(s);
   const spy = observe(s, 5);
   expect(spy.entities.filter(e => e.owner === 1 && e.kind === 'villager')).toHaveLength(3);

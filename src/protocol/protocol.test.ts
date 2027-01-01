@@ -3,6 +3,7 @@ import { createGame } from '../sim/game';
 import { observe } from '../sim/observe';
 import { PROTOCOL_VERSION } from './types';
 import { validateCommand, validateCommandForState } from './validate';
+import { visibilityFor } from '../sim/army-teams';
 
 // The public contract is what every strategy -- subprocess, WebSocket, MCP,
 // the live model -- parses. Its version is bumped by hand, so this pins the
@@ -49,7 +50,7 @@ describe('the observation contract', () => {
 
   it.each([1, 2] as const)('exposes activity/order only for player %s, never visible enemy or Gaia entities', player => {
     const state = createGame(7);
-    state.visibility[player].visible.fill(1);
+    visibilityFor(state, player).visible.fill(1);
     const observation = JSON.parse(JSON.stringify(observe(state, player)));
     for (const owner of [0, 1, 2]) {
       const entities = observation.entities.filter((e: { owner: number }) => e.owner === owner);

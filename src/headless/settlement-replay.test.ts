@@ -8,6 +8,7 @@ import { freeSpot } from '../sim/test-helpers/economy';
 import { SharedMatch } from '../shared/match';
 import { validateMatchRecord } from '../protocol/validate';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
+import { playerFor } from '../sim/army-teams';
 
 // Synthetic venue plumbing: real Inca construction/costs are covered by the
 // imported economy tests. Keep this compatibility test runnable without assets.
@@ -68,7 +69,7 @@ it.each([12, 13, 14, 15, 16, 17, 18, 19] as const)('v%s replays a recorded Settl
   expect(replayRecord(wire, rules, state => {
     if (state.tick <= reseed.tick) return;
     checkedOutcome = true;
-    expect(state.players[1].autoReseedFarms).toBe(version >= 13 ? true : undefined);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(version >= 13 ? true : undefined);
   })).toEqual({ ok: true, checked: wire.checksums.length });
   expect(checkedOutcome).toBe(true);
 });
@@ -83,7 +84,7 @@ it.each([false, true])('saved Settlement reseed policy survives JSON and shared 
   const host = new SharedMatch(JSON.parse(JSON.stringify(state)));
   expect(offersFarmReseed('settlement', host.state)).toBe(!legacy);
   expect(applyCommand(host.state, { kind: 'reseed', player: 1, buildingId: venue.id, enabled: true }).ok).toBe(!legacy);
-  expect(host.state.players[1].autoReseedFarms).toBe(legacy ? undefined : true);
+  expect(playerFor(host.state, 1).autoReseedFarms).toBe(legacy ? undefined : true);
   // Mill commands stay valid regardless of this marker.
   const restoredVenue = host.state.entities.find(e => e.id === venue.id)!;
   restoredVenue.kind = 'mill';

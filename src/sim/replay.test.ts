@@ -6,6 +6,7 @@ import { checksumState } from './checksum';
 import oldFarmRecord from '../headless/fixtures/pre-farm-motion-v13.json';
 import type { Entity, GameState } from './types';
 import type { MatchRecord } from '../protocol/types';
+import { playerFor } from './army-teams';
 
 /**
  * The #406 queued-order and plain-build differential arena: a stripped board
@@ -23,7 +24,7 @@ function queuedBuildStream(version: 13 | 17 | 18): GameState {
     (e.owner === 1 && e.kind === 'villager') || e.kind === 'town-center');
   state.terrain.fill(0);
   state.elevation.fill(0);
-  state.players[1].wood = 500;
+  playerFor(state, 1).wood = 500;
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 20, y: 20 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 90.5, y: 90.5 };
   const [a, b] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');

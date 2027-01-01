@@ -13,6 +13,7 @@ import { SharedMatch } from '../shared/match';
 import { replayRecord, runMatch } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId } from './types';
 import { existsSync, readFileSync } from 'node:fs';
+import { playerFor, visibilityFor } from './army-teams';
 
 const choices = ['dat-unit-305', 'dat-unit-1963'] as const;
 const sides = { 1: 'incas', 2: 'britons' } as const;
@@ -60,7 +61,7 @@ describe('Inca XS llama grant', () => {
     expect(llamas(s, 1)).toHaveLength(1);
     expect(llamas(s, 2)).toHaveLength(0);
     const tc = s.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
-    Object.assign(s.players[1], { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+    Object.assign(playerFor(s, 1), { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
     for (const [tech, age] of [['feudal-age', 1], ['castle-age', 2], ['imperial-age', 3]] as const) {
       // Fixture completed venues supply the real DAT age prerequisites. This
       // tests research/llama outcomes, not construction or map placement.
@@ -72,18 +73,18 @@ describe('Inca XS llama grant', () => {
       }
       activateAutomaticTechnologies(s);
       expect(applyCommand(s, { kind: 'research', player: 1, buildingId: tc.id, tech }), tech).toEqual({ ok: true });
-      for (let i = 0; i < 10000 && s.players[1].age < age; i++) stepGame(s);
-      expect(s.players[1].age).toBe(age);
+      for (let i = 0; i < 10000 && playerFor(s, 1).age < age; i++) stepGame(s);
+      expect(playerFor(s, 1).age).toBe(age);
       expect(llamas(s, 1)).toHaveLength(1);
       expect(llamas(s, 2)).toHaveLength(0);
     }
-    expect(s.players[1].researched.filter(k => k === 'automatic-730')).toHaveLength(1);
+    expect(playerFor(s, 1).researched.filter(k => k === 'automatic-730')).toHaveLength(1);
   });
   it.each([1, 2] as const)('naturally completes 639/307/730 and grants one animal beside player %s TC, not Britons', owner => {
     const other = owner === 1 ? 2 : 1;
     const selected = { [owner]: 'incas', [other]: 'britons' } as Record<PlayerId, string>;
     const s = createGame(199, rulesFromManifest(manifest()), selected);
-    expect(s.players[owner].researched).toEqual(expect.arrayContaining(['automatic-639', 'automatic-307', 'automatic-730']));
+    expect(playerFor(s, owner).researched).toEqual(expect.arrayContaining(['automatic-639', 'automatic-307', 'automatic-730']));
     expect(llamas(s, owner)).toHaveLength(1);
     expect(llamas(s, other)).toHaveLength(0);
     const llama = llamas(s, owner)[0], tc = s.entities.find(e => e.owner === owner && e.kind === 'town-center')!;
@@ -95,8 +96,8 @@ describe('Inca XS llama grant', () => {
     const m = manifest();
     delete m.civilizations!.incas.civilizationBonuses!.nodes['307'].triggeredByBuildings;
     const s = createGame(199, rulesFromManifest(m), sides);
-    expect(s.players[1].researched).toContain('automatic-639');
-    expect(s.players[1].researched).not.toContain('automatic-730');
+    expect(playerFor(s, 1).researched).toContain('automatic-639');
+    expect(playerFor(s, 1).researched).not.toContain('automatic-730');
     expect(llamas(s)).toHaveLength(0);
   });
 
@@ -134,11 +135,11 @@ describe('Inca XS llama grant', () => {
     const match = new SharedMatch(restored);
     match.restart(199, 'arabia');
     expect(llamas(match.state)).toHaveLength(1);
-    expect(match.state.players[1].autoReseedFarms).toBe(true);
-    expect(match.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(match.state, 1).autoReseedFarms).toBe(true);
+    expect(playerFor(match.state, 2).autoReseedFarms).toBe(true);
     const expected = createGame(199, s.rules, sides);
-    expected.players[1].autoReseedFarms = true;
-    expected.players[2].autoReseedFarms = true;
+    playerFor(expected, 1).autoReseedFarms = true;
+    playerFor(expected, 2).autoReseedFarms = true;
     expect(checksumState(match.state)).toBe(checksumState(expected));
     const idle = { decide: () => [] };
     const { record } = await runMatch({ version: 1, seed: 199, maxTimeSeconds: 5, civilizations: sides },
@@ -149,7 +150,7 @@ describe('Inca XS llama grant', () => {
 
   it('another completed TC does not grant a second llama', () => {
     const s = arena();
-    Object.assign(s.players[1], { age: 2, wood: 5000, stone: 5000 });
+    Object.assign(playerFor(s, 1), { age: 2, wood: 5000, stone: 5000 });
     const worker = s.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const target = { x: 50, y: 45 };
     worker.position = { x: 47, y: 45 };
@@ -160,7 +161,7 @@ describe('Inca XS llama grant', () => {
     for (let i = 0; i < 5000 && tc.buildProgress !== undefined; i++) stepGame(s);
     expect(tc.buildProgress).toBeUndefined();
     expect(llamas(s)).toHaveLength(1);
-    expect(s.players[1].researched.filter(k => k === 'automatic-730')).toHaveLength(1);
+    expect(playerFor(s, 1).researched.filter(k => k === 'automatic-730')).toHaveLength(1);
   });
 
   it('recognizes both source IDs as animals throughout the shared interaction contract', () => {
@@ -211,26 +212,26 @@ describe('Inca XS llama grant', () => {
   it('a villager kills and gathers the granted llama, then banks its food', () => {
     const s = arena(), llama = llamas(s)[0];
     const worker = s.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
-    const food = s.players[1].food;
+    const food = playerFor(s, 1).food;
     expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [worker.id], targetId: llama.id, target: llama.position }).ok).toBe(true);
     expect(worker.order).toEqual({ kind: 'gather', targetId: llama.id });
-    for (let i = 0; i < 2000 && s.players[1].food === food; i++) stepGame(s);
+    for (let i = 0; i < 2000 && playerFor(s, 1).food === food; i++) stepGame(s);
     expect(llama.dead).toBe(true);
     expect(llama.amount).toBeLessThan(100);
-    expect(s.players[1].food).toBeGreaterThan(food);
+    expect(playerFor(s, 1).food).toBeGreaterThan(food);
   });
 
   it('the observation-only AI brings its llama home before sending shepherds after it', () => {
     const s = arena(), llama = llamas(s)[0];
     const home = s.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
-    Object.assign(s.players[1], { food: 0, wood: 0, gold: 0, stone: 0 });
+    Object.assign(playerFor(s, 1), { food: 0, wood: 0, gold: 0, stone: 0 });
     llama.position = { x: home.position.x + 8, y: home.position.y };
     const wire = JSON.parse(JSON.stringify(observe(s, 1)));
     expect(validateObservation(wire)).toBe(true);
     const commands = exampleAiCommands(wire);
     expect(commands).toContainEqual({ kind: 'order', player: 1, entityIds: [llama.id], target: { ...home.position } });
     expect(commands.some(c => c.kind === 'order' && c.targetId === llama.id)).toBe(false);
-    for (let i = 0; i < 2000 && s.players[1].food === 0; i++) {
+    for (let i = 0; i < 2000 && playerFor(s, 1).food === 0; i++) {
       if (i % 10 === 0) for (const command of exampleAiCommands(JSON.parse(JSON.stringify(observe(s, 1))))) {
         expect(applyCommand(s, command).ok).toBe(true);
       }
@@ -238,7 +239,7 @@ describe('Inca XS llama grant', () => {
       if (llama.dead) expect(Math.hypot(llama.position.x - home.position.x, llama.position.y - home.position.y)).toBeLessThanOrEqual(2.5);
     }
     expect(llama.dead).toBe(true);
-    expect(s.players[1].food).toBeGreaterThan(0);
+    expect(playerFor(s, 1).food).toBeGreaterThan(0);
   });
 
   it('adds optional schema-valid identity only to visible/remembered animals, without reading hidden live state', () => {
@@ -248,11 +249,11 @@ describe('Inca XS llama grant', () => {
     for (const row of [...wire.entities, ...wire.memory]) delete row.livestock;
     expect(validateObservation(wire)).toBe(true);
     llama.owner = 0; llama.position = { x: 90, y: 90 };
-    s.visibility[1].visible.fill(0); s.visibility[1].memory = {};
+    visibilityFor(s, 1).visible.fill(0); visibilityFor(s, 1).memory = {};
     wire = observe(s, 1);
     expect(wire.entities.some((e: { id: number }) => e.id === llama.id)).toBe(false);
     expect(wire.memory).toHaveLength(0);
-    s.visibility[1].memory[llama.id] = { id: llama.id, kind: llama.kind, owner: 0,
+    visibilityFor(s, 1).memory[llama.id] = { id: llama.id, kind: llama.kind, owner: 0,
       x: 50, y: 50, hp: 0, maxHp: llama.maxHp, resource: 'food', amount: 50, lastSeenAt: 0 };
     // The last-seen carcass survives removal of its hidden live counterpart.
     s.entities = s.entities.filter(e => e.id !== llama.id);

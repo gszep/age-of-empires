@@ -11,6 +11,7 @@ import { Minimap, SEAT_DOT_COLORS } from './minimap';
 import { diplomacyModel, diplomacyStance, scoreTeamTotals, type DiplomacyPlayer } from './diplomacy';
 import { createFog } from './world';
 import { playerColorHex } from './sprites';
+import { playerFor, visibilityFor } from '../sim/army-teams';
 
 /** The 2v3 roster from the issue: seats 1–2 allied on team 1, 3–5 on team 2. */
 const seats = () => ([1, 2, 3, 4, 5] as const).map(id => ({
@@ -178,7 +179,7 @@ describe('five-seat minimap (#374)', () => {
   it('draws all five occupied seats in five distinct seat colours', () => {
     const { state, map, colors } = fixture(1);
     state.entities = ([1, 2, 3, 4, 5] as const).map((seat, index) => unit(100 + index, seat, 2 + index, 2));
-    const visibility = state.visibility[1];
+    const visibility = visibilityFor(state, 1);
     visibility.visible.fill(1);
     visibility.explored.fill(1);
     visibility.memory = {};
@@ -190,7 +191,7 @@ describe('five-seat minimap (#374)', () => {
   it("shows an ally's unit through shared sight and never leaks an unseen enemy", () => {
     const { state, map, colors } = fixture(1);
     state.entities = [unit(200, 2, 3, 3), unit(201, 3, 5, 5)];
-    const visibility = state.visibility[1];
+    const visibility = visibilityFor(state, 1);
     visibility.visible.fill(0); // the sim writes an ally's line of sight here
     visibility.explored.fill(1); // explored ground is not current sight
     visibility.memory = {};
@@ -232,7 +233,7 @@ describe('five-seat fog (#374)', () => {
 describe('five-seat diplomacy (#374)', () => {
   it('uses the HUD rows for live diplomacy, including defeated players and the fifth viewer', () => {
     const state = army();
-    state.players[4].wood += 1820;
+    playerFor(state, 4).wood += 1820;
     loseTowns(state, [1, 5]);
     const rows = matchScoreRows(state, 5, id => ({ name: `Seat ${id}` }));
     const model = diplomacyModel(state, 5, rows, false);
@@ -298,6 +299,6 @@ describe('five-seat setup guards (#374 sparse boot)', () => {
 
   it('keeps the legacy selection reading exactly the two dealt seats', () => {
     const legacy = createGame(138, FALLBACK_RULES) as GameState;
-    expect(civilizationSelection(legacy)).toEqual({ 1: legacy.players[1].civilization, 2: legacy.players[2].civilization });
+    expect(civilizationSelection(legacy)).toEqual({ 1: playerFor(legacy, 1).civilization, 2: playerFor(legacy, 2).civilization });
   });
 });

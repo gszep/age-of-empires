@@ -7,6 +7,7 @@ import { observe } from './observe';
 import { updateVisibility } from './visibility';
 import { addRelic } from './relics';
 import type { Entity, GameState, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 if (process.env.CIV_PROFILE_CONTENT && !existsSync(path)) throw new Error(`Requested Siphons fixture not found: ${path}`);
@@ -16,7 +17,7 @@ function fixture() {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.terrain = s.terrain.map(() => 0); s.elevation.fill(0);
   for (let y = 30; y < 60; y++) for (let x = 30; x < 60; x++) s.terrain[y * s.width + x] = 1;
-  Object.assign(s.players[1], { age: 3, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+  Object.assign(playerFor(s, 1), { age: 3, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
   const r = s.rules.buildings.university;
   const university: Entity = { id: s.nextId++, kind: 'university', owner: 1, position: { x: 25, y: 25 },
     hp: r.hp, maxHp: r.hp, radius: r.radius, activity: 'idle', order: { kind: 'idle' } };
@@ -36,7 +37,7 @@ describe.skipIf(!owned)('owned Siphons outcomes', () => {
     const [key, tech] = Object.entries(s.rules.technologies).find(([, t]) => t.techId === 909)!;
     expect(applyCommand(s, { kind: 'research', player: 1, buildingId: university.id, tech: key })).toEqual({ ok: true });
     run(s, tech.researchSeconds * 20 + 1);
-    expect(s.players[1].researched).toContain(key);
+    expect(playerFor(s, 1).researched).toContain(key);
     const ship = unit('fire-ship', 1, 40, 40);
     ship.charge = 1;
     const target = kind === 'transport-ship' ? unit(kind, 2, 43.5, 40.5) : (() => {
@@ -70,7 +71,7 @@ describe.skipIf(!owned)('owned Siphons outcomes', () => {
     const [key, tech] = entry!;
     expect(applyCommand(s, { kind: 'research', player: 1, buildingId: university.id, tech: key })).toEqual({ ok: true });
     run(s, tech.researchSeconds * 20 + 1);
-    expect(s.players[1].researched).toContain(key);
+    expect(playerFor(s, 1).researched).toContain(key);
     // Stage the combat after research, so the ships do not spend the entire
     // research interval fighting and separating before the measured shot.
     const ship = unit('fire-ship', 1, 40, 40);

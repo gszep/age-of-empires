@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import type { NodeKind } from './data';
 import { applyCommand, createGame, stepGame } from './game';
 import type { Entity, GameState, PlayerId, ResourceKind } from './types';
+import { playerFor } from './army-teams';
 
 /**
  * Six co-miners on one solid pile never stack severely (#413/#365).
@@ -112,7 +113,7 @@ function crowdSolidPile(
   'half the crowd is ordered onto the near pile').toBe(true);
 
   const resource: ResourceKind = node;
-  const startBank = state.players[1][resource];
+  const startBank = playerFor(state, 1)[resource];
   const severeStacks: CrowdOutcome['severeStacks'] = [];
   const penetrations: CrowdOutcome['penetrations'] = [];
   const jumps: CrowdOutcome['jumps'] = [];
@@ -135,7 +136,7 @@ function crowdSolidPile(
       }
     }
     previous = liveMiners.map(m => ({ ...m.position }));
-    if (bankedAtTick === undefined && state.players[1][resource] > startBank) {
+    if (bankedAtTick === undefined && playerFor(state, 1)[resource] > startBank) {
       bankedAtTick = tick;
     }
     // The sweep samples the crowd every 5 ticks; the perimeter audit runs
@@ -181,7 +182,7 @@ function crowdSolidPile(
   return {
     severeStacks, penetrations, jumps,
     maxStep: Math.round(maxStep * 10000) / 10000,
-    bankedAtTick, banked: state.players[1][resource] - startBank,
+    bankedAtTick, banked: playerFor(state, 1)[resource] - startBank,
   };
 }
 

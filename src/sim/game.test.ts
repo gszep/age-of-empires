@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { applyCommand, computeDamage, createGame, stepGame } from './game';
 import { FALLBACK_RULES } from './data';
 import { cachedGame } from './test-helpers/game-cache';
+import { playerFor } from './army-teams';
 
 // Every test below that asks for "a game" wants the same default start;
 // record one board and replay it rather than regenerating it each time.
@@ -61,7 +62,7 @@ describe('simulation', () => {
     const state = game();
     const mine = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     const theirs = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
-    const before = state.players[1].population;
+    const before = playerFor(state, 1).population;
 
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [theirs.id] }))
       .toEqual({ ok: false, reason: 'nothing of yours was named' });
@@ -70,7 +71,7 @@ describe('simulation', () => {
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [mine.id] })).toEqual({ ok: true });
     expect(mine.dead).toBe(true);
     // It frees the population it was using, as any other death does.
-    expect(state.players[1].population).toBe(before - 1);
+    expect(playerFor(state, 1).population).toBe(before - 1);
     // And leaves a corpse that decays rather than vanishing on the spot.
     expect(mine.decayTicks).toBeGreaterThan(0);
   });
@@ -79,11 +80,11 @@ describe('simulation', () => {
     // Deliberately not a refund: cancelling a queued unit is what refunds.
     const state = game();
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
-    const purse = { ...state.players[1] };
+    const purse = { ...playerFor(state, 1) };
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [tc.id] })).toEqual({ ok: true });
     expect(tc.dead).toBe(true);
     for (const resource of ['food', 'wood', 'gold', 'stone'] as const) {
-      expect(state.players[1][resource], resource).toBe(purse[resource]);
+      expect(playerFor(state, 1)[resource], resource).toBe(purse[resource]);
     }
   });
 
@@ -92,12 +93,12 @@ describe('simulation', () => {
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     // Counted against whatever the opening hands out, which the map script
     // decides: three villagers and a scout today.
-    const opening = state.players[1].population;
+    const opening = playerFor(state, 1).population;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' })).toEqual({ ok: true });
     run(state, 499); // villager trainSeconds = 25s -> 500 ticks
-    expect(state.players[1].population).toBe(opening);
+    expect(playerFor(state, 1).population).toBe(opening);
     run(state, 1);
-    expect(state.players[1].population).toBe(opening + 1);
+    expect(playerFor(state, 1).population).toBe(opening + 1);
   });
 
   it('walks into range, winds up, and releases discrete armor-based hits', () => {
@@ -242,7 +243,7 @@ describe('simulation', () => {
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     expect(applyCommand(state, { kind: 'train', player: 2, buildingId: tc.id, unit: 'villager' }))
       .toEqual({ ok: false, reason: `building ${tc.id} is not owned` });
-    state.players[1].food = 0;
+    playerFor(state, 1).food = 0;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }))
       .toEqual({ ok: false, reason: 'not enough food' });
   });

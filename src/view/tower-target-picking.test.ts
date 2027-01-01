@@ -10,6 +10,7 @@ import { fakeAssets } from './test-helpers/sprite-assets';
 import type { Atlas, ContentAssets } from './assets';
 import type { DeepReadonly } from '../sim/types';
 import { contextTargets, pickTarget, spriteHitBoxes, type SpriteHitBox } from './selection';
+import { playerFor } from '../sim/army-teams';
 
 /** The click `contextOrder` makes: the same contextTargets stream, the same
  * render-position rule, and the same sprite-box bounds `pickEntity` builds
@@ -43,8 +44,8 @@ describe('directing a selected defensive building by right-click (#419)', () => 
   it('picks the raider standing at the tower base over the tower sprite, then the plan directs the fire', () => {
     const state = createGame(424);
     inFeudal(state);
-    state.players[1].stone = 5000;
-    state.players[1].wood = 5000;
+    playerFor(state, 1).stone = 5000;
+    playerFor(state, 1).wood = 5000;
     const builder = villagerOf(state);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -86,8 +87,8 @@ describe('directing a selected defensive building by right-click (#419)', () => 
   it('releases the fire when the click lands on the tower itself, and still rallies a producer on ground', () => {
     const state = createGame(425);
     inFeudal(state);
-    state.players[1].stone = 5000;
-    state.players[1].wood = 5000;
+    playerFor(state, 1).stone = 5000;
+    playerFor(state, 1).wood = 5000;
     const builder = villagerOf(state);
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',

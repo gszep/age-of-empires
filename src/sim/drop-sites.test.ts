@@ -4,6 +4,7 @@ import { FALLBACK_RULES, rulesFromManifest, type ContentManifest, type GameRules
 import { addNode, applyCommand, carryCapacityFor, createGame, planContextCommand, stepGame } from './game';
 import { checksumState } from './checksum';
 import type { BuildingKind, Entity, GameState, ResourceKind } from './types';
+import { playerFor } from './army-teams';
 
 const manifest: ContentManifest | undefined = existsSync('public/imported/aoe2/manifest.json')
   ? JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8')) : undefined;
@@ -32,10 +33,10 @@ function loaded(state: GameState, task: VillagerGatherTask, resource: ResourceKi
   return worker;
 }
 function bank(state: GameState, worker: Entity, resource: ResourceKind): number {
-  const before = state.players[1][resource];
-  for (let tick = 0; tick < 600 && state.players[1][resource] === before; tick++) stepGame(state);
+  const before = playerFor(state, 1)[resource];
+  for (let tick = 0; tick < 600 && playerFor(state, 1)[resource] === before; tick++) stepGame(state);
   expect(worker.carrying).toBeUndefined();
-  return state.players[1][resource] - before;
+  return playerFor(state, 1)[resource] - before;
 }
 
 for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] as const) {
@@ -48,9 +49,9 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       building(state, 'dock', 40);
       const site = building(state, kind, 46);
       const worker = loaded(state, task, resource);
-      const amount = worker.carrying!.amount, before = state.players[1][resource];
+      const amount = worker.carrying!.amount, before = playerFor(state, 1)[resource];
       stepGame(state);
-      expect(state.players[1][resource]).toBe(before);
+      expect(playerFor(state, 1)[resource]).toBe(before);
       expect(bank(state, worker, resource)).toBe(amount);
       expect(Math.hypot(worker.position.x - site.position.x, worker.position.y - site.position.y))
         .toBeLessThanOrEqual(worker.radius + site.radius + 0.3);
@@ -60,10 +61,10 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       const state = arena(rules!);
       building(state, 'dock', 40);
       const worker = loaded(state, 'fisher', 'food');
-      const amount = worker.carrying!.amount, before = state.players[1].food;
+      const amount = worker.carrying!.amount, before = playerFor(state, 1).food;
       const resumed = JSON.parse(JSON.stringify(state)) as GameState;
       stepGame(state); stepGame(resumed);
-      expect(state.players[1].food - before).toBe(amount);
+      expect(playerFor(state, 1).food - before).toBe(amount);
       expect(worker.carrying).toBeUndefined();
       expect(checksumState(resumed)).toBe(checksumState(state));
     });
@@ -88,17 +89,17 @@ it.skipIf(!manifest)('honours imported empty acceptance and empty worker sites i
   const state = arena(rulesFromManifest(data));
   building(state, 'mill', 40);
   const worker = loaded(state, 'forager', 'food');
-  const before = state.players[1].food;
+  const before = playerFor(state, 1).food;
   stepGame(state);
-  expect(state.players[1].food).toBe(before);
+  expect(playerFor(state, 1).food).toBe(before);
   expect(bank(state, worker, 'food')).toBe(10);
   data.entities['villager-forager'].gather!.dropSites = [];
   const blocked = arena(rulesFromManifest(data));
   building(blocked, 'mill', 40);
   const waiting = loaded(blocked, 'forager', 'food');
-  const initial = blocked.players[1].food;
+  const initial = playerFor(blocked, 1).food;
   for (let tick = 0; tick < 10; tick++) stepGame(blocked);
-  expect(blocked.players[1].food).toBe(initial);
+  expect(playerFor(blocked, 1).food).toBe(initial);
   expect(waiting.carrying?.amount).toBe(10);
   expect(waiting.order.kind).toBe('idle');
 });
@@ -147,12 +148,12 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       const state = arena(rules!);
       const site = building(state, kind, 40);
       const { worker, source } = gatherer(state, resource, node);
-      const carried = worker.carrying!.amount, before = state.players[1][resource];
+      const carried = worker.carrying!.amount, before = playerFor(state, 1)[resource];
       rightClick(state, [worker], site);
       expect(worker.order).toEqual({ kind: 'drop', targetId: site.id, resumeId: source.id });
       for (let tick = 0; tick < 1200 && worker.carrying; tick++) stepGame(state);
       expect(worker.carrying).toBeUndefined();
-      expect(state.players[1][resource] - before).toBe(carried);
+      expect(playerFor(state, 1)[resource] - before).toBe(carried);
       // And the interrupted gather is taken back up: the worker walks back to
       // the very node it was working and gathers again.
       expect(worker.order).toEqual({ kind: 'gather', targetId: source.id });
@@ -164,12 +165,12 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       const state = arena(rules!);
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       const { worker, source } = gatherer(state, 'food', 'berries');
-      const carried = worker.carrying!.amount, before = state.players[1].food;
+      const carried = worker.carrying!.amount, before = playerFor(state, 1).food;
       rightClick(state, [worker], tc);
       expect(worker.order).toEqual({ kind: 'drop', targetId: tc.id, resumeId: source.id });
       for (let tick = 0; tick < 1200 && worker.carrying; tick++) stepGame(state);
       expect(worker.carrying).toBeUndefined();
-      expect(state.players[1].food - before).toBe(carried);
+      expect(playerFor(state, 1).food - before).toBe(carried);
       expect(worker.order).toEqual({ kind: 'gather', targetId: source.id });
       // An empty villager still garrisons by right-click, as before.
       applyCommand(state, { kind: 'stop', player: 1, entityIds: [worker.id] });
@@ -199,12 +200,12 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       ship.carrying = { kind: 'food', amount: 7, node: 'shore-fish' };
       expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [ship.id], target: fish.position, targetId: fish.id }).ok).toBe(true);
       expect(ship.order).toEqual({ kind: 'gather', targetId: fish.id });
-      const before = state.players[1].food;
+      const before = playerFor(state, 1).food;
       rightClick(state, [ship], dock);
       expect(ship.order).toEqual({ kind: 'drop', targetId: dock.id, resumeId: fish.id });
       for (let tick = 0; tick < 1200 && ship.carrying; tick++) stepGame(state);
       expect(ship.carrying).toBeUndefined();
-      expect(state.players[1].food - before).toBe(7);
+      expect(playerFor(state, 1).food - before).toBe(7);
       expect(ship.order).toEqual({ kind: 'gather', targetId: fish.id });
     });
 
@@ -214,10 +215,10 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       const unfinished = building(state, 'mill', 44);
       unfinished.buildProgress = 0.5;
       const { worker, source } = gatherer(state, 'food', 'berries');
-      const carried = worker.carrying!.amount, before = state.players[1].food;
+      const carried = worker.carrying!.amount, before = playerFor(state, 1).food;
       rightClick(state, [worker], state.entities.find(e => e.kind === 'mill' && e.owner === 2)!);
       expect(worker.carrying?.amount).toBe(carried);
-      expect(state.players[1].food).toBe(before);
+      expect(playerFor(state, 1).food).toBe(before);
       expect(worker.order.kind).not.toBe('drop');
       // The unfinished own mill is a build order, as before.
       applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id], target: source.position, targetId: source.id });
@@ -231,7 +232,7 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       const state = arena(rules!);
       const site = building(state, 'mill', 40);
       const { worker, source } = gatherer(state, 'food', 'berries');
-      const carried = worker.carrying!.amount, before = state.players[1].food;
+      const carried = worker.carrying!.amount, before = playerFor(state, 1).food;
       rightClick(state, [worker], site);
       expect(worker.order).toEqual({ kind: 'drop', targetId: site.id, resumeId: source.id });
       // A shift-clicked move queues behind the running drop...
@@ -243,7 +244,7 @@ for (const [mode, rules] of [['fallback', FALLBACK_RULES], ['owned', imported]] 
       // ...the drop still banks the whole load at the mill...
       for (let tick = 0; tick < 1200 && worker.carrying; tick++) stepGame(state);
       expect(worker.carrying).toBeUndefined();
-      expect(state.players[1].food - before).toBe(carried);
+      expect(playerFor(state, 1).food - before).toBe(carried);
       // ...and the queued move then runs instead of the automatic return to
       // the berries the resume would have taken.
       for (let tick = 0; tick < 600 && worker.order.kind !== 'move'; tick++) stepGame(state);

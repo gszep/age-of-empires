@@ -5,6 +5,7 @@ import { FALLBACK_RULES, rulesFromManifest, type ContentManifest, type GameRules
 import { applyCommand, buildingFootprint, createGame, placementLegal, stepGame } from './game';
 import { MAPS } from './mapgen';
 import type { Command, GameState } from './types';
+import { playerFor } from './army-teams';
 
 const manifest: ContentManifest | undefined = existsSync('public/imported/aoe2/manifest.json')
   ? JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8')) : undefined;
@@ -15,8 +16,8 @@ function arena(rules: GameRules) {
   state.entities = state.entities.filter(e => e.owner !== 0);
   state.terrain.fill(0);
   state.elevation.fill(4);
-  state.players[1].age = 3;
-  state.players[1].wood = state.players[1].stone = 5000;
+  playerFor(state, 1).age = 3;
+  playerFor(state, 1).wood = playerFor(state, 1).stone = 5000;
   return state;
 }
 const at = { x: 40, y: 40 };

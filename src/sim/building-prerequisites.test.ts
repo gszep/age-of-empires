@@ -16,6 +16,7 @@ import { observe } from './observe';
 import { buildingRulesFor } from './rules';
 import type { BuildingKind, Entity, GameState, PlayerId, Point } from './types';
 import { techTreeModel, type TechTreeData } from '../view/techtree';
+import { playerFor } from './army-teams';
 
 function freeSpot(state: GameState, building: BuildingKind, near: Point, owner: PlayerId = 1): Point {
   for (let r = 1; r <= 24; r++) {
@@ -113,11 +114,11 @@ describe('building prerequisite chains (#405)', () => {
 
   it('refuses Archery Range, Stable, Market, Farm, and Siege Workshop until their own prerequisite building finishes', () => {
     const state = createGame(405);
-    state.players[1].age = 2;
-    state.players[1].wood = 2000;
-    state.players[1].food = 2000;
-    state.players[1].gold = 2000;
-    state.players[1].stone = 2000;
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).wood = 2000;
+    playerFor(state, 1).food = 2000;
+    playerFor(state, 1).gold = 2000;
+    playerFor(state, 1).stone = 2000;
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
@@ -214,14 +215,14 @@ describe('building prerequisite chains (#405)', () => {
 
   it('keeps unlocked tiers permanently available after a completed prerequisite building is razed', () => {
     const state = createGame(406, importedTriggerRules());
-    state.players[1].age = 2;
-    state.players[1].wood = 2000;
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).wood = 2000;
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
     const barracks = addBuilding(state, 1, 'barracks');
     stepGame(state); // activates automatic-122 via triggeredByBuildings
-    expect(state.players[1].researched).toContain('automatic-122');
+    expect(playerFor(state, 1).researched).toContain('automatic-122');
 
     // Raze the Barracks; Archery Range and Stable remain unlocked per DE initiate_tech semantics.
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [barracks.id] }).ok).toBe(true);
@@ -239,8 +240,8 @@ describe('building prerequisite chains (#405)', () => {
 
   it('resolves Inca Market prerequisite to Settlement and supports Khmer automatic-638 bypass', () => {
     const incaState = createGame(407, importedTriggerRules({ inca: true }));
-    incaState.players[1].age = 1;
-    incaState.players[1].wood = 1000;
+    playerFor(incaState, 1).age = 1;
+    playerFor(incaState, 1).wood = 1000;
     const tc = incaState.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const builders = incaState.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
@@ -276,9 +277,9 @@ describe('building prerequisite chains (#405)', () => {
 
     // Khmer bypasses building gates once automatic-638 activates.
     const khmerState = createGame(408, importedTriggerRules({ khmer: true }));
-    khmerState.players[1].age = 2;
+    playerFor(khmerState, 1).age = 2;
     activateAutomaticTechnologies(khmerState);
-    expect(khmerState.players[1].researched).toContain('automatic-638');
+    expect(playerFor(khmerState, 1).researched).toContain('automatic-638');
     expect(buildingPrerequisitesMet(khmerState, 1, 'archery-range')).toBe(true);
     expect(buildingPrerequisitesMet(khmerState, 1, 'stable')).toBe(true);
     expect(buildingPrerequisitesMet(khmerState, 1, 'market')).toBe(true);
@@ -289,9 +290,9 @@ describe('building prerequisite chains (#405)', () => {
     const state = createGame(409);
     state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
     state.terrain.fill(0);
-    state.players[1].age = 1;
-    state.players[1].researched = ['feudal-age', 'loom'];
-    Object.assign(state.players[1], { food: 0, wood: 175, gold: 100, populationCap: 15 });
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).researched = ['feudal-age', 'loom'];
+    Object.assign(playerFor(state, 1), { food: 0, wood: 175, gold: 100, populationCap: 15 });
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     addBuilding(state, 1, 'lumber-camp', { position: { x: tc.position.x + 16, y: tc.position.y + 12 } });
     addBuilding(state, 1, 'mill', { position: { x: tc.position.x + 20, y: tc.position.y + 12 } });
@@ -344,8 +345,8 @@ describe('building prerequisite chains (#405)', () => {
         version, seed: 405, civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map',
       }, importedTriggerRules());
       expect(state.buildingPrereqVersion).toBeUndefined();
-      state.players[1].age = 2;
-      state.players[1].wood = 2000;
+      playerFor(state, 1).age = 2;
+      playerFor(state, 1).wood = 2000;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
       expect(applyCommand(state, {
@@ -361,8 +362,8 @@ describe('building prerequisite chains (#405)', () => {
       version: 19, seed: 405, civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map',
     }, importedTriggerRules());
     expect(current.buildingPrereqVersion).toBe(1);
-    current.players[1].age = 2;
-    current.players[1].wood = 2000;
+    playerFor(current, 1).age = 2;
+    playerFor(current, 1).wood = 2000;
     const tc = current.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const builders = current.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     expect(applyCommand(current, {

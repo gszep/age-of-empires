@@ -8,6 +8,7 @@ import { applyCommand, computeDamage, createGame, holdOf, placementLegal, rateOn
 import { isOpenWater } from './mapgen';
 import { checksumState } from './checksum';
 import type { BuildingKind, Entity, GameState, Point, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 /**
  * Naval parity: the contract the shared water has to hold for every hull the
@@ -139,7 +140,7 @@ function dockSpots(seed: number, rules: GameRules): Point[] {
 /** A finished dock on the chosen shore spot, with the wood to pay for it. */
 function dockFor(rig: Rig, at: Point): Entity {
   const state = rig.state;
-  state.players[1].wood = Math.max(state.players[1].wood, 2000);
+  playerFor(state, 1).wood = Math.max(playerFor(state, 1).wood, 2000);
   const villager = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
   expect(rigCommand(rig, {
     kind: 'build', player: 1, builderIds: [villager.id], building: 'dock', target: at,
@@ -156,7 +157,7 @@ function dockFor(rig: Rig, at: Point): Entity {
 function launch(rig: Rig, dock: Entity, kind: UnitKind): Entity {
   const owner = dock.owner as 1 | 2;
   for (const s of rig.twin ? [rig.state, rig.twin] : [rig.state]) {
-    const player = s.players[owner];
+    const player = playerFor(s, owner);
     player.wood = Math.max(player.wood, 5000);
     player.gold = Math.max(player.gold, 5000);
     player.food = Math.max(player.food, 5000);
@@ -316,19 +317,19 @@ describe('Islands fishing parity', () => {
     expect(farther, 'a dock spot away from this fishery').toBeDefined();
     const dockB = dockFor(rig, farther!);
 
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     expect(rigCommand(rig, {
       kind: 'order', player: 1, entityIds: [ship.id], target: fishA.position, targetId: fishA.id,
     })).toEqual({ ok: true });
     let bankedAtA = false;
     let continued: Entity | undefined;
     for (let i = 0; i < 9000; i++) {
-      if ((fishA.amount ?? 0) <= 0 && continued && state.players[1].food - before >= 30) break;
+      if ((fishA.amount ?? 0) <= 0 && continued && playerFor(state, 1).food - before >= 30) break;
       sail(rig, 1, s => {
         auditAfloat(s, [ship], `deep fish tick ${i}`);
-        expect(Number.isFinite(s.players[1].food), `tick ${i}: food`).toBe(true);
+        expect(Number.isFinite(playerFor(s, 1).food), `tick ${i}: food`).toBe(true);
       });
-      if (!bankedAtA && state.players[1].food - before > 0) {
+      if (!bankedAtA && playerFor(state, 1).food - before > 0) {
         const dA = Math.hypot(ship.position.x - dockA.position.x, ship.position.y - dockA.position.y);
         const dB = Math.hypot(ship.position.x - dockB.position.x, ship.position.y - dockB.position.y);
         expect(dA, `first load banked nearer dock A (${dA.toFixed(2)}) than dock B (${dB.toFixed(2)})`).toBeLessThan(dB);
@@ -348,7 +349,7 @@ describe('Islands fishing parity', () => {
       'the next ground is a step away, not a crossing').toBeLessThanOrEqual(autoContinueReach(state, ship));
     expect((continued!.amount ?? 0), 'the ship worked the ground it moved to').toBeLessThan(fishBStart);
     expect(fishA.amount ?? 0).toBe(0);
-    expect(state.players[1].food - before).toBeGreaterThanOrEqual(30);
+    expect(playerFor(state, 1).food - before).toBeGreaterThanOrEqual(30);
     auditStanding(state, [ship, dockA, dockB], 'after the deep-fish run');
     mark(rig);
   });
@@ -365,14 +366,14 @@ describe('Islands fishing parity', () => {
     expect(fish, 'a shore fish near the launch').toBeDefined();
     expect(rateOn(state, ship, fish)).toBeCloseTo(0.24, 5);
     fish.amount = 15;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     expect(rigCommand(rig, {
       kind: 'order', player: 1, entityIds: [ship.id], target: fish.position, targetId: fish.id,
     })).toEqual({ ok: true });
-    for (let i = 0; i < 9000 && state.players[1].food - before < 15; i++) {
+    for (let i = 0; i < 9000 && playerFor(state, 1).food - before < 15; i++) {
       sail(rig, 1, s => auditAfloat(s, [ship], `shore fish tick ${i}`));
     }
-    expect(state.players[1].food - before).toBeGreaterThanOrEqual(15);
+    expect(playerFor(state, 1).food - before).toBeGreaterThanOrEqual(15);
     expect(fish.amount ?? 0).toBe(0);
     auditStanding(state, [ship, dock], 'after the shore-fish run');
   });
@@ -403,11 +404,11 @@ describe('Islands fishing parity', () => {
     const load = ship.carrying!.amount;
     expect(load).toBeGreaterThan(0);
     expect(rigCommand(rig, { kind: 'delete', player: 1, entityIds: [dockA.id] })).toEqual({ ok: true });
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     let banked = false;
     for (let i = 0; i < 8000 && !banked; i++) {
       sail(rig, 1, s => auditAfloat(s, [ship], `redirect tick ${i}`));
-      if (state.players[1].food - before >= load) banked = true;
+      if (playerFor(state, 1).food - before >= load) banked = true;
     }
     expect(banked, 'the load reached the surviving dock').toBe(true);
     expect(ship.carrying).toBeUndefined();
@@ -457,7 +458,7 @@ describe('Islands fishing parity', () => {
       sail(rig, 1, s => auditAfloat(s, [ship, rival], `rival strip tick ${i}`));
     }
     expect(fishA.amount ?? 0).toBe(0);
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     expect(rigCommand(rig, { kind: 'stop', player: 1, entityIds: [rival.id] })).toEqual({ ok: true });
     // The ship banks, sails back to its own ground, finds it swept, and takes
     // the adjacent fish rather than idling on empty water.
@@ -473,7 +474,7 @@ describe('Islands fishing parity', () => {
     expect(isFishKind(continued!.node), `continued on ${continued!.node}`).toBe(true);
     expect(Math.hypot(continued!.position.x - fishA.position.x, continued!.position.y - fishA.position.y))
       .toBeLessThanOrEqual(autoContinueReach(state, ship));
-    expect(state.players[1].food - before).toBeGreaterThanOrEqual(0);
+    expect(playerFor(state, 1).food - before).toBeGreaterThanOrEqual(0);
     for (let i = 0; i < 2000 && (continued!.amount ?? fishBStart) >= fishBStart; i++) {
       sail(rig, 1, s => auditAfloat(s, [ship], `adjacent work tick ${i}`));
     }
@@ -559,7 +560,7 @@ describe('Islands transport parity', () => {
       sail(rig, 1, s => auditAfloat(s, [transport], `board tick ${i}`));
     }
     expect(transport.garrison).toHaveLength(2);
-    const population = state.players[1].population;
+    const population = playerFor(state, 1).population;
 
     // Deep water with no land within a landing ring's reach: the cargo stays.
     const sea = openSea(state, transport.position, 8, 80);
@@ -573,14 +574,14 @@ describe('Islands transport parity', () => {
     expect(transport.order.kind).toBe('idle');
     expect(transport.garrison).toHaveLength(2);
     expect(state.entities.some(e => villagers.some(v => v.id === e.id))).toBe(false);
-    expect(state.players[1].population).toBe(population);
+    expect(playerFor(state, 1).population).toBe(population);
 
     // A hull that goes down mid-sea takes its cargo with it: nobody swims.
     expect(rigCommand(rig, { kind: 'delete', player: 1, entityIds: [transport.id] })).toEqual({ ok: true });
     expect(state.entities.some(e => villagers.some(v => v.id === e.id))).toBe(false);
     expect(transport.dead).toBe(true);
     expect(transport.garrison ?? []).toHaveLength(0);
-    expect(state.players[1].population).toBe(population - 3);
+    expect(playerFor(state, 1).population).toBe(population - 3);
     auditStanding(state, [transport], 'after the sinking');
   });
 });
@@ -596,10 +597,10 @@ function sea(rules: GameRules) {
     const e: Entity = { id: state.nextId++, kind, owner, position, hp: r.hp, maxHp: r.hp, radius: r.radius,
       activity: 'idle', order: { kind: 'idle' } };
     state.entities.push(e);
-    if (kind in rules.units) state.players[owner].population += rules.units[kind as UnitKind].popCost;
+    if (kind in rules.units) playerFor(state, owner).population += rules.units[kind as UnitKind].popCost;
     return e;
   };
-  for (const p of [1, 2] as const) Object.assign(state.players[p],
+  for (const p of [1, 2] as const) Object.assign(playerFor(state, p),
     { food: 10000, wood: 10000, gold: 10000, stone: 10000, age: 3, populationCap: 75 });
   return { state, add };
 }
@@ -782,14 +783,14 @@ describe('warship parity', () => {
     const home = add('dock', 1, { x: 15.5, y: 8.5 });
     const cog = add('trade-cog', 1, { x: 18.5, y: 10.5 });
     const foreign = add('dock', 2, { x: 45.5, y: 8.5 });
-    const before = state.players[1].gold;
+    const before = playerFor(state, 1).gold;
     expect(orderAt(state, cog, foreign, foreign.id).ok).toBe(true);
     expect(cog.order.kind).toBe('trade');
-    for (let i = 0; i < 6000 && state.players[1].gold === before; i++) {
+    for (let i = 0; i < 6000 && playerFor(state, 1).gold === before; i++) {
       stepGame(state);
       auditAfloat(state, [cog], `trade run tick ${i}`);
     }
-    expect(state.players[1].gold).toBeGreaterThan(before);
+    expect(playerFor(state, 1).gold).toBeGreaterThan(before);
     auditStanding(state, [cog, home, foreign], 'after the trade run');
   });
 

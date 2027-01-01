@@ -5,6 +5,7 @@ import { observe } from './observe';
 import { checksumState } from './checksum';
 import { validateObservation } from '../protocol/validate';
 import type { AnimalKind, Entity, GameState } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture(kind: AnimalKind = 'sheep') {
   const state = createGame(85);
@@ -20,7 +21,7 @@ function fixture(kind: AnimalKind = 'sheep') {
   }));
   state.entities.push(...herd);
   workers.forEach((w, i) => { w.position = { x: herd[i].position.x + 0.5, y: herd[i].position.y }; });
-  state.players[1].food = 0; state.players[1].wood = 0;
+  playerFor(state, 1).food = 0; playerFor(state, 1).wood = 0;
   return { state, herd, workers };
 }
 function run(state: GameState, ticks: number, ai = false) {
@@ -42,7 +43,7 @@ describe('herd food and spoilage (#85)', () => {
     expect(validateObservation(own)).toBe(true);
     expect(own.entities.find((e: any) => e.id === herd[0].id)).toMatchObject({ hp: 0, amount: 100 });
     expect(own.entities.find((e: any) => e.id === workers[0].id)).toHaveProperty('gatherTargetId', herd[0].id);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     expect(observe(state, 2).entities.find(e => e.id === workers[0].id)).not.toHaveProperty('gatherTargetId');
     applyCommand(state, { kind: 'stop', player: 1, entityIds: [workers[0].id] });
     expect(observe(state, 1).entities.find(e => e.id === workers[0].id)).not.toHaveProperty('gatherTargetId');
@@ -95,10 +96,10 @@ describe('herd food and spoilage (#85)', () => {
   it('accounts for both collected and spoiled food while a shepherd works', () => {
     const { state, herd, workers } = fixture();
     state.entities = state.entities.filter(e => e.kind === 'town-center' || e.id === herd[0].id || e.id === workers[0].id);
-    const initial = herd[0].amount! + state.players[1].food;
+    const initial = herd[0].amount! + playerFor(state, 1).food;
     applyCommand(state, { kind: 'order', player: 1, entityIds: [workers[0].id], target: herd[0].position, targetId: herd[0].id });
     run(state, 20 * 20);
-    const remaining = herd[0].amount! + state.players[1].food + (workers[0].carrying?.amount ?? 0);
+    const remaining = herd[0].amount! + playerFor(state, 1).food + (workers[0].carrying?.amount ?? 0);
     expect(workers[0].carrying?.amount).toBeGreaterThan(0);
     expect(initial - remaining).toBe(5);
   });
@@ -106,9 +107,9 @@ describe('herd food and spoilage (#85)', () => {
   it('does not reveal a foreign carcass outside sight or leave it selectable after food runs out', () => {
     const { state, herd } = fixture();
     applyCommand(state, { kind: 'delete', player: 1, entityIds: [herd[0].id] });
-    state.visibility[2].visible.fill(0);
+    visibilityFor(state, 2).visible.fill(0);
     expect(observe(state, 2).entities.some(e => e.id === herd[0].id)).toBe(false);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     expect(observe(state, 2).entities.find(e => e.id === herd[0].id)).toMatchObject({ hp: 0, amount: 100 });
     herd[0].amount = 0;
     expect(observe(state, 2).entities.some(e => e.id === herd[0].id)).toBe(false);

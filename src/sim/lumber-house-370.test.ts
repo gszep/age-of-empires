@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { addNode, createGame, stepGame } from './game';
 import { FALLBACK_RULES } from './data';
 import type { BuildingKind, Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 function lumberHouseFixture(legacy = false) {
   const state = createGame(941, FALLBACK_RULES);
@@ -36,7 +37,7 @@ function lumberHouseFixture(legacy = false) {
   addNode(state, 'tree', { x: 92.5, y: 61.5 });
   const distantTree = addNode(state, 'tree', { x: 102.5, y: 60.5 });
 
-  state.players[2].wood = 15;
+  playerFor(state, 2).wood = 15;
   const vilRule = state.rules.units.villager;
   const workers: Entity[] = [];
   for (let i = 0; i < 10; i++) {
@@ -61,7 +62,7 @@ function lumberHouseFixture(legacy = false) {
 describe('#370: loaded lumberjacks detour around blocking house to bank wood', () => {
   it('routes all ten loaded lumberjacks around the house, preserves cargo, and credits wood exactly once', () => {
     const { state, workers } = lumberHouseFixture(false);
-    const startWood = state.players[2].wood;
+    const startWood = playerFor(state, 2).wood;
     const bankedIds = new Set<number>();
 
     for (let tick = 0; tick < 600 && bankedIds.size < workers.length; tick++) {
@@ -76,7 +77,7 @@ describe('#370: loaded lumberjacks detour around blocking house to bank wood', (
 
     expect(bankedIds.size).toBe(10);
     // Every worker carried 10 wood and banked exactly once (+100 wood), with no double credit or loss.
-    expect(state.players[2].wood).toBe(startWood + 100);
+    expect(playerFor(state, 2).wood).toBe(startWood + 100);
     // No worker remains stacked beside the house at x ~ 95.02.
     expect(workers.every(w => !(Math.abs(w.position.x - 95.02) < 0.05 && Math.abs(w.position.y - 60.45) < 0.1))).toBe(true);
   });
@@ -85,7 +86,7 @@ describe('#370: loaded lumberjacks detour around blocking house to bank wood', (
     const { state, workers } = lumberHouseFixture(false);
     // Seal the south corridor beneath the house as well, leaving only the north detour around the monastery.
     for (let x = 92; x <= 95; x++) addNode(state, 'tree', { x: x + 0.5, y: 62.5 });
-    const startWood = state.players[2].wood;
+    const startWood = playerFor(state, 2).wood;
     const bankedIds = new Set<number>();
 
     for (let tick = 0; tick < 800 && bankedIds.size < workers.length; tick++) {
@@ -96,7 +97,7 @@ describe('#370: loaded lumberjacks detour around blocking house to bank wood', (
     }
 
     expect(bankedIds.size).toBe(10);
-    expect(state.players[2].wood).toBe(startWood + 100);
+    expect(playerFor(state, 2).wood).toBe(startWood + 100);
   });
 
   it('preserves legacy (< v19) replay behavior when solidResourceVersion is absent', () => {
@@ -106,7 +107,7 @@ describe('#370: loaded lumberjacks detour around blocking house to bank wood', (
     // stalling all 10 workers beside the house at x ~ 95.02 with wood stuck at 15.
     for (let x = 92; x <= 95; x++) addNode(state, 'tree', { x: x + 0.5, y: 62.5 });
     for (let tick = 0; tick < 200; tick++) stepGame(state);
-    expect(state.players[2].wood).toBe(15);
+    expect(playerFor(state, 2).wood).toBe(15);
     expect(workers.every(w => w.carrying?.amount === 10)).toBe(true);
   });
 });

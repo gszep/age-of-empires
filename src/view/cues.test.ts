@@ -5,6 +5,7 @@ import { applyCommand, carryCapacityFor, createGame, placementLegal, stepGame } 
 import { buildingRulesFor } from '../sim/rules';
 import type { Entity, GameState } from '../sim/types';
 import { ALERT_INTERVAL, RESEED_GRACE, createCueWatcher, pollCues, type Cue } from './cues';
+import { playerFor } from '../sim/army-teams';
 
 const run = (state: GameState, ticks: number) => {
   for (let i = 0; i < ticks; i++) stepGame(state);
@@ -151,9 +152,9 @@ describe('feedback cues', () => {
     const state = createGame(55);
     const watcher = createCueWatcher();
     pollCues(watcher, state, 1, seconds(state));
-    state.players[1].researched.push('loom');
+    playerFor(state, 1).researched.push('loom');
     expect(pollCues(watcher, state, 1, 10)).toEqual(['tech_researched']);
-    state.players[1].researched.push('feudal-age');
+    playerFor(state, 1).researched.push('feudal-age');
     expect(pollCues(watcher, state, 1, 11)).toEqual(['age_up']);
     // And nothing again for what it has already announced.
     expect(pollCues(watcher, state, 1, 12)).toEqual([]);
@@ -163,20 +164,20 @@ describe('feedback cues', () => {
     const state = createGame(56);
     const watcher = createCueWatcher();
     pollCues(watcher, state, 1, seconds(state));
-    state.players[1].populationCap = 5;
-    state.players[1].population = 5;
+    playerFor(state, 1).populationCap = 5;
+    playerFor(state, 1).population = 5;
     expect(pollCues(watcher, state, 1, 10)).toEqual(['pop_capped']);
     expect(pollCues(watcher, state, 1, 11)).toEqual([]);
-    state.players[1].population = 4;
+    playerFor(state, 1).population = 4;
     expect(pollCues(watcher, state, 1, 12)).toEqual([]);
-    state.players[1].population = 5;
+    playerFor(state, 1).population = 5;
     expect(pollCues(watcher, state, 1, 13)).toEqual(['pop_capped']);
   });
 
   it('notices a farm running out', () => {
     const state = createGame(57);
     addMill(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     let target: { x: number; y: number } | undefined;
     for (let x = 7; x < 16 && !target; x += 0.5) {
@@ -210,8 +211,8 @@ describe('feedback cues', () => {
     // new foundation on the same ground on the next tick and the player is
     // told nothing, because nothing needs doing.
     const state = createGame(57);
-    state.players[1].wood = 2000;
-    state.players[1].food = 2000;
+    playerFor(state, 1).wood = 2000;
+    playerFor(state, 1).food = 2000;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     // A mill, so the option has somewhere to be asked for.
     let millAt: { x: number; y: number } | undefined;
@@ -271,7 +272,7 @@ describe('feedback cues', () => {
     // stop the player having to think about.
     const state = createGame(57);
     addMill(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     const at = { x: 9, y: 12 };
     expect(placementLegal(state, 'farm', at).ok).toBe(true);
     const farm = state.entities.find(e => e.kind === 'farm')
@@ -313,8 +314,8 @@ describe('feedback cues', () => {
       // A completed Mill, so the farm build obeys the real format-19
       // prerequisite (#405) instead of a rule override.
       addMill(state);
-      state.players[1].wood = 2000;
-      state.players[1].food = 2000;
+      playerFor(state, 1).wood = 2000;
+      playerFor(state, 1).food = 2000;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
 
@@ -355,10 +356,10 @@ describe('feedback cues', () => {
     it('stays silent across a multi-second banking walk when auto-reseed is on and affordable', () => {
       const { state, farm } = setupBankingWalkFarm();
       const farmCost = buildingRulesFor(state, 1, 'farm').cost.wood;
-      state.players[1].autoReseedFarms = true;
+      playerFor(state, 1).autoReseedFarms = true;
       // Exact wood for one reseed: paying for the new foundation drops wood to
       // zero on the reseed tick itself, which must still not sound the alert.
-      state.players[1].wood = farmCost;
+      playerFor(state, 1).wood = farmCost;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();
@@ -380,15 +381,15 @@ describe('feedback cues', () => {
       expect(emptiedAt).toBeDefined();
       expect(reseededAt).toBeDefined();
       expect(reseededAt! - emptiedAt!).toBeGreaterThan(RESEED_GRACE * 3);
-      expect(state.players[1].wood).toBe(0);
+      expect(playerFor(state, 1).wood).toBe(0);
       expect(heard).not.toContain('farm_depleted');
     });
 
     it('emits farm_depleted once when auto-reseed is on but wood is 1 short', () => {
       const { state, farm } = setupBankingWalkFarm();
       const farmCost = buildingRulesFor(state, 1, 'farm').cost.wood;
-      state.players[1].autoReseedFarms = true;
-      state.players[1].wood = farmCost - 1;
+      playerFor(state, 1).autoReseedFarms = true;
+      playerFor(state, 1).wood = farmCost - 1;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();
@@ -406,8 +407,8 @@ describe('feedback cues', () => {
 
     it('emits farm_depleted once when auto-reseed is off even with ample wood', () => {
       const { state, farm } = setupBankingWalkFarm();
-      state.players[1].autoReseedFarms = false;
-      state.players[1].wood = 500;
+      playerFor(state, 1).autoReseedFarms = false;
+      playerFor(state, 1).wood = 500;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();
@@ -425,8 +426,8 @@ describe('feedback cues', () => {
 
     it('emits farm_depleted if the returning farmer is retasked before banking', () => {
       const { state, farm, worker } = setupBankingWalkFarm();
-      state.players[1].autoReseedFarms = true;
-      state.players[1].wood = 500;
+      playerFor(state, 1).autoReseedFarms = true;
+      playerFor(state, 1).wood = 500;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();
@@ -459,8 +460,8 @@ describe('feedback cues', () => {
       discounted.buildings.farm.cost.wood = 36;
 
       const affordable = setupBankingWalkFarm(discounted);
-      affordable.state.players[1].autoReseedFarms = true;
-      affordable.state.players[1].wood = 36;
+      playerFor(affordable.state, 1).autoReseedFarms = true;
+      playerFor(affordable.state, 1).wood = 36;
       const affordableWatcher = createCueWatcher();
       pollCues(affordableWatcher, affordable.state, 1, seconds(affordable.state));
       const affordableHeard: Cue[] = [];
@@ -471,8 +472,8 @@ describe('feedback cues', () => {
       expect(affordableHeard).not.toContain('farm_depleted');
 
       const short = setupBankingWalkFarm(discounted);
-      short.state.players[1].autoReseedFarms = true;
-      short.state.players[1].wood = 35;
+      playerFor(short.state, 1).autoReseedFarms = true;
+      playerFor(short.state, 1).wood = 35;
       const shortWatcher = createCueWatcher();
       pollCues(shortWatcher, short.state, 1, seconds(short.state));
       const shortHeard: Cue[] = [];
@@ -489,8 +490,8 @@ describe('feedback cues', () => {
       // could not re-seed and legitimately alerted farm_depleted.
       delete state.controlFeelVersion;
       delete state.solidResourceVersion;
-      state.players[1].autoReseedFarms = true;
-      state.players[1].wood = 500;
+      playerFor(state, 1).autoReseedFarms = true;
+      playerFor(state, 1).wood = 500;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();
@@ -508,8 +509,8 @@ describe('feedback cues', () => {
 
     it('reseeds an outer farm cleanly without farm_depleted in v19 (#410/#408)', () => {
       const { state, farm } = setupBankingWalkFarm(FALLBACK_RULES, 7, 9);
-      state.players[1].autoReseedFarms = true;
-      state.players[1].wood = 500;
+      playerFor(state, 1).autoReseedFarms = true;
+      playerFor(state, 1).wood = 500;
       const emptiedId = farm.id;
 
       const watcher = createCueWatcher();

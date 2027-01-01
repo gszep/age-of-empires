@@ -3,6 +3,7 @@ import { FALLBACK_RULES, TICKS_PER_SECOND, type GameRules } from './data';
 import { applyCommand, createGame, placementLegal, stepGame, trainableUnitsAt } from './game';
 import type { BuildingKind, Entity, GameState } from './types';
 import { importedRules, run, inFeudal } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('trade', () => {
@@ -10,8 +11,8 @@ describe('trade', () => {
   function markets(state: GameState): { home: Entity; away: Entity } {
     inFeudal(state);
     for (const player of [1, 2] as const) {
-      state.players[player].wood = 1000;
-      state.players[player].gold = 1000;
+      playerFor(state, player).wood = 1000;
+      playerFor(state, player).gold = 1000;
       // Market requires a completed Mill (#405).
       state.entities.push({
         id: state.nextId++,
@@ -66,20 +67,20 @@ describe('trade', () => {
     });
     expect(cart()!.order.kind).toBe('trade');
 
-    const before = state.players[1].gold;
+    const before = playerFor(state, 1).gold;
     // Out to the far market: loaded, but nothing banked yet.
     for (let i = 0; i < 2000 && !cart()!.carrying; i++) stepGame(state);
     expect(cart()!.carrying?.kind).toBe('gold');
-    expect(state.players[1].gold).toBe(before);
+    expect(playerFor(state, 1).gold).toBe(before);
 
     // And back again, which is when the run pays.
-    for (let i = 0; i < 2000 && state.players[1].gold === before; i++) stepGame(state);
-    expect(state.players[1].gold).toBeGreaterThan(before);
+    for (let i = 0; i < 2000 && playerFor(state, 1).gold === before; i++) stepGame(state);
+    expect(playerFor(state, 1).gold).toBeGreaterThan(before);
     expect(cart()!.carrying).toBeUndefined();
     // The road pays by the second travelled, so a run is worth what it costs
     // in time, never more than the cart holds.
     const rules = state.rules.units['trade-cart'];
-    expect(state.players[1].gold - before).toBeLessThanOrEqual(rules.tradeCapacity!);
+    expect(playerFor(state, 1).gold - before).toBeLessThanOrEqual(rules.tradeCapacity!);
     expect(cart()!.order.kind).toBe('trade');
   });
 
@@ -144,18 +145,18 @@ describe('civilisations', () => {
 
   it('does not grant every unit to an unsupported civilisation in a restored state', () => {
     const state = createGame(91);
-    state.players[1].civilization = 'unloaded-fixture';
+    playerFor(state, 1).civilization = 'unloaded-fixture';
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }).ok).toBe(false);
-    expect(state.players[1].food).toBe(before);
+    expect(playerFor(state, 1).food).toBe(before);
     expect(tc.training).toBeUndefined();
   });
 
   it('starts both players on the civilisation the content was imported for', () => {
     const state = createGame(91, importedRules ?? FALLBACK_RULES);
-    expect(state.players[1].civilization).toBe(state.rules.civilization.key);
-    expect(state.players[2].civilization).toBe(state.rules.civilization.key);
+    expect(playerFor(state, 1).civilization).toBe(state.rules.civilization.key);
+    expect(playerFor(state, 2).civilization).toBe(state.rules.civilization.key);
     if (importedRules) {
       // The DAT calls them the British; everything else calls them the Britons.
       expect(importedRules.civilization.key).toBe('britons');
@@ -173,7 +174,7 @@ describe('civilisations', () => {
       expect(missing.technologies, `${key} is not in the Britons' tree`).not.toContain(tech.techId);
     }
     const state = createGame(91, importedRules);
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     expect(trainableUnitsAt(state, 1, 'town-center')).toContain('villager');
     // Definitions include foreign captures, even named kinds:185872 removes
     // Cavalry Archer39/474 from Britons. Assert actual public menu offers, not
@@ -194,7 +195,7 @@ describe('civilisations', () => {
   it('185872 retains captured cavalry-archer definitions but offers/trains neither them nor #331 deferred replacements', () => {
     if (!importedRules) return;
     const state = createGame(324, importedRules);
-    Object.assign(state.players[1], { age: 3, food: 5000, wood: 5000, gold: 5000, populationCap: 100 });
+    Object.assign(playerFor(state, 1), { age: 3, food: 5000, wood: 5000, gold: 5000, populationCap: 100 });
     const rule = importedRules.buildings['archery-range'];
     const range: Entity = { id: state.nextId++, kind: 'archery-range', owner: 1, position: { x: 50, y: 50 },
       hp: rule.hp, maxHp: rule.hp, radius: rule.radius, activity: 'idle', order: { kind: 'idle' } };
@@ -204,9 +205,9 @@ describe('civilisations', () => {
       expect(importedRules.civilization.unavailable.units).toContain(id);
       if (id < 2700) expect(importedRules.units[kind].datId).toBe(id); // retain capture rules
       expect(trainableUnitsAt(state, 1, 'archery-range')).not.toContain(kind);
-      const before = { ...state.players[1] };
+      const before = { ...playerFor(state, 1) };
       expect(applyCommand(state, { kind: 'train', player: 1, buildingId: range.id, unit: kind }).ok).toBe(false);
-      expect(state.players[1]).toEqual(before);
+      expect(playerFor(state, 1)).toEqual(before);
       expect(range.training).toBeUndefined();
     }
     expect(trainableUnitsAt(state, 1, 'archery-range')).toContain('archer');
@@ -235,7 +236,7 @@ describe('civilisations', () => {
       activity: 'idle', order: { kind: 'idle' },
     };
     state.entities.push(barracks);
-    Object.assign(state.players[1], { food: 5000, wood: 5000, populationCap: 100 });
+    Object.assign(playerFor(state, 1), { food: 5000, wood: 5000, populationCap: 100 });
     const refused = applyCommand(state, {
       kind: 'train', player: 1, buildingId: barracks.id, unit: 'militia',
     });
@@ -246,7 +247,7 @@ describe('civilisations', () => {
     const normal = createGame(92, importedRules);
     const ok: Entity = { ...barracks, id: normal.nextId++ };
     normal.entities.push(ok);
-    Object.assign(normal.players[1], { food: 5000, wood: 5000, populationCap: 100 });
+    Object.assign(playerFor(normal, 1), { food: 5000, wood: 5000, populationCap: 100 });
     expect(applyCommand(normal, {
       kind: 'train', player: 1, buildingId: ok.id, unit: 'militia',
     }).ok).toBe(true);
@@ -313,7 +314,7 @@ describe('the built-in strategy', () => {
     // long its economy takes to find five hundred food is a separate question
     // and a batch measures that; this asks whether it spends it.
     const state = createGame(1, importedRules ?? FALLBACK_RULES);
-    state.players[1].food = 600;
+    playerFor(state, 1).food = 600;
     // Isolate spending the age fund from buying its two distinct Dark-Age
     // building prerequisites. This fixture does not widen the scenario clock.
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
@@ -324,8 +325,8 @@ describe('the built-in strategy', () => {
         hp: b.hp, maxHp: b.hp, radius: b.radius, activity: 'idle', order: { kind: 'idle' } });
     }
     await play(state, 3 * 60);
-    expect(state.players[1].researched, 'never left the Dark Age').toContain('feudal-age');
-    expect(state.players[1].age).toBeGreaterThanOrEqual(1);
+    expect(playerFor(state, 1).researched, 'never left the Dark Age').toContain('feudal-age');
+    expect(playerFor(state, 1).age).toBeGreaterThanOrEqual(1);
   }, 30_000);
 
   for (const startingAge of [0, 1]) it.skipIf(startingAge === 0 && process.env.AI_PROGRESS_ACCEPTANCE !== '1')(
@@ -336,7 +337,7 @@ describe('the built-in strategy', () => {
     // Keep the reduced component fixture and the original integrated acceptance
     // separately named. #124's unresolved progression case is explicitly opt-in,
     // never represented as covered by the age-one component test.
-    Object.assign(state.players[1], { food: 900, wood: 900, gold: 400, age: startingAge });
+    Object.assign(playerFor(state, 1), { food: 900, wood: 900, gold: 400, age: startingAge });
     // The range needs a barracks, in AoE2 and here: its tree node links to
     // one. Stand it up rather than waiting out the economy that buys it.
     const barracksRules = state.rules.buildings.barracks;
@@ -348,7 +349,7 @@ describe('the built-in strategy', () => {
       activity: 'idle', order: { kind: 'idle' },
     });
     await play(state, 6 * 60);
-    expect(state.players[1].age).toBeGreaterThanOrEqual(1);
+    expect(playerFor(state, 1).age).toBeGreaterThanOrEqual(1);
     expect(state.entities.some(e => e.owner === 1 && e.kind === 'archery-range'),
       'never built an archery range').toBe(true);
   }, 40_000);

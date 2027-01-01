@@ -7,13 +7,14 @@ import { MotionAuditor } from './motion-audit';
 import { distance } from './nav';
 import type { BuildingKind, Entity, GameState } from './types';
 import { updateVisibility } from './visibility';
+import { playerFor } from './army-teams';
 
 function flatCampArena(seed = 941): GameState {
   const state = createGame(seed);
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0);
   state.elevation.fill(0);
-  state.players[1].wood = 300;
+  playerFor(state, 1).wood = 300;
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 20, y: 20 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 100, y: 100 };
   return state;
@@ -90,7 +91,7 @@ function runFunneledCampScenario(legacyPreV16: boolean) {
   const tree1 = addTree(state, 64.0, 50.3, 150);
   const tree2 = addTree(state, 64.0, 51.3, 500);
   const initialWoodOnTrees = tree1.amount! + tree2.amount!;
-  const startBank = state.players[1].wood;
+  const startBank = playerFor(state, 1).wood;
 
   const villagers = Array.from({ length: 8 }, (_, i) =>
     addUnit(state, 'villager', 1, 58.0 - i * 0.45, 50.0));
@@ -144,7 +145,7 @@ function runFunneledCampScenario(legacyPreV16: boolean) {
     + (tree2.dead ? 0 : (tree2.amount ?? 0));
   const felledWood = initialWoodOnTrees - remainingWoodOnTrees;
   const campCost = state.rules.buildings['lumber-camp'].cost.wood;
-  const bankedNet = state.players[1].wood - (startBank - campCost);
+  const bankedNet = playerFor(state, 1).wood - (startBank - campCost);
   const carriedWood = tracked.reduce(
     (sum, v) => sum + (v.carrying?.kind === 'wood' ? v.carrying.amount : 0),
     0,

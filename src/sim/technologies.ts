@@ -2,7 +2,7 @@ import type { Cost, GameRules, TechRules } from './data';
 import { rulesForPlayer } from './civilizations';
 import { playerAttributeFor } from './rules';
 import type { Entity, GameState, PlayerId } from './types';
-import { hostileTarget, seatValue } from './army-teams';
+import { hostileTarget, seatValue, playerFor } from './army-teams';
 
 /** Disabled automatic technologies. Legacy imports lost these live relic-count prerequisites. */
 const DISABLED = new Set(['automatic-699', 'automatic-700', 'automatic-701', 'automatic-702']);
@@ -11,7 +11,7 @@ const DISABLED = new Set(['automatic-699', 'automatic-700', 'automatic-701', 'au
 export function researchSecondsFor(state: GameState, owner: PlayerId, key: string): number {
   const rules = rulesForPlayer(state, owner), tech = rules.technologies[key];
   let seconds = tech.researchSeconds;
-  for (const completed of state.players[owner].researched) {
+  for (const completed of playerFor(state, owner).researched) {
     for (const effect of technologyFor(rules, completed)?.effects ?? []) {
       if (effect.technologyId !== tech.techId || effect.attribute !== 'researchSeconds') continue;
       seconds = effect.operation === 'set' ? effect.amount : effect.operation === 'add'

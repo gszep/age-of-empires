@@ -5,6 +5,7 @@ import { applyCommand, carryCapacityFor, createGame, stepGame, unitRulesFor } fr
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
 import { isTileVisible } from './visibility';
 import { boardFor, importedManifest, importedRules as sharedImportedRules, importedAudio, run, villagerOf, freeSpot } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 // A local const preserves narrowing inside the upgrade-line callbacks.
 const importedRules = sharedImportedRules;
@@ -72,17 +73,17 @@ describe('technologies', () => {
 
     const villager = villagerOf(state);
     const before = { hp: villager.hp, maxHp: villager.maxHp };
-    state.players[1].gold = 100;
+    playerFor(state, 1).gold = 100;
     const tc = townCenter(state);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'loom' }).ok).toBe(true);
-    expect(state.players[1].gold).toBe(50);
+    expect(playerFor(state, 1).gold).toBe(50);
     // Nothing changes until it finishes.
     run(state, 10);
     expect(villager.maxHp).toBe(before.maxHp);
-    expect(state.players[1].researched).toEqual([]);
+    expect(playerFor(state, 1).researched).toEqual([]);
 
     run(state, loom.researchSeconds * 20);
-    expect(state.players[1].researched).toEqual(['loom']);
+    expect(playerFor(state, 1).researched).toEqual(['loom']);
     expect(villager.maxHp).toBe(before.maxHp + 15);
     expect(villager.hp).toBe(before.hp + 15);
     // And the armour it grants reaches units trained afterwards.
@@ -99,10 +100,10 @@ describe('technologies', () => {
 
   it('gates the Feudal age behind its own research, and everything behind the age', () => {
     const state = techBoardFor();
-    expect(state.players[1].age).toBe(0);
+    expect(playerFor(state, 1).age).toBe(0);
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
-    state.players[1].wood = 1000;
-    state.players[1].food = 1000;
+    playerFor(state, 1).wood = 1000;
+    playerFor(state, 1).food = 1000;
 
     // Feudal buildings and units are refused in the Dark Age, by name.
     for (const building of ['market', 'blacksmith', 'archery-range', 'stable', 'watch-tower'] as const) {
@@ -122,7 +123,7 @@ describe('technologies', () => {
     expect(feudal.cost.food).toBe(500);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'feudal-age' }).ok).toBe(true);
     run(state, feudal.researchSeconds * 20);
-    expect(state.players[1].age).toBe(1);
+    expect(playerFor(state, 1).age).toBe(1);
 
     // And now the same building goes up, for this player only.
     expect(applyCommand(state, {
@@ -141,7 +142,7 @@ describe('technologies', () => {
   it('replays identically across a research', () => {
     const play = () => {
       const state = createGame(43);
-      state.players[1].gold = 200;
+      playerFor(state, 1).gold = 200;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'loom' });
       run(state, 900);
@@ -215,12 +216,12 @@ describe('the technology tree', () => {
   const research = async (state: GameState, key: string) => {
     const tech = state.rules.technologies[key];
     const building = plantBuilding(state, tech.researchedAt);
-    Object.assign(state.players[1], { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
+    Object.assign(playerFor(state, 1), { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
     const started = applyCommand(state, {
       kind: 'research', player: 1, buildingId: building.id, tech: key,
     });
     if (!started.ok) return started;
-    for (let i = 0; i < 20_000 && !state.players[1].researched.includes(key); i++) {
+    for (let i = 0; i < 20_000 && !playerFor(state, 1).researched.includes(key); i++) {
       stepGame(state);
       if (i % 2048 === 2047) await new Promise(resolve => setImmediate(resolve));
     }
@@ -250,9 +251,9 @@ describe('the technology tree', () => {
       expect(refused.ok ? '' : refused.reason).toContain('later age');
 
       const state = techBoardFor(importedRules);
-      state.players[1].age = tech.requiresAge;
+      playerFor(state, 1).age = tech.requiresAge;
       expect((await research(state, key)).ok, `${key} was refused in its own age`).toBe(true);
-      expect(state.players[1].researched).toContain(key);
+      expect(playerFor(state, 1).researched).toContain(key);
     }
   });
 
@@ -262,19 +263,19 @@ describe('the technology tree', () => {
     // reads it. Probe 9.5 tiles west of the actual home, beyond its base8
     // sight and inside Town Watch's +4, away from the eastern starting units.
     const state = techBoardFor(importedRules!);
-    state.players[1].age = state.rules.technologies['town-watch'].requiresAge;
+    playerFor(state, 1).age = state.rules.technologies['town-watch'].requiresAge;
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const west = { x: Math.floor(tc.position.x) - 10, y: Math.floor(tc.position.y) };
     stepGame(state);
     expect(isTileVisible(state, 1, west.x, west.y)).toBe(false);
-    Object.assign(state.players[1], { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
+    Object.assign(playerFor(state, 1), { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
     expect(applyCommand(state, {
       kind: 'research', player: 1, buildingId: tc.id, tech: 'town-watch',
     }).ok).toBe(true);
-    for (let i = 0; i < 20_000 && !state.players[1].researched.includes('town-watch'); i++) {
+    for (let i = 0; i < 20_000 && !playerFor(state, 1).researched.includes('town-watch'); i++) {
       stepGame(state);
     }
-    expect(state.players[1].researched).toContain('town-watch');
+    expect(playerFor(state, 1).researched).toContain('town-watch');
     stepGame(state);
     expect(isTileVisible(state, 1, west.x, west.y)).toBe(true);
   });
@@ -282,8 +283,8 @@ describe('the technology tree', () => {
   it.skipIf(!importedRules)('replays identically across town watch', () => {
     const play = () => {
       const state = createGame(51, importedRules);
-      state.players[1].age = 1;
-      state.players[1].researched.push('town-watch');
+      playerFor(state, 1).age = 1;
+      playerFor(state, 1).researched.push('town-watch');
       for (let i = 0; i < 400; i++) stepGame(state);
       return checksumState(state);
     };
@@ -315,20 +316,20 @@ describe('the technology tree', () => {
     // collect the same bonus for a third of the clicks.
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     const early = await research(state, 'iron-casting');
     expect(early.ok).toBe(false);
     expect(early.ok ? '' : early.reason).toContain('forging');
 
     expect((await research(state, 'forging')).ok).toBe(true);
     expect((await research(state, 'iron-casting')).ok).toBe(true);
-    expect(state.players[1].researched).toEqual(expect.arrayContaining(['forging', 'iron-casting']));
+    expect(playerFor(state, 1).researched).toEqual(expect.arrayContaining(['forging', 'iron-casting']));
   });
 
   it('gives Forging the melee attack the DAT says it gives', async () => {
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     const meleeBefore = unitRulesFor(state, 1, 'militia').attacks.find(a => a.class === 4)!.amount;
     expect((await research(state, 'forging')).ok).toBe(true);
     const meleeAfter = unitRulesFor(state, 1, 'militia').attacks.find(a => a.class === 4)!.amount;
@@ -341,7 +342,7 @@ describe('the technology tree', () => {
   it('gives Fletching the range and pierce attack the DAT says it gives', async () => {
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     const before = unitRulesFor(state, 1, 'archer');
     const pierceBefore = before.attacks.find(a => a.class === 3)!.amount;
     const rangeBefore = before.range!;
@@ -355,7 +356,7 @@ describe('the technology tree', () => {
   it('makes Wheelbarrow move and carry more', async () => {
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     const speedBefore = unitRulesFor(state, 1, 'villager').speed;
     const carryBefore = carryCapacityFor(state, 1);
     expect((await research(state, 'wheelbarrow')).ok).toBe(true);
@@ -378,7 +379,7 @@ describe('the technology tree', () => {
     if (!importedRules) return;
     const play = async (): Promise<string> => {
       const state = createGame(56, importedRules);
-      state.players[1].age = 1;
+      playerFor(state, 1).age = 1;
       await research(state, 'fletching');
       for (let i = 0; i < 400; i++) stepGame(state);
       return checksumState(state);
@@ -394,8 +395,8 @@ describe('unit upgrades', () => {
     // promoted is not a heal: it keeps the damage it had taken.
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 1;
-    Object.assign(state.players[1], { food: 9000, gold: 9000, wood: 9000 });
+    playerFor(state, 1).age = 1;
+    Object.assign(playerFor(state, 1), { food: 9000, gold: 9000, wood: 9000 });
     const rules = state.rules.buildings.barracks;
     const barracks: Entity = {
       id: state.nextId++, kind: 'barracks', owner: 1, position: { x: 56.5, y: 56.5 },
@@ -414,10 +415,10 @@ describe('unit upgrades', () => {
     expect(applyCommand(state, {
       kind: 'research', player: 1, buildingId: barracks.id, tech: 'man-at-arms',
     }).ok).toBe(true);
-    for (let i = 0; i < 4000 && !state.players[1].researched.includes('man-at-arms'); i++) {
+    for (let i = 0; i < 4000 && !playerFor(state, 1).researched.includes('man-at-arms'); i++) {
       stepGame(state);
     }
-    expect(state.players[1].researched).toContain('man-at-arms');
+    expect(playerFor(state, 1).researched).toContain('man-at-arms');
 
     const promoted = state.entities.find(e => e.id === hurt.id)!;
     expect(promoted.kind).toBe('man-at-arms');
@@ -445,9 +446,9 @@ describe('unit upgrades', () => {
   });
   it.each(upgradeLines.map(l => [`${l.key} from ${l.step.from}`, l] as const))('promotes a standing unit through %s', (_name, { key, tech, step }) => {
     const state = techBoardFor(importedRules);
-    state.players[1].age = 3;
-    state.players[1].researched.push('feudal-age', 'castle-age', 'imperial-age', ...(tech.requires ?? []));
-    Object.assign(state.players[1], { food: 9000, gold: 9000, wood: 9000, stone: 9000 });
+    playerFor(state, 1).age = 3;
+    playerFor(state, 1).researched.push('feudal-age', 'castle-age', 'imperial-age', ...(tech.requires ?? []));
+    Object.assign(playerFor(state, 1), { food: 9000, gold: 9000, wood: 9000, stone: 9000 });
     const site = state.rules.buildings[tech.researchedAt];
     const building: Entity = {
       id: state.nextId++, kind: tech.researchedAt, owner: 1, position: { x: 56.5, y: 56.5 },
@@ -465,16 +466,16 @@ describe('unit upgrades', () => {
     stepGame(state);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: building.id, tech: key }).ok,
       `${key} refused`).toBe(true);
-    for (let i = 0; i < 6000 && !state.players[1].researched.includes(key); i++) stepGame(state);
-    expect(state.players[1].researched, `${key} never landed`).toContain(key);
+    for (let i = 0; i < 6000 && !playerFor(state, 1).researched.includes(key); i++) stepGame(state);
+    expect(playerFor(state, 1).researched, `${key} never landed`).toContain(key);
     expect(state.entities.find(e => e.id === standing.id)!.kind, `${key} left a ${step.from}`).toBe(step.to);
   });
 
   it('stops the barracks offering what it has upgraded past', () => {
     if (!importedRules) return;
     const state = techBoardFor(importedRules);
-    state.players[1].age = 1;
-    Object.assign(state.players[1], { food: 9000, gold: 9000, populationCap: 50 });
+    playerFor(state, 1).age = 1;
+    Object.assign(playerFor(state, 1), { food: 9000, gold: 9000, populationCap: 50 });
     const rules = state.rules.buildings.barracks;
     const barracks: Entity = {
       id: state.nextId++, kind: 'barracks', owner: 1, position: { x: 56.5, y: 56.5 },
@@ -494,7 +495,7 @@ describe('unit upgrades', () => {
     expect(early.ok).toBe(false);
     expect(early.ok ? '' : early.reason).toContain('upgrade');
 
-    state.players[1].researched.push('man-at-arms');
+    playerFor(state, 1).researched.push('man-at-arms');
     barracks.training = undefined;
     const late = applyCommand(state, {
       kind: 'train', player: 1, buildingId: barracks.id, unit: 'militia',

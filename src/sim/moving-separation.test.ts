@@ -7,6 +7,7 @@ import { distance } from './nav';
 import type { Entity, GameState, Point } from './types';
 import { updateVisibility } from './visibility';
 import { chooseAnimation } from '../view/sprites';
+import { playerFor } from './army-teams';
 
 const west = { x: 40.5, y: 60.5 }, east = { x: 60.5, y: 60.5 };
 
@@ -136,14 +137,14 @@ it('all six lumberjacks keep banking full loads without jumps beside a busy camp
   state.entities.push(tree, { ...units[0], id: state.nextId++, kind: 'lumber-camp',
     hp, maxHp: hp, radius, position: { x: 38, y: 60 } });
   updateVisibility(state);
-  const wood = state.players[1].wood;
+  const wood = playerFor(state, 1).wood;
   order(state, units, tree.position, tree.id);
   const { max, standing, step, banked, longest } = trace(state, units, 2600);
   expect(max).toBeLessThanOrEqual(step + 1e-9);
   expect(standing).toBe(0);
   expect(longest).toBe(0);
   expect(Math.min(...banked)).toBeGreaterThanOrEqual(3);
-  expect(state.players[1].wood - wood).toBeGreaterThanOrEqual(180);
+  expect(playerFor(state, 1).wood - wood).toBeGreaterThanOrEqual(180);
 });
 
 it('does not restart short walks toward a blocked tile as idle neighbours spread', () => {
@@ -197,7 +198,7 @@ it.each(['v19', 'v20'] as const)('keeps a blocked full-load return beside its tr
   worker.activity = 'gathering';
   const amount = holdOf(state, worker, tree);
   worker.carrying = { kind: 'wood', amount, task: 'lumberjack' };
-  const start = { ...worker.position }, wood = state.players[1].wood;
+  const start = { ...worker.position }, wood = playerFor(state, 1).wood;
   const audit = new MotionAuditor(state);
   for (let i = 0; i < MOTION_AUDIT_THRESHOLDS.stuckTicks; i++) {
     audit.step();
@@ -205,7 +206,7 @@ it.each(['v19', 'v20'] as const)('keeps a blocked full-load return beside its tr
     expect(worker.activity).toBe('carrying');
   }
   expect(worker.carrying?.amount).toBe(amount);
-  expect(state.players[1].wood).toBe(wood);
+  expect(playerFor(state, 1).wood).toBe(wood);
   expect(tree.amount).toBe(100);
   expect(audit.report().examples['stuck-walk']).toMatchObject([
     { entityId: worker.id, activity: 'carrying', tick: MOTION_AUDIT_THRESHOLDS.stuckTicks },
@@ -220,14 +221,14 @@ it('keeps working through in-place banking and a farm reseed with no false trave
   const home = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)!;
   home.position = { x: 38, y: 60.5 };
   state.entities.push(farm);
-  state.players[1].autoReseedFarms = true;
+  playerFor(state, 1).autoReseedFarms = true;
   updateVisibility(state);
   order(state, [worker], farm.position, farm.id);
   worker.activity = 'gathering';
   worker.carrying = { kind: 'food', amount: 10, task: 'farmer' };
-  const food = state.players[1].food;
+  const food = playerFor(state, 1).food;
   stepGame(state);
-  expect(state.players[1].food).toBe(food + 10);
+  expect(playerFor(state, 1).food).toBe(food + 10);
   expect(worker.activity).toBe('gathering');
   expect(worker.position).toEqual(west);
   worker.gatherProgress = .999;
@@ -260,7 +261,7 @@ it.each(['v19', 'v20'] as const)('holds the work pose between real trips and kee
     const { hp, radius } = state.rules.buildings[kind];
     state.entities.push(...workers, target, { ...workers[0], id: state.nextId++, kind,
       hp, maxHp: hp, radius, position: { x: 38, y } });
-    return { workers, target, resource, initial: state.players[1][resource],
+    return { workers, target, resource, initial: playerFor(state, 1)[resource],
       baseline: index ? 260 : mode === 'v19' ? 266 : 272 };
   });
   updateVisibility(state);
@@ -285,7 +286,7 @@ it.each(['v19', 'v20'] as const)('holds the work pose between real trips and kee
   expect(standing).toBe(0);
   expect(shortest).toBeGreaterThanOrEqual(6);
   for (const { workers, target, resource, initial, baseline } of groups) {
-    const banked = state.players[1][resource] - initial;
+    const banked = playerFor(state, 1)[resource] - initial;
     const gathered = 10000 - target.amount!;
     expect(banked).toBeGreaterThanOrEqual(240);
     expect(banked + workers.reduce((n, u) => n + (u.carrying?.amount ?? 0), 0)).toBe(gathered);

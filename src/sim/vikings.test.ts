@@ -8,6 +8,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
 import { legacyChieftains } from './test-helpers/legacy-civ-effects';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const rules = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -17,7 +18,7 @@ function arena(age = 2, water = false, source = rules!) {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(water ? 23 : 0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
   activateAutomaticTechnologies(s); return s;
 }
 function home(s: GameState, kind: BuildingKind, owner: PlayerId = 1, x = 20, y = 20) {
@@ -40,7 +41,7 @@ function order(s: GameState, actor: Entity, target: Entity) {
 }
 function research(s: GameState, building: Entity, tech: string) {
   expect(applyCommand(s, { kind: 'research', player: building.owner as PlayerId, buildingId: building.id, tech }), tech).toEqual({ ok: true });
-  until(s, () => s.players[building.owner as PlayerId].researched.includes(tech));
+  until(s, () => playerFor(s, building.owner as PlayerId).researched.includes(tech));
 }
 function train(s: GameState, building: Entity, kind: UnitKind) {
   const first = s.nextId;
@@ -72,12 +73,12 @@ describe('native Vikings cost calibration (#301)', () => {
         };
       }
       const s = createGame(301, source);
-      s.players[1].age = s.players[2].age = 3;
+      playerFor(s, 1).age = playerFor(s, 2).age = 3;
       const dock = home(s, 'dock'), control = home(s, 'dock', 2, 80, 80);
       for (const [i, payment] of payments.entries()) {
-        s.players[1].researched.push(`native-discount-${i}`);
+        playerFor(s, 1).researched.push(`native-discount-${i}`);
         for (const [building, expected] of [[dock, payment], [control, [wood, gold]]] as const) {
-          const p = s.players[building.owner as PlayerId];
+          const p = playerFor(s, building.owner as PlayerId);
           p.wood = 5000; p.gold = 5000;
           expect(applyCommand(s, { kind: 'train', player: building.owner as PlayerId,
             buildingId: building.id, unit: 'galley' })).toEqual({ ok: true });
@@ -102,9 +103,9 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
         const x = owner === 1 ? 30 : 70;
         home(s, 'mill', owner, x, 30);
         const worker = unit(s, 'villager', owner, x, 36), bush = addNode(s, 'berries', { x, y: 37 });
-        const before = s.players[owner].food; order(s, worker, bush);
-        until(s, () => s.players[owner].food > before, 2400);
-        expect(s.players[owner].food - before).toBe(owner === 1 ? capacity : 10);
+        const before = playerFor(s, owner).food; order(s, worker, bush);
+        until(s, () => playerFor(s, owner).food > before, 2400);
+        expect(playerFor(s, owner).food - before).toBe(owner === 1 ? capacity : 10);
         applyCommand(s, { kind: 'stop', player: owner, entityIds: [worker.id] });
       }
     }
@@ -140,7 +141,7 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
         if (index === 2) home(s, 'castle', owner, x, 70);
         research(s, tc, tech);
       }
-      expect(s.players[1].age).toBe(index + 1); expect(s.players[2].age).toBe(index + 1);
+      expect(playerFor(s, 1).age).toBe(index + 1); expect(playerFor(s, 2).age).toBe(index + 1);
       for (const { owner, tc, barracks, old, inside } of sides) {
         const hp = owner === 1 ? 48 : 40;
         expect(old.maxHp).toBe(hp); expect(old.hp).toBe(hp - 7);
@@ -161,23 +162,23 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
       if (age > 0) for (const owner of [1, 2] as const) {
         const tc = s.entities.find(e => e.owner === owner && e.kind === 'town-center')!;
         const tech = age === 1 ? 'feudal-age' : 'castle-age', free = age === 1 ? 'wheelbarrow' : 'hand-cart';
-        const before = { food: s.players[owner].food, wood: s.players[owner].wood, gold: s.players[owner].gold };
-        expect(s.players[owner].researched).not.toContain(free);
+        const before = { food: playerFor(s, owner).food, wood: playerFor(s, owner).wood, gold: playerFor(s, owner).gold };
+        expect(playerFor(s, owner).researched).not.toContain(free);
         expect(applyCommand(s, { kind: 'research', player: owner, buildingId: tc.id, tech })).toEqual({ ok: true });
-        expect(s.players[owner].age).toBe(age - 1);
-        expect(s.players[owner].researched).not.toContain(free);
-        until(s, () => s.players[owner].researched.includes(tech));
-        expect(s.players[owner].age).toBe(age);
-        expect(before.food - s.players[owner].food).toBe(age === 1 ? 500 : 800);
-        expect(before.gold - s.players[owner].gold).toBe(age === 1 ? 0 : 200);
-        expect(s.players[owner].wood).toBe(before.wood);
-        expect(s.players[owner].researched.includes(free)).toBe(owner === 1);
+        expect(playerFor(s, owner).age).toBe(age - 1);
+        expect(playerFor(s, owner).researched).not.toContain(free);
+        until(s, () => playerFor(s, owner).researched.includes(tech));
+        expect(playerFor(s, owner).age).toBe(age);
+        expect(before.food - playerFor(s, owner).food).toBe(age === 1 ? 500 : 800);
+        expect(before.gold - playerFor(s, owner).gold).toBe(age === 1 ? 0 : 200);
+        expect(playerFor(s, owner).wood).toBe(before.wood);
+        expect(playerFor(s, owner).researched.includes(free)).toBe(owner === 1);
       }
       const a = unit(s, 'villager', 1, 40, 40), b = unit(s, 'villager', 2, 70, 70);
-      expect(s.players[1].researched.includes('wheelbarrow')).toBe(age >= 1);
-      expect(s.players[1].researched.includes('hand-cart')).toBe(age >= 2);
-      expect(s.players[2].researched).not.toContain('wheelbarrow');
-      expect(s.players[2].researched).not.toContain('hand-cart');
+      expect(playerFor(s, 1).researched.includes('wheelbarrow')).toBe(age >= 1);
+      expect(playerFor(s, 1).researched.includes('hand-cart')).toBe(age >= 2);
+      expect(playerFor(s, 2).researched).not.toContain('wheelbarrow');
+      expect(playerFor(s, 2).researched).not.toContain('hand-cart');
       for (const [e, x, y] of [[a, 55, 40], [b, 85, 70]] as const) {
         expect(applyCommand(s, { kind: 'order', player: e.owner as PlayerId, entityIds: [e.id], target: { x, y } }).ok).toBe(true);
       }
@@ -193,18 +194,18 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
       for (const [building, factor] of [[dock, .9 * .94117 ** (age - 1)], [other, 1]] as const) {
         const owner = building.owner as PlayerId;
         for (const [kind, wood, gold] of [['galley', 90, 30], ['dat-unit-250', 100, 50], ['fishing-ship', 75, 0]] as const) {
-          const before = { wood: s.players[owner].wood, gold: s.players[owner].gold };
+          const before = { wood: playerFor(s, owner).wood, gold: playerFor(s, owner).gold };
           const result = applyCommand(s, { kind: 'train', player: owner, buildingId: building.id, unit: kind });
           if (kind === 'dat-unit-250' && (age < 2 || owner === 2)) {
             expect(result.ok).toBe(false);
           } else {
             expect(result).toEqual({ ok: true });
             const discount = kind === 'fishing-ship' ? 1 : factor;
-            expect(before.wood - s.players[owner].wood).toBe(Math.round(wood * discount));
-            expect(before.gold - s.players[owner].gold).toBe(Math.round(gold * discount));
+            expect(before.wood - playerFor(s, owner).wood).toBe(Math.round(wood * discount));
+            expect(before.gold - playerFor(s, owner).gold).toBe(Math.round(gold * discount));
             expect(applyCommand(s, { kind: 'cancel-train', player: owner, buildingId: building.id }).ok).toBe(true);
           }
-          expect(s.players[owner].wood).toBe(before.wood); expect(s.players[owner].gold).toBe(before.gold);
+          expect(playerFor(s, owner).wood).toBe(before.wood); expect(playerFor(s, owner).gold).toBe(before.gold);
         }
       }
     }
@@ -215,9 +216,9 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
     s.terrain.fill(2); // The DAT dock row admits beach, not grass.
     for (let y = 0; y < s.height; y++) for (let x = 45; x < s.width; x++) s.terrain[y * s.width + x] = 23;
     for (const [owner, y, cost] of [[1, 40, 128], [2, 80, 150]] as const) {
-      const worker = unit(s, 'villager', owner, 43, y), before = s.players[owner].wood;
+      const worker = unit(s, 'villager', owner, 43, y), before = playerFor(s, owner).wood;
       expect(applyCommand(s, { kind: 'build', player: owner, builderIds: [worker.id], building: 'dock', target: { x: 45, y } }).ok).toBe(true);
-      expect(before - s.players[owner].wood).toBe(cost);
+      expect(before - playerFor(s, owner).wood).toBe(cost);
     }
   });
 
@@ -248,8 +249,8 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
     }
     const noLoot = (kind: UnitKind) => {
       const a = unit(s, kind, 1, 50, 50), b = unit(s, 'villager', 2, 50.5, 50); b.hp = 1; b.attackCooldown = 100000;
-      const gold = s.players[1].gold; order(s, a, b); until(s, () => !!b.dead, 100);
-      expect(s.players[1].gold).toBe(gold);
+      const gold = playerFor(s, 1).gold; order(s, a, b); until(s, () => !!b.dead, 100);
+      expect(playerFor(s, 1).gold).toBe(gold);
       expect(applyCommand(s, { kind: 'delete', player: 1, entityIds: [a.id] }).ok).toBe(true);
     };
     noLoot('militia'); // Eligible killer and victim, but Chieftains is not researched.
@@ -264,17 +265,17 @@ describe.skipIf(!rules?.civilizations?.vikings)('owned Vikings gameplay', () => 
     noLoot('knight'); // Same researched player and victim, but not an infantry killer.
     for (const [victim, reward] of [['villager', 5], ['monk', 20], ['trade-cart', 0], ['militia', 0]] as const) {
       const a = unit(s, 'militia', 1, 50, 50), b = unit(s, victim, 2, 50.5, 50); b.hp = 1; b.attackCooldown = 100000;
-      const gold = s.players[1].gold; order(s, a, b);
+      const gold = playerFor(s, 1).gold; order(s, a, b);
       const saved: GameState = JSON.parse(JSON.stringify(s));
       for (let i = 0; i < 100 && !b.dead; i++) { stepGame(s); stepGame(saved); }
       expect(b.dead).toBe(true); expect(saved.entities.find(e => e.id === b.id)!.dead).toBe(true);
-      expect(s.players[1].gold - gold, victim).toBe(legacy ? reward : 0);
-      expect(saved.players[1].gold - gold, victim).toBe(legacy ? reward : 0);
+      expect(playerFor(s, 1).gold - gold, victim).toBe(legacy ? reward : 0);
+      expect(playerFor(saved, 1).gold - gold, victim).toBe(legacy ? reward : 0);
       expect(synchronizationHash(s)).toBe(synchronizationHash(saved));
       applyCommand(s, { kind: 'delete', player: 1, entityIds: [a.id] });
     }
     const a = unit(s, 'militia', 2, 70, 70), b = unit(s, 'villager', 1, 70.5, 70); b.hp = 1;
-    const gold = s.players[2].gold; order(s, a, b); until(s, () => !!b.dead, 100); expect(s.players[2].gold).toBe(gold);
+    const gold = playerFor(s, 2).gold; order(s, a, b); until(s, () => !!b.dead, 100); expect(playerFor(s, 2).gold).toBe(gold);
   });
 
   it('185872 Longship fires four real shots, upgrades at the Dock, and Bogsveigar improves landed damage', () => {

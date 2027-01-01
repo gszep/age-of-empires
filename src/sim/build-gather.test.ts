@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, type NodeKind } from './data';
 import { addNode, applyCommand, createGame, stepGame } from './game';
 import type { BuildingKind, Entity } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture(kind: BuildingKind) {
   const state = createGame(79);
@@ -36,9 +37,9 @@ describe('gather after building a resource camp (#79)', () => {
     const target = node(resource);
     build(); finish();
     expect(workers.every(e => e.order.kind === 'gather' && e.order.targetId === target.id)).toBe(true);
-    const before = state.players[1][bank];
-    for (let i = 0; i < 1600 && state.players[1][bank] === before; i++) stepGame(state);
-    expect(state.players[1][bank]).toBeGreaterThan(before);
+    const before = playerFor(state, 1)[bank];
+    for (let i = 0; i < 1600 && playerFor(state, 1)[bank] === before; i++) stepGame(state);
+    expect(playerFor(state, 1)[bank]).toBeGreaterThan(before);
   });
 
   it.each(['gold', 'stone'] as const)('chooses nearer %s instead of preferring a mining resource type', near => {
@@ -90,7 +91,7 @@ describe('gather after building a resource camp (#79)', () => {
       node('tree', 2); node('tree', 4); node('tree', 3, -1); node('tree', 3, 1);
     }
     build();
-    if (situation === 'hidden') state.visibility[1].visible.fill(0);
+    if (situation === 'hidden') visibilityFor(state, 1).visible.fill(0);
     finish();
     if (situation === 'enclosed') expect(workers.every(e => e.order.kind !== 'gather' || e.order.targetId !== tree.id)).toBe(true);
     else expect(workers.every(e => e.order.kind === 'idle')).toBe(true);

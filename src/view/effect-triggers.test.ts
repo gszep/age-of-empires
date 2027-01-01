@@ -4,6 +4,7 @@ import { applyCommand, createGame, stepGame } from '../sim/game';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, GameState } from '../sim/types';
 import type { ImportedEntity } from './assets';
+import { playerFor } from '../sim/army-teams';
 
 const art = { spawnEffect: 'spawn', researchingEffect: 'glow', researchCompleteEffect: 'complete', constructionEffect: 'dust' } as ImportedEntity;
 const data = (visible = true) => (_e: Entity) => ({ imported: art, visible });
@@ -35,7 +36,7 @@ describe('effect-triggers', () => {
 
   it('research completion uses the real public command and simulation research state', () => {
     const { game, building } = fixture();
-    game.players[1].gold = 100;
+    playerFor(game, 1).gold = 100;
     let prev = poll(game).snapshot;
     expect(prev.researchedByPlayer.get(1)).toEqual(new Set());
     expect(applyCommand(game, { kind: 'research', player: 1, buildingId: building.id, tech: 'loom' }).ok).toBe(true);
@@ -45,7 +46,7 @@ describe('effect-triggers', () => {
     prev = start.snapshot;
     for (let i = 0; i < 2000 && building.researching; i++) stepGame(game);
     expect(building.researching).toBeUndefined();
-    expect(game.players[1].researched).toContain('loom');
+    expect(playerFor(game, 1).researched).toContain('loom');
     const end = poll(game, prev);
     expect(end.effects.map(e => [e.type, e.name])).toEqual([['stop', 'glow'], ['spawn', 'complete']]);
     expect(poll(game, end.snapshot).effects).toEqual([]);
@@ -53,12 +54,12 @@ describe('effect-triggers', () => {
 
   it('cancellation stops glow but unrelated research growth cannot manufacture completion', () => {
     const { game, building } = fixture();
-    game.players[1].gold = 100;
+    playerFor(game, 1).gold = 100;
     expect(applyCommand(game, { kind: 'research', player: 1, buildingId: building.id, tech: 'loom' }).ok).toBe(true);
     const prev = poll(game).snapshot;
     expect(prev.entities.get(building.id)?.researching).toBe('loom');
     expect(applyCommand(game, { kind: 'cancel-research', player: 1, buildingId: building.id }).ok).toBe(true);
-    game.players[1].researched.push('feudal-age');
+    playerFor(game, 1).researched.push('feudal-age');
     expect(poll(game, prev).effects.map(e => [e.type, e.name])).toEqual([['stop', 'glow']]);
   });
 
@@ -66,7 +67,7 @@ describe('effect-triggers', () => {
     const { game, building } = fixture();
     building.researching = { tech: 'loom', remainingTicks: 1 };
     const prev = poll(game).snapshot;
-    game.players[1].researched.push('loom');
+    playerFor(game, 1).researched.push('loom');
     building.researching = { tech: 'feudal-age', remainingTicks: 100 };
     expect(poll(game, prev).effects.map(e => e.name)).toEqual(['complete']);
   });
@@ -100,7 +101,7 @@ describe('effect-triggers', () => {
       if (trigger === 'training') game.entities.push({ ...unit, id: game.nextId++ });
       if (trigger === 'foundation') game.entities.push({ ...building, id: game.nextId++, buildProgress: 0 });
       if (trigger === 'research-start') building.researching = { tech: 'loom', remainingTicks: 100 };
-      if (trigger === 'research-complete') { building.researching = undefined; game.players[2].researched.push('loom'); }
+      if (trigger === 'research-complete') { building.researching = undefined; playerFor(game, 2).researched.push('loom'); }
       const expected = { training: 'spawn', 'research-start': 'glow', 'research-complete': 'complete', foundation: 'dust' }[trigger];
       expect(poll(game, visible).effects.some(e => e.name === expected)).toBe(true);
       expect(poll(game, hidden, false).effects).toEqual([]);

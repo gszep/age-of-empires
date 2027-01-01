@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, rulesFromManifest, type GameRules } from './data';
 import { createGame, farmFoodAmountFor, playerAttributeFor } from './game';
+import { playerFor } from './army-teams';
 
 describe('named player attributes', () => {
   it('preserves unmodelled initial values without treating them as live player counters', () => {
@@ -9,7 +10,7 @@ describe('named player attributes', () => {
     expect(rules.playerAttributes).toEqual(attributes);
     expect(rules.playerAttributes).not.toBe(attributes);
     const state = createGame(53, rules);
-    state.players[1].food = 10;
+    playerFor(state, 1).food = 10;
     expect(playerAttributeFor(state, 1, 'food')).toBe(999);
     expect(playerAttributeFor(state, 1, 'tradeVigRate')).toBe(0);
     expect(playerAttributeFor(state, 1, 'startingScoutID')).toBe(-1);
@@ -30,11 +31,11 @@ describe('named player attributes', () => {
       effects: [{ resource: 'farmFoodAmount', operation: 'add', amount: 75 }],
     };
     const state = createGame(53, rules);
-    state.players[1].researched = ['set-fixture', 'add-fixture'];
+    playerFor(state, 1).researched = ['set-fixture', 'add-fixture'];
     expect(farmFoodAmountFor(state, 1)).toBe(375);
     expect(farmFoodAmountFor(state, 2)).toBe(200);
     expect(playerAttributeFor(state, 0, 'farmFoodAmount')).toBe(200);
-    state.players[1].researched.reverse();
+    playerFor(state, 1).researched.reverse();
     expect(farmFoodAmountFor(state, 1)).toBe(300);
     expect(rules.playerAttributes.farmFoodAmount).toBe(200);
   });

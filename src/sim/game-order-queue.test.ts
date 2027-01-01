@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyCommand, createGame, stepGame } from './game';
 import { cachedGame } from './test-helpers/game-cache';
+import { playerFor } from './army-teams';
 
 const game = () => cachedGame('random-map|arabia|42', () => createGame());
 
@@ -148,9 +149,9 @@ describe('order queue and shift-click continuations', () => {
         (e.owner === 1 && e.kind === 'villager') || e.kind === 'town-center');
       state.terrain.fill(0);
       state.elevation.fill(0);
-      state.players[1].wood = 500;
-      state.players[1].food = 500;
-      state.players[1].stone = 500;
+      playerFor(state, 1).wood = 500;
+      playerFor(state, 1).food = 500;
+      playerFor(state, 1).stone = 500;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
       tc.position = { x: 20, y: 20 };
       state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 90.5, y: 90.5 };
@@ -191,7 +192,7 @@ describe('order queue and shift-click continuations', () => {
           resourceKind: 'wood' as const, amount: 100, activity: 'idle' as const, order: { kind: 'idle' as const },
         };
         state.entities.push(treeA, treeB);
-        const woodBefore = state.players[1].wood;
+        const woodBefore = playerFor(state, 1).wood;
 
         expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id], target: treeA.position, targetId: treeA.id })).toEqual({ ok: true });
         expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id], target: waypoint, queue: true })).toEqual({ ok: true });
@@ -201,7 +202,7 @@ describe('order queue and shift-click continuations', () => {
         }
         expect(treeA.amount).toBe(0);
         expect(treeB.amount).toBe(100);
-        expect(state.players[1].wood).toBe(woodBefore + 3);
+        expect(playerFor(state, 1).wood).toBe(woodBefore + 3);
         expect(worker.orderQueue).toBeUndefined();
         expect(Math.hypot(worker.position.x - waypoint.x, worker.position.y - waypoint.y)).toBeLessThan(0.2);
       } else if (scenario === 'farm-completion') {
@@ -225,7 +226,7 @@ describe('order queue and shift-click continuations', () => {
         expect(Math.hypot(worker.position.x - waypoint.x, worker.position.y - waypoint.y)).toBeLessThan(0.2);
       } else if (scenario === 'farm-depletion-with-auto-reseed') {
         // Even with autoReseedFarms enabled and plenty of wood, a Shift-queued order preempts reseedFarm.
-        state.players[1].autoReseedFarms = true;
+        playerFor(state, 1).autoReseedFarms = true;
         expect(applyCommand(state, {
           kind: 'build', player: 1, builderIds: [worker.id], building: 'farm', target: { x: 24.5, y: 20.5 },
         })).toEqual({ ok: true });
@@ -234,8 +235,8 @@ describe('order queue and shift-click continuations', () => {
         expect(farm.buildProgress).toBeUndefined();
         expect(worker.order).toEqual({ kind: 'gather', targetId: farm.id });
         farm.amount = 2;
-        const woodAfterInitialFarm = state.players[1].wood;
-        const foodBeforeHarvest = state.players[1].food;
+        const woodAfterInitialFarm = playerFor(state, 1).wood;
+        const foodBeforeHarvest = playerFor(state, 1).food;
 
         expect(applyCommand(state, {
           kind: 'order', player: 1, entityIds: [worker.id], target: waypoint, queue: true,
@@ -246,8 +247,8 @@ describe('order queue and shift-click continuations', () => {
         }
         expect(farm.dead).toBe(true);
         expect(state.entities.filter(e => e.kind === 'farm' && !e.dead)).toHaveLength(0);
-        expect(state.players[1].wood).toBe(woodAfterInitialFarm);
-        expect(state.players[1].food).toBe(foodBeforeHarvest + 2);
+        expect(playerFor(state, 1).wood).toBe(woodAfterInitialFarm);
+        expect(playerFor(state, 1).food).toBe(foodBeforeHarvest + 2);
         expect(worker.orderQueue).toBeUndefined();
         expect(Math.hypot(worker.position.x - waypoint.x, worker.position.y - waypoint.y)).toBeLessThan(0.2);
       } else {
@@ -364,7 +365,7 @@ describe('order queue and shift-click continuations', () => {
       // queue. When the busy villager's work ends the tower is already
       // finished, and the stale build entry must not become a garrison order.
       const { state, worker, worker2 } = setupOpenArena();
-      state.players[1].age = 1;
+      playerFor(state, 1).age = 1;
       const farPoint = { x: 60, y: 20 };
       const afterTower = { x: 26, y: 28 };
       // Worker 2 walks a long leg first, so the tower is finished long before

@@ -3,6 +3,7 @@ import { applyCommand, createGame, isCarcass, stepGame } from './game';
 import { updateVisibility } from './visibility';
 import type { Entity, GameState } from './types';
 import { run, distanceBetween } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('herding and hunting', () => {
@@ -65,7 +66,7 @@ describe('herding and hunting', () => {
     const food = state.rules.units.sheep.foodAmount!;
     expect(sheep.amount).toBe(food);
 
-    const banked = state.players[1].food;
+    const banked = playerFor(state, 1).food;
     applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id], target: sheep.position, targetId: sheep.id,
     });
@@ -76,7 +77,7 @@ describe('herding and hunting', () => {
     // window for as long as there is food on it.
     expect(sheep.dead).toBe(true);
     expect(sheep.amount).toBeLessThan(food);
-    expect(state.players[1].food).toBeGreaterThan(banked);
+    expect(playerFor(state, 1).food).toBeGreaterThan(banked);
   });
 
   it('leaves a carcass a player may still inspect, and a corpse they may not', () => {
@@ -309,9 +310,9 @@ describe('herding and hunting', () => {
     // Its carcass is still there, and it is worth what the DAT says.
     expect(boar.amount).toBe(state.rules.units.boar.foodAmount);
 
-    const banked = state.players[1].food;
-    for (let i = 0; i < 4000 && state.players[1].food === banked; i++) stepGame(state);
-    expect(state.players[1].food).toBeGreaterThan(banked);
+    const banked = playerFor(state, 1).food;
+    for (let i = 0; i < 4000 && playerFor(state, 1).food === banked; i++) stepGame(state);
+    expect(playerFor(state, 1).food).toBeGreaterThan(banked);
   });
 
   it('keeps a Shift-queued order waiting behind the kill instead of picking up the carcass (#406)', () => {

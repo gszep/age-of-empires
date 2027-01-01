@@ -5,6 +5,7 @@ import { calculateScore } from '../../sim/score';
 import type { UnitRules } from '../../sim/data';
 import type { Entity, EntityKind, GameState, PlayerId } from '../../sim/types';
 import { spectatorStats } from './scoreboard';
+import { playerFor } from '../../sim/army-teams';
 
 const seats: PlayerId[] = [1, 2];
 const seed = 352;
@@ -37,7 +38,7 @@ function counts(state: GameState, player: PlayerId): number[] {
 
 it.each(seats)('reports exact initial stats for player %i', player => {
   const state = createGame(seed);
-  const p = state.players[player];
+  const p = playerFor(state, player);
   expect(spectatorStats(state, player)).toEqual({
     age: 'Dark Age', score: calculateScore(state, player).total,
     population: 4, cap: p.populationCap, villagers: 3, military: 1,
@@ -141,7 +142,7 @@ it('uses owner-specific DAT rules for new units and excludes owned animals and G
   otherRules.civilization.key = 'scoreboard-fixture';
   otherRules.units['dat-unit-9001'] = { ...otherRules.units.militia, datClass: 4 };
   state.rules.civilizations = { ...state.rules.civilizations, 'scoreboard-fixture': otherRules };
-  state.players[2].civilization = 'scoreboard-fixture';
+  playerFor(state, 2).civilization = 'scoreboard-fixture';
   state.rules.units['dat-unit-9001'] = { ...state.rules.units.militia, datClass: 6 };
   // Empty food reserves still identify a DAT animal (not just truthy foodAmount).
   for (const rules of [state.rules, otherRules])
@@ -159,7 +160,7 @@ it.each(seats)('reads current resources, housing, population, age and score for 
   const state = createGame(seed);
   const other = player === 1 ? 2 : 1;
   const otherStats = spectatorStats(state, other);
-  const p = state.players[player];
+  const p = playerFor(state, player);
   for (const [age, name] of ['Dark Age', 'Feudal Age', 'Castle Age', 'Imperial Age'].entries()) {
     Object.assign(p, {
       age, population: 20 + age, populationCap: 35 + age,

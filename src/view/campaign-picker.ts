@@ -4,7 +4,7 @@
  * role wiring. Pure DOM (`createElement`/`textContent` only).
  */
 import { assignTeamRoles, coopAiCommands, type CoopAiRole } from '../sim/ai-roles';
-import { occupiedSeats } from '../sim/army-teams';
+import { occupiedSeats, playerFor } from '../sim/army-teams';
 import {
   compileBattleAccountToGame,
   HASTINGS_1066_ACCOUNT,
@@ -74,7 +74,7 @@ export function launchBattleAccount(
     populationLimit: options.populationLimit,
   });
   applyScenarioDifficulty(compiled.state, difficulty, 1);
-  compiled.state.players[1].autoReseedFarms = true;
+  playerFor(compiled.state, 1).autoReseedFarms = true;
 
   const roles = new Map<PlayerId, CoopAiRole>([
     ...assignTeamRoles(compiled.state, 1),

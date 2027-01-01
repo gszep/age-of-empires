@@ -8,6 +8,7 @@ import { synchronizationHash } from './shared/checksum';
 import { SharedMatch } from './shared/match';
 import frozenFarm from './headless/fixtures/pre-farm-motion-v13.json';
 import type { MatchRecord } from './protocol/types';
+import { playerFor, visibilityFor } from './sim/army-teams';
 
 beforeEach(() => {
   const data = new Map<string, string>();
@@ -28,7 +29,7 @@ it('declines saved worlds with unoccupied owners or mismatched fog keys', () => 
   saveSession(state);
   expect(loadSession(state.rules)).toBeUndefined();
   state.entities[0].owner = owner;
-  state.visibility[3] = state.visibility[1];
+  state.visibility[3] = visibilityFor(state, 1);
   saveSession(state);
   expect(loadSession(state.rules)).toBeUndefined();
 });
@@ -122,7 +123,7 @@ it('restores mixed selections only while both civilisation rulesets remain loade
   rules.civilizations = { 'fixture-other': other };
   const state = createGame(122, rules, { 1: 'open', 2: 'fixture-other' });
   saveSession(state);
-  expect(loadSession(rules)?.players[2].civilization).toBe('fixture-other');
+  expect(loadSession(rules)?.players[2]?.civilization).toBe('fixture-other');
   expect(loadSession(FALLBACK_RULES)).toBeUndefined();
 });
 
@@ -141,7 +142,7 @@ it('preserves Regicide state/setup and temporary Treason while admitting only mo
   expect(loadSession(FALLBACK_RULES)).toBeUndefined();
   const { rules, ...legacy } = createGame(7);
   delete legacy.researchQueueVersion;
-  legacy.players[1].food = 2000;
+  playerFor(legacy, 1).food = 2000;
   value = JSON.stringify({ version: 2, rulesOrigin: rules.origin, state: legacy, setup: { map: 'arabia', seed: 7 } });
   expect(loadSession(FALLBACK_RULES)?.mode).toBeUndefined();
   expect(loadSession(FALLBACK_RULES)).toBeDefined();

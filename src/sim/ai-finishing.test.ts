@@ -6,6 +6,7 @@ import { applyCommand, createGame, stepGame } from './game';
 import { observe } from './observe';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
 import { updateVisibility } from './visibility';
+import { playerFor } from './army-teams';
 
 /**
  * #124's deterministic finishing-repertoire fixtures. The technologies are
@@ -154,8 +155,8 @@ function fixture(age = 3, seed = 124) {
   const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   const away = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
   away.position = { x: home.position.x + 60, y: home.position.y + 40 };
-  for (const p of [1, 2] as const) state.players[p].age = age;
-  state.players[1].researched.push('feudal-age', 'castle-age', 'imperial-age');
+  for (const p of [1, 2] as const) playerFor(state, p).age = age;
+  playerFor(state, 1).researched.push('feudal-age', 'castle-age', 'imperial-age');
   const put = (kind: BuildingKind | UnitKind, x: number, y: number, owner: 1 | 2 = 1): Entity => {
     const r = rulesShapeOf(state, kind);
     const e: Entity = { id: state.nextId++, kind, owner, position: { x, y },
@@ -193,12 +194,12 @@ describe('example AI finishing repertoire (#124)', () => {
     const { state, put, home } = fixture();
     // A militia the upgrade line can carry to Champion through the run.
     put('militia', home.position.x + 2, home.position.y - 10);
-    Object.assign(state.players[1], { food: 9000, wood: 9000, gold: 9000, populationCap: 80 });
+    Object.assign(playerFor(state, 1), { food: 9000, wood: 9000, gold: 9000, populationCap: 80 });
     updateVisibility(state);
     const issued: string[] = [];
     const rejected: { command: unknown; reason: string }[] = [];
     for (let tick = 0; tick < 4000 && !FINISHING_TECHS.every(tech =>
-      state.players[1].researched.includes(tech)); tick++) {
+      playerFor(state, 1).researched.includes(tech)); tick++) {
       if (state.tick % 10 === 0) for (const command of decide(state)) {
         const result = applyCommand(state, command);
         if (!result.ok) rejected.push({ command, reason: result.reason ?? '' });
@@ -207,7 +208,7 @@ describe('example AI finishing repertoire (#124)', () => {
       stepGame(state);
     }
     // Every new line landed, through the public command path, at its own venue.
-    expect(state.players[1].researched, JSON.stringify({ issued, rejected }))
+    expect(playerFor(state, 1).researched, JSON.stringify({ issued, rejected }))
       .toEqual(expect.arrayContaining(FINISHING_TECHS));
     expect(rejected).toEqual([]);
     // Each venue bought its line in the strategy's order, so a prerequisite
@@ -216,14 +217,14 @@ describe('example AI finishing repertoire (#124)', () => {
     // The upgrade line named units that really exist, and the engine carried
     // them up it: the staged militia is a champion by the end.
     expect(state.entities.some(e => e.owner === 1 && e.kind === 'champion'),
-      JSON.stringify({ issued, researched: state.players[1].researched })).toBe(true);
+      JSON.stringify({ issued, researched: playerFor(state, 1).researched })).toBe(true);
     // The list is spent: no research is proposed any more.
     expect(decide(state).every(c => c.kind !== 'research')).toBe(true);
   });
 
   it('keeps the pre-finishing control to Q2\u2019s repertoire', () => {
     const { state } = fixture();
-    Object.assign(state.players[1], { food: 9000, wood: 9000, gold: 9000, populationCap: 80 });
+    Object.assign(playerFor(state, 1), { food: 9000, wood: 9000, gold: 9000, populationCap: 80 });
     updateVisibility(state);
     const issued: string[] = [];
     for (let tick = 0; tick < 1500; tick++) {
@@ -236,7 +237,7 @@ describe('example AI finishing repertoire (#124)', () => {
     expect(new Set(issued)).toEqual(new Set(['loom', 'man-at-arms', 'fletching', 'forging',
       'padded-archer-armor', 'scale-mail-armor', 'crossbowman']));
     expect(issued.filter(tech => FINISHING_TECHS.includes(tech))).toEqual([]);
-    expect(state.players[1].researched).not.toContain('bodkin-arrow');
+    expect(playerFor(state, 1).researched).not.toContain('bodkin-arrow');
     assertVenueOrder(issued);
   });
 
@@ -250,15 +251,15 @@ describe('example AI finishing repertoire (#124)', () => {
         position: { x: home.position.x + 2 + i, y: home.position.y + 2 }, hp: militia.hp,
         maxHp: militia.hp, radius: militia.radius, activity: 'idle', order: { kind: 'idle' } });
     }
-    Object.assign(state.players[1], { food: 300, wood: 900, gold: 900,
+    Object.assign(playerFor(state, 1), { food: 300, wood: 900, gold: 900,
       researched: ['loom', 'feudal-age'] });
     updateVisibility(state);
     expect(decide(state).filter(c => c.kind === 'research')).toEqual([]);
     // Past the fund the same position buys again: the gate is the age's price,
     // not a permanent lock. Gold short of the age's own 200 keeps the age
     // itself out of the command list, isolating the technology decision.
-    state.players[1].food = 900;
-    state.players[1].gold = 100;
+    playerFor(state, 1).food = 900;
+    playerFor(state, 1).gold = 100;
     const spending = decide(state).filter(c => c.kind === 'research');
     expect(spending[0]).toMatchObject({ kind: 'research', tech: 'man-at-arms' });
     expect(applyCommand(state, spending[0]).ok).toBe(true);
@@ -277,14 +278,14 @@ describe('example AI finishing repertoire (#124)', () => {
     state.entities.push({ id: state.nextId++, kind: 'barracks', owner: 1,
       position: { x: home.position.x, y: home.position.y - 8 }, hp: barracks.hp,
       maxHp: barracks.hp, radius: barracks.radius, activity: 'idle', order: { kind: 'idle' } });
-    Object.assign(state.players[1], { food: 900, wood: 200, gold: 0, populationCap: 50,
+    Object.assign(playerFor(state, 1), { food: 900, wood: 200, gold: 0, populationCap: 50,
       researched: ['loom', 'feudal-age', 'man-at-arms', 'fletching', 'forging',
         'padded-archer-armor', 'scale-mail-armor'] });
     updateVisibility(state);
     const short = decide(state);
     expect(short.some(c => c.kind === 'build' && c.building === 'archery-range')).toBe(true);
     expect(short.some(c => c.kind === 'research' && c.tech === 'double-bit-axe')).toBe(false);
-    state.players[1].wood = 230; // 175 for the range still leaves the axe's 50
+    playerFor(state, 1).wood = 230; // 175 for the range still leaves the axe's 50
     expect(decide(state).some(c => c.kind === 'research' && c.tech === 'double-bit-axe'))
       .toBe(true);
   });
@@ -308,10 +309,10 @@ describe('example AI Castle-Age ram follow-through (#124)', () => {
         position: { x: home.position.x + 4 + i, y: home.position.y + 4 }, hp: archer.hp,
         maxHp: archer.hp, radius: archer.radius, activity: 'idle', order: { kind: 'idle' } });
     }
-    Object.assign(state.players[1], { food: 600, wood: 0, gold: 0, stone: 0,
+    Object.assign(playerFor(state, 1), { food: 600, wood: 0, gold: 0, stone: 0,
       researched: ['loom', 'feudal-age', 'castle-age', 'imperial-age'] });
     stepGame(state);
-    state.players[1].populationCap = state.players[1].population + 8;
+    playerFor(state, 1).populationCap = playerFor(state, 1).population + 8;
     const enemy = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
     scoutEnemyTown(state);
     return { state, home, enemy };
@@ -325,10 +326,10 @@ describe('example AI Castle-Age ram follow-through (#124)', () => {
     expect(plan.needsWorkshop).toBe(true);
     expect(plan.ramProducer).toBeUndefined();
     // Below the workshop's own price: nothing is proposed.
-    state.players[1].wood = SIEGE_WORKSHOP_WOOD - 1;
+    playerFor(state, 1).wood = SIEGE_WORKSHOP_WOOD - 1;
     expect(decide(state).some(c => c.kind === 'build' && c.building === 'siege-workshop'))
       .toBe(false);
-    state.players[1].wood = SIEGE_WORKSHOP_WOOD;
+    playerFor(state, 1).wood = SIEGE_WORKSHOP_WOOD;
     const build = decide(state).find(c => c.kind === 'build' && c.building === 'siege-workshop');
     expect(build).toBeDefined();
     expect(applyCommand(state, build!).ok).toBe(true);
@@ -352,7 +353,7 @@ describe('example AI Castle-Age ram follow-through (#124)', () => {
     state.entities.push(workshop);
     updateVisibility(state);
     // The ram's own 160 wood, held where a discretionary archer cannot spend it.
-    Object.assign(state.players[1], { wood: RAM_WOOD, gold: 1000 });
+    Object.assign(playerFor(state, 1), { wood: RAM_WOOD, gold: 1000 });
     const commands = decide(state);
     expect(commands).toContainEqual({ kind: 'train', player: 1, buildingId: workshop.id,
       unit: 'battering-ram' });
@@ -429,7 +430,7 @@ describe('example AI Castle-Age ram follow-through (#124)', () => {
         position: { x: home.position.x + 4 + i, y: home.position.y + 4 }, hp: archer.hp,
         maxHp: archer.hp, radius: archer.radius, activity: 'idle', order: { kind: 'idle' } });
     }
-    Object.assign(state.players[1], { food: 600, wood: 400, gold: 400 });
+    Object.assign(playerFor(state, 1), { food: 600, wood: 400, gold: 400 });
     scoutEnemyTown(state);
     const plan = siegePlan(JSON.parse(JSON.stringify(observe(state, 1))), 12);
     expect(plan.needsWorkshop).toBe(false);
@@ -476,10 +477,10 @@ describe('example AI decisive victory (#124)', () => {
     // ageing on would hand the finish to the trebuchet plan instead. The
     // stockpile is a winning game's, so the repertoire's own prices are a
     // round-off rather than the fixture's story.
-    Object.assign(state.players[1], { food: 3000, wood: 3000, gold: 1500, stone: 0,
+    Object.assign(playerFor(state, 1), { food: 3000, wood: 3000, gold: 1500, stone: 0,
       researched: ['imperial-age'] });
     stepGame(state);
-    state.players[1].populationCap = state.players[1].population + 8;
+    playerFor(state, 1).populationCap = playerFor(state, 1).population + 8;
     const main = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
     // The main town is half-fallen too: the scenario starts late in a winning
     // siege, so the fixture's clock measures the finish, not the grind.
@@ -529,7 +530,7 @@ describe('example AI decisive victory (#124)', () => {
     // The faster clock is the repertoire's doing, not a windfall: the ram plan
     // built a workshop, bought the blacksmith line, and closed the outlying
     // town center long before the control's army could walk back to it.
-    expect(finishing.state.players[1].researched).toContain('bodkin-arrow');
+    expect(playerFor(finishing.state, 1).researched).toContain('bodkin-arrow');
     expect(finishing.state.entities.some(e => e.owner === 1 && e.kind === 'siege-workshop'
       && e.buildProgress === undefined)).toBe(true);
     expect(control.state.entities.some(e => e.owner === 1 && e.kind === 'siege-workshop'))

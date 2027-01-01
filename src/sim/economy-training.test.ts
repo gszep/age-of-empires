@@ -4,6 +4,7 @@ import { checksumState } from './checksum';
 import { TRAINING_QUEUE_LIMIT, applyCommand, createGame, placementLegal, queuedCount, stepGame } from './game';
 import type { BuildingKind, Entity, GameState } from './types';
 import { run, villagerOf, nodeOf, freeSpot } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('spawn placement', () => {
@@ -52,7 +53,7 @@ describe('spawn placement', () => {
     const state = createGame();
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const villager = villagerOf(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     // Wall off the default exit corner with a house.
     const spot = freeSpot(state, 'house', { x: tc.position.x + 2.5, y: tc.position.y + 2.5 });
     applyCommand(state, { kind: 'build', player: 1, builderIds: [villager.id], building: 'house', target: spot });
@@ -85,15 +86,15 @@ describe('production and rally points', () => {
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     // Whatever the opening hands out — three villagers and a scout, as the map
     // script says — the cap is filled to exactly that.
-    const opening = state.players[1].population;
+    const opening = playerFor(state, 1).population;
     applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' });
-    state.players[1].populationCap = opening; // fill the cap while training
+    playerFor(state, 1).populationCap = opening; // fill the cap while training
     run(state, Math.round(state.rules.units.villager.trainSeconds * 20) + 50);
-    expect(state.players[1].population).toBe(opening);
+    expect(playerFor(state, 1).population).toBe(opening);
     expect(tc.training).toBeDefined();
-    state.players[1].populationCap = opening + 2;
+    playerFor(state, 1).populationCap = opening + 2;
     run(state, 2);
-    expect(state.players[1].population).toBe(opening + 1);
+    expect(playerFor(state, 1).population).toBe(opening + 1);
   });
 });
 
@@ -122,13 +123,13 @@ describe('a building\'s training queue', () => {
       });
     }
     stepGame(state);
-    state.players[1].populationCap = state.rules.startingPopulationCap + houses * state.rules.buildings.house.popSupport;
+    playerFor(state, 1).populationCap = state.rules.startingPopulationCap + houses * state.rules.buildings.house.popSupport;
   };
 
   it('takes fifteen and refuses the sixteenth', () => {
     const state = createGame(140);
     const tc = centre(state);
-    state.players[1].food = 10_000;
+    playerFor(state, 1).food = 10_000;
     roomFor(state, 6);
     for (let i = 0; i < TRAINING_QUEUE_LIMIT; i++) {
       expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }).ok,
@@ -142,48 +143,48 @@ describe('a building\'s training queue', () => {
   it('pays as each is asked for, and works through them in order', () => {
     const state = createGame(141);
     const tc = centre(state);
-    state.players[1].food = 10_000;
+    playerFor(state, 1).food = 10_000;
     roomFor(state, 6);
     const cost = FALLBACK_RULES.units.villager.cost.food;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     for (let i = 0; i < 3; i++) {
       applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' });
     }
     // Three paid for up front, not one.
-    expect(state.players[1].food).toBe(before - 3 * cost);
-    const opening = state.players[1].population;
+    expect(playerFor(state, 1).food).toBe(before - 3 * cost);
+    const opening = playerFor(state, 1).population;
     const perUnit = Math.round(FALLBACK_RULES.units.villager.trainSeconds * TICKS_PER_SECOND);
     run(state, perUnit);
-    expect(state.players[1].population).toBe(opening + 1);
+    expect(playerFor(state, 1).population).toBe(opening + 1);
     expect(queuedCount(tc)).toBe(2);
     run(state, perUnit);
-    expect(state.players[1].population).toBe(opening + 2);
+    expect(playerFor(state, 1).population).toBe(opening + 2);
     run(state, perUnit);
-    expect(state.players[1].population).toBe(opening + 3);
+    expect(playerFor(state, 1).population).toBe(opening + 3);
     expect(queuedCount(tc)).toBe(0);
     // And nothing was charged twice.
-    expect(state.players[1].food).toBe(before - 3 * cost);
+    expect(playerFor(state, 1).food).toBe(before - 3 * cost);
   });
 
   it('gives the last one back, and then the one on the anvil', () => {
     const state = createGame(142);
     const tc = centre(state);
-    state.players[1].food = 10_000;
+    playerFor(state, 1).food = 10_000;
     roomFor(state, 6);
     const cost = FALLBACK_RULES.units.villager.cost.food;
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     for (let i = 0; i < 3; i++) {
       applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' });
     }
     expect(applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id }))
       .toEqual({ ok: true });
     expect(queuedCount(tc)).toBe(2);
-    expect(state.players[1].food).toBe(before - 2 * cost);
+    expect(playerFor(state, 1).food).toBe(before - 2 * cost);
     applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id });
     applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id });
     // Everything back, including the one that had started.
     expect(queuedCount(tc)).toBe(0);
-    expect(state.players[1].food).toBe(before);
+    expect(playerFor(state, 1).food).toBe(before);
     expect(applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id }))
       .toEqual({ ok: false, reason: 'nothing is being trained' });
   });
@@ -194,15 +195,15 @@ describe('a building\'s training queue', () => {
     // A mixed producer fixture makes removing the wrong index observable.
     tc.training = { kind: 'militia', remainingTicks: 17 };
     tc.trainingQueue = ['archer', 'villager', 'spearman'];
-    const before = { ...state.players[1] };
+    const before = { ...playerFor(state, 1) };
     expect(applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id, index: 2 }).ok).toBe(true);
     expect(tc.training).toEqual({ kind: 'militia', remainingTicks: 17 });
     expect(tc.trainingQueue).toEqual(['archer', 'spearman']);
-    expect(state.players[1].food).toBe(before.food + FALLBACK_RULES.units.villager.cost.food);
+    expect(playerFor(state, 1).food).toBe(before.food + FALLBACK_RULES.units.villager.cost.food);
     expect(applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id, index: 0 }).ok).toBe(true);
     expect(tc.training).toEqual({ kind: 'archer', remainingTicks: Math.round(FALLBACK_RULES.units.archer.trainSeconds * TICKS_PER_SECOND) });
     expect(tc.trainingQueue).toEqual(['spearman']);
-    expect(state.players[1].gold).toBe(before.gold + FALLBACK_RULES.units.militia.cost.gold);
+    expect(playerFor(state, 1).gold).toBe(before.gold + FALLBACK_RULES.units.militia.cost.gold);
     for (const index of [-1, 0.5, 2, NaN]) {
       expect(applyCommand(state, { kind: 'cancel-train', player: 1, buildingId: tc.id, index }).ok).toBe(false);
     }
@@ -213,9 +214,9 @@ describe('a building\'s training queue', () => {
   it('lets the queue outgrow the population cap', () => {
     const state = createGame(143);
     const tc = centre(state);
-    state.players[1].food = 10_000;
+    playerFor(state, 1).food = 10_000;
     // No houses: the opening cap is all the room there is.
-    const room = state.players[1].populationCap - state.players[1].population;
+    const room = playerFor(state, 1).populationCap - playerFor(state, 1).population;
     expect(room).toBeGreaterThan(0);
     for (let i = 0; i < room; i++) {
       expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }).ok,
@@ -230,8 +231,8 @@ describe('a building\'s training queue', () => {
     const play = () => {
       const state = createGame(144);
       const tc = centre(state);
-      state.players[1].food = 10_000;
-      state.players[1].populationCap = 200;
+      playerFor(state, 1).food = 10_000;
+      playerFor(state, 1).populationCap = 200;
       for (let i = 0; i < 4; i++) {
         applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' });
       }
@@ -267,8 +268,8 @@ describe('gather points', () => {
     // Issue #8: the flag used to be the town center's alone. Anything that
     // trains takes one, and the unit it trains walks to it.
     const state = createGame(11);
-    state.players[1].age = 2;
-    Object.assign(state.players[1], { food: 5000, wood: 5000, gold: 5000, stone: 5000, populationCap: 200 });
+    playerFor(state, 1).age = 2;
+    Object.assign(playerFor(state, 1), { food: 5000, wood: 5000, gold: 5000, stone: 5000, populationCap: 200 });
     // The cap is recomputed from what is standing, so it takes houses.
     for (let i = 0; i < 6; i++) plant(state, 'house');
     stepGame(state);

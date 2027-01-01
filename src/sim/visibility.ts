@@ -7,8 +7,8 @@ import { isBuilding, isUnit, lingersInFog } from './data';
 import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity } from './rules';
 import { rulesForPlayer } from './civilizations';
 import { hasGarrisonFlag } from './garrison';
-import { armySeat, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue } from './army-teams';
-import type { BuildingKind, Entity, GameState, PlayerId } from './types';
+import { armySeat, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue, visibilityFor } from './army-teams';
+import type { BuildingKind, Entity, GameState, PlayerId, SeatMap } from './types';
 
 export interface RememberedEntity {
   id: number;
@@ -33,7 +33,7 @@ export interface PlayerVisibility {
   memory: Record<number, RememberedEntity>;
 }
 
-export function createVisibility(state: GameState): Record<PlayerId, PlayerVisibility> {
+export function createVisibility(state: GameState): SeatMap<PlayerVisibility> {
   const size = state.width * state.height;
   // One fog per occupied seat, ascending: legacy games get exactly seats 1
   // and 2 in this order (snapshots and checksums unchanged); an army match
@@ -79,7 +79,7 @@ function remember(state: GameState, player: PlayerId, entity: Entity): void {
   if (entity.amount !== undefined) snapshot.amount = Math.floor(entity.amount);
   if (entity.buildProgress !== undefined) snapshot.buildProgress = Math.round(entity.buildProgress * 1000) / 1000;
   if (hasGarrisonFlag(entity)) snapshot.hasGarrison = true;
-  state.visibility[player].memory[entity.id] = snapshot;
+  visibilityFor(state, player).memory[entity.id] = snapshot;
 }
 
 /** Tile-bucketed spatial index of in-bounds Gaia `kind === 'resource'` entities
@@ -366,7 +366,7 @@ export function updateVisibility(state: GameState): void {
 }
 
 export function isTileVisible(state: GameState, player: PlayerId, x: number, y: number): boolean {
-  return isOccupied(state, player) && tileVisible(state, state.visibility[player], x, y);
+  return isOccupied(state, player) && tileVisible(state, visibilityFor(state, player), x, y);
 }
 
 function tileVisible(state: GameState, visibility: PlayerVisibility, x: number, y: number): boolean {
@@ -377,7 +377,7 @@ function tileVisible(state: GameState, visibility: PlayerVisibility, x: number, 
 export function isTileExplored(state: GameState, player: PlayerId, x: number, y: number): boolean {
   if (!isOccupied(state, player)) return false;
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return false;
-  return state.visibility[player].explored[tileIndex(state, Math.floor(x), Math.floor(y))] === 1;
+  return visibilityFor(state, player).explored[tileIndex(state, Math.floor(x), Math.floor(y))] === 1;
 }
 
 export function isEntityVisible(state: GameState, player: PlayerId, entity: Entity): boolean {
@@ -385,5 +385,5 @@ export function isEntityVisible(state: GameState, player: PlayerId, entity: Enti
   // What an ally owns is always in this player's picture (#374): the ally
   // sees its own things, and allied vision is shared.
   if (entity.owner !== 0 && sameSide(state, player, entity.owner)) return true;
-  return tileVisible(state, state.visibility[player], entity.position.x, entity.position.y);
+  return tileVisible(state, visibilityFor(state, player), entity.position.x, entity.position.y);
 }

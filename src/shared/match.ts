@@ -2,7 +2,7 @@ import { applyCommand, stepGame } from '../sim/game';
 import { humanSeatsForLive, launchHumanGame } from '../launch-game';
 import { exampleAiCommands } from '../sim/ai';
 import { observe } from '../sim/observe';
-import { assertSeatInvariant, isOccupied } from '../sim/army-teams';
+import { assertSeatInvariant, isOccupied, playerFor } from '../sim/army-teams';
 import { synchronizationHash } from './checksum';
 import type { Command, GameMode, GameState, PlayerId } from '../sim/types';
 import { DEFAULT_GAME_SPEED, type HostMessage, type MatchSettings } from './protocol';
@@ -88,7 +88,7 @@ export class SharedMatch {
     };
   }
 
-  restart(seed: number, map: string, civilizations = { 1: this.state.players[1].civilization, 2: this.state.players[2].civilization },
+  restart(seed: number, map: string, civilizations = { 1: playerFor(this.state, 1).civilization, 2: playerFor(this.state, 2).civilization },
     mode: GameMode = this.state.mode ?? 'random-map', populationLimit = this.state.populationLimit,
     wonderVictory = this.state.wonderVictory, randomSeed?: true): void {
     const humanSeats = humanSeatsForLive(this.controlledSeats());

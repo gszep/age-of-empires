@@ -24,6 +24,7 @@ import type { BuildingKind, Entity, GameState, PlayerId, PlayerState, ResourceKi
 import { costLabel, displayName } from './names';
 import { matchesHotkey } from './hotkeys';
 import type { ImportedHotkey } from './assets';
+import { playerFor } from '../sim/army-teams';
 
 export interface CommandHelpCost {
   resource: ResourceKind;
@@ -299,7 +300,7 @@ function metLabelForNode(
   const nodes = rules.civilizationBonuses?.nodes ?? {};
   const node = nodes[nodeId];
   if (!node) return undefined;
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (node.triggeredByBuildings?.length) {
     const owned = node.triggeredByBuildings.find(kind =>
       state.entities.some(e => !e.dead && e.owner === owner && e.kind === kind && e.buildProgress === undefined));
@@ -335,7 +336,7 @@ function analyzeBonusNode(
   const nodes = rules.civilizationBonuses?.nodes ?? {};
   const node = nodes[nodeId];
   if (!node || node.disabled) return { state: 'unreachable' };
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const satisfied = player.researched.includes(node.key)
     || (node.age !== undefined && player.age >= node.age);
   if (satisfied) {
@@ -448,7 +449,7 @@ export function describeTechnologyPrerequisites(
   nameOfBuilding: (kind: BuildingKind) => string = kind => displayName(kind),
 ): string[] {
   const rules = rulesForPlayer(state, owner);
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (tech.requiredTechCount === undefined) {
     const lines: string[] = [];
     if (player.age < tech.requiresAge) {
@@ -547,7 +548,7 @@ export function evaluateBuildCommand(
   const building = buildingRulesFor(state, owner, kind);
   const statusLines = [
     ...prereqLines,
-    ...resourceShortfallLines(building.cost, state.players[owner]),
+    ...resourceShortfallLines(building.cost, playerFor(state, owner)),
   ];
   return {
     enabled: false,
@@ -571,7 +572,7 @@ export function evaluateResearchCommand(
   nameOfBuilding: (kind: BuildingKind) => string = kind => displayName(kind),
 ): ResearchEvaluation {
   const rules = rulesForPlayer(state, owner);
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const tech = Object.hasOwn(rules.technologies, techKey)
     ? rules.technologies[techKey as TechKey]
     : undefined;
@@ -683,7 +684,7 @@ export function researchCommandsForSelection(
   nameOfBuilding: (kind: BuildingKind) => string = kind => displayName(kind),
 ): ResearchCommandDescriptor[] {
   const rules = rulesForPlayer(state, owner);
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const descriptors: ResearchCommandDescriptor[] = [];
 
   for (const [key, tech] of Object.entries(rules.technologies) as [TechKey, TechRules][]) {

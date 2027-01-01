@@ -10,6 +10,7 @@ import {
   formatCarryReadout,
 } from './carry-display';
 import { selectionStatsForEntity } from './hud';
+import { playerFor } from '../sim/army-teams';
 
 function makeUnit(
   state: GameState,
@@ -84,11 +85,11 @@ describe('AoE2:DE carry-capacity readout for Villagers, Fishing Ships, Traders, 
     });
 
     // Research Wheelbarrow -> 13 capacity.
-    state.players[1].researched.push('wheelbarrow');
+    playerFor(state, 1).researched.push('wheelbarrow');
     expect(formatCarryReadout(state, villager, 1)).toBe('7 / 13 Wood');
 
     // Research Hand Cart -> 20 capacity.
-    state.players[1].researched.push('hand-cart');
+    playerFor(state, 1).researched.push('hand-cart');
     expect(formatCarryReadout(state, villager, 1)).toBe('7 / 20 Wood');
 
     // Hunter task carries up to 35 food in base DAT rules.
@@ -119,7 +120,7 @@ describe('AoE2:DE carry-capacity readout for Villagers, Fishing Ships, Traders, 
       carrying: { kind: 'food', amount: 9 },
     });
     expect(formatCarryReadout(state, fisher, 1)).toBe('9 / 15 Food');
-    state.players[1].researched.push('gillnets-carry');
+    playerFor(state, 1).researched.push('gillnets-carry');
     expect(formatCarryReadout(state, fisher, 1)).toBe('9 / 20 Food');
 
     const cart = makeUnit(state, 'trade-cart', 1, {

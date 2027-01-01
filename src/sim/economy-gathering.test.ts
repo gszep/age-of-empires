@@ -4,6 +4,7 @@ import { checksumState } from './checksum';
 import { applyCommand, carryCapacityFor, createGame, placementLegal, stepGame } from './game';
 import type { GameState } from './types';
 import { importedRules, run, inFeudal, villagerOf, nodeOf, becomeIdleFor, distanceBetween, parkScouts, totalOf, freeSpot } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('gathering', () => {
@@ -15,13 +16,13 @@ describe('gathering', () => {
 
     const rate = state.rules.gatherRatePerSecond.wood;
     const capacity = state.rules.carryCapacity;
-    const initialWood = state.players[1].wood;
+    const initialWood = playerFor(state, 1).wood;
     const initialAmount = node.amount!;
 
     // Enough time for one full trip: walk + gather + return.
     run(state, Math.round((60 + capacity / rate) * 20));
-    expect(state.players[1].wood).toBeGreaterThanOrEqual(initialWood + capacity);
-    expect(Number.isInteger(state.players[1].wood)).toBe(true);
+    expect(playerFor(state, 1).wood).toBeGreaterThanOrEqual(initialWood + capacity);
+    expect(Number.isInteger(playerFor(state, 1).wood)).toBe(true);
     expect(node.amount).toBeLessThan(initialAmount);
     expect(Number.isInteger(node.amount)).toBe(true);
   });
@@ -166,8 +167,8 @@ describe('carrying on after the work runs out', () => {
     });
 
     // Work until it has banked a load, so its hands are empty.
-    const banked = state.players[1].food;
-    for (let i = 0; i < 4000 && state.players[1].food === banked; i++) stepGame(state);
+    const banked = playerFor(state, 1).food;
+    for (let i = 0; i < 4000 && playerFor(state, 1).food === banked; i++) stepGame(state);
     expect(villager.carrying).toBeUndefined();
 
     // Somebody else finishes the bush while this one is at the town center.
@@ -258,9 +259,9 @@ describe('carrying on after the work runs out', () => {
     applyCommand(state, {
       kind: 'order', player: 1, entityIds: [villager.id], target: tree.position, targetId: tree.id,
     });
-    const banked = state.players[1].wood;
-    for (let i = 0; i < 4000 && state.players[1].wood === banked; i++) stepGame(state);
-    expect(state.players[1].wood).toBeGreaterThan(banked);
+    const banked = playerFor(state, 1).wood;
+    for (let i = 0; i < 4000 && playerFor(state, 1).wood === banked; i++) stepGame(state);
+    expect(playerFor(state, 1).wood).toBeGreaterThan(banked);
     expect(villager.carrying).toBeUndefined();
     // The tree is not merely empty by now: it is gone.
     expect(state.entities.some(e => e.id === tree.id)).toBe(false);
@@ -301,7 +302,7 @@ describe('carrying on after the work runs out', () => {
   it('builds on down a dragged line but not to a foundation out of sight', () => {
     const state = createGame(83);
     parkScouts(state);
-    state.players[1].wood = 500;
+    playerFor(state, 1).wood = 500;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
 
     // A run of wall, and one more segment joined to its far end — far enough
@@ -370,10 +371,10 @@ describe('drop sites', () => {
       kind: 'order', player: 1, entityIds: [villager.id],
       target: tree.position, targetId: tree.id,
     });
-    const before = state.players[1].wood;
+    const before = playerFor(state, 1).wood;
     // Long enough to fill a load and deliver it.
     run(state, 3000);
-    expect(state.players[1].wood).toBeGreaterThan(before);
+    expect(playerFor(state, 1).wood).toBeGreaterThan(before);
     // The camp is nearer than the town center, so the villager stayed by the trees.
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     expect(Math.hypot(villager.position.x - camp.position.x, villager.position.y - camp.position.y))
@@ -390,7 +391,7 @@ describe('drop sites', () => {
     });
     run(state, 4000);
     // A mill takes only food, so the gold went to the town center and still banked.
-    expect(state.players[1].gold).toBeGreaterThan(FALLBACK_RULES.startingResources.gold);
+    expect(playerFor(state, 1).gold).toBeGreaterThan(FALLBACK_RULES.startingResources.gold);
   });
 });
 
@@ -406,15 +407,15 @@ describe('stone', () => {
       kind: 'order', player: 1, entityIds: [villager.id], target: stone.position, targetId: stone.id,
     });
     run(state, 6000);
-    expect(state.players[1].stone).toBeGreaterThan(0);
+    expect(playerFor(state, 1).stone).toBeGreaterThan(0);
 
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
-    const before = state.players[1].stone;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
+    const before = playerFor(state, 1).stone;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'watch-tower',
       target: freeSpot(state, 'watch-tower', villager.position),
     })).toEqual({ ok: true });
-    expect(state.players[1].stone).toBe(before - FALLBACK_RULES.buildings['watch-tower'].cost.stone);
+    expect(playerFor(state, 1).stone).toBe(before - FALLBACK_RULES.buildings['watch-tower'].cost.stone);
   });
 });

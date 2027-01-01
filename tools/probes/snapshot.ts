@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import puppeteer from 'puppeteer';
 import { FALLBACK_RULES, rulesFromManifest, type ContentManifest } from '../../src/sim/data';
 import { createGame, stepGame } from '../../src/sim/game';
+import { playerFor } from '../../src/sim/army-teams';
 import { SNAPSHOT_VERSION } from '../../src/dev-session';
 import type { BuildingKind, Entity, UnitKind } from '../../src/sim/types';
 
@@ -24,8 +25,8 @@ const rules = existsSync(MANIFEST)
 
 // 1. Build the state through the simulation, not around it.
 const state = createGame(11, rules);
-state.players[1].age = 2;
-state.players[1].researched.push('feudal-age', 'castle-age', 'man-at-arms');
+playerFor(state, 1).age = 2;
+playerFor(state, 1).researched.push('feudal-age', 'castle-age', 'man-at-arms');
 const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
 const put = (kind: BuildingKind | UnitKind, dx: number, dy: number) => {
   const r = (rules.buildings as Record<string, { hp: number; radius: number }>)[kind]

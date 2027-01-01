@@ -15,6 +15,7 @@ import { buildingRulesFor, playerAttributeFor, unitRulesFor, withRulesCache } fr
 import { calculateAllScores, calculateScore } from './score';
 import type { Entity, GameState, PlayerId, Point } from './types';
 import { isEntityVisible, lineOfSightOf, updateVisibility, type RememberedEntity } from './visibility';
+import { playerFor } from './army-teams';
 
 /** Reference `nearestFreeTile` matching the pre-optimization O(R^2) box ring scan. */
 function referenceNearestFreeTile(grid: NavGrid, target: Point): { x: number; y: number } | undefined {
@@ -282,7 +283,7 @@ describe('nav bit-identical parity and performance', () => {
       { unit: 'archer', attribute: 'hitPoints', operation: 'add', amount: 7 } as never,
       { unit: 'house', attribute: 'hitPoints', operation: 'add', amount: 25 } as never,
     );
-    state.players[1].researched.push('loom');
+    playerFor(state, 1).researched.push('loom');
 
     withRulesCache(() => {
       const u1 = unitRulesFor(state, 1, 'archer');

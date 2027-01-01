@@ -3,6 +3,7 @@ import { FALLBACK_RULES, rulesFromManifest, type ContentManifest } from './data'
 import { applyCommand, createGame, stepGame, unitRulesFor, unitRulesForEntity } from './game';
 import { updateVisibility } from './visibility';
 import type { Command, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 // Issue #322 acceptance: a Briton monk converting the real Inca unique units
 // keeps donor stats and paid upgrades (#178 machinery). Source identity (DAT
@@ -100,11 +101,11 @@ function command(state: GameState, value: Command): void {
 }
 
 function research(state: GameState, player: PlayerId, tech: string): void {
-  Object.assign(state.players[player], { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+  Object.assign(playerFor(state, player), { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
   const tc = state.entities.find(e => e.owner === player && e.kind === 'town-center')!;
   command(state, { kind: 'research', player, buildingId: tc.id, tech });
-  for (let i = 0; i < 1200 && !state.players[player].researched.includes(tech); i++) stepGame(state);
-  expect(state.players[player].researched).toContain(tech);
+  for (let i = 0; i < 1200 && !playerFor(state, player).researched.includes(tech); i++) stepGame(state);
+  expect(playerFor(state, player).researched).toContain(tech);
 }
 
 /** Donor-effective combat view: what the donor's research made of the kind. */

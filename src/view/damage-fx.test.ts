@@ -16,6 +16,7 @@ import {
 } from './damage-fx';
 import { createEntityView, updateEntityView } from './sprites';
 import { ELEVATION_PIXELS } from './world';
+import { visibilityFor } from '../sim/army-teams';
 
 function placeBuilding(
   state: GameState,
@@ -110,8 +111,8 @@ describe('collectBuildingDamageEffects fog-of-war safety, co-op sharing, and ele
     updateVisibility(state);
     // Simulate previously explored fog memory on `foggedEnemy`'s tile while keeping live `visible = 0`.
     const fogTileIdx = Math.floor(foggedEnemy.position.y) * state.width + Math.floor(foggedEnemy.position.x);
-    state.visibility[1].explored[fogTileIdx] = 1;
-    state.visibility[1].visible[fogTileIdx] = 0;
+    visibilityFor(state, 1).explored[fogTileIdx] = 1;
+    visibilityFor(state, 1).visible[fogTileIdx] = 0;
 
     const effectsP1 = collectBuildingDamageEffects(state, 1, 2.5);
     const seenIds = effectsP1.map(e => e.entityId);

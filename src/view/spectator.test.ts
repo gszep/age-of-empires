@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGame } from '../sim/game';
 import { calculateScore } from '../sim/score';
 import { Hud, matchScoreRows } from './hud';
+import { playerFor } from '../sim/army-teams';
 import {
   SPECTATOR_READ_ONLY_REASON,
   buildSpectatorHeaderModel,
@@ -217,7 +218,7 @@ describe('spectator perspective and read-only guard (#352)', () => {
 
   it('builds live spectator header models from authoritative scores, ages and dual-seat AI telemetry', () => {
     const state = createGame(352);
-    state.players[2].age = 1;
+    playerFor(state, 2).age = 1;
     const rows = matchScoreRows(state, 1);
     const model = buildSpectatorHeaderModel(state, rows, 'all', 'Spectator', {
       1: { providerID: 'openai', modelID: 'model-a', phase: 'requesting', requestsUsed: 2, requestLimit: 20 },

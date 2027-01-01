@@ -11,6 +11,7 @@
 
 import { TICK_SECONDS } from '../sim/data';
 import { populationLimitFor } from '../sim/rules';
+import { playerFor } from '../sim/army-teams';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 
 export interface EcoHealthSnapshot {
@@ -27,7 +28,7 @@ export const POP_HOUSED_TOOLTIP = 'Population limit reached — build Houses or 
  * population limit (i.e. "housed" — needs Houses or Town Centers).
  */
 export function isPopulationHoused(state: ReadonlyGameState, owner: PlayerId): boolean {
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (!player) return false;
   const maxLimit = populationLimitFor(state as GameState, owner);
   return player.population >= player.populationCap && player.populationCap < maxLimit;
@@ -77,7 +78,7 @@ export class EcoHealthTracker {
       this.idleTcTicks = 0;
     } else if (state.tick > this.lastTick) {
       const deltaTicks = state.tick - this.lastTick;
-      const player = state.players[owner];
+      const player = playerFor(state, owner);
       // Track Dark (0) and Feudal (1) Age idle Town Center time.
       if (player && player.age <= 1) {
         const ownTcs = state.entities.filter(

@@ -45,7 +45,7 @@ import type {
   AnimalKind, BuildingKind, Command, Entity, GameState, Order, PlayerId, Point, Projectile, ResourceKind,
   UnitKind, ReadonlyGameState, DeepReadonly, GameMode,
 } from './types';
-import { armySeat, assertSeatInvariant, hasSeat, hostileTarget, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue } from './army-teams';
+import { armySeat, assertSeatInvariant, hasSeat, hostileTarget, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue, playerFor, visibilityFor } from './army-teams';
 
 
 export type CommandResult = { ok: true } | { ok: false; reason: string };
@@ -358,7 +358,7 @@ export function recalculatePopulation(state: GameState): void {
     for (let i = 0, len = entities.length; i < len; i++) {
       const e = entities[i];
       if (e.dead) continue;
-      if (e.owner !== 0 && isUnit(e.kind)) population[e.owner] += unitRulesForEntity(state, e).popCost;
+      if (e.owner !== 0 && isUnit(e.kind)) population[e.owner] = seatValue(population, e.owner) + unitRulesForEntity(state, e).popCost;
       // Nested passengers remain people, including an immune King whose
       // owner differs from its captured carrier's owner.
       if (e.garrison?.length) count(e.garrison);
@@ -369,14 +369,14 @@ export function recalculatePopulation(state: GameState): void {
   for (let i = 0, len = blds.length; i < len; i++) {
     const e = blds[i];
     if (!e.dead && e.owner !== 0 && e.buildProgress === undefined && isBuilding(e.kind)) {
-      housingByOwner[e.owner] += buildingRulesForEntity(state, e).popSupport;
+      housingByOwner[e.owner] = seatValue(housingByOwner, e.owner) + buildingRulesForEntity(state, e).popSupport;
     }
   }
   for (const player of seats) {
     const rules = rulesForPlayer(state, player);
-    state.players[player].population = population[player];
-    const housing = rules.startingPopulationCap + (state.players[player].retainedHousing ?? 0) + housingByOwner[player];
-    state.players[player].populationCap = Math.min(housing, populationLimitFor(state, player));
+    playerFor(state, player).population = seatValue(population, player);
+    const housing = rules.startingPopulationCap + (playerFor(state, player).retainedHousing ?? 0) + seatValue(housingByOwner, player);
+    playerFor(state, player).populationCap = Math.min(housing, populationLimitFor(state, player));
   }
 }
 
@@ -390,7 +390,7 @@ export function shortfall(state: GameState, player: PlayerId, cost: Cost): Resou
 }
 
 function spendCost(state: GameState, player: PlayerId, cost: Cost): CommandResult {
-  const p = state.players[player];
+  const p = playerFor(state, player);
   // Named, as the reference names it: "Not enough wood." (issue #70).
   const short = shortfall(state, player, cost);
   if (short) return rejected(`not enough ${short}`);
@@ -418,7 +418,7 @@ export function civHas(
   table: 'technologies' | 'units' | 'buildings', datId: number | undefined,
 ): boolean {
   if (!hasSeat(state.players, player)) return false;
-  const civilization = civilizationRules(state.rules, state.players[player].civilization)?.civilization;
+  const civilization = civilizationRules(state.rules, playerFor(state, player).civilization)?.civilization;
   if (!civilization) return false;
   if (datId === undefined) return true;
   return !civilization.unavailable[table].includes(datId);
@@ -454,7 +454,7 @@ export function notYetUpgradedInto(state: GameState, player: PlayerId, kind: str
     for (const upgrade of tech.upgrades ?? []) {
       if (upgrade.to !== kind) continue;
       isUpgradeTarget = true;
-      if (state.players[player].researched.includes(key)) return false;
+      if (playerFor(state, player).researched.includes(key)) return false;
     }
   }
   return isUpgradeTarget;
@@ -508,7 +508,7 @@ export function wantsFarmReseed(player: { readonly autoReseedFarms?: boolean; re
 function reseedFarm(state: GameState, builder: Entity, plot: Point): Entity | undefined {
   const owner = builder.owner;
   if (owner === 0) return undefined;
-  const player = state.players[owner as PlayerId];
+  const player = playerFor(state, owner as PlayerId);
   if (!wantsFarmReseed(player)) return undefined;
   const at = { ...plot };
   if (!Number.isFinite(at.x) || !Number.isFinite(at.y)) return undefined;
@@ -547,7 +547,7 @@ function researchedAttribute(
 ): number {
   let value = base;
   if (owner === 0) return value;
-  const researched = state.players[owner as PlayerId].researched;
+  const researched = playerFor(state, owner as PlayerId).researched;
   for (let i = 0; i < researched.length; i++) {
     const key = researched[i];
     if (researched.indexOf(key) !== i) continue;
@@ -921,7 +921,7 @@ function assignOrder(state: GameState, entity: Entity, target: Point, targetEnti
 /** The command grid and right-click use the same trainability test. */
 function relocatedTrainingUnits(state: GameState, player: PlayerId): Set<string> {
   const rules = rulesForPlayer(state, player), changed = new Set<string>();
-  for (const key of state.players[player].researched) for (const effect of technologyFor(rules, key)?.effects ?? []) {
+  for (const key of playerFor(state, player).researched) for (const effect of technologyFor(rules, key)?.effects ?? []) {
     if (effect.attribute === 'trainLocation' && effect.unit) changed.add(effect.unit);
   }
   return changed;
@@ -934,8 +934,8 @@ export function trainableUnitsAt(state: GameState, player: PlayerId, building: B
     // Cost/combat effects do not change availability. Resolve the full effect
     // history only for units whose producer slots actually changed.
     const unit = relocated.has(kind) ? unitRulesFor(state, player, kind) : rules.units[kind];
-    return unit.trainable !== false && !!trainingAt(unit, building) && (unit.age ?? 0) <= state.players[player].age
-      && (unit.requires ?? []).every(key => state.players[player].researched.includes(key))
+    return unit.trainable !== false && !!trainingAt(unit, building) && (unit.age ?? 0) <= playerFor(state, player).age
+      && (unit.requires ?? []).every(key => playerFor(state, player).researched.includes(key))
       && !isAnimal(kind, rulesForPlayer(state, player)) && civHas(state, player, 'units', unit.treeUnitId ?? unit.datId)
       && !upgradedAway(state, player, kind) && !notYetUpgradedInto(state, player, kind);
   });
@@ -1012,7 +1012,7 @@ export function unmetBuildingPrerequisites(
   const rules = rulesForPlayer(state, owner);
   const clauses = buildingPrerequisiteClauses(rules, kind);
   if (!clauses.length) return [];
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const nodes = rules.civilizationBonuses?.nodes;
   // Khmer (`automatic-638`) bypasses building-unlock requirements in the DAT.
   const khmerBypass = nodes?.['638'];
@@ -1078,13 +1078,13 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   // number passes without state behind it, so widening the `PlayerId`
   // union grants nothing on its own.
   if (!isOccupied(state, command.player)) return rejected('unknown player');
-  if (!civilizationRules(state.rules, state.players[command.player].civilization)) {
+  if (!civilizationRules(state.rules, playerFor(state, command.player).civilization)) {
     return rejected(`civilisation is not loaded for player ${command.player}`);
   }
   if (matchOver(state)) return rejected('match is over');
   if (armySeat(state, command.player)?.defeated) return rejected('player is defeated');
   if (command.kind === 'attack-ground') {
-    if (!state.players[command.player] || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
+    if (!hasSeat(state.players, command.player) || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
       || command.target.x < 0 || command.target.y < 0 || command.target.x >= state.width || command.target.y >= state.height) return rejected('target is not on the map');
     const units = state.entities.filter(e => !e.dead && e.owner === command.player && command.entityIds.includes(e.id)
       && isUnit(e.kind) && !!((unitRulesForEntity(state, e).abilityFlags ?? 0) & 8));
@@ -1098,7 +1098,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     return { ok: true };
   }
   if (command.kind === 'attack-move' || command.kind === 'patrol') {
-    if (!state.players[command.player] || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
+    if (!hasSeat(state.players, command.player) || !Number.isFinite(command.target.x) || !Number.isFinite(command.target.y)
       || command.target.x < 0 || command.target.y < 0 || command.target.x >= state.width || command.target.y >= state.height) {
       return rejected('target is not on the map');
     }
@@ -1147,7 +1147,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   }
   if (command.kind === 'treason') return applyTreason(state, command);
   if (command.kind === 'cheat-resources') {
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     for (const resource of ['food', 'wood', 'gold', 'stone'] as const) player[resource] += 1000;
     return { ok: true };
   }
@@ -1217,7 +1217,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     if (command.kind === 'order' && command.targetId && !targetEntity) {
       // A remembered Gaia object may have vanished out of sight. Keep walking
       // to the clicked last-seen location instead of exposing that via a refusal.
-      if (state.visibility[command.player].memory[command.targetId]?.owner !== 0) {
+      if (visibilityFor(state, command.player).memory[command.targetId]?.owner !== 0) {
         return rejected(`target ${command.targetId} does not exist`);
       }
     }
@@ -1361,7 +1361,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     }
     const location = trainingAt(unitRules, building.kind);
     if (!location) return rejected(`${building.kind} cannot train ${command.unit}`);
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     if ((unitRules.age ?? 0) > player.age) return rejected(`${command.unit} needs a later age`);
     const missingUnitTech = unitRules.requires?.find(key => !player.researched.includes(key));
     if (missingUnitTech) return rejected(`${command.unit} needs ${missingUnitTech} first`);
@@ -1421,7 +1421,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     }
     if (!refund) return rejected('nothing is being trained');
     const cost = paidCost ?? unitRulesFor(state, command.player, refund).cost;
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     player.food += cost.food; player.wood += cost.wood;
     player.gold += cost.gold; player.stone += cost.stone;
     return { ok: true };
@@ -1495,7 +1495,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       return rejected(`the ${civNameOf(state, command.player)} do not have ${command.tech}`);
     }
     if (tech.researchedAt !== building.kind) return rejected(`${building.kind} cannot research ${command.tech}`);
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     if (player.researched.includes(command.tech)) return rejected(`${command.tech} is already researched`);
     if (state.researchQueueVersion && state.entities.some(e => !e.dead && e.owner === command.player
       && (e.researching?.tech === command.tech || e.researchQueue?.includes(command.tech)))) {
@@ -1564,7 +1564,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
 
     if (!refund) return rejected('nothing is being researched');
     const cost = paidCost ?? researchCostFor(state, command.player, refund);
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     player.food += cost.food; player.wood += cost.wood;
     player.gold += cost.gold; player.stone += cost.stone;
     return { ok: true };
@@ -1577,7 +1577,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       e => e.id === command.buildingId && e.owner === command.player && !e.dead && offersFarmReseed(e.kind, state));
     if (!venue) return rejected(`building ${command.buildingId} does not offer farm reseeding for this player`);
     if (venue.buildProgress !== undefined) return rejected('building is under construction');
-    const player = state.players[command.player];
+    const player = playerFor(state, command.player);
     if (command.kind === 'reseed') {
       player.autoReseedFarms = command.enabled;
       return { ok: true };
@@ -1647,7 +1647,7 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     let target: Point = { ...command.target };
     if (command.targetId !== undefined) {
       const live = state.entities.find(e => e.id === command.targetId && (!e.dead || isCarcass(e)));
-      const remembered = state.visibility[command.player].memory[command.targetId];
+      const remembered = visibilityFor(state, command.player).memory[command.targetId];
       if (!live && remembered?.owner !== 0) {
         return rejected(`target ${command.targetId} does not exist`);
       }
@@ -1674,13 +1674,13 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     return rejected(`${command.building} is not the current building upgrade`);
   }
   const rules = buildingRulesFor(state, command.player, command.building);
-  const missingBuildingTech = rules.requires?.find(key => !state.players[command.player].researched.includes(key));
+  const missingBuildingTech = rules.requires?.find(key => !playerFor(state, command.player).researched.includes(key));
   if (missingBuildingTech) return rejected(`${command.building} needs ${missingBuildingTech} first`);
   if (!rules.buildable) return rejected(`${command.building} cannot be built`);
   if (!civHas(state, command.player, 'buildings', rules.availabilityId ?? rules.datId)) {
     return rejected(`the ${civNameOf(state, command.player)} do not have ${command.building}`);
   }
-  if ((rules.age ?? 0) > state.players[command.player].age) {
+  if ((rules.age ?? 0) > playerFor(state, command.player).age) {
     return rejected(`${command.building} needs a later age`);
   }
   const missingPrereqs = unmetBuildingPrerequisites(state, command.player, command.building);
@@ -2505,12 +2505,12 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
   if (entity.owner !== 0 && isBuilding(entity.kind) && entity.buildProgress === undefined) {
     const retained = buildingRulesForEntity(state, entity).persistentPopSupport ?? 0;
     if (retained > 0) {
-      const player = state.players[entity.owner];
+      const player = playerFor(state, entity.owner);
       player.retainedHousing = (player.retainedHousing ?? 0) + retained;
     }
   }
   if (state.scoreVersion && killer !== 0 && hostileTarget(state, killer, entity.owner)) {
-    const player = state.players[killer];
+    const player = playerFor(state, killer);
     const value = assetScore(state, entity);
     if (value) player.scoreKilledValue = (player.scoreKilledValue ?? 0) + value;
   }
@@ -2527,7 +2527,7 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
     if (state.scoreVersion && killer !== 0) for (const passenger of entitiesWithGarrison(entity.garrison ?? [])) {
       if (hostileTarget(state, killer, passenger.owner)) {
         const value = assetScore(state, passenger);
-        if (value) state.players[killer].scoreKilledValue = (state.players[killer].scoreKilledValue ?? 0) + value;
+        if (value) playerFor(state, killer).scoreKilledValue = (playerFor(state, killer).scoreKilledValue ?? 0) + value;
       }
     }
     entity.garrison = undefined;
@@ -2646,7 +2646,7 @@ function finishSolidGatherer(state: GameState, grid: NavGrid, entity: Entity, sp
       return;
     }
     if (drop && inRange(entity, drop, 0.3)) {
-      state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+      playerFor(state, entity.owner as PlayerId)[carrying.kind] += carrying.amount;
       delete entity.carrying;
     }
   }
@@ -2701,12 +2701,12 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     // window (#410): remember the fallow plot now, so the farmer that banked
     // the load can still sow it again when it gets back.
     if (state.controlFeelVersion && assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0
-      && wantsFarmReseed(state.players[entity.owner as PlayerId])) {
+      && wantsFarmReseed(playerFor(state, entity.owner as PlayerId))) {
       entity.fallowFarm = { ...assigned.position };
     }
     entity.activity = 'carrying';
     if (inRange(entity, drop, 0.3)) {
-      state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+      playerFor(state, entity.owner as PlayerId)[carrying.kind] += carrying.amount;
       if (solidMotion) { delete entity.carrying; clearSolidPath(entity); }
       else { entity.carrying = undefined; clearPath(entity); }
     } else if (solidMotion) {
@@ -2774,7 +2774,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         // instead of idling on an impossible foundation forever.
         const spentFarm = assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0 ? assigned : undefined;
         if (spentFarm) {
-          if (wantsFarmReseed(state.players[entity.owner as PlayerId])) {
+          if (wantsFarmReseed(playerFor(state, entity.owner as PlayerId))) {
             entity.fallowFarm = { ...spentFarm.position };
           }
         } else if (assigned && entity.fallowFarm) {
@@ -2784,7 +2784,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         const fallowAt = spentFarm ? { ...spentFarm.position }
           : !assigned && entity.fallowFarm ? entity.fallowFarm : undefined;
         if (fallowAt) {
-          if (!wantsFarmReseed(state.players[entity.owner as PlayerId])) {
+          if (!wantsFarmReseed(playerFor(state, entity.owner as PlayerId))) {
             entity.fallowFarm = undefined;
             entity.fallowRetryTicks = undefined;
           } else if (!placementLegal(state, 'farm', fallowAt, 'x', entity.owner).ok) {
@@ -2841,7 +2841,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
       // which case the next tick takes the re-seed attempt up from here.
       const drop = nearestDropSite(state, entity);
       if (drop && inRange(entity, drop, 0.3)) {
-        state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+        playerFor(state, entity.owner as PlayerId)[carrying.kind] += carrying.amount;
         if (solidMotion) delete entity.carrying;
         else entity.carrying = undefined;
         if (state.controlFeelVersion && entity.fallowFarm && !queuedPlanWaiting(state, entity)) return;
@@ -3097,7 +3097,7 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
   }
   clearPath(entity);
   const delivered = goods();
-  state.players[entity.owner as PlayerId].gold += delivered;
+  playerFor(state, entity.owner as PlayerId).gold += delivered;
   entity.gatherProgress = Math.max(0, safeProgress() - delivered);
   entity.carrying = undefined;
 }
@@ -3196,7 +3196,7 @@ function updateDropper(state: GameState, grid: NavGrid, entity: Entity): void {
   if (solid) clearSolidPath(entity);
   else clearPath(entity);
   if (carrying) {
-    state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+    playerFor(state, entity.owner as PlayerId)[carrying.kind] += carrying.amount;
     if (solid) delete entity.carrying;
     else entity.carrying = undefined;
   }
@@ -3898,7 +3898,7 @@ function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void
   // the way, as the reference banks it.
   clearPath(entity);
   if (entity.carrying && isBuilding(building.kind)) {
-    state.players[entity.owner as PlayerId][entity.carrying.kind] += entity.carrying.amount;
+    playerFor(state, entity.owner as PlayerId)[entity.carrying.kind] += entity.carrying.amount;
     entity.carrying = undefined;
   }
   becomeIdle(entity);
@@ -4077,7 +4077,7 @@ function applyDamage(
       // Gold reward from DAT kill bounties.
       const reward = unitRulesForEntity(state, attacker).killReward;
       const row = reward?.targets.find(t => t.unitId !== undefined ? t.unitId === targetRules.datId : t.classId === targetRules.datClass);
-      if (row) state.players[attacker.owner].gold += row.amount * (playerAttributeFor(state, attacker.owner, reward!.resource) ?? 0);
+      if (row) playerFor(state, attacker.owner).gold += row.amount * (playerAttributeFor(state, attacker.owner, reward!.resource) ?? 0);
     }
     kill(state, target, attackerOwner ?? attacker?.owner);
     return;
@@ -4218,7 +4218,7 @@ function releaseAttack(
  */
 function shooterLeadsTarget(state: GameState, shooter: Entity): boolean {
   if (shooter.owner === 0) return false;
-  for (const key of state.players[shooter.owner as PlayerId].researched) {
+  for (const key of playerFor(state, shooter.owner as PlayerId).researched) {
     for (const effect of technologyFor(rulesForPlayer(state, shooter.owner), key)?.effects ?? []) {
       if (effect.attribute === 'leadsTarget' && effect.amount >= 1) return true;
     }
@@ -4841,7 +4841,7 @@ function resolveRally(state: GameState, building: Entity): { point: Point; targe
   if (targetId === undefined) return { point: building.rally.target };
   const live = state.entities.find(e => e.id === targetId && (!e.dead || isCarcass(e)));
   const owner = isOccupied(state, building.owner) ? building.owner : undefined;
-  const remembered = owner !== undefined ? state.visibility[owner].memory[targetId] : undefined;
+  const remembered = owner !== undefined ? visibilityFor(state, owner).memory[targetId] : undefined;
   if (live && owner !== undefined && isEntityVisible(state, owner, live)) {
     if (live.kind === 'resource' && (live.amount ?? 0) <= 0) return { point: building.rally.target };
     return { point: live.position, target: live };
@@ -4923,7 +4923,7 @@ export function activateAutomaticTechnologies(state: GameState): void {
     const rules = rulesForPlayer(state, owner);
     const nodes = rules.civilizationBonuses?.nodes;
     if (!nodes) continue;
-    const player = state.players[owner];
+    const player = playerFor(state, owner);
     const buildings = new Set<BuildingKind>();
     for (let i = 0, len = blds.length; i < len; i++) {
       const e = blds[i];
@@ -4956,7 +4956,7 @@ export function activateAutomaticTechnologies(state: GameState): void {
 /** Apply completed research once, including existing and garrisoned entities. */
 function completeResearch(state: GameState, owner: PlayerId, key: string): void {
   const tech = technologyFor(rulesForPlayer(state, owner), key);
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   if (!tech || player.researched.includes(key)) return;
   player.researched.push(key);
   for (const effect of tech.effects) {
@@ -5054,7 +5054,7 @@ function updateBuildingResearch(state: GameState, entity: Entity): void {
   const key = entity.researching.tech;
   const researching = entity.researching;
   entity.researching = undefined;
-  const player = state.players[entity.owner as PlayerId];
+  const player = playerFor(state, entity.owner as PlayerId);
   const cost = researching.paidCost ?? researchCostFor(state, entity.owner as PlayerId, key);
   if (state.scoreVersion) player.scoreSpentOnResearch = (player.scoreSpentOnResearch ?? 0) + resourceValue(cost);
   completeResearch(state, entity.owner as PlayerId, key);
@@ -5078,7 +5078,7 @@ function updateBuildingProduction(state: GameState, entity: Entity): void {
     - (buildingRulesForEntity(state, entity).workRate ?? 1));
   if (entity.training.remainingTicks > 0) return;
   const kind = entity.training.kind;
-  const player = state.players[entity.owner as PlayerId];
+  const player = playerFor(state, entity.owner as PlayerId);
   if (player.population + unitRulesFor(state, entity.owner, kind).popCost > player.populationCap) {
     // Keep the finished unit at 100%, with the rest of the queue untouched.
     return;
@@ -5109,7 +5109,7 @@ function startNextTraining(state: GameState, entity: Entity): void {
 /** Advance FIFO, refunding already-completed entries exactly once (e.g. an
  * automatic technology grant, or a pre-existing duplicate in a saved queue). */
 function startNextResearch(state: GameState, entity: Entity): void {
-  const player = state.players[entity.owner as PlayerId];
+  const player = playerFor(state, entity.owner as PlayerId);
   while (entity.researchQueue?.length) {
     const tech = entity.researchQueue.shift()!;
     const paidCost = entity.researchQueueCosts?.shift();

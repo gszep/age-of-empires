@@ -8,12 +8,13 @@ import { observe } from './observe';
 import { checksumState } from './checksum';
 import { validateCommand, validateObservation } from '../protocol/validate';
 import type { BuildingKind, Command, Entity, GameState, PlayerId } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture() {
   const s = createGame(128, structuredClone(FALLBACK_RULES));
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.terrain = s.terrain.map(() => 0); s.elevation.fill(0);
-  for (const p of [1, 2] as const) Object.assign(s.players[p], { age: 3, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+  for (const p of [1, 2] as const) Object.assign(playerFor(s, p), { age: 3, food: 10000, wood: 10000, gold: 10000, stone: 10000 });
   const market = building(s, 'market', 1, 20), castle = building(s, 'castle', 1, 25);
   building(s, 'market', 2, 90);
   return { s, market, castle };
@@ -26,7 +27,7 @@ function building(s: GameState, kind: BuildingKind, owner: PlayerId, x: number) 
 function research(s: GameState, id: number, key: string) {
   expect(applyCommand(s, { kind: 'research', player: 1, buildingId: id, tech: key }).ok).toBe(true);
   for (let i = 0; i <= s.rules.technologies[key].researchSeconds * 20; i++) stepGame(s);
-  expect(s.players[1].researched).toContain(key);
+  expect(playerFor(s, 1).researched).toContain(key);
 }
 const exchange = (id: number, side: 'buy' | 'sell', amount: 100 | 500 = 100): Command =>
   ({ kind: 'exchange', player: 1, marketId: id, resource: 'wood', side, amount });
@@ -34,7 +35,7 @@ const exchange = (id: number, side: 'buy' | 'sell', amount: 100 | 500 = 100): Co
 describe('public market transactions', () => {
   it('confirms a four-resource tribute atomically and resolves CTRL-all against current stock and fees', () => {
     const { s } = fixture();
-    s.players[1].wood = 131; s.players[1].food = 650; s.players[1].gold = 1; s.players[1].stone = 130;
+    playerFor(s, 1).wood = 131; playerFor(s, 1).food = 650; playerFor(s, 1).gold = 1; playerFor(s, 1).stone = 130;
     expect(maximumTribute(s, 1, 'wood')).toBe(100);
     const cmd: Command = { kind: 'tribute-batch', player: 1, recipient: 2,
       amounts: { wood: 'all', food: 500, gold: 1, stone: 100 } };
@@ -43,11 +44,11 @@ describe('public market transactions', () => {
     expect(applyCommand(s, cmd)).toEqual({ ok: false, reason: 'not enough gold' });
     expect(checksumState(s)).toBe(before);
     // A deposit after the displayed quote is included by CTRL-all at execution.
-    s.players[1].wood += 129; s.players[1].gold = 2;
+    playerFor(s, 1).wood += 129; playerFor(s, 1).gold = 2;
     const copy = JSON.parse(JSON.stringify(s)) as GameState;
     for (const state of [s, copy]) expect(applyCommand(state, JSON.parse(JSON.stringify(cmd)))).toEqual({ ok: true });
-    expect(s.players[1]).toMatchObject({ wood: 0, food: 0, gold: 0, stone: 0 });
-    expect(s.players[2]).toMatchObject({ wood: 10200, food: 10500, gold: 10001, stone: 10100 });
+    expect(playerFor(s, 1)).toMatchObject({ wood: 0, food: 0, gold: 0, stone: 0 });
+    expect(playerFor(s, 2)).toMatchObject({ wood: 10200, food: 10500, gold: 10001, stone: 10100 });
     expect(checksumState(copy)).toBe(checksumState(s));
   });
 
@@ -55,10 +56,10 @@ describe('public market transactions', () => {
     const { s, market } = fixture();
     for (const [tech, stock, gift] of [[undefined, 130, 100], ['coinage', 120, 100], ['banking', 123, 123]] as const) {
       if (tech) research(s, market.id, tech);
-      s.players[1].stone = stock;
-      const before = s.players[2].stone;
+      playerFor(s, 1).stone = stock;
+      const before = playerFor(s, 2).stone;
       expect(applyCommand(s, { kind: 'tribute-batch', player: 1, recipient: 2, amounts: { stone: 'all' } }).ok).toBe(true);
-      expect(s.players[1].stone).toBe(0); expect(s.players[2].stone - before).toBe(gift);
+      expect(playerFor(s, 1).stone).toBe(0); expect(playerFor(s, 2).stone - before).toBe(gift);
     }
     for (const amounts of [{}, { food: -1 }, { food: 1.5 }, { wood: 1, water: 1 }, { wood: 'ALL' }, null, []]) {
       const command = { kind: 'tribute-batch', player: 1, recipient: 2, amounts };
@@ -75,22 +76,22 @@ describe('public market transactions', () => {
     const { s, market } = fixture();
     expect(validateCommand(exchange(market.id, 'buy'))).toBe(true);
     expect(applyCommand(s, exchange(market.id, 'buy')).ok).toBe(true);
-    expect(s.players[1].gold).toBe(9870); expect(s.players[1].wood).toBe(10100);
+    expect(playerFor(s, 1).gold).toBe(9870); expect(playerFor(s, 1).wood).toBe(10100);
     expect(marketQuote(s, 2, 'wood', 'buy').gold).toBe(134);
     expect(applyCommand(s, exchange(market.id, 'sell')).ok).toBe(true);
-    expect(s.players[1].gold).toBe(9942); expect(s.players[1].wood).toBe(10000);
+    expect(playerFor(s, 1).gold).toBe(9942); expect(playerFor(s, 1).wood).toBe(10000);
     research(s, market.id, 'guilds');
     expect(marketQuote(s, 1, 'wood', 'buy').gold).toBe(115);
-    const gold = s.players[1].gold;
+    const gold = playerFor(s, 1).gold;
     expect(applyCommand(s, exchange(market.id, 'sell')).ok).toBe(true);
-    expect(s.players[1].gold - gold).toBe(85);
+    expect(playerFor(s, 1).gold - gold).toBe(85);
     expect(marketQuote(s, 2, 'wood', 'sell').gold).toBe(67);
     expect(validateObservation(observe(s, 1))).toBe(true);
   });
 
   it('refuses malformed, foreign, unfinished and unaffordable transactions without mutations', () => {
     const { s, market } = fixture();
-    s.players[1].gold = 129;
+    playerFor(s, 1).gold = 129;
     const invalid = [exchange(market.id, 'buy'), exchange(999, 'sell'),
       { ...exchange(market.id, 'buy'), amount: -100 }, { ...exchange(market.id, 'buy'), side: 'steal' },
       { ...exchange(market.id, 'sell'), resource: 'gold' }, { ...exchange(market.id, 'sell'), player: 2 }];
@@ -105,10 +106,10 @@ describe('public market transactions', () => {
   it('quotes bulk lots sequentially but rejects the whole batch atomically and replays JSON commands', () => {
     const { s, market } = fixture();
     expect(marketQuote(s, 1, 'wood', 'buy', 500).gold).toBe(690);
-    s.players[1].gold = 689;
+    playerFor(s, 1).gold = 689;
     const before = checksumState(s); expect(applyCommand(s, exchange(market.id, 'buy', 500)).ok).toBe(false);
     expect(checksumState(s)).toBe(before);
-    s.players[1].gold = 1000;
+    playerFor(s, 1).gold = 1000;
     const copy = JSON.parse(JSON.stringify(s)) as GameState;
     for (const command of [exchange(market.id, 'buy', 500), exchange(market.id, 'sell')]) {
       expect(applyCommand(s, command).ok).toBe(true);
@@ -121,10 +122,10 @@ describe('public market transactions', () => {
     const { s, market } = fixture();
     for (const [tech, fee] of [[undefined, 30], ['coinage', 20], ['banking', 0]] as const) {
       if (tech) research(s, market.id, tech);
-      const sender = s.players[1].stone, recipient = s.players[2].stone;
+      const sender = playerFor(s, 1).stone, recipient = playerFor(s, 2).stone;
       const command: Command = { kind: 'tribute', player: 1, recipient: 2, resource: 'stone', amount: 100 };
       expect(validateCommand(command)).toBe(true); expect(applyCommand(s, command).ok).toBe(true);
-      expect(sender - s.players[1].stone).toBe(100 + fee); expect(s.players[2].stone - recipient).toBe(100);
+      expect(sender - playerFor(s, 1).stone).toBe(100 + fee); expect(playerFor(s, 2).stone - recipient).toBe(100);
     }
     for (const change of [{ recipient: 1 }, { amount: NaN }, { amount: 0 }, { amount: 1.5 }, { amount: 1e30 }, { resource: 'water' }]) {
       const before = checksumState(s);
@@ -145,12 +146,12 @@ describe('random-map Spies', () => {
     expect(isEntityVisible(s, 1, outside)).toBe(false);
     expect(researchCostFor(s, 1, 'spies').gold).toBe(400);
     expect(observe(s, 1).researchCosts!.spies.gold).toBe(400);
-    const gold = s.players[1].gold; research(s, castle.id, 'spies');
-    expect(gold - s.players[1].gold).toBe(400);
+    const gold = playerFor(s, 1).gold; research(s, castle.id, 'spies');
+    expect(gold - playerFor(s, 1).gold).toBe(400);
     expect(observe(s, 1).researchCosts).not.toHaveProperty('spies');
     expect(isEntityVisible(s, 1, outside)).toBe(true);
     expect(observe(s, 1).entities.find(e => e.id === outside.id)?.order).toBeUndefined();
-    expect(s.visibility[1].visible[110 * s.width + 10]).toBe(0);
+    expect(visibilityFor(s, 1).visible[110 * s.width + 10]).toBe(0);
     const before = checksumState(s);
     expect(applyCommand(s, { kind: 'research', player: 1, buildingId: castle.id, tech: 'spies' }).ok).toBe(false);
     expect(checksumState(s)).toBe(before);
@@ -159,6 +160,6 @@ describe('random-map Spies', () => {
   it('recomputes price at acceptance and charges zero when the enemy has no villagers', () => {
     const { s, castle } = fixture();
     expect(researchCostFor(s, 1, 'spies').gold).toBe(0);
-    s.players[1].gold = 0; research(s, castle.id, 'spies'); expect(s.players[1].gold).toBe(0);
+    playerFor(s, 1).gold = 0; research(s, castle.id, 'spies'); expect(playerFor(s, 1).gold).toBe(0);
   });
 });

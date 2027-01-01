@@ -5,13 +5,14 @@ import { distance, isBlocked, buildNavGrid } from './nav';
 import type { BuildingKind, Entity, GameState } from './types';
 import { updateVisibility } from './visibility';
 import { chooseAnimation } from '../view/sprites';
+import { playerFor, visibilityFor } from './army-teams';
 
 function arena(seed = 941) {
   const state = createGame(seed);
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0);
   state.elevation.fill(0);
-  for (const player of [1, 2] as const) state.visibility[player].explored.fill(1);
+  for (const player of [1, 2] as const) visibilityFor(state, player).explored.fill(1);
   state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 20, y: 20 };
   state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!.position = { x: 100, y: 100 };
   return state;
@@ -88,7 +89,7 @@ it('#371: working lumberjacks beside a busy camp never jump above a walking step
   expect(maximum).toBeLessThanOrEqual(step + 1e-9);
   expect(maximum).toBeLessThan(0.06);
   expect(workTravel).toBe(0);
-  expect(state.players[1].wood).toBeGreaterThan(0);
+  expect(playerFor(state, 1).wood).toBeGreaterThan(0);
 });
 
 it('#370: ten loaded lumberjacks detour around a house and credit each load once', () => {
@@ -110,7 +111,7 @@ it('#370: ten loaded lumberjacks detour around a house and credit each load once
   expect(isBlocked(grid, 94, 60)).toBe(true);
   expect(isBlocked(grid, 95, 60)).toBe(false);
   expect(isBlocked(grid, 95, 61)).toBe(false);
-  const initialWood = state.players[1].wood;
+  const initialWood = playerFor(state, 1).wood;
   const deposited = new Set<number>();
   let previousWood = initialWood;
   let maximum = 0;
@@ -119,7 +120,7 @@ it('#370: ten loaded lumberjacks detour around a house and credit each load once
   for (let tick = 1; tick <= 600 && deposited.size < workers.length; tick++) {
     const loads = workers.map(w => w.carrying?.amount);
     stepGame(state);
-    const credited = state.players[1].wood - previousWood;
+    const credited = playerFor(state, 1).wood - previousWood;
     const cleared = workers.filter((w, i) => loads[i] === 10 && !w.carrying);
     if (credited > 0) {
       expect(cleared).toHaveLength(credited / 10);
@@ -128,14 +129,14 @@ it('#370: ten loaded lumberjacks detour around a house and credit each load once
         deposited.add(worker.id);
       }
     } else expect(cleared).toHaveLength(0);
-    previousWood = state.players[1].wood;
+    previousWood = playerFor(state, 1).wood;
     for (const [i, worker] of workers.entries()) {
       maximum = Math.max(maximum, distance(previous[i], worker.position));
     }
     previous = workers.map(w => ({ ...w.position }));
   }
   expect(deposited.size).toBe(workers.length);
-  expect(state.players[1].wood - initialWood).toBe(100);
+  expect(playerFor(state, 1).wood - initialWood).toBe(100);
   expect(workers.every(w => !w.carrying)).toBe(true);
   expect(maximum).toBeLessThanOrEqual(step + 1e-9);
   // They took the accessible south detour instead of stacking at the house.

@@ -9,6 +9,7 @@ import { describeObservation, observe } from '../sim/observe';
 import type { MatchRecord, StrategyInputMessage } from '../protocol/types';
 import type { GameState } from '../sim/types';
 import preMongolsRecord from './fixtures/pre-mongols-v4.json';
+import { playerFor } from '../sim/army-teams';
 
 describe('headless matches', () => {
   it('sends effective ceilings and an actually hidden Wonder timer identically on the strategy wire', async () => {
@@ -105,7 +106,7 @@ describe('headless matches', () => {
     expect(replayRecord(record, undefined, state => { last = state; }))
       .toEqual({ ok: true, checked: 6 });
     expect(last!.tick).toBe(600);
-    expect(last!.players[1].researched).toEqual(['loom']);
+    expect(playerFor(last!, 1).researched).toEqual(['loom']);
     expect(last!.entities.filter(e => e.owner === 1 && e.kind === 'villager')).toHaveLength(4);
     for (const player of Object.values(last!.players)) expect(player).not.toHaveProperty('retainedHousing');
   });

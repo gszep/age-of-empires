@@ -7,6 +7,7 @@ import {
   stepCampaignAiCommands,
 } from './campaign-picker';
 import { buildObjectivesBriefing } from './objectives-dialog';
+import { playerFor } from '../sim/army-teams';
 
 describe('playable historical co-op campaign picker', () => {
   it('lists Hastings (1066) and Windsor (1216) with objectives and briefing beats, with zero innerHTML', () => {
@@ -27,7 +28,7 @@ describe('playable historical co-op campaign picker', () => {
   it('launches Hastings (1066) and Windsor (1216) directly onto surveyed maps with difficulty and roles', () => {
     const hastings = launchHistoricalCampaign('senlac-1066', { difficulty: 'moderate' });
     expect([hastings.state.width, hastings.state.height]).toEqual([120, 120]);
-    expect(hastings.state.players[1].autoReseedFarms).toBe(true);
+    expect(playerFor(hastings.state, 1).autoReseedFarms).toBe(true);
     expect(hastings.roles.has(2)).toBe(true);
     expect(hastings.roles.has(3)).toBe(true);
     // Moderate difficulty adds 2 extra militia guards on enemy seat 3 (on top of battle account's 0 militia).

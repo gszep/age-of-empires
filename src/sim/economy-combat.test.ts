@@ -4,14 +4,15 @@ import { checksumState } from './checksum';
 import { applyCommand, computeDamage, createGame, planContextCommand, placementLegal, notYetUpgradedInto, stepGame, unitRulesFor } from './game';
 import type { BuildingKind, Entity, GameState } from './types';
 import { importedRules, run, inFeudal, villagerOf, parkScouts, freeSpot } from './test-helpers/economy';
+import { playerFor } from './army-teams';
 
 
 describe('towers', () => {
   it('shoot an enemy in range without being ordered', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -30,8 +31,8 @@ describe('towers', () => {
   it('lands damage when the arrow arrives, not when it is loosed', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -67,8 +68,8 @@ describe('towers', () => {
   it('shoots enemy buildings, but takes a unit over a building', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -100,8 +101,8 @@ describe('towers', () => {
   it('takes an ordered target over the one it would pick itself', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -130,8 +131,8 @@ describe('towers', () => {
   it('returns to picking its own target when the order is cleared', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -161,8 +162,8 @@ describe('towers', () => {
   it('drops an ordered target that dies and defends itself again', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -192,8 +193,8 @@ describe('towers', () => {
   it('lets an arrow whose target dies mid-flight fly on and land on nothing', () => {
     const state = createGame();
     inFeudal(state);
-    state.players[1].stone = 500;
-    state.players[1].wood = 500;
+    playerFor(state, 1).stone = 500;
+    playerFor(state, 1).wood = 500;
     const builder = villagerOf(state);
     applyCommand(state, {
       kind: 'build', player: 1, builderIds: [builder.id], building: 'watch-tower',
@@ -287,8 +288,8 @@ describe('the stable', () => {
   it('builds and trains the scout it is for', () => {
     const state = createGame(21);
     inFeudal(state);
-    state.players[1].wood = 1000;
-    state.players[1].food = 1000;
+    playerFor(state, 1).wood = 1000;
+    playerFor(state, 1).food = 1000;
     // Stable requires a completed Barracks (#405).
     state.entities.push({
       id: state.nextId++,
@@ -383,7 +384,7 @@ describe('what a blow does to a building', () => {
     // went on taking 4. Measure what the target actually loses.
     const dealt = (researched: string[]): number => {
       const state = createGame(101, importedRules);
-      state.players[1].researched.push(...researched);
+      playerFor(state, 1).researched.push(...researched);
       const rules = importedRules!.units.archer;
       const archer: Entity = {
         id: state.nextId++, kind: 'archer', owner: 1, position: { x: 60, y: 60 },
@@ -414,7 +415,7 @@ describe('what a blow does to a building', () => {
     const state = createGame(84, importedRules);
     const before = unitRulesFor(state, 1, 'archer').attacks;
     const soft = importedRules!.units.villager.armors;
-    state.players[1].researched.push('fletching');
+    playerFor(state, 1).researched.push('fletching');
     const after = unitRulesFor(state, 1, 'archer').attacks;
     expect(computeDamage(after, soft)).toBe(computeDamage(before, soft) + 1);
     expect(computeDamage(after, importedRules!.buildings.house.armors)).toBe(1);
@@ -516,8 +517,8 @@ describe('what a shot is aimed at', () => {
     if (!importedRules) return;
     const walkPast = (ballistics: boolean): { damage: number; shots: number } => {
       const state = createGame(84, importedRules);
-      state.players[1].age = 2;
-      if (ballistics) state.players[1].researched.push('ballistics');
+      playerFor(state, 1).age = 2;
+      if (ballistics) playerFor(state, 1).researched.push('ballistics');
       // The duel needs open ground, and the middle of the map now holds the
       // neutral wood: clear the range and the walking line.
       state.entities = state.entities.filter(e => !(e.kind === 'resource'
@@ -580,8 +581,8 @@ describe('what a shot is aimed at', () => {
 describe('a tower has a minimum range, and Murder Holes takes it away', () => {
   const towerAndVictim = (murderHoles: boolean) => {
     const state = createGame(93, importedRules!);
-    state.players[1].age = 2;
-    if (murderHoles) state.players[1].researched.push('murder-holes');
+    playerFor(state, 1).age = 2;
+    if (murderHoles) playerFor(state, 1).researched.push('murder-holes');
     const rules = state.rules.buildings['watch-tower'];
     const tower: Entity = {
       id: state.nextId++, kind: 'watch-tower', owner: 1, position: { x: 62.5, y: 62.5 },
@@ -627,7 +628,7 @@ describe('directing defensive fire by right-click (#419)', () => {
    * upgrade lines, and this suite tests aiming, not construction. */
   const towerAt = (state: GameState, kind: BuildingKind): Entity => {
     const age = state.rules.buildings[kind].age ?? 0;
-    if (age) state.players[1].age = Math.max(state.players[1].age, age);
+    if (age) playerFor(state, 1).age = Math.max(playerFor(state, 1).age, age);
     const rules = state.rules.buildings[kind];
     const builder = villagerOf(state);
     const tower: Entity = { id: state.nextId++, kind, owner: 1,

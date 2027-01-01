@@ -1,7 +1,7 @@
 import { playerAttributeFor } from './rules';
 import type { Command, GameState, PlayerId, ReadonlyGameState, ResourceKind } from './types';
 import type { CommandResult } from './game';
-import { armySeat, hasSeat, isOccupied, seatValue } from './army-teams';
+import { armySeat, hasSeat, isOccupied, seatValue, playerFor } from './army-teams';
 
 export type Commodity = Exclude<ResourceKind, 'gold'>;
 export const COMMODITIES: Commodity[] = ['wood', 'food', 'stone'];
@@ -52,7 +52,7 @@ export function maximumTribute(state: GameState, owner: PlayerId, resource: Reso
   let low = 0, high = Math.min(MAX_TRIBUTE_AMOUNT, Math.floor(seatValue(state.players, owner)[resource]));
   while (low < high) {
     const mid = low + Math.ceil((high - low) / 2);
-    if (mid + tributeFee(state, owner, mid) <= state.players[owner][resource]) low = mid;
+    if (mid + tributeFee(state, owner, mid) <= playerFor(state, owner)[resource]) low = mid;
     else high = mid - 1;
   }
   return low;
@@ -82,8 +82,8 @@ export function resolveTributeTransfers(
   }
   if (armySeat(state, recipientId)?.defeated) return no('recipient is defeated');
   if (!hasMarket(state, command.player)) return no('tribute needs a completed market');
-  const player = state.players[command.player];
-  const recipient = state.players[recipientId];
+  const player = playerFor(state, command.player);
+  const recipient = playerFor(state, recipientId);
   const amounts = command.kind === 'tribute' ? { [command.resource]: command.amount } : command.amounts;
   if (!amounts || typeof amounts !== 'object' || Array.isArray(amounts)) return no('invalid tribute');
   const entries = Object.entries(amounts);
@@ -113,7 +113,7 @@ export function applyMarketCommand(state: GameState, command: Extract<Command, {
   const no = (reason: string): CommandResult => ({ ok: false, reason });
   if (!isOccupied(state, command.player)) return no('unknown player');
   if (armySeat(state, command.player)?.defeated) return no('player is defeated');
-  const player = state.players[command.player];
+  const player = playerFor(state, command.player);
   if (command.kind === 'exchange') {
     if (!COMMODITIES.includes(command.resource) || !['buy', 'sell'].includes(command.side)
       || ![100, 500].includes(command.amount)) return no('invalid market order');
@@ -130,7 +130,7 @@ export function applyMarketCommand(state: GameState, command: Extract<Command, {
   }
   const resolved = resolveTributeTransfers(state, command);
   if (!resolved.ok) return no(resolved.reason);
-  const recipient = state.players[resolved.recipient];
+  const recipient = playerFor(state, resolved.recipient);
   // Confirm is one atomic payment. A stale/invalid fourth resource cannot
   // spend the first three, and all resources use the current research fee.
   for (const { resource, amount, total } of resolved.transfers) {

@@ -10,6 +10,7 @@
 import { FALLBACK_RULES } from '../sim/data';
 import { gameTimeSeconds } from '../sim/game';
 import { checksumState } from '../sim/checksum';
+import { playerFor } from '../sim/army-teams';
 import type { Command, GameState, PlayerId } from '../sim/types';
 import { MATCH_FORMAT_VERSION, type MatchRecord, type MatchResult } from '../protocol/types';
 
@@ -44,7 +45,7 @@ export function replayExportFilename(map: string | undefined, seed: number, tick
 }
 
 function summarizePlayer(state: GameState, player: PlayerId) {
-  const p = state.players[player];
+  const p = playerFor(state, player);
   return {
     food: p?.food ?? 0,
     wood: p?.wood ?? 0,

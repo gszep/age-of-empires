@@ -10,7 +10,7 @@ import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { describeObservation, observe } from '../sim/observe';
 import type { Command, PlayerId, SeatMap } from '../sim/types';
-import { occupiedSeats, seatRecords, seatValue } from '../sim/army-teams';
+import { occupiedSeats, seatRecords, seatValue, playerFor } from '../sim/army-teams';
 import type { MatchConfig, MatchRecord, MatchResult, RejectedCommand, StrategyInputMessage } from '../protocol/types';
 
 export const CHECKSUM_INTERVAL_TICKS = 100;
@@ -168,7 +168,7 @@ async function playMatch(config: MatchConfig, state: ReturnType<typeof createGam
     hooks.onInit?.({
       mapgenVersion: state.mapgenVersion ?? 0,
       seed: config.seed,
-      civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
+      civilizations: { 1: playerFor(state, 1).civilization, 2: playerFor(state, 2).civilization },
       map: config.map ?? 'arabia',
       mode: config.mode ?? 'random-map',
       decideIntervalSeconds: decideInterval,
@@ -192,7 +192,7 @@ async function playMatch(config: MatchConfig, state: ReturnType<typeof createGam
             type: 'observation',
             observation,
             text: describeObservation(observation),
-            rejected: pendingRejections[player],
+            rejected: seatValue(pendingRejections, player),
           };
           pendingRejections[player] = [];
           hooks.onDecision?.({ player, phase: 'begin', tick: state.tick, time });
@@ -264,7 +264,7 @@ async function playMatch(config: MatchConfig, state: ReturnType<typeof createGam
     version: MATCH_FORMAT_VERSION,
     seed: config.seed,
     rulesOrigin: rules.origin,
-    civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
+    civilizations: { 1: playerFor(state, 1).civilization, 2: playerFor(state, 2).civilization },
     ...(config.map && config.map !== 'arabia' ? { map: config.map } : {}),
     mode: config.mode ?? 'random-map',
     decideIntervalSeconds: decideInterval,
@@ -324,13 +324,13 @@ export function replayRecord(
 
 function summary(state: ReturnType<typeof createGame>, player: PlayerId) {
   return {
-    food: state.players[player].food,
-    wood: state.players[player].wood,
-    gold: state.players[player].gold,
-    stone: state.players[player].stone,
-    population: state.players[player].population,
+    food: playerFor(state, player).food,
+    wood: playerFor(state, player).wood,
+    gold: playerFor(state, player).gold,
+    stone: playerFor(state, player).stone,
+    population: playerFor(state, player).population,
     entities: state.entities.filter(e => e.owner === player).length,
-    age: state.players[player].age,
-    researched: [...state.players[player].researched],
+    age: playerFor(state, player).age,
+    researched: [...playerFor(state, player).researched],
   };
 }

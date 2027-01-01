@@ -10,6 +10,7 @@ import {
   updateOcclusion, type EntityView,
 } from './sprites';
 import { fakeAssets, annexedAssets } from './test-helpers/sprite-assets';
+import { playerFor } from '../sim/army-teams';
 
 describe('the colours a player is drawn in', () => {
   it('takes them from the imported palette, not the open-content pair', () => {
@@ -95,7 +96,7 @@ describe('player colour through the imported ramp', () => {
     annex.atlases['annex0-idle-imperial'] = { ...annex.atlases['annex0-idle'], image: 'tc/annex0-idle-imperial.png' };
     assets.textures.set('tc/annex0-idle-imperial.png', assets.textures.get('tc/annex0-idle.png')!);
     const state = createGame();
-    state.players[1].age = 4;
+    playerFor(state, 1).age = 4;
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const view = createEntityView(assets, tc);
     updateEntityView(view, assets, state, tc, 0);
@@ -166,7 +167,7 @@ describe('player colour through the imported ramp', () => {
     const view = createEntityView(assets, tc);
     updateEntityView(view, assets, state, tc, 0);
     expect(view.shadow.mesh.visible).toBe(false); // no borrowing later-age shadow
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     updateEntityView(view, assets, state, tc, 1);
     const origin = worldToIso(tc.position.x, tc.position.y);
     expect(view.animationState).toBe('town-center/idle-feudal');

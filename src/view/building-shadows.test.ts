@@ -14,6 +14,7 @@ import {
 } from './sprites';
 import { addTextures, annexedAssets, atlas, fakeAssets } from './test-helpers/sprite-assets';
 import { createFog, createGround } from './world';
+import { visibilityFor } from '../sim/army-teams';
 
 const GROUND_MASK = 1 << GROUND_SHADOW_LAYER;
 const MAIN_MASK = 1;
@@ -422,12 +423,12 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     for (const mesh of scatterShadows) expectShadowPassMesh(mesh);
     for (const mesh of scatterBodies) expectMainPassMesh(mesh);
 
-    state.visibility[1].explored.fill(0);
-    state.visibility[1].visible.fill(0);
+    visibilityFor(state, 1).explored.fill(0);
+    visibilityFor(state, 1).visible.fill(0);
     fillScatter(scatter, assets, state, 1, false);
     expect(scatterShadows.every(m => !m.visible)).toBe(true);
 
-    state.visibility[1].explored[0] = 1;
+    visibilityFor(state, 1).explored[0] = 1;
     fillScatter(scatter, assets, state, 1, false);
     const tile0Shadow = scatterShadows.find(m => m.userData.tile === 0)!;
     expect(tile0Shadow.visible).toBe(true);

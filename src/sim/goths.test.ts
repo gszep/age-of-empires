@@ -9,6 +9,7 @@ import { updateVisibility } from './visibility';
 import { chooseAnimation } from '../view/sprites';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const source = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -17,7 +18,7 @@ function arena(age = 2, populationLimit?: number) {
   const s = createGame(181, source!, { 1: 'goths', 2: 'franks' }, 'arabia', 'random-map', populationLimit);
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.terrain.fill(0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
   activateAutomaticTechnologies(s); return s;
 }
 function building(s: GameState, kind: BuildingKind, owner: PlayerId, x = 20, y = 20): Entity {
@@ -36,7 +37,7 @@ function until(s: GameState, done: () => boolean, limit = 5000) {
 }
 function research(s: GameState, home: Entity, tech: string) {
   expect(applyCommand(s, { kind: 'research', player: home.owner as PlayerId, buildingId: home.id, tech }).ok).toBe(true);
-  until(s, () => s.players[home.owner as PlayerId].researched.includes(tech));
+  until(s, () => playerFor(s, home.owner as PlayerId).researched.includes(tech));
 }
 function train(s: GameState, home: Entity, kind: UnitKind) {
   expect(applyCommand(s, { kind: 'train', player: home.owner as PlayerId, buildingId: home.id, unit: kind }).ok).toBe(true);
@@ -60,10 +61,10 @@ describe('native Gothic cost rounding (#301)', () => {
         const key = `native-goth-discount-${i}`;
         rules.technologies[key] = { ...rules.technologies.loom,
           effects: [{ unit: 'militia', attribute: 'cost', operation: 'multiply', amount }] };
-        s.players[1].researched.push(key);
-        Object.assign(s.players[1], { food: 5000, wood: 5000, gold: 5000 });
+        playerFor(s, 1).researched.push(key);
+        Object.assign(playerFor(s, 1), { food: 5000, wood: 5000, gold: 5000 });
         train(s, home, 'militia');
-        const p = s.players[1];
+        const p = playerFor(s, 1);
         expect([5000-p.food, 5000-p.wood, 5000-p.gold]).toEqual(prices[i]);
         expect(applyCommand(s, { kind: 'cancel-train', player: 1, buildingId: home.id }).ok).toBe(true);
         expect([p.food, p.wood, p.gold]).toEqual([5000,5000,5000]);
@@ -81,35 +82,35 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
     [3, 'spearman', 'barracks', 25, 18, 0],
     [3, 'dat-unit-41', 'castle', 53, 0, 25],
   ] as const)('age%s %s pays the native rounded price', (age, kind, venue, food, wood, gold) => {
-    const s = arena(age), home = building(s, venue, 1), before = { ...s.players[1] };
+    const s = arena(age), home = building(s, venue, 1), before = { ...playerFor(s, 1) };
     train(s, home, kind);
-    expect([before.food-s.players[1].food, before.wood-s.players[1].wood, before.gold-s.players[1].gold])
+    expect([before.food-playerFor(s, 1).food, before.wood-playerFor(s, 1).wood, before.gold-playerFor(s, 1).gold])
       .toEqual([food, wood, gold]);
     expect(applyCommand(s, { kind: 'cancel-train', player: 1, buildingId: home.id }).ok).toBe(true);
-    expect([s.players[1].food, s.players[1].wood, s.players[1].gold])
+    expect([playerFor(s, 1).food, playerFor(s, 1).wood, playerFor(s, 1).gold])
       .toEqual([before.food, before.wood, before.gold]);
   });
   it('Loom is paid and completes in its one-second bonus clock, only for Goths', () => {
     const s = arena(0), homes = [1, 2].map(p => s.entities.find(e => e.owner === p && e.kind === 'town-center')!);
     for (const home of homes) {
-      const gold = s.players[home.owner as PlayerId].gold;
+      const gold = playerFor(s, home.owner as PlayerId).gold;
       expect(applyCommand(s, { kind: 'research', player: home.owner as PlayerId, buildingId: home.id, tech: 'loom' }).ok).toBe(true);
-      expect(gold - s.players[home.owner as PlayerId].gold).toBe(50);
+      expect(gold - playerFor(s, home.owner as PlayerId).gold).toBe(50);
     }
     for (let i = 0; i < 19; i++) stepGame(s);
-    expect(s.players[1].researched).not.toContain('loom');
-    stepGame(s); expect(s.players[1].researched).toContain('loom');
-    expect(s.players[2].researched).not.toContain('loom');
+    expect(playerFor(s, 1).researched).not.toContain('loom');
+    stepGame(s); expect(playerFor(s, 1).researched).toContain('loom');
+    expect(playerFor(s, 2).researched).not.toContain('loom');
   });
 
   it.each([[0,43,17],[1,40,16],[2,38,15],[3,35,14]])('age%s infantry pays source discounts, refunds exactly, and damages buildings', (age, food, gold) => {
     const s = arena(age), home = building(s, 'barracks', 1);
-    const before = { ...s.players[1] };
+    const before = { ...playerFor(s, 1) };
     train(s, home, 'militia');
-    expect(before.food - s.players[1].food).toBe(food);
-    expect(before.gold - s.players[1].gold).toBe(gold);
+    expect(before.food - playerFor(s, 1).food).toBe(food);
+    expect(before.gold - playerFor(s, 1).gold).toBe(gold);
     expect(applyCommand(s, { kind: 'cancel-train', player: 1, buildingId: home.id }).ok).toBe(true);
-    expect(s.players[1].food).toBe(before.food); expect(s.players[1].gold).toBe(before.gold);
+    expect(playerFor(s, 1).food).toBe(before.food); expect(playerFor(s, 1).gold).toBe(before.gold);
     const soldier = unit(s, 'militia', 1), target = building(s, 'house', 2, 51.5, 50);
     updateVisibility(s);
     const hp = target.hp;
@@ -128,9 +129,9 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
     const s = arena(3), castle = building(s, 'castle', 1), barracks = building(s, 'barracks', 1, 30, 20);
     expect(trainableUnitsAt(s, 1, 'castle')).toContain('dat-unit-41');
     expect(trainableUnitsAt(s, 1, 'barracks')).not.toContain('dat-unit-41');
-    const before = s.players[1].food;
+    const before = playerFor(s, 1).food;
     expect(applyCommand(s, { kind: 'train', player: 1, buildingId: barracks.id, unit: 'dat-unit-41' }).ok).toBe(false);
-    expect(s.players[1].food).toBe(before);
+    expect(playerFor(s, 1).food).toBe(before);
     research(s, castle, 'anarchy');
     expect(trainableUnitsAt(s, 1, 'barracks')).toContain('dat-unit-41');
     train(s, castle, 'dat-unit-41'); train(s, barracks, 'dat-unit-41'); train(s, barracks, 'dat-unit-41');
@@ -164,16 +165,16 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
     train(s, castle, 'dat-unit-41');
     until(s, () => castle.training?.remainingTicks === 0);
     expect(s.entities.filter(e => e.kind === 'dat-unit-41')).toHaveLength(0);
-    const cap = s.players[1].populationCap;
+    const cap = playerFor(s, 1).populationCap;
     research(s, tc, 'imperial-age');
     until(s, () => !castle.training);
-    expect(s.players[1].populationCap).toBe(cap + 10);
+    expect(playerFor(s, 1).populationCap).toBe(cap + 10);
     expect(s.entities.some(e => e.kind === 'dat-unit-41')).toBe(true);
     const saved = JSON.parse(JSON.stringify(s)); activateAutomaticTechnologies(saved);
-    expect(saved.players[1].populationCap).toBe(cap + 10);
+    expect(playerFor(saved, 1).populationCap).toBe(cap + 10);
     const houses = s.entities.filter(e => e.owner === 1 && e.kind === 'house');
     expect(applyCommand(s, { kind: 'delete', player: 1, entityIds: houses.map(e => e.id) }).ok).toBe(true);
-    expect(s.players[1].populationCap).toBe(cap);
+    expect(playerFor(s, 1).populationCap).toBe(cap);
   });
 
   it('hunting preserves gathering throughput while consuming less carcass food and banking the larger load', () => {
@@ -193,10 +194,10 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
     expect(workers[0].carrying?.amount).toBe(workers[1].carrying?.amount);
     expect(workers[0].carrying?.amount).toBeGreaterThan(0);
     expect(carcasses[0].amount! - carcasses[1].amount!).toBeCloseTo(workers[0].carrying!.amount * (1 - 1 / 1.23), 5);
-    const before = [s.players[1].food, s.players[2].food];
-    until(s, () => s.players[1].food > before[0] && s.players[2].food > before[1]);
-    expect(s.players[1].food - before[0]).toBe(rulesForPlayer(s, 1).villagerGather.hunter.capacity + 15);
-    expect(s.players[2].food - before[1]).toBe(rulesForPlayer(s, 2).villagerGather.hunter.capacity);
+    const before = [playerFor(s, 1).food, playerFor(s, 2).food];
+    until(s, () => playerFor(s, 1).food > before[0] && playerFor(s, 2).food > before[1]);
+    expect(playerFor(s, 1).food - before[0]).toBe(rulesForPlayer(s, 1).villagerGather.hunter.capacity + 15);
+    expect(playerFor(s, 2).food - before[1]).toBe(rulesForPlayer(s, 2).villagerGather.hunter.capacity);
   });
 
   it('Incendiaries gives sunk fire ships a source death explosion through the shared death lifecycle', () => {
@@ -246,9 +247,9 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
     expect(target.maxHp).toBe(60); expect(target.hp).toBe(53);
     research(s, castle, 'elite-huskarl');
     expect(target.kind).toBe('dat-unit-41'); expect(target.maxHp).toBe(60);
-    const foreign = building(s, 'castle', 2, 80, 80), gold = s.players[2].gold;
+    const foreign = building(s, 'castle', 2, 80, 80), gold = playerFor(s, 2).gold;
     expect(applyCommand(s, { kind: 'train', player: 2, buildingId: foreign.id, unit: 'dat-unit-41' }).ok).toBe(false);
-    expect(s.players[2].gold).toBe(gold);
+    expect(playerFor(s, 2).gold).toBe(gold);
     const saved = JSON.parse(JSON.stringify(s));
     for (let i = 0; i < 20; i++) { stepGame(s); stepGame(saved); }
     expect(synchronizationHash(saved)).toBe(synchronizationHash(s));
@@ -256,14 +257,14 @@ describe.skipIf(!source?.civilizations?.goths)('owned Gothic gameplay', () => {
 
   it('rejects missing Gothic stone defences and tower research without spending', () => {
     const s = arena(3), worker = unit(s, 'villager', 1, 40, 40), university = building(s, 'university', 1);
-    const before = { ...s.players[1] };
+    const before = { ...playerFor(s, 1) };
     for (const kind of ['stone-wall', 'stone-gate', 'fortified-wall', 'guard-tower', 'keep'] as BuildingKind[]) {
       expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: kind, target: { x: 45.5, y: 40.5 } }).ok).toBe(false);
     }
     for (const tech of ['fortified-wall','guard-tower','keep','arrowslits']) {
       expect(applyCommand(s, { kind: 'research', player: 1, buildingId: university.id, tech }).ok).toBe(false);
     }
-    expect(s.players[1]).toEqual(before);
+    expect(playerFor(s, 1)).toEqual(before);
   });
 
   it('replays public paid training/research with the real mixed catalogue and Gothic activation graph', async () => {

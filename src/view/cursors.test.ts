@@ -5,6 +5,7 @@ import { checksumState } from '../sim/checksum';
 import type { BuildingKind, Entity, EntityKind, GameState, UnitKind } from '../sim/types';
 import { contextCursor, cursorCss } from './cursors';
 import { contextTargets } from './selection';
+import { visibilityFor } from '../sim/army-teams';
 
 function add(state: GameState, kind: EntityKind, owner: Entity['owner'], extra: Partial<Entity> = {}): Entity {
   const rule = isBuilding(kind) ? state.rules.buildings[kind as BuildingKind] : state.rules.units[kind as UnitKind];
@@ -19,10 +20,10 @@ describe('owned context cursor classification', () => {
     const state = createGame(54);
     const gold = addNode(state, 'gold', { x: 100.5, y: 100.5 });
     const sheep = add(state, 'sheep', 0, { position: { x: 101.5, y: 100.5 }, amount: 100, resourceKind: 'food' });
-    state.visibility[1].visible.fill(0);
-    state.visibility[1].memory = {};
+    visibilityFor(state, 1).visible.fill(0);
+    visibilityFor(state, 1).memory = {};
     expect([...contextTargets(state, 1)].some(c => c.entity.id === gold.id)).toBe(false);
-    state.visibility[1].memory[sheep.id] = { id: sheep.id, kind: 'sheep', owner: 0,
+    visibilityFor(state, 1).memory[sheep.id] = { id: sheep.id, kind: 'sheep', owner: 0,
       x: 99.5, y: 100.5, hp: sheep.hp, maxHp: sheep.maxHp, resource: 'food', amount: 100, lastSeenAt: 0 };
     sheep.dead = true; sheep.hp = 0; sheep.amount = 12;
     const remembered = [...contextTargets(state, 1)].find(c => c.entity.id === sheep.id)!;

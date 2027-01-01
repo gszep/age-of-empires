@@ -4,6 +4,7 @@ import { applyCommand, createGame, placementLegal, stepGame } from './game';
 import { buildingRulesFor, playerAttributeFor } from './rules';
 import { createCueWatcher, pollCues, RESEED_GRACE } from '../view/cues';
 import type { Entity, GameState, Point } from './types';
+import { playerFor } from './army-teams';
 
 function findFarmPlot(state: GameState, near: Point): Point {
   for (let r = 3; r <= 12; r += 0.5) {
@@ -40,10 +41,10 @@ describe('farm auto-reseed, fallow reclaim, and single-farmer exclusivity audit'
     expect(applyCommand(state, { kind: 'reseed', player: 1, buildingId: mill.id, enabled: true }).ok).toBe(true);
 
     // Give exact wood for initial build + 1 auto-reseed (so the first reseed succeeds, second goes fallow).
-    state.players[1].wood = farmCost * 2;
+    playerFor(state, 1).wood = farmCost * 2;
     const plot = findFarmPlot(state, tc.position);
     expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [farmer.id], building: 'farm', target: plot }).ok).toBe(true);
-    expect(state.players[1].wood).toBe(farmCost);
+    expect(playerFor(state, 1).wood).toBe(farmCost);
 
     const watcher = createCueWatcher();
     pollCues(watcher, state, 1, state.tick * 0.05);
@@ -67,7 +68,7 @@ describe('farm auto-reseed, fallow reclaim, and single-farmer exclusivity audit'
     expect(reseeded).toBeDefined();
     expect(reseeded!.buildProgress).toBeUndefined();
     expect(reseeded!.amount).toBe(farmFood);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
     expect(cuesDuringReseed).not.toContain('farm_depleted');
 
     // Now with 0 wood left, deplete the reseeded farm -> goes fallow and alerts farm_depleted cleanly.
@@ -91,8 +92,8 @@ describe('farm auto-reseed, fallow reclaim, and single-farmer exclusivity audit'
       }
     }
     expect(sawDepleted).toBe(true);
-    expect(Number.isFinite(state.players[1].food)).toBe(true);
-    expect(Number.isFinite(state.players[1].wood)).toBe(true);
+    expect(Number.isFinite(playerFor(state, 1).food)).toBe(true);
+    expect(Number.isFinite(playerFor(state, 1).wood)).toBe(true);
   });
 
   it('enforces single-farmer exclusivity and cleanly rebuilds a fallow farm plot once wood is available', () => {
@@ -124,13 +125,13 @@ describe('farm auto-reseed, fallow reclaim, and single-farmer exclusivity audit'
     farmA.amount = 0;
     farmA.dead = true;
     const farmCost = rules.cost.wood;
-    state.players[1].wood = farmCost;
-    const foodBefore = state.players[1].food;
+    playerFor(state, 1).wood = farmCost;
+    const foodBefore = playerFor(state, 1).food;
 
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [workers[0].id], building: 'farm', target: plotA,
     }).ok).toBe(true);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
 
     const rebuilt = state.entities.find(e => e.kind === 'farm' && e.owner === 1 && e.id !== farmA.id && !e.dead)!;
     expect(rebuilt).toBeDefined();
@@ -138,7 +139,7 @@ describe('farm auto-reseed, fallow reclaim, and single-farmer exclusivity audit'
     expect(rebuilt.buildProgress).toBeUndefined();
     expect(rebuilt.amount).toBe(farmFood);
     // No free food granted on rebuild.
-    expect(state.players[1].food).toBe(foodBefore);
+    expect(playerFor(state, 1).food).toBe(foodBefore);
     expect(Number.isFinite(rebuilt.amount)).toBe(true);
   });
 });

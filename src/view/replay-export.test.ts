@@ -5,6 +5,7 @@ import { checksumState } from '../sim/checksum';
 import { createReplayGame } from '../sim/replay';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
 import { explain, validateMatchRecord, validateMatchResult } from '../protocol/validate';
+import { playerFor } from '../sim/army-teams';
 import {
   buildReplayRecord,
   downloadReplayRecord,
@@ -48,8 +49,8 @@ describe('replay export (.json) & resign confirmation contract', () => {
     expect(record.seed).toBe(42);
     expect(record.mode).toBe('random-map');
     expect(record.civilizations).toEqual({
-      1: state.players[1].civilization,
-      2: state.players[2].civilization,
+      1: playerFor(state, 1).civilization,
+      2: playerFor(state, 2).civilization,
     });
     expect(record.commands).toHaveLength(1);
     expect(record.checksums).toEqual([{ tick: 12, hash: expectedHash }]);

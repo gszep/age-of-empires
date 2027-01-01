@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES } from './data';
 import { addStartingEntity, stepGame } from './game';
+import { playerFor } from './army-teams';
 import {
   createHistoricalScenarioGame,
   difficultyModifierFor,
@@ -41,14 +42,14 @@ describe('historical co-op campaign catalog', () => {
     });
 
     // Allies keep exact baseline starting resources across all difficulties.
-    expect(moderate.state.players[1].food).toBe(standard.state.players[1].food);
-    expect(hard.state.players[2].wood).toBe(standard.state.players[2].wood);
+    expect(playerFor(moderate.state, 1).food).toBe(playerFor(standard.state, 1).food);
+    expect(playerFor(hard.state, 2).wood).toBe(playerFor(standard.state, 2).wood);
 
     // Enemy seat 3 receives exact bounded resource & starting-guard modifiers.
-    expect(moderate.state.players[3].food - standard.state.players[3].food).toBe(150);
-    expect(moderate.state.players[3].gold - standard.state.players[3].gold).toBe(100);
-    expect(hard.state.players[3].food - standard.state.players[3].food).toBe(300);
-    expect(hard.state.players[3].stone - standard.state.players[3].stone).toBe(100);
+    expect(playerFor(moderate.state, 3).food - playerFor(standard.state, 3).food).toBe(150);
+    expect(playerFor(moderate.state, 3).gold - playerFor(standard.state, 3).gold).toBe(100);
+    expect(playerFor(hard.state, 3).food - playerFor(standard.state, 3).food).toBe(300);
+    expect(playerFor(hard.state, 3).stone - playerFor(standard.state, 3).stone).toBe(100);
 
     const guards = (s: typeof standard.state) =>
       s.entities.filter(e => e.owner === 3 && e.kind === 'militia' && !e.dead).length;

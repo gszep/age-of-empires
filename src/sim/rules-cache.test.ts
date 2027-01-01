@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { createGame } from './game';
 import { FALLBACK_RULES } from './data';
 import { unitRulesFor, withRulesCache } from './rules';
+import { playerFor } from './army-teams';
 
 describe('rules cache', () => {
   it('no cache outside withRulesCache: mutations to base rules are visible on next call', () => {
@@ -30,7 +31,7 @@ describe('rules cache', () => {
     // An effect that really changes archers, so the uncached path would
     // return a fresh object on every call.
     state.rules.technologies.loom.effects.push({ unit: 'archer', attribute: 'hitPoints', operation: 'add', amount: 7 } as never);
-    state.players[owner].researched.push('loom');
+    playerFor(state, owner).researched.push('loom');
 
     let rules1: any, rules2: any;
     expect(unitRulesFor(state, owner, 'archer')).not.toBe(unitRulesFor(state, owner, 'archer'));
@@ -42,10 +43,10 @@ describe('rules cache', () => {
     expect(rules1).not.toBe(state.rules.units.archer);
 
     // Completing research inside the same step is a different key.
-    state.players[owner].researched.splice(0, Infinity, 'feudal-age');
+    playerFor(state, owner).researched.splice(0, Infinity, 'feudal-age');
     withRulesCache(() => {
       const cached = unitRulesFor(state, owner, 'archer');
-      state.players[owner].researched.push('loom');
+      playerFor(state, owner).researched.push('loom');
       const fresh = unitRulesFor(state, owner, 'archer');
       expect(fresh).not.toBe(cached);
       expect(fresh.hp - cached.hp).toBe(7);
@@ -55,7 +56,7 @@ describe('rules cache', () => {
   it('cache is cleared after withRulesCache returns; mutations outside cache persist', () => {
     const state = createGame(131, structuredClone(FALLBACK_RULES));
     const owner = 1;
-    state.players[owner].researched.push('loom');
+    playerFor(state, owner).researched.push('loom');
 
     let rulesInFirstCache: any;
     withRulesCache(() => {

@@ -4,6 +4,7 @@ import { createGame } from '../sim/game';
 import { createArmyGame } from '../sim/army-scenario';
 import { updateVisibility } from '../sim/visibility';
 import type { Entity, GameState } from '../sim/types';
+import { playerFor, visibilityFor } from '../sim/army-teams';
 import {
   BUILDING_DESTROYED_COOLDOWN,
   RESOURCE_DEPLETED_COOLDOWN,
@@ -43,8 +44,8 @@ function setTileFog(
   explored: 0 | 1 = visible,
 ): void {
   const index = Math.floor(y) * state.width + Math.floor(x);
-  state.visibility[player].visible[index] = visible;
-  state.visibility[player].explored[index] = explored;
+  visibilityFor(state, player).visible[index] = visible;
+  visibilityFor(state, player).explored[index] = explored;
 }
 
 describe('fog-of-war audio privacy', () => {
@@ -121,7 +122,7 @@ describe('fog-of-war audio privacy', () => {
     const enemyTc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
     enemyVillager.hp = Math.max(1, enemyVillager.hp - 10);
     enemyTc.hp = Math.max(1, enemyTc.hp - 50);
-    state.players[2].researched.push('loom');
+    playerFor(state, 2).researched.push('loom');
 
     expect(pollCues(watcher, state, 1, 5)).toEqual([]);
   });

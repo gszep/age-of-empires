@@ -6,7 +6,7 @@
  * Purely additive: zero edits to existing sim files or replay checksums.
  */
 import { createArmyGame, type ArmySeatSetup } from './army-scenario';
-import { isSeat, SEAT_MAX } from './army-teams';
+import { isSeat, playerFor, SEAT_MAX } from './army-teams';
 import { civilizationRules, rulesForPlayer } from './civilizations';
 import { FALLBACK_RULES, isAnimal, isUnit, type GameRules } from './data';
 import { addStartingEntity, recalculatePopulation } from './game';
@@ -286,7 +286,7 @@ export function compileBattleAccountToGame(
   const newlyPlaced: Point[] = [];
 
   for (const { seat } of flatSeats) {
-    const player = state.players[seat.id];
+    const player = playerFor(state, seat.id);
     if (seat.startingAge !== undefined) player.age = seat.startingAge;
     if (seat.resourceDelta) {
       if (seat.resourceDelta.food) player.food = Math.max(0, player.food + seat.resourceDelta.food);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { TRAINING_QUEUE_LIMIT, applyCommand, createGame, queuedCount } from '../sim/game';
 import type { BuildingKind, Entity, GameState, PlayerId } from '../sim/types';
+import { playerFor } from '../sim/army-teams';
 import {
   eligibleProducersForUnit,
   pickBalancedProducer,
@@ -35,8 +36,8 @@ function addBuilding(
 describe('AoE2:DE multi-building production queue load-balancing & rally points', () => {
   it('balances sequential single-click training across 3 selected Barracks by shortest queue with lowest-ID tie-break', () => {
     const state = createGame(341);
-    state.players[1].food = 5000;
-    state.players[1].gold = 5000;
+    playerFor(state, 1).food = 5000;
+    playerFor(state, 1).gold = 5000;
 
     const b1 = addBuilding(state, 1, 'barracks', 30, 30);
     const b2 = addBuilding(state, 1, 'barracks', 35, 30);
@@ -65,11 +66,11 @@ describe('AoE2:DE multi-building production queue load-balancing & rally points'
 
   it('skips incomplete, dead, enemy, wrong-building-kind, and queue-capped buildings cleanly', () => {
     const state = createGame(342);
-    state.players[1].age = 1;
-    state.players[1].researched.push('feudal-age');
-    state.players[1].food = 10_000;
-    state.players[1].wood = 10_000;
-    state.players[1].gold = 10_000;
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).researched.push('feudal-age');
+    playerFor(state, 1).food = 10_000;
+    playerFor(state, 1).wood = 10_000;
+    playerFor(state, 1).gold = 10_000;
 
     const barracks = addBuilding(state, 1, 'barracks', 20, 20);
     const rangeFull = addBuilding(state, 1, 'archery-range', 25, 20);

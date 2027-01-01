@@ -5,6 +5,7 @@
 import type { Cost } from '../sim/data';
 import { COMMODITIES, marketQuote, tributeFee, type Commodity } from '../sim/market';
 import { playerAttributeFor } from '../sim/rules';
+import { playerFor } from '../sim/army-teams';
 import type { GameState, PlayerId } from '../sim/types';
 import { costEntriesFor, parseHelpMarkup, resourceShortfallLines, type CommandHelp } from './command-help';
 import type { CommandButton } from './hud';
@@ -95,7 +96,7 @@ export function buildMarketCommandButtons(
   options: BuildMarketButtonsOptions = {},
 ): CommandButton[] {
   const messages = options.messages ?? {};
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const feePct = marketFeePercent(state, owner);
   const buttons: CommandButton[] = [];
 

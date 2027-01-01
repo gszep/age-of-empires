@@ -11,7 +11,7 @@ import { rulesForPlayer } from './civilizations';
 import { unitRulesForEntity } from './rules';
 import { isEntityVisible, lineOfSightOf } from './visibility';
 import { distance, halfExtent, isBlocked, nearestFreeTile, type NavGrid } from './nav';
-import { sameSide } from './army-teams';
+import { sameSide, visibilityFor } from './army-teams';
 import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, Point, ReadonlyGameState } from './types';
 
 /** DAT units carrying trait bit 16 (Auto Scout): Scout Cavalry line (448/546/441),
@@ -65,7 +65,7 @@ export function buildKnownNavGrid(state: GameState, owner: PlayerId, restriction
   const height = state.height;
   const size = width * height;
   const blocked = new Uint8Array(size);
-  const visibility = state.visibility[owner];
+  const visibility = visibilityFor(state, owner);
   const explored = visibility.explored;
   const rules = rulesForPlayer(state, owner);
   const hasTerrain = state.terrain.length === size;
@@ -172,7 +172,7 @@ function initialHeading(state: GameState, entity: Entity): Point {
 /** Whether standing at `target` still covers at least one unexplored tile within sight. */
 export function targetStillReveals(state: GameState, entity: Entity, target: Point): boolean {
   const owner = entity.owner as PlayerId;
-  const explored = state.visibility[owner].explored;
+  const explored = visibilityFor(state, owner).explored;
   const w = state.width;
   const h = state.height;
   const los = lineOfSightOf(state, entity);
@@ -225,7 +225,7 @@ export function pickAutoScoutTarget(
   const w = state.width;
   const h = state.height;
   const size = w * h;
-  const explored = state.visibility[owner].explored;
+  const explored = visibilityFor(state, owner).explored;
   const los = lineOfSightOf(state, entity);
   const losSq = los * los;
   const cx = entity.position.x;

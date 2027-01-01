@@ -9,7 +9,7 @@ import { parseArmyRoster, type RosterRules } from '../shared/army-roster';
 import { ARMY_SCENARIO_SEATS_MAX, createArmyGame, type ArmySeatSetup } from './army-scenario';
 import { armyBoardQuality, layoutSnapshot } from './map-quality';
 import { distance } from './nav';
-import { assertSeatInvariant, hasSeat, isSeat, occupiedSeats, seatRecords, seatValue, visibilityFor } from './army-teams';
+import { assertSeatInvariant, hasSeat, isSeat, occupiedSeats, seatRecords, seatValue, visibilityFor, playerFor } from './army-teams';
 import { inheritConvertedUnit, unitRulesForEntity, buildingRulesForEntity } from './rules';
 import { releaseFireCharge } from './fire-charge';
 import { completeWonder } from './wonder';
@@ -99,7 +99,7 @@ describe('army match scenario (#374 first slice)', () => {
       // One scout beside the centre: the only other owned entity.
       expect(state.entities.filter(e => e.owner === player && !e.dead
         && e.kind !== 'town-center' && e.kind !== 'villager')).toHaveLength(1);
-      expect(state.players[player]).toMatchObject(start);
+      expect(playerFor(state, player)).toMatchObject(start);
     }
   });
 
@@ -146,10 +146,10 @@ describe('army match scenario (#374 first slice)', () => {
     expect(isTileExplored(state, 1, townCenterOf(state, 2).position.x, townCenterOf(state, 2).position.y)).toBe(true);
     for (const a of occupiedSeats(state)) for (const b of occupiedSeats(state)) {
       if (a === b) continue;
-      expect(state.visibility[a]).not.toBe(state.visibility[b]);
-      expect(state.visibility[a].visible).not.toBe(state.visibility[b].visible);
-      expect(state.visibility[a].explored).not.toBe(state.visibility[b].explored);
-      expect(state.visibility[a].memory).not.toBe(state.visibility[b].memory);
+      expect(visibilityFor(state, a)).not.toBe(visibilityFor(state, b));
+      expect(visibilityFor(state, a).visible).not.toBe(visibilityFor(state, b).visible);
+      expect(visibilityFor(state, a).explored).not.toBe(visibilityFor(state, b).explored);
+      expect(visibilityFor(state, a).memory).not.toBe(visibilityFor(state, b).memory);
       const allied = (a <= 2) === (b <= 2);
       expect(isEntityVisible(state, a, townCenterOf(state, b))).toBe(allied);
     }
@@ -175,10 +175,10 @@ describe('army match scenario (#374 first slice)', () => {
 
   it('keeps each army\'s resources independent', () => {
     const state = createArmyGame(42, FALLBACK_RULES, armySeats());
-    const before = occupiedSeats(state).map(player => ({ ...state.players[player] }));
+    const before = occupiedSeats(state).map(player => ({ ...playerFor(state, player) }));
     expect(applyCommand(state, { kind: 'cheat-resources', player: 3 }).ok).toBe(true);
     occupiedSeats(state).forEach((player, index) => {
-      const after = state.players[player];
+      const after = playerFor(state, player);
       if (player === 3) expect(after.food - before[index].food).toBe(1000);
       else expect(after).toEqual(before[index]);
     });
@@ -266,10 +266,10 @@ describe('army match scenario (#374 first slice)', () => {
     expect(applyCommand(state, absent)).toEqual({ ok: false, reason: 'invalid tribute' });
     const market = addStartingEntity(state, 'market', 3, { x: 50, y: 50 }, state.rules.buildings.market);
     const tribute = { ...absent, recipient: 5 as const };
-    const before = state.players[5].food;
+    const before = playerFor(state, 5).food;
     expect(validateCommandForState(state, tribute)).toBe(true);
     expect(applyCommand(state, tribute)).toEqual({ ok: true });
-    expect(state.players[5].food).toBe(before + 1);
+    expect(playerFor(state, 5).food).toBe(before + 1);
     expect(market.owner).toBe(3);
     assertSeatInvariant(state);
   });
@@ -353,19 +353,19 @@ describe('army match scenario (#374 first slice)', () => {
     corrupt(s => { s.entities[0].owner = 4; }, 'entity.owner');
     corrupt(s => { s.entities[0].garrison = [{ ...s.entities[1], owner: 4 }]; }, 'entity.owner');
     corrupt(s => { s.entities[0].relics = [{ ...s.entities[1], owner: 4 }]; }, 'entity.owner');
-    corrupt(s => { s.players[1].id = 4; }, 'players[1].id');
-    corrupt(s => { s.players[4] = { ...s.players[1], id: 4 }; }, 'armies.seats');
+    corrupt(s => { playerFor(s, 1).id = 4; }, 'players[1].id');
+    corrupt(s => { s.players[4] = { ...playerFor(s, 1), id: 4 }; }, 'armies.seats');
     corrupt(s => { Reflect.deleteProperty(s.players, 5); }, 'armies.seats');
-    corrupt(s => { s.visibility[4] = s.visibility[1]; }, 'visibility');
+    corrupt(s => { s.visibility[4] = visibilityFor(s, 1); }, 'visibility');
     corrupt(s => { Reflect.deleteProperty(s.visibility, 5); }, 'visibility');
-    corrupt(s => { Object.values(s.visibility[1].memory)[0].owner = 4; }, 'memory.owner');
+    corrupt(s => { Object.values(visibilityFor(s, 1).memory)[0].owner = 4; }, 'memory.owner');
     corrupt(s => { s.treasonUntil = { 4: 100 }; }, 'treasonUntil');
     corrupt(s => { s.armies!.seats[0].id = 4; }, 'armies.seats');
     corrupt(s => { s.armies!.seats[1].id = 1; }, 'armies.seats');
     corrupt(s => { s.armies!.seats[0].team = 0; }, 'armies.seats');
     corrupt(s => { s.winner = 4; }, 'winner');
     corrupt(s => { s.wonderCountdowns = [{ owner: 4, entityId: 1, finishTick: 50 }]; }, 'wonderCountdown.owner');
-    corrupt(s => { Object.assign(s.players, { '01': s.players[1] }); }, 'players');
+    corrupt(s => { Object.assign(s.players, { '01': playerFor(s, 1) }); }, 'players');
     corrupt(s => { delete s.armies; }, 'legacy players');
     assertSeatInvariant(valid);
     expect(() => assertSeatInvariant(valid, true)).toThrow('armies.seats');
@@ -415,7 +415,7 @@ describe('army match scenario (#374 first slice)', () => {
       expect(applyCommand(state, batch)).toEqual({ ok: false, reason: 'invalid tribute' });
       expect(canonicalSnapshot(state)).toBe(before);
     }
-    expect(hasSeat(Object.create({ 3: state.players[1] }), 3)).toBe(false);
+    expect(hasSeat(Object.create({ 3: playerFor(state, 1) }), 3)).toBe(false);
     expect(() => seatValue({}, 3)).toThrow('unknown player 3');
     for (const player of [0, 6, -1, '1', null]) {
       expect(validateCommandForState(state, { kind: 'stop', player, entityIds: [villager.id] })).toBe(false);
@@ -541,5 +541,56 @@ describe('five-seat army boards on generated maps (#374 real boards)', () => {
     // primary gold >= 9.5 tiles from every TC).
     expect([flat, arabiaV1, arabia, forest].map(s => checksumText(JSON.stringify(layoutSnapshot(s).cells))))
       .toEqual(['473a5620', '35bfad37', '3106cceb', '6ec866b6']);
+  });
+
+  it('enforces sparse SeatMap typing with throwing playerFor/visibilityFor accessors (#382)', () => {
+    const legacy = createGame(42);
+    // Compile-time check: per-seat map entries are optional (PlayerState | undefined).
+    const absentPlayer: GameState['players'][3] = undefined;
+    const absentVis: GameState['visibility'][3] = undefined;
+    expect(absentPlayer).toBeUndefined();
+    expect(absentVis).toBeUndefined();
+    expect(playerFor(legacy, 1).id).toBe(1);
+    expect(playerFor(legacy, 2).id).toBe(2);
+    expect(visibilityFor(legacy, 1).explored.length).toBe(legacy.width * legacy.height);
+    expect(() => playerFor(legacy, 3)).toThrow('unknown player 3');
+    expect(() => visibilityFor(legacy, 3)).toThrow('unknown player 3');
+    expect(Object.keys(legacy.players)).toEqual(['1', '2']);
+    expect(Object.keys(legacy.visibility)).toEqual(['1', '2']);
+
+    const civ = FALLBACK_RULES.civilization.key;
+    const sparse = createArmyGame(42, FALLBACK_RULES, [
+      { id: 1, team: 1, civ }, { id: 3, team: 2, civ }, { id: 5, team: 2, civ },
+    ]);
+    expect(playerFor(sparse, 3).id).toBe(3);
+    expect(visibilityFor(sparse, 5).explored.length).toBe(sparse.width * sparse.height);
+    expect(() => playerFor(sparse, 2)).toThrow('unknown player 2');
+    expect(() => visibilityFor(sparse, 4)).toThrow('unknown player 4');
+  });
+
+  it('deals sparse three-, four- and five-seat rosters without phantom seats (#382)', () => {
+    const civ = FALLBACK_RULES.civilization.key;
+    const rosters: ArmySeatSetup[][] = [
+      [{ id: 2, team: 1, civ }, { id: 4, team: 1, civ }, { id: 5, team: 2, civ }],
+      [{ id: 1, team: 1, civ }, { id: 3, team: 2, civ }, { id: 4, team: 2, civ }, { id: 5, team: 2, civ }],
+      ([1, 2, 3, 4, 5] as const).map(id => ({ id, team: id <= 2 ? 1 : 2, civ })),
+    ];
+    for (const seats of rosters) {
+      const state = createArmyGame(42, FALLBACK_RULES, seats);
+      assertSeatInvariant(state);
+      const ids = seats.map(seat => String(seat.id));
+      expect(occupiedSeats(state)).toEqual(seats.map(seat => seat.id));
+      expect(Reflect.ownKeys(state.players)).toEqual(ids);
+      expect(Reflect.ownKeys(state.visibility)).toEqual(ids);
+      for (const seat of seats) {
+        expect(playerFor(state, seat.id).id).toBe(seat.id);
+        expect(visibilityFor(state, seat.id).explored).toHaveLength(state.width * state.height);
+      }
+      for (const absent of [1, 2, 3, 4, 5] as const) {
+        if (ids.includes(String(absent))) continue;
+        expect(() => playerFor(state, absent)).toThrow(`unknown player ${absent}`);
+        expect(() => visibilityFor(state, absent)).toThrow(`unknown player ${absent}`);
+      }
+    }
   });
 });

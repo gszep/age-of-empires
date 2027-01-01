@@ -8,6 +8,7 @@ import { updateVisibility } from './visibility';
 import type { Entity, UnitKind } from './types';
 import { SharedMatch } from '../shared/match';
 import { synchronizationHash } from '../shared/checksum';
+import { playerFor } from './army-teams';
 
 describe('example AI public ceilings and deadlines', () => {
   it.each([
@@ -28,7 +29,7 @@ describe('example AI public ceilings and deadlines', () => {
   function defenders() {
     const f = publicWonderFixture(); f.finish();
     const { state } = f;
-    state.players[2].age = 3;
+    playerFor(state, 2).age = 3;
     const put = (kind: UnitKind, x: number, y: number) => {
       const r = state.rules.units[kind];
       const e: Entity = { id: state.nextId++, kind, owner: 2, position: { x, y },

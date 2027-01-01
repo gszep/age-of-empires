@@ -10,6 +10,7 @@ import { gothicCeilingFixture, publicWonderFixture } from './agent-public.fixtur
 import { checksumState } from './checksum';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity } from './types';
+import { visibilityFor } from './army-teams';
 
 describe('the public contract', () => {
   const schema = (name: string) =>
@@ -219,7 +220,7 @@ describe('player observations', () => {
     expect(sheep.owner).toBe(0);
     // Seen, so it is not yet *remembered* in the observation -- the snapshot
     // that outlives the fog is the one taken here.
-    expect(state.visibility[1].memory[sheep.id]).toBeDefined();
+    expect(visibilityFor(state, 1).memory[sheep.id]).toBeDefined();
 
     // Claim it and walk it home, leaving the spot it was found in the fog.
     scout.position = { x: 40, y: 41 };
@@ -234,7 +235,7 @@ describe('player observations', () => {
     // showed on screen while `observe` never reported it: the observation
     // filters memory by what is currently visible, and a sheep you own is
     // always visible to you.
-    expect(state.visibility[1].memory[sheep.id]).toBeUndefined();
+    expect(visibilityFor(state, 1).memory[sheep.id]).toBeUndefined();
     const seen = observe(state, 1);
     expect(seen.memory.some(e => e.id === sheep.id)).toBe(false);
     // And it is reported once, where it now stands.

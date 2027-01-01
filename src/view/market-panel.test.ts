@@ -6,6 +6,7 @@ import type { Entity, GameState } from '../sim/types';
 import { placeCommands } from './command-grid';
 import { matchEnabledCommandHotkey } from './command-help';
 import { Hud } from './hud';
+import { playerFor } from '../sim/army-teams';
 import {
   buildMarketCommandButtons,
   formatMarketRatesSummary,
@@ -130,7 +131,7 @@ class CmdDomStub extends EventTarget {
 
 function marketFixture(): { state: GameState; market: Entity } {
   const state = createGame(138, structuredClone(FALLBACK_RULES));
-  Object.assign(state.players[1], { age: 3, food: 1000, wood: 1000, gold: 1000, stone: 1000 });
+  Object.assign(playerFor(state, 1), { age: 3, food: 1000, wood: 1000, gold: 1000, stone: 1000 });
   const rule = state.rules.buildings.market;
   const market: Entity = {
     id: state.nextId++,
@@ -210,8 +211,8 @@ describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Sh
     expect(applyCommand(state, {
       kind: 'exchange', player: 1, marketId: market.id, resource: 'wood', side: 'buy', amount: 500,
     })).toEqual({ ok: true });
-    expect(state.players[1].gold).toBe(310);
-    expect(state.players[1].wood).toBe(1500);
+    expect(playerFor(state, 1).gold).toBe(310);
+    expect(playerFor(state, 1).wood).toBe(1500);
 
     const afterBuy500 = buildMarketCommandButtons(state, 1);
     const nextBuyGold = marketQuote(state, 1, 'wood', 'buy', 100).gold; // ceil(115 * 1.3) = 150
@@ -231,11 +232,11 @@ describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Sh
     // Research Guilds -> tradeVigRate drops from 30% to 15%.
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: market.id, tech: 'guilds' }).ok).toBe(true);
     for (let i = 0; i <= state.rules.technologies.guilds.researchSeconds * 20 + 2; i++) stepGame(state);
-    expect(state.players[1].researched).toContain('guilds');
+    expect(playerFor(state, 1).researched).toContain('guilds');
     expect(marketFeePercent(state, 1)).toBe(15);
 
     // Leave player short on gold (110 < 115), wood (60 < 100), and stone (0 < 100), but able to sell food (250 >= 100).
-    Object.assign(state.players[1], { gold: 110, wood: 60, food: 250, stone: 0 });
+    Object.assign(playerFor(state, 1), { gold: 110, wood: 60, food: 250, stone: 0 });
     const buttons = buildMarketCommandButtons(state, 1);
     const byId = (id: string) => buttons.find(b => b.id === id)!;
 
@@ -291,7 +292,7 @@ describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Sh
     expect(applyCommand(state, {
       kind: 'exchange', player: 1, marketId: market.id, resource: 'wood', side: 'buy', amount: 100,
     }).ok).toBe(true);
-    state.players[1].gold = 10;
+    playerFor(state, 1).gold = 10;
     const buttons1 = placeCommands(buildMarketCommandButtons(state, 1)).flatMap((btn, idx) =>
       btn ? [{ ...btn, slot: idx + 1, hotkey: ['q', 'w', 'e', 'r', 't', 'a', 's', 'd', 'f', 'g', 'z', 'x', 'c', 'v', 'b'][idx] }] : [],
     );

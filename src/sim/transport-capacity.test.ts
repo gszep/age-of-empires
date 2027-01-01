@@ -6,6 +6,7 @@ import { garrisonCount } from './garrison';
 import { observe } from './observe';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, GameState, UnitKind } from './types';
+import { visibilityFor } from './army-teams';
 
 const modes: [string, GameRules][] = [['fallback', FALLBACK_RULES]];
 if (existsSync('public/imported/aoe2/manifest.json')) modes.push(['owned', rulesFromManifest(JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8')))]);
@@ -64,7 +65,7 @@ describe.each(modes)('%s nested transport capacity (#251)', (_mode, rules) => {
     const extra = make('villager'); state.entities.push(extra);
     expect(canGarrison(state, extra, ship)).toBe(false); // existing nested cargo counts too
     expect(observe(state, 1).entities.find(e => e.id === ship.id)?.garrisoned).toBe(capacity);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     const enemyView = observe(state, 2).entities.find(e => e.id === ship.id)!;
     expect(enemyView.hasGarrison).toBe(true);
     expect(enemyView).not.toHaveProperty('garrisoned');

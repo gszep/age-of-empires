@@ -5,6 +5,7 @@ import { applyCommand, createGame, placementLegal } from './game';
 import { observe } from './observe';
 import { observedTerrain } from '../protocol/terrain';
 import type { Entity } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function militaryFixture(seed = 7) {
   // Generation 1 board: these are the demonstrated seed5/seed7 sites, read off
@@ -13,15 +14,15 @@ function militaryFixture(seed = 7) {
   const state = createGame(seed, undefined, undefined, undefined, undefined, undefined, undefined, 1);
   // Stage Feudal infrastructure without changing seed7's problematic relief.
   state.entities = state.entities.filter(e => e.owner !== 0);
-  state.visibility[2].memory = {};
+  visibilityFor(state, 2).memory = {};
   for (const [kind, x] of [['barracks', 80], ['lumber-camp', 85]] as const) {
     const rule = state.rules.buildings[kind];
     const e: Entity = { id: state.nextId++, kind, owner: 2, position: { x, y: 90 },
       hp: rule.hp, maxHp: rule.hp, radius: rule.radius, activity: 'idle', order: { kind: 'idle' } };
     state.entities.push(e);
   }
-  Object.assign(state.players[2], { age: 1, wood: 1000, food: 400, populationCap: 50 });
-  state.visibility[2].visible.fill(1); state.visibility[2].explored.fill(1);
+  Object.assign(playerFor(state, 2), { age: 1, wood: 1000, food: 400, populationCap: 50 });
+  visibilityFor(state, 2).visible.fill(1); visibilityFor(state, 2).explored.fill(1);
   return state;
 }
 
@@ -64,7 +65,7 @@ describe('observation-only building legality (#326)', () => {
 
   it('treats unknown footprints as unknown, never inspecting hidden terrain or blockers', () => {
     const state = militaryFixture();
-    state.visibility[2].visible.fill(0); state.visibility[2].explored.fill(0);
+    visibilityFor(state, 2).visible.fill(0); visibilityFor(state, 2).explored.fill(0);
     const before = observe(state, 2), wire = JSON.parse(JSON.stringify(before));
     const commands = exampleAiCommands(wire);
     expect(commands.some(c => c.kind === 'build')).toBe(false);
@@ -77,7 +78,7 @@ describe('observation-only building legality (#326)', () => {
     expect(exampleAiCommands(after)).toEqual(commands);
     expect(observedBuildingSites(after)('archery-range', { x: 103, y: 66 })).toBe(false);
     // The same terrain becomes relevant only after public exploration reveals it.
-    state.visibility[2].explored.fill(1);
+    visibilityFor(state, 2).explored.fill(1);
     expect(observedTerrain(state, 2)).not.toEqual(before.terrain);
   });
 
@@ -107,7 +108,7 @@ describe('observation-only building legality (#326)', () => {
         maxHp: r.hp, radius: r.radius, activity: 'idle', order: { kind: 'idle' },
         ...(kind === 'farm' ? { resourceKind: 'food', amount: 175 } : {}) });
     }
-    Object.assign(state.players[2], { food: 0, wood: 60, populationCap: 50 });
+    Object.assign(playerFor(state, 2), { food: 0, wood: 60, populationCap: 50 });
     const target = { x: 108, y: 61 };
     expect(placementLegal(state, 'farm', target, 'x', 2)).toEqual({ ok: true });
     const command = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 2))))

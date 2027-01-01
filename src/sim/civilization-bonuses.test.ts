@@ -8,6 +8,7 @@ import { buildingRulesFor, unitRulesFor } from './rules';
 import { synchronizationHash } from '../shared/checksum';
 import { isEntityVisible, updateVisibility } from './visibility';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 // Small source-command fixtures also work without owned content. When installed,
 // use the full published profile's graph/tech metadata with the diagnostic baselines.
@@ -95,7 +96,7 @@ function arena() {
   const state = createGame(123, rules, { 1: 'britons', 2: 'franks' });
   state.entities = state.entities.filter(e => e.owner !== 0);
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(state.players[owner], { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(state, owner), { food: 10000, wood: 10000, gold: 10000, stone: 10000 });
   return state;
 }
 const run = (state: GameState, ticks: number) => { for (let i = 0; i < ticks; i++) stepGame(state); };
@@ -109,7 +110,7 @@ function spawn(state: GameState, kind: UnitKind | BuildingKind, owner: PlayerId,
   return e;
 }
 function age(state: GameState, owner: PlayerId, value: number) {
-  state.players[owner].age = value;
+  playerFor(state, owner).age = value;
   activateAutomaticTechnologies(state);
 }
 
@@ -142,16 +143,16 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
     nodes[90003] = { ...node(90003), automatic: false };
     own.technologies['choice-fixture'] = { ...own.technologies.loom, techId: 90004, requiredTechs: [90002, 90003, 101], requiredTechCount: 2, researchSeconds: 0.1 };
     activateAutomaticTechnologies(state);
-    const before = state.players[1].gold;
+    const before = playerFor(state, 1).gold;
     const command = { kind: 'research', player: 1, buildingId: home(state, 1).id, tech: 'choice-fixture' } as const;
     expect(applyCommand(state, command).ok).toBe(false);
-    expect(state.players[1].gold).toBe(before);
+    expect(playerFor(state, 1).gold).toBe(before);
     age(state, 1, 1);
     expect(applyCommand(state, command).ok).toBe(true);
     run(state, 3);
-    expect(state.players[1].researched).toContain('choice-fixture');
-    expect(state.players[1].researched).not.toContain('automatic-90001');
-    expect(state.players[1].researched).not.toContain('automatic-90003');
+    expect(playerFor(state, 1).researched).toContain('choice-fixture');
+    expect(playerFor(state, 1).researched).not.toContain('automatic-90001');
+    expect(playerFor(state, 1).researched).not.toContain('automatic-90003');
   });
 
   it('activates Feudal cavalry HP through real age research on existing and garrisoned units, then trains a buffed knight', () => {
@@ -190,11 +191,11 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
     for (const owner of [1, 2] as const) {
       age(state, owner, 1);
       const range = spawn(state, 'archery-range', owner, owner === 1 ? 40 : 80, 50);
-      const before = state.players[owner].wood;
+      const before = playerFor(state, owner).wood;
       const command = { kind: 'train', player: owner, buildingId: range.id, unit: 'archer' } as const;
       expect(applyCommand(state, command).ok).toBe(true);
       expect(applyCommand(state, { kind: 'cancel-train', player: owner, buildingId: range.id }).ok).toBe(true);
-      expect(state.players[owner].wood).toBe(before);
+      expect(playerFor(state, owner).wood).toBe(before);
       expect(applyCommand(state, command).ok).toBe(true);
       expect(observe(state, owner).entities.find(e => e.id === range.id)!.training!.remainingSeconds)
         .toBe(owner === 1 ? 1 : 1.1);
@@ -220,10 +221,10 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
         .toBe(owner === 1 ? 1 : 1.1);
     }
     run(state, 20);
-    expect(state.players[1].researched).toContain('work-fixture');
-    expect(state.players[2].researched).not.toContain('work-fixture');
+    expect(playerFor(state, 1).researched).toContain('work-fixture');
+    expect(playerFor(state, 2).researched).not.toContain('work-fixture');
     run(state, 2);
-    expect(state.players[2].researched).toContain('work-fixture');
+    expect(playerFor(state, 2).researched).toContain('work-fixture');
   });
 
   it('applies age range to archers trained before the bonus and held in a garrison, and to future trainees', () => {
@@ -273,11 +274,11 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
     const tech = state.rules.technologies.yeomen;
     tech.researchSeconds = 0.1;
     run(state, 1);
-    expect(state.players[1].researched).not.toContain('yeomen');
-    const before = { wood: state.players[1].wood, gold: state.players[1].gold };
+    expect(playerFor(state, 1).researched).not.toContain('yeomen');
+    const before = { wood: playerFor(state, 1).wood, gold: playerFor(state, 1).gold };
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: castle.id, tech: 'yeomen' }).ok).toBe(true);
-    expect(before.wood - state.players[1].wood).toBe(750);
-    expect(before.gold - state.players[1].gold).toBe(450);
+    expect(before.wood - playerFor(state, 1).wood).toBe(750);
+    expect(before.gold - playerFor(state, 1).gold).toBe(450);
     run(state, 3);
     const target = spawn(state, 'militia', 2, 40 + state.rules.units.longbowman.range! + 2.75, 65);
     target.hp = target.maxHp = 1000;
@@ -291,16 +292,16 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
   it('requires each farm age and predecessor even though all three research bills are zero', () => {
     const state = arena();
     run(state, 1);
-    expect(state.players[2].researched).not.toContain('horse-collar');
+    expect(playerFor(state, 2).researched).not.toContain('horse-collar');
     age(state, 2, 1);
-    expect(state.players[2].researched).toContain('horse-collar');
-    expect(state.players[2].researched).not.toContain('heavy-plow');
-    expect(state.players[2].researched).not.toContain('crop-rotation');
+    expect(playerFor(state, 2).researched).toContain('horse-collar');
+    expect(playerFor(state, 2).researched).not.toContain('heavy-plow');
+    expect(playerFor(state, 2).researched).not.toContain('crop-rotation');
     age(state, 2, 2);
-    expect(state.players[2].researched).toContain('heavy-plow');
-    expect(state.players[2].researched).not.toContain('crop-rotation');
+    expect(playerFor(state, 2).researched).toContain('heavy-plow');
+    expect(playerFor(state, 2).researched).not.toContain('crop-rotation');
     age(state, 2, 3);
-    expect(state.players[2].researched).toContain('crop-rotation');
+    expect(playerFor(state, 2).researched).toContain('crop-rotation');
   });
 
   it('keeps cavalry bonuses after upgrades, while excluding converted active and garrisoned cavalry from owner upgrades', () => {
@@ -342,25 +343,25 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
       const worker = state.entities.find(e => e.owner === owner && e.kind === 'villager')!;
       const target = { x: owner === 1 ? 40 : 80, y: 60 };
       updateVisibility(state);
-      const before = state.players[owner][resource];
+      const before = playerFor(state, owner)[resource];
       expect(placementLegal(state, kind, target, 'x', owner).ok).toBe(true);
       expect(applyCommand(state, { kind: 'build', player: owner, building: kind, builderIds: [worker.id], target }).ok).toBe(true);
-      expect(before - state.players[owner][resource]).toBe(expected);
+      expect(before - playerFor(state, owner)[resource]).toBe(expected);
     }
   });
 
   it.each([[1, 250], [2, 375], [3, 550]])('grants age %s free farm food without a Mill, once and without payment', (value, food) => {
     const state = arena();
-    const before = { food: state.players[2].food, wood: state.players[2].wood };
+    const before = { food: playerFor(state, 2).food, wood: playerFor(state, 2).wood };
     age(state, 2, value);
     run(state, 1);
     expect(state.entities.some(e => e.owner === 2 && e.kind === 'mill')).toBe(false);
     for (const [i, key] of ['horse-collar', 'heavy-plow', 'crop-rotation'].entries()) {
-      expect(state.players[2].researched.filter(k => k === key)).toHaveLength(i < value ? 1 : 0);
-      expect(state.players[1].researched).not.toContain(key);
+      expect(playerFor(state, 2).researched.filter(k => k === key)).toHaveLength(i < value ? 1 : 0);
+      expect(playerFor(state, 1).researched).not.toContain(key);
     }
-    expect(state.players[2].food).toBe(before.food);
-    expect(state.players[2].wood).toBe(before.wood);
+    expect(playerFor(state, 2).food).toBe(before.food);
+    expect(playerFor(state, 2).wood).toBe(before.wood);
     const worker = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
     spawn(state, 'mill', 2, 72, 50);
     const target = { x: 80.5, y: 60.5 };
@@ -376,11 +377,11 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
     run(state, 1);
     mill.buildProgress = undefined;
     run(state, 20);
-    expect(state.players[2].researched.filter(k => k === 'horse-collar')).toHaveLength(1);
+    expect(playerFor(state, 2).researched.filter(k => k === 'horse-collar')).toHaveLength(1);
     expect(farm.amount).toBe(food);
     const restored = JSON.parse(JSON.stringify(state));
     activateAutomaticTechnologies(restored);
-    expect(restored.players[2].researched).toEqual(state.players[2].researched);
+    expect(playerFor(restored, 2).researched).toEqual(playerFor(state, 2).researched);
     expect(restored.entities.find((e: Entity) => e.id === farm.id).amount).toBe(food);
   });
 
@@ -396,10 +397,10 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
       worker.position = { x: target.position.x - target.radius - worker.radius, y: target.position.y };
       updateVisibility(state);
       expect(applyCommand(state, { kind: 'order', player: owner, entityIds: [worker.id], target: target.position, targetId: target.id }).ok).toBe(true);
-      const before = state.players[owner].food;
+      const before = playerFor(state, owner).food;
       let ticks = 0;
-      while (state.players[owner].food === before && ticks < 2000) { stepGame(state); ticks++; }
-      expect(state.players[owner].food - before).toBe(10);
+      while (playerFor(state, owner).food === before && ticks < 2000) { stepGame(state); ticks++; }
+      expect(playerFor(state, owner).food - before).toBe(10);
       times.push(ticks);
     }
     expect(task === 'shepherd' ? times[0] : times[1]).toBeLessThan(task === 'shepherd' ? times[1] : times[0]);

@@ -7,6 +7,7 @@ import { applyCommand, createGame, placementLegal, stepGame } from './game';
 import { isOpenWater } from './mapgen';
 import { observe } from './observe';
 import type { Entity, GameState, Point } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fishingFixture(rules = FALLBACK_RULES, seed = 2): { state: GameState; worker: Entity } {
   const state = createGame(seed, rules, undefined, 'islands');
@@ -36,12 +37,12 @@ function fishingFixture(rules = FALLBACK_RULES, seed = 2): { state: GameState; w
   state.entities.push({ id: state.nextId++, kind: 'lumber-camp', owner: 1,
     position: { x: home.position.x + 5, y: home.position.y + 5 },
     hp: camp.hp, maxHp: camp.hp, radius: camp.radius, activity: 'idle', order: { kind: 'idle' } });
-  state.players[1].wood = 700; state.players[1].food = 0; state.players[1].populationCap = 30;
+  playerFor(state, 1).wood = 700; playerFor(state, 1).food = 0; playerFor(state, 1).populationCap = 30;
   // A surveyed-map fixture must retain the static resources that survey saw;
   // explored terrain with no corresponding memories invents hidden blockers.
-  state.visibility[1].explored.fill(1);
+  visibilityFor(state, 1).explored.fill(1);
   for (const node of state.entities.filter(e => e.kind === 'resource')) {
-    state.visibility[1].memory[node.id] = { id: node.id, kind: node.kind, owner: node.owner,
+    visibilityFor(state, 1).memory[node.id] = { id: node.id, kind: node.kind, owner: node.owner,
       x: node.position.x, y: node.position.y, hp: node.hp, maxHp: node.maxHp,
       node: node.node, resource: node.resourceKind, amount: node.amount, lastSeenAt: state.tick };
   }
@@ -84,10 +85,10 @@ describe('example AI fishing', () => {
       const cargo = state.entities.filter(e => e.owner === 1 && e.kind === 'fishing-ship' && e.carrying?.amount)
         .map(e => ({ id: e.id, amount: e.carrying!.amount }));
       gathered ||= cargo.length > 0;
-      const food = state.players[1].food;
+      const food = playerFor(state, 1).food;
       stepGame(state);
       banked ||= cargo.some(load => state.entities.some(e => e.id === load.id && !e.dead && !e.carrying)
-        && state.players[1].food >= food + load.amount);
+        && playerFor(state, 1).food >= food + load.amount);
     }
     expect(refused).toEqual([]);
     expect(state.entities.some(e => e.kind === 'dock' && e.owner === 1 && e.buildProgress === undefined)).toBe(true);
@@ -97,7 +98,7 @@ describe('example AI fishing', () => {
 
   it('does not send a ship into a disconnected known pond', () => {
     const state = createGame(1);
-    state.terrain.fill(0); state.visibility[1].explored.fill(1); state.visibility[1].visible.fill(1);
+    state.terrain.fill(0); visibilityFor(state, 1).explored.fill(1); visibilityFor(state, 1).visible.fill(1);
     for (const x of [10, 11, 20, 21]) for (const y of [10, 11]) state.terrain[y * state.width + x] = 1;
     const observation = observe(state, 1);
     observation.entities.push({ id: 9001, kind: 'fishing-ship', owner: 1, x: 10.5, y: 10.5, hp: 60, maxHp: 60, order: 'idle' },
@@ -107,7 +108,7 @@ describe('example AI fishing', () => {
   });
 
   it('stops buying boats at the fleet cap even with abundant wood and an idle dock', () => {
-    const { state } = fishingFixture(); state.players[1].wood = 10000;
+    const { state } = fishingFixture(); playerFor(state, 1).wood = 10000;
     let cappedAt: number | undefined;
     let extraTrains = 0;
     for (let i = 0; i < 10000 && (cappedAt === undefined || state.tick - cappedAt < 1000); i++) {

@@ -12,23 +12,24 @@ import { FALLBACK_RULES } from './data';
 import { validateCommand, validateObservation, validateMatchRecord } from '../protocol/validate';
 import { replayRecord, runMatch } from '../headless/runner';
 import type { GameState } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const townCenter = (s: GameState) => s.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
 const purse = (s: GameState, owner: 1 | 2 = 1) => {
-  const { food, wood, gold, stone } = s.players[owner];
+  const { food, wood, gold, stone } = playerFor(s, owner);
   return { food, wood, gold, stone };
 };
 function fixture() {
   const state = createGame(293);
-  Object.assign(state.players[1], { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
+  Object.assign(playerFor(state, 1), { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
   return { state, tc: townCenter(state) };
 }
 function research(s: GameState, tech: string, buildingId = townCenter(s).id) {
   expect(applyCommand(s, { kind: 'research', player: 1, buildingId, tech })).toEqual({ ok: true });
 }
 function until(s: GameState, tech: string) {
-  for (let i = 0; i < 5000 && !s.players[1].researched.includes(tech); i++) stepGame(s);
-  expect(s.players[1].researched).toContain(tech);
+  for (let i = 0; i < 5000 && !playerFor(s, 1).researched.includes(tech); i++) stepGame(s);
+  expect(playerFor(s, 1).researched).toContain(tech);
 }
 function queued() {
   const f = fixture();
@@ -46,7 +47,7 @@ describe('research queueing (#293)', () => {
     }
     expect(tc.researchQueue).toEqual(['feudal-age']);
     until(state, 'loom');
-    expect(state.players[1].researched).not.toContain('feudal-age');
+    expect(playerFor(state, 1).researched).not.toContain('feudal-age');
     expect(tc.researching?.tech).toBe('feudal-age');
     expect(tc.researchQueue).toBeUndefined();
     until(state, 'feudal-age');
@@ -56,7 +57,7 @@ describe('research queueing (#293)', () => {
   it('rejects unaffordable entries without changing the queue or purse', () => {
     const { state, tc } = fixture();
     research(state, 'loom');
-    state.players[1].food = 0;
+    playerFor(state, 1).food = 0;
     const before = checksumState(state);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'feudal-age' })).toMatchObject({ ok: false });
     expect(checksumState(state)).toBe(before);
@@ -69,7 +70,7 @@ describe('research queueing (#293)', () => {
       expect(purse(state)[key]).toBeGreaterThanOrEqual(cost[key]);
     }
     expect(tc.researchQueue).toEqual(['feudal-age']);
-    expect(state.players[1].researched).not.toContain('feudal-age');
+    expect(playerFor(state, 1).researched).not.toContain('feudal-age');
     const before = checksumState(state);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'castle-age' }))
       .toMatchObject({ ok: false, reason: expect.stringMatching(/needs/) });
@@ -93,7 +94,7 @@ describe('research queueing (#293)', () => {
     expect(tc.researching?.tech).toBe('feudal-age');
     for (const key of ['food', 'wood', 'gold', 'stone'] as const) expect(purse(state)[key]).toBe(before[key] - cost[key]);
     until(state, 'feudal-age');
-    expect(state.players[1].researched).not.toContain('loom');
+    expect(playerFor(state, 1).researched).not.toContain('loom');
   });
 
   it('rejects duplicate active/waiting research in every own building without charging', () => {
@@ -127,7 +128,7 @@ describe('research queueing (#293)', () => {
     state.entities.push({ ...structuredClone(tc), id: state.nextId++,
       researching: { tech: 'feudal-age', remainingTicks: 1 }, researchQueue: undefined, researchQueueCosts: undefined });
     stepGame(state);
-    expect(state.players[1].researched).toContain('feudal-age');
+    expect(playerFor(state, 1).researched).toContain('feudal-age');
     expect(tc.researching?.tech).toBe('loom');
     until(state, 'loom');
     for (const key of ['food', 'wood', 'gold', 'stone'] as const) expect(purse(state)[key]).toBe(before[key] + paid[key]);
@@ -144,7 +145,7 @@ describe('research queueing (#293)', () => {
     expect(tc.researching).toBeUndefined(); expect(tc.researchQueue).toBeUndefined(); expect(tc.researchQueueCosts).toBeUndefined();
     for (let i = 0; i < 700; i++) stepGame(state);
     expect([purse(state), purse(state, 2)]).toEqual(before);
-    for (const owner of [1, 2] as const) expect(state.players[owner].researched).not.toContain('loom');
+    for (const owner of [1, 2] as const) expect(playerFor(state, owner).researched).not.toContain('loom');
   });
 
   it('exposes detached own queues through the JSON schema and validates cancellation indices', () => {
@@ -153,7 +154,7 @@ describe('research queueing (#293)', () => {
     expect(validateObservation(JSON.parse(JSON.stringify(own)))).toBe(true);
     own.entities.find(e => e.id === tc.id)!.researchQueue!.push('mutated');
     expect(tc.researchQueue).toEqual(['feudal-age']);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     const enemy = observe(state, 2).entities.find(e => e.id === tc.id)!;
     expect(enemy).toBeDefined(); expect(enemy.researchQueue).toBeUndefined(); expect(enemy.researching).toBeUndefined();
     for (const index of [undefined, 0, 1]) expect(validateCommand({ kind: 'cancel-research', player: 1, buildingId: tc.id, index })).toBe(true);

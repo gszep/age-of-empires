@@ -7,6 +7,7 @@ import { buildingRulesFor, unitRulesFor } from './rules';
 import { observe } from './observe';
 import { updateVisibility } from './visibility';
 import type { Entity, EntityKind } from './types';
+import { playerFor } from './army-teams';
 
 const manifestPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const owned = existsSync(manifestPath)
@@ -20,8 +21,8 @@ function fixture(rules: GameRules = FALLBACK_RULES) {
   const state = createGame(131, structuredClone(rules), undefined, undefined, undefined, undefined, undefined, 1);
   state.entities = []; state.terrain.fill(0); state.elevation.fill(0);
   for (const p of [1, 2] as const) {
-    Object.assign(state.players[p], { age: 3, food: 0, wood: 1000, gold: 1000, stone: 640 });
-    state.players[p].researched.push('feudal-age', 'castle-age', 'imperial-age', 'loom');
+    Object.assign(playerFor(state, p), { age: 3, food: 0, wood: 1000, gold: 1000, stone: 640 });
+    playerFor(state, p).researched.push('feudal-age', 'castle-age', 'imperial-age', 'loom');
   }
   activateAutomaticTechnologies(state);
   const put = (kind: EntityKind, x: number, y: number, owner: 1 | 2 = 1): Entity => {
@@ -70,7 +71,7 @@ describe.each([{ mode: 'open', rules: FALLBACK_RULES }, { mode: 'owned', rules: 
       shot = state.projectiles.some(p => state.entities.some(e => e.id === p.shooterId && e.kind === 'trebuchet'));
     }
     expect(mined).toBe(true); expect(built).toBe(true); expect(trained).toBe(true);
-    expect(shot, JSON.stringify({ tick: state.tick, player: state.players[1], enemy,
+    expect(shot, JSON.stringify({ tick: state.tick, player: playerFor(state, 1), enemy,
       engines: state.entities.filter(e => e.kind === 'trebuchet' || e.kind === 'castle') })).toBe(true);
     expect(actions[0]).toBe('castle');
     const engine = state.entities.find(e => e.kind === 'trebuchet')!;
@@ -82,21 +83,21 @@ describe.each([{ mode: 'open', rules: FALLBACK_RULES }, { mode: 'owned', rules: 
     const hp = objective.hp;
     for (let tick = 0; tick < 150; tick++) stepGame(state);
     expect(objective.hp).toBeLessThan(hp);
-    expect(state.players[1].stone).toBeLessThan(650);
+    expect(playerFor(state, 1).stone).toBeLessThan(650);
   });
 });
 
 it('reserves a scarce 200W/200G and the last population slot for the siege engine', () => {
   const { state, put, commands } = fixture();
   const castle = put('castle', 40, 50);
-  Object.assign(state.players[1], { wood: 200, gold: 200, food: 400, populationCap: state.players[1].population + 1 });
+  Object.assign(playerFor(state, 1), { wood: 200, gold: 200, food: 400, populationCap: playerFor(state, 1).population + 1 });
   updateVisibility(state);
   const decisions = commands();
   const training = decisions.filter(c => c.kind === 'train');
   expect(training).toEqual([{ kind: 'train', player: 1, buildingId: castle.id, unit: 'trebuchet' }]);
   for (const command of decisions) applyCommand(state, command);
   expect(castle.training?.kind).toBe('trebuchet');
-  expect(state.players[1].gold).toBe(0);
+  expect(playerFor(state, 1).gold).toBe(0);
 });
 
 it('counts queued siege toward the cap and recovers an unstaffed paid castle', () => {

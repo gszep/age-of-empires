@@ -6,6 +6,7 @@
  * 100% presentation-only; zero simulation/replay impact.
  */
 
+import { playerFor } from '../sim/army-teams';
 import type { PlayerId, ReadonlyGameState, ResourceKind } from '../sim/types';
 
 export type FoodSubRole = 'farmer' | 'shepherd' | 'forager' | 'hunter' | 'fisher' | 'gatherer';
@@ -51,7 +52,7 @@ export function resourceSlotTooltips(
   state: ReadonlyGameState,
   owner: PlayerId,
 ): Record<ResourceKind, string> {
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const byId = new Map<number, ReadonlyEntity>();
   for (const entity of state.entities) byId.set(entity.id, entity);
 

@@ -3,6 +3,7 @@ import { FALLBACK_RULES, TICK_SECONDS } from './data';
 import { addNode, applyCommand, createGame, holdOf, rateOn, stepGame } from './game';
 import { checksumState } from './checksum';
 import type { Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 function fixture() {
   const state = createGame(82);
@@ -61,9 +62,9 @@ describe('one villager per farm (#82)', () => {
     worker.position = { ...home.position };
     const amount = holdOf(state, worker);
     worker.carrying = { kind: 'food', amount };
-    const before = state.players[1].food;
+    const before = playerFor(state, 1).food;
     stepGame(state);
-    expect(state.players[1].food - before).toBe(amount);
+    expect(playerFor(state, 1).food - before).toBe(amount);
     order(state, [other], farm);
     expect(farmers(state, farm).map(e => e.id)).toEqual([worker.id]);
   });

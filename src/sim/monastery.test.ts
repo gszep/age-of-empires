@@ -6,6 +6,7 @@ import { addRelic } from './relics';
 import { updateVisibility } from './visibility';
 import { chooseAnimation } from '../view/sprites';
 import type { Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 function fixture() {
   const rules = structuredClone(FALLBACK_RULES);
@@ -14,7 +15,7 @@ function fixture() {
   const state = createGame(130, rules);
   state.terrain = Array(state.width * state.height).fill(0); state.elevation.fill(0);
   state.entities = state.entities.filter(e => e.kind === 'town-center');
-  state.players[1].age = state.players[2].age = 3;
+  playerFor(state, 1).age = playerFor(state, 2).age = 3;
   return state;
 }
 function spawn(state: GameState, kind: UnitKind | 'monastery', owner: PlayerId, x: number, y = 50) {
@@ -40,7 +41,7 @@ function research(state: GameState, owner: PlayerId, key: string, effects: TechE
   const home = state.entities.find(e => e.kind === 'monastery' && e.owner === owner)
     ?? spawn(state, 'monastery', owner, 15, owner * 15);
   expect(applyCommand(state, { kind: 'research', player: owner, buildingId: home.id, tech: key }).ok).toBe(true);
-  stepGame(state); expect(state.players[owner].researched).toContain(key);
+  stepGame(state); expect(playerFor(state, owner).researched).toContain(key);
 }
 
 describe('native monk healing calibration (#267)', () => {
@@ -87,10 +88,10 @@ describe('Briton relic lifecycle', () => {
     expect(s.entities).not.toContain(relic); expect(chooseAnimation(s, monk).key).toBe('monk-relic');
     until(s, () => !!home.relics?.length);
     expect(home.relics![0].id).toBe(relic.id);
-    const gold = s.players[1].gold; run(s, 1200); expect(s.players[1].gold - gold).toBe(30);
+    const gold = playerFor(s, 1).gold; run(s, 1200); expect(playerFor(s, 1).gold - gold).toBe(30);
     applyCommand(s, { kind: 'delete', player: 1, entityIds: [home.id] });
     expect(s.entities.find(e => e.id === relic.id)?.owner).toBe(0);
-    const after = s.players[1].gold; run(s, 100); expect(s.players[1].gold).toBe(after);
+    const after = playerFor(s, 1).gold; run(s, 100); expect(playerFor(s, 1).gold).toBe(after);
   });
 
   it('contests pickup, validates drop ownership, preserves JSON continuation and releases killed carriers', () => {
@@ -112,7 +113,7 @@ describe('Briton relic lifecycle', () => {
   it('does not bank carried relics or admit full/enemy monasteries', () => {
     const s = fixture(), monk = spawn(s, 'monk', 1, 50), enemy = spawn(s, 'monastery', 2, 54);
     order(s, monk, addRelic(s, { x: 50.5, y: 50 })); stepGame(s);
-    const gold = s.players[1].gold; run(s, 100); expect(s.players[1].gold).toBe(gold);
+    const gold = playerFor(s, 1).gold; run(s, 100); expect(playerFor(s, 1).gold).toBe(gold);
     order(s, monk, enemy); expect(monk.order.kind).toBe('move');
     const home = spawn(s, 'monastery', 1, 46); s.rules.buildings.monastery.garrison!.capacity = 0;
     order(s, monk, home); expect(monk.order.kind).toBe('move');
@@ -140,7 +141,7 @@ describe('Briton relic lifecycle', () => {
     for (let id = 699; id <= 702; id++) s.rules.civilizationBonuses.nodes[id] = {
       key: `automatic-${id}`, automatic: true, requiredTechs: [], requiredTechCount: 0, effects: [],
     };
-    activateAutomaticTechnologies(s); expect(s.players[1].researched).toEqual([]);
+    activateAutomaticTechnologies(s); expect(playerFor(s, 1).researched).toEqual([]);
   });
 });
 
@@ -163,7 +164,7 @@ describe('offered Briton monastery research outcomes', () => {
       expect(target.hp).toBe(0);
       expect(target.activity).toBe('dying');
       expect(target.convertedRules).toBeUndefined();
-      expect(s.players[2].population).toBe(0);
+      expect(playerFor(s, 2).population).toBe(0);
     }
   });
 

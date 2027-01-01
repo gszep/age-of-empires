@@ -8,6 +8,7 @@ import { SpriteResidency } from './sprite-residency';
 import { effectSample, EffectPlayer } from './effects';
 import { detectEffectTriggers, type ViewSnapshot } from './effect-triggers';
 import type { ParticleEffect, Atlas, ContentAssets, ImportedEntity } from './assets';
+import { playerFor } from '../sim/army-teams';
 
 const mockAtlas: Atlas = { image: 'test', size: [100, 100], framesInFile: 4,
   frames: Array.from({ length: 4 }, (_, i) => ({ x: i * 20, y: 0, w: 20, h: 30, cx: 3, cy: 7 })) };
@@ -161,7 +162,7 @@ describe('EffectPlayer', () => {
         return result.effects.map(e => e.type);
       };
       expect(sync(0)).toEqual([]);
-      game.players[1].gold = 100;
+      playerFor(game, 1).gold = 100;
       expect(applyCommand(game, { kind: 'research', player: 1, buildingId: building.id, tech: 'loom' }).ok).toBe(true);
       expect(sync(0)).toEqual(['start']);
       expect(sync(3)).toEqual([]); // No repeated start request will rescue a dropped loop.

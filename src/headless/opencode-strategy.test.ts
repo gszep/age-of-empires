@@ -7,6 +7,7 @@ import { OpenCodeClient, OpenCodeError } from './opencode-client';
 import { fakeOpenCodeTransport, hangingUntilAbort, promptObservation, stopCommandReply, textWire } from './opencode-fake';
 import { decodeObservedTerrain } from '../protocol/terrain';
 import type { StrategyInputMessage } from '../protocol/types';
+import { playerFor } from '../sim/army-teams';
 
 const state = createGame(73);
 const observation = observe(state, 1);
@@ -54,7 +55,7 @@ describe('OpenCode strategy', () => {
     visibleEnemy.position = { x: ownTc.position.x + 3, y: ownTc.position.y };
     visibleEnemy.order = { kind: 'move', target: { x: 0, y: 0 } };
     visibleEnemy.carrying = { kind: 'gold', amount: 7 };
-    game.players[2].gold = 987654321;
+    playerFor(game, 2).gold = 987654321;
     stepGame(game);
     const own = observe(game, 1);
     expect(own.entities.some(e => e.id === visibleEnemy.id)).toBe(true);

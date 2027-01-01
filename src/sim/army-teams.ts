@@ -21,23 +21,35 @@ export function hasSeat<V>(records: Readonly<SeatMap<V>>, seat: unknown): seat i
 
 /** Checked public lookup, including readonly snapshots and sparse UI maps. */
 export function seatValue<V>(records: Readonly<SeatMap<V>>, seat: PlayerId): V {
-  if (!hasSeat(records, seat)) throw new Error(`unknown player ${seat}`);
-  const value = records[seat];
-  if (value == null) throw new Error(`unknown player ${seat}`);
-  return value;
+  if (isSeat(seat) && Object.hasOwn(records, seat)) {
+    const value = records[seat];
+    if (value != null) return value;
+  }
+  throw new Error(`unknown player ${seat}`);
 }
 
 type SeatState = Pick<ReadonlyGameState, 'players' | 'visibility'>;
 
 /** For live inputs, require both halves of the seat before admitting an id. */
 export function isOccupied(state: SeatState, id: unknown): id is PlayerId {
-  return hasSeat(state.players, id) && state.players[id].id === id && hasSeat(state.visibility, id);
+  return hasSeat(state.players, id) && state.players[id]?.id === id && hasSeat(state.visibility, id);
+}
+
+/** Checked player lookup on both mutable GameState and ReadonlyGameState (#382). */
+export function playerFor<S extends Pick<ReadonlyGameState, 'players'>>(
+  state: S,
+  id: PlayerId,
+): NonNullable<S['players'][PlayerId]> {
+  return seatValue(state.players, id) as NonNullable<S['players'][PlayerId]>;
 }
 
 /** Bind the viewer before accessing a seat, including reveal-map mode. */
-export function visibilityFor(state: SeatState, id: PlayerId) {
+export function visibilityFor<S extends SeatState>(
+  state: S,
+  id: PlayerId,
+): NonNullable<S['visibility'][PlayerId]> {
   if (!isOccupied(state, id)) throw new Error(`unknown player ${id}`);
-  return state.visibility[id];
+  return state.visibility[id] as NonNullable<S['visibility'][PlayerId]>;
 }
 
 /**
@@ -98,9 +110,9 @@ export function assertSeatInvariant(state: Omit<GameState, 'rules'>, legacyOnly 
   };
   if (record(state.visibility, 'visibility').length !== seats.length) invalid('visibility');
   for (const seat of seats) {
-    if (state.players[seat].id !== seat) invalid(`players[${seat}].id`);
+    if (seatValue(state.players, seat).id !== seat) invalid(`players[${seat}].id`);
     if (!hasSeat(state.visibility, seat)) invalid(`visibility[${seat}]`);
-    const memory = state.visibility[seat].memory;
+    const memory = seatValue(state.visibility, seat).memory;
     record(memory, 'visibility.memory');
     for (const remembered of Object.values(memory)) owner(remembered?.owner, 'memory.owner', true);
   }
@@ -208,14 +220,12 @@ export function alliedSeats(state: Pick<GameState, 'players' | 'armies'>, player
  * Per-seat records for exactly the seats a match occupies — and no others.
  * Legacy games occupy 1 and 2 only, so their snapshots and checksums stay
  * byte-identical (no phantom seats are added); army matches occupy their
- * roster seats. The `Record` type cannot say "only these keys exist"
- * without making every legacy reader nullable, so this constructor is the
- * single place asserting initialized internal entries. The sparse boundary
- * type is SeatMap<V>; use seatValue/hasSeat for untrusted ids. This constructor
- * rejects invalid/duplicate ids but does not validate roster/team semantics.
+ * roster seats. Returns sparse `SeatMap<V>` (#382); callers read through
+ * `playerFor`/`visibilityFor`/`seatValue`/`hasSeat`. Rejects invalid/duplicate
+ * ids but does not validate roster/team semantics.
  */
-export function seatRecords<S extends PlayerId, V>(seats: readonly S[], of: (seat: S) => V): Record<PlayerId, V> {
-  const records = {} as Record<PlayerId, V>;
+export function seatRecords<S extends PlayerId, V>(seats: readonly S[], of: (seat: S) => V): SeatMap<V> {
+  const records: SeatMap<V> = {};
   for (const seat of seats) {
     if (!isSeat(seat) || Object.hasOwn(records, seat)) throw new Error('invalid or duplicate seat');
     const value = of(seat);

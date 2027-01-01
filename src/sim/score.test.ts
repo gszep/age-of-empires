@@ -12,6 +12,7 @@ import { validateObservation } from '../protocol/validate';
 import { replayRecord, runMatch } from '../headless/runner';
 import { MATCH_FORMAT_VERSION } from '../protocol/types';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture() {
   const rules = structuredClone(FALLBACK_RULES);
@@ -23,9 +24,9 @@ function fixture() {
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
   state.terrain.fill(0); state.elevation.fill(0);
   for (const id of [1, 2] as const) {
-    Object.assign(state.players[id], { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
+    Object.assign(playerFor(state, id), { food: 2000, wood: 2000, gold: 2000, stone: 2000 });
     // Hold exploration fixed except in its dedicated command-driven test.
-    state.visibility[id].explored.fill(1);
+    visibilityFor(state, id).explored.fill(1);
   }
   return state;
 }
@@ -90,7 +91,7 @@ describe('manual-derived public score (#139)', () => {
       until(s, () => s.tick === expected.tick);
       expect(checksumState(s)).toBe(expected.hash);
     }
-    expect(s.players[1].scoreSpentOnResearch).toBeUndefined();
+    expect(playerFor(s, 1).scoreSpentOnResearch).toBeUndefined();
     const { record } = await runMatch({ version: 4, seed: 139, maxTimeSeconds: 5 }, {
       1: { decide: ({ observation }) => observation.time === 0 ? commands : [] }, 2: { decide: () => [] },
     }, rules);
@@ -101,8 +102,8 @@ describe('manual-derived public score (#139)', () => {
     expect(replay.ok).toBe(true);
     expect(replay.checked).toBeGreaterThan(0);
     expect(replay.checked).toBe(record.checksums.length);
-    expect(replayed!.players[1].researched).toContain('loom');
-    expect(replayed!.players[1].scoreSpentOnResearch).toBe(resourceValue(rules.technologies.loom.cost));
+    expect(playerFor(replayed!, 1).researched).toContain('loom');
+    expect(playerFor(replayed!, 1).scoreSpentOnResearch).toBe(resourceValue(rules.technologies.loom.cost));
     expect(tc(replayed!).training).toBeUndefined();
     const villagers = replayed!.entities.filter(e => e.owner === 1 && e.kind === 'villager');
     expect(villagers).toHaveLength(4);
@@ -112,8 +113,8 @@ describe('manual-derived public score (#139)', () => {
   });
   it('values stockpile at 0.1, absent counters at zero, without mutating legacy JSON', () => {
     const s = fixture(); s.entities = [];
-    s.visibility[1].explored.fill(0);
-    Object.assign(s.players[1], { food: 123, wood: 200, gold: 300, stone: 400 });
+    visibilityFor(s, 1).explored.fill(0);
+    Object.assign(playerFor(s, 1), { food: 123, wood: 200, gold: 300, stone: 400 });
     const before = checksumState(s);
     expect(score(s)).toEqual({ economy: 102.3, military: 0, technology: 0, society: 0, total: 102 });
     expect(checksumState(s)).toBe(before);
@@ -126,10 +127,10 @@ describe('manual-derived public score (#139)', () => {
       requiresAge: 0, researchSeconds: .1, cost: { food: 0, wood: 0, gold: 0, stone: 0 },
       effects: [{ unit: 'villager', attribute: 'foodCost', operation: 'multiply', amount: .5 }] };
     command(s, { kind: 'research', player: 1, buildingId: tc(s).id, tech: 'fixture-discount' });
-    until(s, () => s.players[1].researched.includes('fixture-discount'));
-    const before = score(s).economy, id = s.nextId, food = s.players[1].food;
+    until(s, () => playerFor(s, 1).researched.includes('fixture-discount'));
+    const before = score(s).economy, id = s.nextId, food = playerFor(s, 1).food;
     command(s, { kind: 'train', player: 1, buildingId: tc(s).id, unit: 'villager' });
-    const paid = food - s.players[1].food;
+    const paid = food - playerFor(s, 1).food;
     expect(paid).toBe(25);
     expect(score(s).economy).toBeCloseTo(before - paid * .1);
     until(s, () => s.entities.some(e => e.id === id));
@@ -141,9 +142,9 @@ describe('manual-derived public score (#139)', () => {
   });
 
   it.each(['house', 'castle', 'wonder'] as const)('credits a completed %s in the sourced column, then removes it on Delete', kind => {
-    const s = fixture(); s.players[1].age = 3;
-    const before = score(s), purse = resourceValue(s.players[1]);
-    const site = build(s, kind), paid = purse - resourceValue(s.players[1]);
+    const s = fixture(); playerFor(s, 1).age = 3;
+    const before = score(s), purse = resourceValue(playerFor(s, 1));
+    const site = build(s, kind), paid = purse - resourceValue(playerFor(s, 1));
     expect(site.scorePaidCost).toBe(paid);
     expect(assetScore(s, site)).toBe(0);
     until(s, () => site.buildProgress === undefined);
@@ -156,24 +157,24 @@ describe('manual-derived public score (#139)', () => {
   });
 
   it('research credits raw paid cost once, including a JSON resume with queued work', () => {
-    const s = fixture(), before = score(s), purse = resourceValue(s.players[1]);
+    const s = fixture(), before = score(s), purse = resourceValue(playerFor(s, 1));
     command(s, { kind: 'research', player: 1, buildingId: tc(s).id, tech: 'loom' });
-    const paid = purse - resourceValue(s.players[1]);
+    const paid = purse - resourceValue(playerFor(s, 1));
     expect(score(s).technology).toBe(before.technology);
     const clone: GameState = JSON.parse(JSON.stringify(s));
-    until(s, () => s.players[1].researched.includes('loom'));
-    until(clone, () => clone.players[1].researched.includes('loom'));
+    until(s, () => playerFor(s, 1).researched.includes('loom'));
+    until(clone, () => playerFor(clone, 1).researched.includes('loom'));
     expect(score(s).technology).toBeCloseTo(before.technology + paid * .2);
     expect(score(s).economy).toBeCloseTo(before.economy - paid * .1);
-    expect(s.players[1].scoreSpentOnResearch).toBe(paid);
+    expect(playerFor(s, 1).scoreSpentOnResearch).toBe(paid);
     expect(score(clone)).toEqual(score(s));
     expect(synchronizationHash(clone)).toBe(synchronizationHash(s));
     const changed: GameState = JSON.parse(JSON.stringify(s));
-    changed.players[1].scoreSpentOnResearch!++;
+    playerFor(changed, 1).scoreSpentOnResearch!++;
     expect(synchronizationHash(changed)).not.toBe(synchronizationHash(s));
     stepGame(s); stepGame(clone);
     expect(synchronizationHash(clone)).toBe(synchronizationHash(s));
-    expect(s.players[1].scoreSpentOnResearch).toBe(paid);
+    expect(playerFor(s, 1).scoreSpentOnResearch).toBe(paid);
   });
 
   it('active and waiting unit/research cancels refund without production score', () => {
@@ -187,7 +188,7 @@ describe('manual-derived public score (#139)', () => {
     }
     stepGame(s);
     expect(score(s)).toEqual(before);
-    expect(s.players[1].scoreSpentOnResearch).toBeUndefined();
+    expect(playerFor(s, 1).scoreSpentOnResearch).toBeUndefined();
     expect(applyCommand(s, { kind: 'cancel-research', player: 1, buildingId: tc(s).id }).ok).toBe(false);
     expect(score(s)).toEqual(before);
   });
@@ -237,11 +238,11 @@ describe('manual-derived public score (#139)', () => {
 
   it('movement explores permanently for 10 points per percent in Technology, including JSON/public totals', () => {
     const s = fixture(), scout = spawn(s, 'scout-cavalry', 1, 40.5, 40.5);
-    s.visibility[1].explored.fill(0); updateVisibility(s);
+    visibilityFor(s, 1).explored.fill(0); updateVisibility(s);
     const before = score(s).technology;
     command(s, { kind: 'order', player: 1, entityIds: [scout.id], target: { x: 48.5, y: 40.5 } });
     until(s, () => scout.position.x > 47);
-    const explored = s.visibility[1].explored.reduce((n, v) => n + v, 0);
+    const explored = visibilityFor(s, 1).explored.reduce((n, v) => n + v, 0);
     expect(score(s).technology).toBeGreaterThan(before);
     expect(score(s).technology).toBe(explored * 1000 / (s.width * s.height));
     const beforeRead = synchronizationHash(s);
@@ -271,12 +272,12 @@ describe('manual-derived public score (#139)', () => {
   it('research uses the paid discount even if the current quote changes before completion', () => {
     const s = fixture();
     s.rules.playerAttributes = { ...s.rules.playerAttributes, researchCostMod: .5 };
-    const before = score(s), purse = resourceValue(s.players[1]);
+    const before = score(s), purse = resourceValue(playerFor(s, 1));
     command(s, { kind: 'research', player: 1, buildingId: tc(s).id, tech: 'loom' });
-    const paid = purse - resourceValue(s.players[1]);
+    const paid = purse - resourceValue(playerFor(s, 1));
     expect(paid).toBe(25);
     s.rules.playerAttributes.researchCostMod = 1;
-    until(s, () => s.players[1].researched.includes('loom'));
+    until(s, () => playerFor(s, 1).researched.includes('loom'));
     expect(score(s).technology - before.technology).toBe(5);
   });
 

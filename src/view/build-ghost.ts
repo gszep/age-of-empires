@@ -4,6 +4,7 @@
  */
 import { placementLegal, shortfall } from '../sim/game';
 import { buildingLimitReached, buildingRulesFor } from '../sim/rules';
+import { playerFor } from '../sim/army-teams';
 import { describeBuildingPrerequisites } from './command-help';
 import { displayName } from './names';
 import type { BuildingKind, GameState, PlayerId, Point, ResourceKind } from '../sim/types';
@@ -67,7 +68,7 @@ export function evaluateWallDragPreview(
   tiles: readonly Point[],
 ): WallDragTileStatus[] {
   const cost = buildingRulesFor(state, owner, kind).cost;
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   const remaining: Record<ResourceKind, number> = {
     food: player.food,
     wood: player.wood,

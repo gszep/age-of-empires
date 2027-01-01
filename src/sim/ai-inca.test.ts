@@ -5,6 +5,7 @@ import { observe } from './observe';
 import { updateVisibility } from './visibility';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS, type ContentManifest } from './data';
 import type { BuildingKind, Command, Entity, GameState } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const sides = { 1: 'incas', 2: 'britons' } as const;
 const camps = ['mill', 'lumber-camp', 'mining-camp'];
@@ -93,7 +94,7 @@ describe('Inca AI public-command outcomes', () => {
       expect(scout).toBeDefined();
       expect(state.entities.filter(e => e.owner === 2 && e.kind === 'scout-cavalry')).toHaveLength(1);
       const producer = building(state, kind === 'dat-unit-879' ? 'castle' : 'archery-range', 50, 60);
-      state.players[1].age = 2;
+      playerFor(state, 1).age = 2;
       expect(applyCommand(state, { kind: 'train', player: 1, buildingId: producer.id, unit: kind }).ok).toBe(true);
       for (let tick = 0; tick < 35 / TICK_SECONDS; tick++) stepGame(state);
       const troops = state.entities.filter(e => e.owner === 1 && e.kind === kind);
@@ -104,10 +105,10 @@ describe('Inca AI public-command outcomes', () => {
       expect(exploration).toHaveLength(1);
       expect(exploration[0]).not.toHaveProperty('targetId');
       expect(commands.some(c => c.kind === 'order' && c.entityIds.includes(troops[0].id))).toBe(false);
-      const explored = state.visibility[1].explored.filter(Boolean).length;
+      const explored = visibilityFor(state, 1).explored.filter(Boolean).length;
       expect(applyCommand(state, exploration[0]).ok).toBe(true);
       for (let tick = 0; tick < 20 / TICK_SECONDS; tick++) stepGame(state);
-      expect(state.visibility[1].explored.filter(Boolean).length).toBeGreaterThan(explored);
+      expect(visibilityFor(state, 1).explored.filter(Boolean).length).toBeGreaterThan(explored);
     });
 
   it('(b) builds a Settlement and Barracks, banks wood/gold and trains military in five game minutes', () => {
@@ -136,16 +137,16 @@ describe('Inca AI public-command outcomes', () => {
         else if (command.kind === 'train' && command.unit !== 'villager') trained.push(command.unit);
       }
       // Only tick-time income, never initial stock or command-time refunds.
-      const before = { wood: state.players[1].wood, gold: state.players[1].gold };
+      const before = { wood: playerFor(state, 1).wood, gold: playerFor(state, 1).gold };
       const loads = state.entities.filter(e => e.owner === 1 && e.kind === 'villager'
         && (e.carrying?.kind === 'wood' || e.carrying?.kind === 'gold'))
         .map(worker => ({ worker, cargo: { ...worker.carrying! } }));
       stepGame(state);
-      for (const r of ['wood', 'gold'] as const) banked[r] += Math.max(0, state.players[1][r] - before[r]);
+      for (const r of ['wood', 'gold'] as const) banked[r] += Math.max(0, playerFor(state, 1)[r] - before[r]);
       for (const resource of ['wood', 'gold'] as const) {
         const deposited = loads.filter(({ worker, cargo }) => cargo.kind === resource && !worker.carrying);
         // Every cleared load must reach the stockpile on this exact tick.
-        expect(state.players[1][resource] - before[resource])
+        expect(playerFor(state, 1)[resource] - before[resource])
           .toBe(deposited.reduce((sum, { cargo }) => sum + cargo.amount, 0));
         for (const { worker, cargo } of deposited) {
           const near = (site: Entity) => Math.hypot(worker.position.x - site.position.x,
@@ -158,8 +159,8 @@ describe('Inca AI public-command outcomes', () => {
         }
       }
     }
-    const outcome = { banked, settlementBanked, builds, trained, rejected, age: state.players[1].age,
-      food: state.players[1].food, wood: state.players[1].wood };
+    const outcome = { banked, settlementBanked, builds, trained, rejected, age: playerFor(state, 1).age,
+      food: playerFor(state, 1).food, wood: playerFor(state, 1).wood };
     expect(builds.filter(kind => camps.includes(kind))).toEqual([]);
     for (const kind of ['settlement', 'barracks']) {
       expect(state.entities.some(e => e.owner === 1 && e.kind === kind && !e.dead
@@ -211,7 +212,7 @@ describe('Inca AI public-command outcomes', () => {
       }
       expect(state.entities.filter(e => e.owner === 1 && e.kind === 'dat-unit-2550'))
         .toHaveLength(hasRecruit ? 2 : 1);
-      Object.assign(state.players[1], { food, wood: 0, gold: 25, researched: ['loom'] });
+      Object.assign(playerFor(state, 1), { food, wood: 0, gold: 25, researched: ['loom'] });
       const commands = decide(state);
       const age = commands.find(c => c.kind === 'research' && c.tech === 'feudal-age');
       const recruit = commands.find(c => c.kind === 'train' && c.buildingId === barracks.id);
@@ -221,10 +222,10 @@ describe('Inca AI public-command outcomes', () => {
       expect(!!recruit).toBe(!hasRecruit && food < 500);
       if (age) {
         expect(applyCommand(state, age).ok).toBe(true);
-        expect(state.players[1].food).toBe(0); // affordable age takes precedence
+        expect(playerFor(state, 1).food).toBe(0); // affordable age takes precedence
       } else if (recruit) {
         expect(applyCommand(state, recruit).ok).toBe(true);
-        expect(state.players[1].food).toBe(food - 50);
+        expect(playerFor(state, 1).food).toBe(food - 50);
       }
     }
   });
@@ -234,7 +235,7 @@ describe('Inca AI public-command outcomes', () => {
     const scout = state.entities.find(e => e.owner === 1 && e.kind === 'dat-unit-2550')!;
     const barracks = building(state, 'barracks', 50, 60);
     building(state, 'house', 50, 66);
-    Object.assign(state.players[1], { age: 1, food: 1000, gold: 1000, researched: ['loom', 'feudal-age'] });
+    Object.assign(playerFor(state, 1), { age: 1, food: 1000, gold: 1000, researched: ['loom', 'feudal-age'] });
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: barracks.id, tech: 'champi-runner' }).ok).toBe(true);
     for (let tick = 0; tick <= 40 / TICK_SECONDS; tick++) stepGame(state);
     expect(scout.kind).toBe('dat-unit-2588');
@@ -266,18 +267,18 @@ describe('Inca AI public-command outcomes', () => {
       building: 'settlement', target: { x: 50, y: 60 } }).ok).toBe(true);
     const settlement = state.entities.find(e => e.owner === 1 && e.kind === 'settlement')!;
     const research: Command = { kind: 'research', player: 1, buildingId: settlement.id, tech: 'double-bit-axe' };
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     expect(applyCommand(state, research).ok).toBe(false); // unfinished venue
     for (let tick = 0; tick < 60 / TICK_SECONDS && settlement.buildProgress !== undefined; tick++) stepGame(state);
     expect(settlement.buildProgress).toBeUndefined();
-    const before = { food: state.players[1].food, wood: state.players[1].wood };
+    const before = { food: playerFor(state, 1).food, wood: playerFor(state, 1).wood };
     expect(applyCommand(state, research).ok).toBe(true);
-    expect(state.players[1].food).toBe(before.food - 100);
-    expect(state.players[1].wood).toBe(before.wood - 50);
+    expect(playerFor(state, 1).food).toBe(before.food - 100);
+    expect(playerFor(state, 1).wood).toBe(before.wood - 50);
     expect(settlement.researching?.tech).toBe('double-bit-axe');
     for (let tick = 0; tick <= 25 / TICK_SECONDS; tick++) stepGame(state);
-    expect(state.players[1].researched).toContain('double-bit-axe');
-    expect(state.players[2].researched).not.toContain('double-bit-axe');
+    expect(playerFor(state, 1).researched).toContain('double-bit-axe');
+    expect(playerFor(state, 2).researched).not.toContain('double-bit-axe');
     expect(settlement.researching).toBeUndefined();
   });
 
@@ -295,15 +296,15 @@ describe('Inca AI public-command outcomes', () => {
     // Feudal, with the axe's own price and nothing before it on the list: the
     // DAT names the Inca Settlement2556 as the economy venue, so that is where
     // the strategy buys it. No barracks stands, so no military wood reserve.
-    Object.assign(state.players[1], { age: 1, food: 200, wood: 200, gold: 0 });
-    state.players[1].researched = ['loom', 'feudal-age'];
+    Object.assign(playerFor(state, 1), { age: 1, food: 200, wood: 200, gold: 0 });
+    playerFor(state, 1).researched = ['loom', 'feudal-age'];
     const research = decide(state).find(c => c.kind === 'research' && c.tech === 'double-bit-axe');
     expect(research).toEqual({ kind: 'research', player: 1, buildingId: settlement.id,
       tech: 'double-bit-axe' });
-    const before = { food: state.players[1].food, wood: state.players[1].wood };
+    const before = { food: playerFor(state, 1).food, wood: playerFor(state, 1).wood };
     expect(applyCommand(state, research!).ok).toBe(true);
-    expect(state.players[1].food).toBe(before.food - 100);
-    expect(state.players[1].wood).toBe(before.wood - 50);
+    expect(playerFor(state, 1).food).toBe(before.food - 100);
+    expect(playerFor(state, 1).wood).toBe(before.wood - 50);
   });
 
   it('(e) emits reseed command at a completed Settlement when autoReseedFarms is unset (#321)', () => {
@@ -319,13 +320,13 @@ describe('Inca AI public-command outcomes', () => {
     // Settlement is completed: reseed command is issued.
     for (let tick = 0; tick < 60 / TICK_SECONDS && settlement.buildProgress !== undefined; tick++) stepGame(state);
     expect(settlement.buildProgress).toBeUndefined();
-    expect(state.players[1].autoReseedFarms).toBeFalsy();
+    expect(playerFor(state, 1).autoReseedFarms).toBeFalsy();
     commands = decide(state);
     const reseed = commands.find(c => c.kind === 'reseed');
     expect(reseed).toEqual({ kind: 'reseed', player: 1, buildingId: settlement.id, enabled: true });
     // Once applied, toggle stays on and no second command is emitted.
     expect(applyCommand(state, reseed!)).toEqual({ ok: true });
-    expect(state.players[1].autoReseedFarms).toBe(true);
+    expect(playerFor(state, 1).autoReseedFarms).toBe(true);
     commands = decide(state);
     expect(commands.filter(c => c.kind === 'reseed')).toHaveLength(0);
   });

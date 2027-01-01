@@ -2,6 +2,7 @@
 import { FALLBACK_RULES } from './data';
 import { activateAutomaticTechnologies, applyCommand, createGame, stepGame } from './game';
 import { updateVisibility } from './visibility';
+import { playerFor, visibilityFor } from './army-teams';
 
 export function gothicCeilingFixture(populationLimit?: number) {
   const rules = structuredClone(FALLBACK_RULES);
@@ -20,7 +21,7 @@ export function gothicCeilingFixture(populationLimit?: number) {
   rules.civilizations = { goths };
   const state = createGame(281, rules, { 1: 'goths', 2: rules.civilization.key },
     'arabia', 'random-map', populationLimit);
-  const imperial = () => { state.players[1].age = 3; activateAutomaticTechnologies(state); };
+  const imperial = () => { playerFor(state, 1).age = 3; activateAutomaticTechnologies(state); };
   return { state, imperial };
 }
 
@@ -36,12 +37,12 @@ export function publicWonderFixture(enabled = true) {
   // Owner scouts the whole footprint normally; enemy has never explored it.
   worker.position = { x: 24, y: 20 };
   for (const p of [1, 2] as const) {
-    state.visibility[p].explored.fill(0);
-    state.visibility[p].visible.fill(0);
-    state.visibility[p].memory = {};
+    visibilityFor(state, p).explored.fill(0);
+    visibilityFor(state, p).visible.fill(0);
+    visibilityFor(state, p).memory = {};
   }
   updateVisibility(state);
-  Object.assign(state.players[1], { age: 3, wood: 10000, gold: 10000, stone: 10000 });
+  Object.assign(playerFor(state, 1), { age: 3, wood: 10000, gold: 10000, stone: 10000 });
   const result = applyCommand(state, { kind: 'build', player: 1, builderIds: [worker.id],
     building: 'wonder', target: { x: 26.5, y: 20.5 } });
   if (!result.ok) throw new Error(`Wonder fixture: ${result.reason}`);

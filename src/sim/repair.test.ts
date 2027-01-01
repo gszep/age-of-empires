@@ -4,6 +4,7 @@ import { FALLBACK_RULES, TICKS_PER_SECOND, rulesFromManifest, type ContentManife
 import { applyCommand, createGame, isRepairable, placementLegal, repairRateFor, stepGame } from './game';
 import { checksumState } from './checksum';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const MANIFEST_PATH = 'public/imported/aoe2/manifest.json';
 const importedRules: GameRules | undefined = existsSync(MANIFEST_PATH)
@@ -73,7 +74,7 @@ describe('repair', () => {
     const villager = villagerOf(state);
     const house = place(state, 'house');
     house.hp = 50;
-    const woodBefore = state.players[1].wood;
+    const woodBefore = playerFor(state, 1).wood;
     expect(order(state, villager, house).ok).toBe(true);
     expect(villager.order).toEqual({ kind: 'repair', targetId: house.id });
     // Walk there, then measure the mending over ten seconds of work.
@@ -86,11 +87,11 @@ describe('repair', () => {
     // The price: half the house's cost over its hit points, charged whole.
     const cost = state.rules.buildings.house.cost.wood;
     const restored = house.hp - 50;
-    expect(woodBefore - state.players[1].wood).toBe(Math.floor(restored * cost * 0.5 / house.maxHp));
+    expect(woodBefore - playerFor(state, 1).wood).toBe(Math.floor(restored * cost * 0.5 / house.maxHp));
     run(state, 60 * TICKS_PER_SECOND);
     expect(house.hp).toBe(house.maxHp);
     expect(villager.order.kind).toBe('idle');
-    expect(woodBefore - state.players[1].wood).toBe(Math.floor((house.maxHp - 50) * cost * 0.5 / house.maxHp));
+    expect(woodBefore - playerFor(state, 1).wood).toBe(Math.floor((house.maxHp - 50) * cost * 0.5 / house.maxHp));
   });
 
   it('mends a siege engine at a quarter of the rate, and nothing else of its own', () => {
@@ -139,14 +140,14 @@ describe('repair', () => {
     const villager = villagerOf(state);
     const house = place(state, 'house');
     house.hp = 1;
-    state.players[1].wood = 0;
+    playerFor(state, 1).wood = 0;
     order(state, villager, house);
     run(state, 30 * TICKS_PER_SECOND);
     // The first whole unit of wood fell due within a few hit points and
     // could not be paid, so the work stopped there.
     expect(house.hp).toBeLessThan(house.maxHp / 4);
     expect(villager.order.kind).toBe('idle');
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
   });
 
   it('replays identically through a repair', () => {
@@ -186,16 +187,16 @@ describe('repair', () => {
           kind: 'research', player: 1, buildingId: tc.id, tech: 'repair-fixture',
         }).ok).toBe(true);
         run(state, 4);
-        expect(state.players[1].researched.includes('repair-fixture')).toBe(research);
-        expect(state.players[2].researched).not.toContain('repair-fixture');
+        expect(playerFor(state, 1).researched.includes('repair-fixture')).toBe(research);
+        expect(playerFor(state, 2).researched).not.toContain('repair-fixture');
         const bills = [];
         for (const owner of [1, 2] as const) {
           const worker = state.entities.find(e => e.owner === owner && e.kind === 'villager')!;
           const target = kind === 'house' ? place(state, kind, owner)
             : spawn(state, kind, owner, { x: worker.position.x + 1, y: worker.position.y });
           target.hp = 1;
-          state.players[owner].wood = 1000;
-          state.players[owner].gold = 1000;
+          playerFor(state, owner).wood = 1000;
+          playerFor(state, owner).gold = 1000;
           expect(applyCommand(state, {
             kind: 'order', player: owner, entityIds: [worker.id], target: target.position, targetId: target.id,
           }).ok).toBe(true);
@@ -203,7 +204,7 @@ describe('repair', () => {
           expect(target.hp).toBe(target.maxHp);
           const price = kind === 'house' ? rules.buildings.house.cost : rules.units[kind].cost;
           const fraction = research && owner === 1 ? (kind === 'house' ? 0.25 : 0) : 0.5;
-          const bill = { wood: 1000 - state.players[owner].wood, gold: 1000 - state.players[owner].gold };
+          const bill = { wood: 1000 - playerFor(state, owner).wood, gold: 1000 - playerFor(state, owner).gold };
           for (const resource of ['wood', 'gold'] as const) {
             expect(bill[resource]).toBe(Math.floor((target.maxHp - 1) * price[resource] * fraction / target.maxHp));
           }

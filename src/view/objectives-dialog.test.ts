@@ -4,6 +4,7 @@ import { createGame } from '../sim/game';
 import { WONDER_YEAR_TICKS } from '../sim/wonder';
 import { buildObjectivesBriefing, historicalBriefingFor } from './objectives-dialog';
 import type { GameState, PlayerId } from '../sim/types';
+import { visibilityFor } from '../sim/army-teams';
 
 function addWonderCountdown(state: GameState, owner: PlayerId, ticks: number) {
   const entity = structuredClone(state.entities.find(e => e.kind === 'town-center' && e.owner === owner)!);
@@ -100,8 +101,8 @@ describe('objectives & historical briefing model', () => {
     for (const e of state.entities) {
       if (e.kind === 'relic') {
         const tile = Math.floor(e.position.y) * state.width + Math.floor(e.position.x);
-        state.visibility[1].explored[tile] = 0;
-        state.visibility[1].visible[tile] = 0;
+        visibilityFor(state, 1).explored[tile] = 0;
+        visibilityFor(state, 1).visible[tile] = 0;
       }
     }
     const enemyTc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
@@ -113,7 +114,7 @@ describe('objectives & historical briefing model', () => {
 
     // Exploring a relic tile reveals the Relics objective row cleanly.
     const tile = Math.floor(relic.position.y) * state.width + Math.floor(relic.position.x);
-    state.visibility[1].explored[tile] = 1;
+    visibilityFor(state, 1).explored[tile] = 1;
     const revealed = buildObjectivesBriefing(state, 1, { map: 'arabia' });
     expect(revealed.conditions.some(c => c.id === 'relics')).toBe(true);
   });

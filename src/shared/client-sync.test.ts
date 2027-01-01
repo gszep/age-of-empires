@@ -5,6 +5,7 @@ import type { Command, GameState } from '../sim/types';
 import { SharedClient } from './client';
 import { synchronizationHash } from './checksum';
 import { SHARED_VERSION, type HostMessage, type MatchSettings } from './protocol';
+import { playerFor } from '../sim/army-teams';
 
 /** Exercise the client's real message handling and playback across JSON, with
  * only browser scheduling/socket transport replaced by controlled fixtures. */
@@ -80,7 +81,7 @@ it('captures divergence before clearing queued ticks and retains it through reco
   const host = createGame(123);
   const setup: MatchSetup = { map: 'arabia', seed: 123, civilizations: { 1: 'britons', 2: 'inca' } };
   const { client, socket } = await join(host, setup);
-  client.state.players[2].wood++;
+  playerFor(client.state, 2).wood++;
   const divergent = JSON.parse(JSON.stringify(client.state)) as GameState;
   stepGame(divergent);
   stepGame(host);
@@ -116,7 +117,7 @@ it('captures divergence before clearing queued ticks and retains it through reco
 it('keeps original context across a new match and replaces only on another checksum mismatch', async () => {
   const host = createGame(123);
   const { client, socket } = await join(host);
-  client.state.players[2].wood++;
+  playerFor(client.state, 2).wood++;
   socket.receive(tick(host));
   await vi.advanceTimersByTimeAsync(150);
   const original = structuredClone(client.stats.lastChecksumMismatch);
@@ -130,7 +131,7 @@ it('keeps original context across a new match and replaces only on another check
   expect(client.stats.lastChecksumMismatch).toEqual(original);
 
   socket.receive({ type: 'snapshot', state: nextHost, settings: nextSettings });
-  client.state.players[2].wood++;
+  playerFor(client.state, 2).wood++;
   socket.receive(tick(nextHost, [], nextSettings));
   await vi.advanceTimersByTimeAsync(150);
   expect(client.stats.lastChecksumMismatch).toMatchObject({ matchSeed: nextHost.matchSeed, generation: 8, hostTick: 1, localTick: 1 });

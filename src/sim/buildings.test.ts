@@ -10,6 +10,7 @@ import { gateArtKey, wallShape, WALL_RUN_X } from '../view/sprites';
 import { synchronizationHash } from '../shared/checksum';
 import { researchCostFor } from './technologies';
 import type { BuildingKind, Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 const manifestPath = 'public/imported/aoe2/manifest.json';
 const manifest: ContentManifest | undefined = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : undefined;
@@ -28,7 +29,7 @@ function fixture(source: GameRules): GameState {
   const state = createGame(126, rules);
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const id of [1, 2] as const) Object.assign(state.players[id], { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
+  for (const id of [1, 2] as const) Object.assign(playerFor(state, id), { food: 9000, wood: 9000, gold: 9000, stone: 9000 });
   for (const [i, kind] of (['mill', 'barracks', 'blacksmith', 'market', 'castle'] as BuildingKind[]).entries()) {
     const b = buildingRulesFor(state, 1, kind);
     state.entities.push({ id: state.nextId++, kind, owner: 1, position: { x: 60 + i * 6, y: 20 },
@@ -56,29 +57,29 @@ function research(state: GameState, tech: string, building?: Entity) {
   activateAutomaticTechnologies(state);
   const producer = building ?? state.entities.find(e => e.owner === 1 && e.kind === state.rules.technologies[tech].researchedAt)!;
   expect(applyCommand(state, { kind: 'research', player: 1, buildingId: producer.id, tech })).toEqual({ ok: true });
-  until(state, () => state.players[1].researched.includes(tech));
+  until(state, () => playerFor(state, 1).researched.includes(tech));
 }
 
 describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) => {
   const available = (kind: BuildingKind) => !source.civilization.unavailable.buildings.includes(
     source.buildings[kind].availabilityId ?? source.buildings[kind].datId ?? -1);
   it.skipIf(!available('stone-wall') || !source.technologies['fortified-wall'])('pays for stone defences, upgrades existing and new gates/walls, and exposes only current build buttons', () => {
-    const state = fixture(source); state.players[1].age = 2;
+    const state = fixture(source); playerFor(state, 1).age = 2;
     const university = build(state, 'university', 30, 30);
-    const before = state.players[1].stone;
+    const before = playerFor(state, 1).stone;
     // The player's effective price: Inca tech 519 discounts wall/gate stone.
     const price = buildingRulesFor(state, 1, 'stone-wall').cost.stone + buildingRulesFor(state, 1, 'stone-gate').cost.stone;
     expect(price).toBe(_key === 'incas' ? 30 : 35);
     const wall = build(state, 'stone-wall');
     const gate = build(state, 'stone-gate', 44, 40.5);
-    expect(before - state.players[1].stone).toBe(price);
+    expect(before - playerFor(state, 1).stone).toBe(price);
     gate.hp -= 20; wall.hp -= 10;
     const denied = { kind: 'build' as const, player: 1 as const, builderIds: [], building: 'fortified-wall' as const, target: { x: 50.5, y: 40.5 } };
     expect(applyCommand(state, denied).ok).toBe(false);
-    const food = state.players[1].food;
+    const food = playerFor(state, 1).food;
     const researchFood = researchCostFor(state, 1, 'fortified-wall').food;
     research(state, 'fortified-wall', university);
-    expect(food - state.players[1].food).toBe(researchFood);
+    expect(food - playerFor(state, 1).food).toBe(researchFood);
     expect(wall.kind).toBe('fortified-wall'); expect(wall.hp).toBe(wall.maxHp - 10);
     expect(gate.kind).toBe('fortified-gate'); expect(gate.hp).toBe(gate.maxHp - 20);
     expect(gate.footprint).toEqual({ x: 2, y: .5 });
@@ -87,14 +88,14 @@ describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) =
     expect(fresh.maxHp).toBe(gate.maxHp);
     expect(gateArtKey(fresh)).toBe('fortified-gate-y');
     expect(applyCommand(state, { ...denied, building: 'stone-wall' }).ok).toBe(false);
-    const menu = buildMenu(state.rules, 2, 'military', state.players[1].researched);
+    const menu = buildMenu(state.rules, 2, 'military', playerFor(state, 1).researched);
     expect(menu).toContain('fortified-wall'); expect(menu).not.toContain('stone-wall');
     expect(menu).toContain('fortified-gate'); expect(menu).not.toContain('stone-gate');
     expect(validateObservation(JSON.parse(JSON.stringify(observe(state, 1))))).toBe(true);
   });
 
   it.skipIf(!available('stone-gate'))('keeps end posts solid while the open doorway is shared', () => {
-    const state = fixture(source); state.players[1].age = 1;
+    const state = fixture(source); playerFor(state, 1).age = 1;
     const gate = build(state, 'stone-gate', 40, 40.5);
     gate.gateState = 'open';
     const own = buildNavGrid(state, undefined, 1), enemy = buildNavGrid(state, undefined, 2);
@@ -111,7 +112,7 @@ describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) =
   });
 
   it.skipIf(!source.technologies['guard-tower'])('promotes an occupied tower without losing the passenger, then hits harder and builds the new tier', () => {
-    const state = fixture(source); state.players[1].age = 2;
+    const state = fixture(source); playerFor(state, 1).age = 2;
     const university = build(state, 'university', 30, 30), tower = build(state, 'watch-tower');
     const worker = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
     expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [worker.id], target: tower.position, targetId: tower.id }).ok).toBe(true);
@@ -128,11 +129,11 @@ describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) =
     expect(1000 - victim.hp).toBe(7);
     const fresh = build(state, 'guard-tower', 50.5, 50.5);
     expect(fresh.maxHp).toBe(tower.maxHp);
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     if (state.rules.technologies.keep) {
       research(state, 'keep', university);
       expect(tower.kind).toBe('keep'); expect(fresh.kind).toBe('keep');
-      expect(buildMenu(state.rules, 3, 'military', state.players[1].researched)).toContain('keep');
+      expect(buildMenu(state.rules, 3, 'military', playerFor(state, 1).researched)).toContain('keep');
     } else {
       expect(applyCommand(state, { kind: 'research', player: 1, buildingId: university.id, tech: 'keep' }).ok).toBe(false);
       expect(tower.kind).toBe('guard-tower');
@@ -190,31 +191,31 @@ describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) =
   });
 
   it.skipIf(!available('stone-wall') || !source.technologies['fortified-wall'])('updates an unfinished building proportionally and rejects malformed kinds without payment', () => {
-    const state = fixture(source); state.players[1].age = 2;
+    const state = fixture(source); playerFor(state, 1).age = 2;
     const university = build(state, 'university', 30, 30), site = build(state, 'stone-wall');
     site.buildProgress = .25; site.hp = site.maxHp * .25 - 5;
     for (const unit of state.entities.filter(e => e.kind === 'villager')) unit.order = { kind: 'idle' };
     research(state, 'fortified-wall', university);
     expect(site.hp).toBe(site.maxHp * .25 - 5); expect(site.buildProgress).toBe(.25);
     expect(isBuilding(site.kind)).toBe(true);
-    const before = JSON.stringify(state.players[1]);
+    const before = JSON.stringify(playerFor(state, 1));
     expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [], building: 'dat-building-999999' as BuildingKind, target: { x: 60, y: 60 } }).ok).toBe(false);
-    expect(JSON.stringify(state.players[1])).toBe(before);
+    expect(JSON.stringify(playerFor(state, 1))).toBe(before);
   });
 
   it.skipIf(!available('stone-wall') || !source.buildings['stone-wall'].ageStats)('applies automatic age HP to existing/new walls only once with the complete research journal', () => {
-    const state = fixture(source); state.players[1].age = 1;
+    const state = fixture(source); playerFor(state, 1).age = 1;
     const wall = build(state, 'stone-wall'); wall.hp -= 19;
     research(state, 'castle-age');
     expect(wall.maxHp).toBeCloseTo(_key === 'byzantines' ? 1800 * 1.1 * 1.0909 * 1.0833 : 1800, 3);
     expect(wall.maxHp - wall.hp).toBeCloseTo(19);
     expect(build(state, 'stone-wall', 45.5, 45.5).maxHp).toBe(wall.maxHp);
-    expect(state.players[1].researched).toContain('automatic-71');
+    expect(playerFor(state, 1).researched).toContain('automatic-71');
     expect(buildingRulesFor(state, 1, 'stone-wall').hp).toBe(wall.maxHp);
   });
 
   it.skipIf(!source.technologies['guard-tower'] || !source.buildings['guard-tower'].garrison?.volley?.arrowUnitId)('upgrades the secondary arrows fired by an occupied guard tower', () => {
-    const state = fixture(source); state.players[1].age = 2;
+    const state = fixture(source); playerFor(state, 1).age = 2;
     const university = build(state, 'university', 30, 30), tower = build(state, 'watch-tower');
     for (const worker of state.entities.filter(e => e.owner === 1 && e.kind === 'villager').slice(0, 2)) {
       worker.position = { x: 41.2, y: 40.5 };
@@ -229,22 +230,22 @@ describe.each(Object.entries(profiles))('%s building outcomes', (_key, source) =
   });
 
   it.skipIf(!source.technologies.arrowslits || !source.technologies['guard-tower'] || !source.civilizationBonuses)('gates Arrowslits descendants on paid tower upgrades and applies their actual volley damage', () => {
-    const state = fixture(source); state.players[1].age = 3;
+    const state = fixture(source); playerFor(state, 1).age = 3;
     const university = build(state, 'university', 30, 30), tower = build(state, 'watch-tower');
     research(state, 'arrowslits', university);
-    expect(state.players[1].researched).not.toContain('automatic-610');
-    expect(state.players[1].researched).not.toContain('automatic-611');
+    expect(playerFor(state, 1).researched).not.toContain('automatic-610');
+    expect(playerFor(state, 1).researched).not.toContain('automatic-611');
     research(state, 'guard-tower', university);
-    expect(state.players[1].researched.filter(k => k === 'automatic-610')).toHaveLength(1);
-    expect(state.players[1].researched).not.toContain('automatic-611');
+    expect(playerFor(state, 1).researched.filter(k => k === 'automatic-610')).toHaveLength(1);
+    expect(playerFor(state, 1).researched).not.toContain('automatic-611');
     let attack = 9;
     if (state.rules.technologies.keep) {
       research(state, 'keep', university); attack = 11;
-      expect(state.players[1].researched.filter(k => k === 'automatic-611')).toHaveLength(1);
+      expect(playerFor(state, 1).researched.filter(k => k === 'automatic-611')).toHaveLength(1);
     }
     // Profiles granted free Chemistry on reaching Imperial (Turks #188) add its
     // source class-3 tower attack; read the amount from the profile's own effects.
-    if (state.players[1].researched.includes('chemistry')) {
+    if (playerFor(state, 1).researched.includes('chemistry')) {
       const towerKind = state.rules.technologies.keep ? 'keep' : 'guard-tower';
       attack += (state.rules.technologies.chemistry?.effects ?? [])
         .filter(e => e.attribute === 'attack' && e.armorClass === 3 && e.unit === towerKind)

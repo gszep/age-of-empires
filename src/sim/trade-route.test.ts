@@ -4,6 +4,7 @@ import { FALLBACK_RULES } from './data';
 import { applyCommand, isTradePartner, stepGame } from './game';
 import { selectionStatsForEntity } from '../view/hud';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 function make2v1(seed = 601): GameState {
   const civ = FALLBACK_RULES.civilization.key;
@@ -89,7 +90,7 @@ describe('co-op allied trade routes (2v1)', () => {
   it('scales gold payout by route distance, shuttles smoothly, and displays carried gold in selection HUD', () => {
     const runRoute = (distanceTiles: number): { earned: number; sawCarryStat: boolean } => {
       const state = make2v1(602);
-      const startGold = state.players[1].gold;
+      const startGold = playerFor(state, 1).gold;
       addBuilding(state, 'market', 1, 40, 50);
       const allyMarket = addBuilding(state, 'market', 2, 40 + distanceTiles, 50);
       const cart = addUnit(state, 'trade-cart', 1, 43, 50);
@@ -106,9 +107,9 @@ describe('co-op allied trade routes (2v1)', () => {
             sawCarryStat = true;
           }
         }
-        if (state.players[1].gold > startGold) break;
+        if (playerFor(state, 1).gold > startGold) break;
       }
-      return { earned: state.players[1].gold - startGold, sawCarryStat };
+      return { earned: playerFor(state, 1).gold - startGold, sawCarryStat };
     };
 
     const shortRun = runRoute(12);
@@ -138,19 +139,19 @@ describe('co-op allied trade routes (2v1)', () => {
     expect(cart.order).toEqual({ kind: 'trade', targetId: allyB.id });
 
     // Let cart load gold at allyB, then destroy homeA -> cart returns to homeB and banks gold.
-    const startGold = state.players[1].gold;
+    const startGold = playerFor(state, 1).gold;
     for (let i = 0; i < 400 && !cart.carrying; i++) stepGame(state);
     expect(cart.carrying?.kind).toBe('gold');
     homeA.dead = true;
-    for (let i = 0; i < 600 && state.players[1].gold === startGold; i++) stepGame(state);
-    expect(state.players[1].gold).toBeGreaterThan(startGold);
-    expect(Number.isFinite(state.players[1].gold)).toBe(true);
+    for (let i = 0; i < 600 && playerFor(state, 1).gold === startGold; i++) stepGame(state);
+    expect(playerFor(state, 1).gold).toBeGreaterThan(startGold);
+    expect(Number.isFinite(playerFor(state, 1).gold)).toBe(true);
 
     // Destroy remaining allyB -> cart idles cleanly without NaN.
     allyB.dead = true;
     stepGame(state);
     expect(cart.order.kind).toBe('idle');
-    expect(Number.isFinite(state.players[1].gold)).toBe(true);
+    expect(Number.isFinite(playerFor(state, 1).gold)).toBe(true);
     expect(homeB.dead).not.toBe(true);
   });
 });

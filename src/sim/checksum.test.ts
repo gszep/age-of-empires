@@ -19,6 +19,7 @@ import { researchCostFor, technologyRequirementsMet } from './technologies';
 import { wonderCountdowns } from './wonder';
 import { PROTOCOL_VERSION, type ObservedEntity, type RememberedEntityObservation, type TerrainRun } from '../protocol/types';
 import type { Entity, GameState, PlayerId } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function referenceChecksumState(state: GameState): string {
   return checksumText(canonicalSnapshot(state));
@@ -385,8 +386,8 @@ describe('streaming checksumState, synchronizationHash, and 5-seat Black Forest 
     state.terrain[0] = 142;
     state.elevation[0] = -1;
     state.elevation[1] = 2.5;
-    state.visibility[1].explored[0] = 1;
-    state.players[1].civilization = 'britons-é';
+    visibilityFor(state, 1).explored[0] = 1;
+    playerFor(state, 1).civilization = 'britons-é';
     expect(checksumState(state)).toBe(referenceChecksumState(state));
     expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
   });

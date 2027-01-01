@@ -3,7 +3,7 @@ import { unitRulesForEntity, buildingRulesForEntity } from './rules';
 import { rulesForPlayer } from './civilizations';
 import { technologyFor } from './technologies';
 import type { GameState } from './types';
-import { armySeat, occupiedSeats, sameSide } from './army-teams';
+import { armySeat, occupiedSeats, sameSide, playerFor } from './army-teams';
 
 /** Passive XS healing tasks. Resolve converted sources through their captured
  * rules, and apply the strongest overlapping aura once per recipient.
@@ -12,7 +12,7 @@ import { armySeat, occupiedSeats, sameSide } from './army-teams';
 export function updateHealingAuras(state: GameState, candidates: readonly import('./types').Entity[] = state.entities): void {
   let kinds: Map<number, Set<string>> | undefined;
   for (const owner of occupiedSeats(state)) {
-    const researched = state.players[owner].researched;
+    const researched = playerFor(state, owner).researched;
     if (!researched.length) continue;
     const rules = rulesForPlayer(state, owner);
     let enabled: Set<string> | undefined;

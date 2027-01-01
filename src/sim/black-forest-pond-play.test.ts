@@ -5,6 +5,7 @@ import { observe } from './observe';
 import { isTileExplored } from './visibility';
 import { isOpenWater, TERRAIN_BEACH } from './mapgen';
 import type { Entity, GameState, PlayerId, Point } from './types';
+import { playerFor } from './army-teams';
 
 const seats = [1, 2] as const;
 async function until(s: GameState, limit: number, ready: () => boolean, label: string) {
@@ -21,7 +22,7 @@ const visibleFish = (s: GameState, p: PlayerId) => observe(s, p).entities
 
 async function buildDocks(seed: number) {
   const s = createGame(seed, undefined, undefined, 'black-forest');
-  const initialFood = seats.map(p => s.players[p].food);
+  const initialFood = seats.map(p => playerFor(s, p).food);
   const homes = seats.map(p => observe(s, p).entities.find(e => e.kind === 'town-center' && e.owner === p)!);
   const workers = seats.map(p => observe(s, p).entities.filter(e => e.kind === 'villager' && e.owner === p));
   const scouts = seats.map(p => observe(s, p).entities.find(e => e.kind === 'scout-cavalry' && e.owner === p)!);
@@ -91,7 +92,7 @@ async function buildDocks(seed: number) {
     }
     for (let i = 0; i < 100; i++) stepGame(s);
   }
-  await until(s, 1000, () => seats.every(p => s.players[p].wood >= 225), 'earned dock+ship cost');
+  await until(s, 1000, () => seats.every(p => playerFor(s, p).wood >= 225), 'earned dock+ship cost');
 
   const docks: Entity[] = [];
   for (const [index, player] of seats.entries()) {
@@ -150,12 +151,12 @@ it.each([352, 1213])('seed%s: both seats scout a pond, build docks, train ships 
       target: { x: fish.x, y: fish.y } }).ok).toBe(true);
     expect(ship.order).toMatchObject({ kind: 'gather', targetId: fish.id });
   }
-  await until(s, 2400, () => seats.every((p, i) => s.players[p].food >= initialFood[i] + 15), 'fishing ship food bank credit');
+  await until(s, 2400, () => seats.every((p, i) => playerFor(s, p).food >= initialFood[i] + 15), 'fishing ship food bank credit');
   for (const [i, player] of seats.entries()) {
     expect(s.entities.find(e => e.id === targets[i])!.amount).toBeLessThanOrEqual(185);
-    expect(s.players[player].food).toBeGreaterThanOrEqual(initialFood[i] + 15);
+    expect(playerFor(s, player).food).toBeGreaterThanOrEqual(initialFood[i] + 15);
   }
-  console.log(JSON.stringify({ seed, tick: s.tick, food: seats.map(p => s.players[p].food),
+  console.log(JSON.stringify({ seed, tick: s.tick, food: seats.map(p => playerFor(s, p).food),
     docks: docks.map(d => d.position), ships: ships.map(e => ({ id: e.id, position: e.position })) }));
 // Like the relic journey, simulate the entire trip on the populated board.
 // Wall-clock allowance only; all four simulation deadlines are fixed above.

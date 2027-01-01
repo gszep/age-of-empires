@@ -12,6 +12,7 @@ import { synchronizationHash } from './checksum';
 import type { GameState } from '../sim/types';
 import { sharedMatchPlugin, type SharedLiveOptions } from './server';
 import { SHARED_CHECKPOINT_VERSION, SHARED_VERSION, type HostMessage } from './protocol';
+import { playerFor } from '../sim/army-teams';
 
 const directories: string[] = [];
 function fixture() {
@@ -89,8 +90,8 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
     try {
       const p1 = await host.connect(1);
       const snap1 = await p1.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(snap1.state.players[1].autoReseedFarms).toBe(true);
-      expect(snap1.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(snap1.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snap1.state, 2).autoReseedFarms).toBe(true);
       // Run P1 ahead past a hash tick before P2 joins.
       const unpaused = p1.wait('settings', s => !s.settings.paused && s.settings.speed === 5);
       p1.send({ type: 'settings', speed: 5, paused: false });
@@ -102,8 +103,8 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
 
       const p2 = await host.connect(2);
       const snap2 = await p2.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(snap2.state.players[1].autoReseedFarms).toBe(true);
-      expect(snap2.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(snap2.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snap2.state, 2).autoReseedFarms).toBe(true);
       // Confirm no join-time mutation diverged P1's replica from the host snapshot sent to P2.
       if (p1.replica!.tick < snap2.state.tick) await p1.wait('tick', t => t.tick === snap2.state.tick);
       expect(p1.replica!.tick).toBe(snap2.state.tick);
@@ -128,14 +129,14 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
       // Shared restart keeps both seats enabled with matching hashes.
       const restart1 = await p1.request({ type: 'restart', map: 'arabia', seed: 394 }, 'snapshot');
       const restart2 = await p2.wait('snapshot', s => s.settings.generation === restart1.settings.generation);
-      expect(restart1.state.players[1].autoReseedFarms).toBe(true);
-      expect(restart1.state.players[2].autoReseedFarms).toBe(true);
-      expect(restart2.state.players[1].autoReseedFarms).toBe(true);
-      expect(restart2.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(restart1.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(restart1.state, 2).autoReseedFarms).toBe(true);
+      expect(playerFor(restart2.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(restart2.state, 2).autoReseedFarms).toBe(true);
       expect(synchronizationHash(restart1.state)).toBe(synchronizationHash(restart2.state));
       const expected = createGame(394);
-      expected.players[1].autoReseedFarms = true;
-      expected.players[2].autoReseedFarms = true;
+      playerFor(expected, 1).autoReseedFarms = true;
+      playerFor(expected, 2).autoReseedFarms = true;
       expect(synchronizationHash(restart1.state)).toBe(synchronizationHash(expected));
     } finally { await host.close(); }
   });
@@ -146,16 +147,16 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
     try {
       const p2 = await host.connect(2);
       const snap2 = await p2.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(snap2.state.players[1].autoReseedFarms).toBe(true);
-      expect(snap2.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(snap2.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snap2.state, 2).autoReseedFarms).toBe(true);
       const paused = p2.wait('settings', s => s.settings.paused);
       p2.send({ type: 'settings', paused: true });
       await paused;
 
       const p1 = await host.connect(1);
       const snap1 = await p1.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(snap1.state.players[1].autoReseedFarms).toBe(true);
-      expect(snap1.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(snap1.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snap1.state, 2).autoReseedFarms).toBe(true);
       expect(synchronizationHash(snap1.state)).toBe(synchronizationHash(p2.replica!));
     } finally { await host.close(); }
   });
@@ -166,13 +167,13 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
     try {
       const p1 = await host.connect(1);
       const snap = await p1.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(snap.state.players[1].autoReseedFarms).toBe(true);
-      expect(snap.state.players[2].autoReseedFarms).toBeUndefined();
+      expect(playerFor(snap.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snap.state, 2).autoReseedFarms).toBeUndefined();
       const reset = await p1.request({ type: 'restart', map: 'arabia', seed: 394 }, 'snapshot');
-      expect(reset.state.players[1].autoReseedFarms).toBe(true);
-      expect(reset.state.players[2].autoReseedFarms).toBeUndefined();
+      expect(playerFor(reset.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(reset.state, 2).autoReseedFarms).toBeUndefined();
       const expected = createGame(394);
-      expected.players[1].autoReseedFarms = true;
+      playerFor(expected, 1).autoReseedFarms = true;
       expect(synchronizationHash(reset.state)).toBe(synchronizationHash(expected));
     } finally { await host.close(); }
   });
@@ -181,8 +182,8 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
     const { directory, checkpoint } = fixture();
     // Seed a fresh human-defaulted state with a completed Mill so P1 can opt out on the wire.
     const initial = createGame(394);
-    initial.players[1].autoReseedFarms = true;
-    initial.players[2].autoReseedFarms = true;
+    playerFor(initial, 1).autoReseedFarms = true;
+    playerFor(initial, 2).autoReseedFarms = true;
     const millRule = initial.rules.buildings.mill;
     const millId = initial.nextId++;
     initial.entities.push({
@@ -195,36 +196,36 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
       const joined = await p1.request({
         type: 'join', version: SHARED_VERSION, resume: initial, setup: { map: 'arabia', seed: 394 },
       }, 'snapshot');
-      expect(joined.state.players[1].autoReseedFarms).toBe(true);
-      expect(joined.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(joined.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(joined.state, 2).autoReseedFarms).toBe(true);
       p1.send({ type: 'command', command: { kind: 'reseed', player: 1, buildingId: millId, enabled: false } });
       const tick = await p1.wait('tick', t => t.commands.some(c => c.kind === 'reseed'));
       expect(tick.commands).toContainEqual({ kind: 'reseed', player: 1, buildingId: millId, enabled: false });
       await p1.request({ type: 'settings', paused: true }, 'settings');
       const resynced = await p1.request({ type: 'resync' }, 'snapshot');
-      expect(resynced.state.players[1].autoReseedFarms).toBe(false);
-      expect(resynced.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(resynced.state, 1).autoReseedFarms).toBe(false);
+      expect(playerFor(resynced.state, 2).autoReseedFarms).toBe(true);
       // Rejoin on a fresh socket while the server is still up.
       const p1Again = await host1.connect(1);
       const rejoined = await p1Again.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(rejoined.state.players[1].autoReseedFarms).toBe(false);
-      expect(rejoined.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(rejoined.state, 1).autoReseedFarms).toBe(false);
+      expect(playerFor(rejoined.state, 2).autoReseedFarms).toBe(true);
     } finally { await host1.close(); }
 
     // Reload from the saved JSON checkpoint on a brand-new server instance.
     const saved = JSON.parse(readFileSync(checkpoint, 'utf8'));
-    expect(saved.state.players[1].autoReseedFarms).toBe(false);
-    expect(saved.state.players[2].autoReseedFarms).toBe(true);
+    expect(playerFor(saved.state, 1).autoReseedFarms).toBe(false);
+    expect(playerFor(saved.state, 2).autoReseedFarms).toBe(true);
     const host2 = await startServer(directory, checkpoint);
     try {
       const p1 = await host2.connect(1);
       const reloaded = await p1.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(reloaded.state.players[1].autoReseedFarms).toBe(false);
-      expect(reloaded.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(reloaded.state, 1).autoReseedFarms).toBe(false);
+      expect(playerFor(reloaded.state, 2).autoReseedFarms).toBe(true);
       const p2 = await host2.connect(2);
       const reloaded2 = await p2.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-      expect(reloaded2.state.players[1].autoReseedFarms).toBe(false);
-      expect(reloaded2.state.players[2].autoReseedFarms).toBe(true);
+      expect(playerFor(reloaded2.state, 1).autoReseedFarms).toBe(false);
+      expect(playerFor(reloaded2.state, 2).autoReseedFarms).toBe(true);
     } finally { await host2.close(); }
   });
 
@@ -235,8 +236,8 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
   ])('preserves autoReseedFarms untouched on checkpoint load and pristine P1 handover: $label', async ({ p1: flag1, p2: flag2 }) => {
     const makeState = () => {
       const state = createGame(394);
-      if (flag1 !== undefined) state.players[1].autoReseedFarms = flag1;
-      if (flag2 !== undefined) state.players[2].autoReseedFarms = flag2;
+      if (flag1 !== undefined) playerFor(state, 1).autoReseedFarms = flag1;
+      if (flag2 !== undefined) playerFor(state, 2).autoReseedFarms = flag2;
       return state;
     };
 
@@ -255,13 +256,13 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
       try {
         const p1 = await host.connect(1);
         const snap1 = await p1.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-        expect(snap1.state.players[1].autoReseedFarms).toBe(flag1);
-        expect(snap1.state.players[2].autoReseedFarms).toBe(flag2);
+        expect(playerFor(snap1.state, 1).autoReseedFarms).toBe(flag1);
+        expect(playerFor(snap1.state, 2).autoReseedFarms).toBe(flag2);
         expect(checksumState(snap1.state)).toBe(checksumState(original));
         const p2 = await host.connect(2);
         const snap2 = await p2.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-        expect(snap2.state.players[1].autoReseedFarms).toBe(flag1);
-        expect(snap2.state.players[2].autoReseedFarms).toBe(flag2);
+        expect(playerFor(snap2.state, 1).autoReseedFarms).toBe(flag1);
+        expect(playerFor(snap2.state, 2).autoReseedFarms).toBe(flag2);
         expect(checksumState(snap2.state)).toBe(checksumState(original));
       } finally { await host.close(); }
     }
@@ -276,16 +277,16 @@ describe('shared host creation-time auto-reseed defaults (#394)', () => {
         const snap1 = await p1.request({
           type: 'join', version: SHARED_VERSION, resume, setup: { map: 'arabia', seed: 394 },
         }, 'snapshot');
-        expect(snap1.state.players[1].autoReseedFarms).toBe(flag1);
-        expect(snap1.state.players[2].autoReseedFarms).toBe(flag2);
+        expect(playerFor(snap1.state, 1).autoReseedFarms).toBe(flag1);
+        expect(playerFor(snap1.state, 2).autoReseedFarms).toBe(flag2);
         expect(checksumState(snap1.state)).toBe(checksumState(resume));
         const paused = p1.wait('settings', s => s.settings.paused);
         p1.send({ type: 'settings', paused: true });
         await paused;
         const p2 = await host.connect(2);
         const snap2 = await p2.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
-        expect(snap2.state.players[1].autoReseedFarms).toBe(flag1);
-        expect(snap2.state.players[2].autoReseedFarms).toBe(flag2);
+        expect(playerFor(snap2.state, 1).autoReseedFarms).toBe(flag1);
+        expect(playerFor(snap2.state, 2).autoReseedFarms).toBe(flag2);
         expect(p2.replica!.tick).toBe(p1.replica!.tick);
         expect(synchronizationHash(snap2.state)).toBe(synchronizationHash(p1.replica!));
         expect(p1.replayErrors).toEqual([]);

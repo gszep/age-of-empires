@@ -6,6 +6,7 @@ import { MINIMAP_UNEXPLORED } from './minimap';
 import { createGame } from '../sim/game';
 import { checksumState } from '../sim/checksum';
 import { maskU, nativeMaskLayout, type ContentAssets } from './assets';
+import { visibilityFor } from '../sim/army-teams';
 
 /** Perpendicular distance from a point to the infinite line through a and b. */
 const lineDistance = (
@@ -555,7 +556,7 @@ describe('meshes that lie on the ground', () => {
     // the update has to get right is one texel per tile with the two flags
     // in the two channels it filters.
     const state = createGame(11);
-    const visibility = state.visibility[1];
+    const visibility = visibilityFor(state, 1);
     visibility.visible.fill(0);
     visibility.explored.fill(0);
     const at = (x: number, y: number) => y * state.width + x;

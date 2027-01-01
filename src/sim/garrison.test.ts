@@ -7,6 +7,7 @@ import { validateObservation, explain } from '../protocol/validate';
 import { checksumState } from './checksum';
 import { entitiesWithGarrison } from './garrison';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const MANIFEST_PATH = 'public/imported/aoe2/manifest.json';
 const importedRules: GameRules | undefined = existsSync(MANIFEST_PATH)
@@ -106,16 +107,16 @@ describe('garrison', () => {
     // Sheltering via Town Bell takes the loaded villager inside and banks its
     // carried food on entry (isolate one villager so the count stays exact).
     state.entities = state.entities.filter(e => e.owner !== 1 || e.kind !== 'villager' || e.id === villager.id);
-    const food = state.players[1].food;
-    const before = state.players[1].population;
+    const food = playerFor(state, 1).food;
+    const before = playerFor(state, 1).population;
     expect(applyCommand(state, { kind: 'town-bell', player: 1, buildingId: tc.id, enabled: true }).ok).toBe(true);
     expect(villager.order).toEqual({ kind: 'garrison', targetId: tc.id });
     run(state, 15 * TICKS_PER_SECOND);
     // Inside: out of the entity list, still counted, load banked.
     expect(state.entities.find(e => e.id === villager.id)).toBeUndefined();
     expect(tc.garrison?.map(u => u.id)).toEqual([villager.id]);
-    expect(state.players[1].food).toBe(food + 7);
-    expect(state.players[1].population).toBe(before);
+    expect(playerFor(state, 1).food).toBe(food + 7);
+    expect(playerFor(state, 1).population).toBe(before);
     // The owner sees the count; the opponent sees nothing of it.
     const mine = observe(state, 1);
     expect(mine.entities.find(e => e.id === tc.id)?.garrisoned).toBe(1);

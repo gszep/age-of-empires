@@ -16,6 +16,7 @@ import type { GameState } from '../sim/types';
 import { ARABIA_ADDED_TERRAINS, FALLBACK_RULES } from '../sim/data';
 import { sharedMatchPlugin } from './server';
 import { SHARED_CHECKPOINT_VERSION, SHARED_VERSION } from './protocol';
+import { playerFor } from '../sim/army-teams';
 
 const directories: string[] = [];
 function fixture() {
@@ -28,7 +29,7 @@ afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recur
 it('carries Regicide/Treason over the real wire, rejects old clients and bad modes, and restores mode after restart/checkpoint', async () => {
   const { directory, checkpoint } = fixture();
   const { rules: ignored, ...state } = createGame(130, FALLBACK_RULES, undefined, 'arabia', 'regicide');
-  state.players[1].gold = 900;
+  playerFor(state, 1).gold = 900;
   const castle = state.entities.find(e => e.owner === 1 && e.kind === 'castle')!;
   writeFileSync(checkpoint, JSON.stringify({ version: SHARED_CHECKPOINT_VERSION,
     rulesHash: createHash('sha256').update(JSON.stringify(FALLBACK_RULES)).digest('hex'), state,
@@ -61,7 +62,7 @@ it('carries Regicide/Treason over the real wire, rejects old clients and bad mod
       expect(tick.commands).toContainEqual({ kind: 'treason', player: 1, castleId: castle.id });
       await request({ type: 'settings', paused: true }, 'settings');
       const paid = await request({ type: 'resync' }, 'snapshot');
-      expect(paid.state.players[1].gold).toBe(500); expect(paid.state.treasonUntil['1']).toBeGreaterThan(paid.state.tick);
+      expect(playerFor(paid.state, 1).gold).toBe(500); expect(paid.state.treasonUntil['1']).toBeGreaterThan(paid.state.tick);
       expect((await request({ type: 'restart', map: 'islands', seed: 131, mode: 'king-hunt' }, 'error')).reason).toContain('Invalid');
       expect((await request({ type: 'restart', map: 'islands', seed: 131, populationLimit: 26 }, 'error')).reason).toContain('Invalid');
       // A genuine late placement exception must not overwrite the live
@@ -85,11 +86,11 @@ it('carries Regicide/Treason over the real wire, rejects old clients and bad mod
         expect(retried.setup).toMatchObject({ seed: 352, randomSeed: true });
         expect(retried.settings.generation).toBe(paid.settings.generation + 1);
         expect(JSON.parse(readFileSync(checkpoint, 'utf8')).setup).toEqual(retried.setup);
-        expect(retried.state.players[1].autoReseedFarms).toBe(true);
-        expect(retried.state.players[2].autoReseedFarms).toBe(true);
+        expect(playerFor(retried.state, 1).autoReseedFarms).toBe(true);
+        expect(playerFor(retried.state, 2).autoReseedFarms).toBe(true);
         const expectedRetried = createGame(352, FALLBACK_RULES, undefined, 'black-forest');
-        expectedRetried.players[1].autoReseedFarms = true;
-        expectedRetried.players[2].autoReseedFarms = true;
+        playerFor(expectedRetried, 1).autoReseedFarms = true;
+        playerFor(expectedRetried, 2).autoReseedFarms = true;
         expect(checksumState(retried.state)).toBe(checksumState(expectedRetried));
       } finally { place.mockRestore(); }
       const reset = await request({ type: 'restart', map: 'islands', seed: 131, mode: 'regicide', populationLimit: 25, wonderVictory: true }, 'snapshot');
@@ -127,7 +128,7 @@ it('rejects v4 simulators while preserving a marker-less v4 checkpoint and its l
   };
   expectScoreless(original);
   original.tick = 123;
-  original.players[1].food = 2000;
+  playerFor(original, 1).food = 2000;
   const buildingId = original.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.id;
   expect(applyCommand(original, { kind: 'research', player: 1, buildingId, tech: 'loom' }).ok).toBe(true);
   const { rules, ...state } = original;
@@ -184,7 +185,7 @@ it('rejects v4 simulators while preserving a marker-less v4 checkpoint and its l
         const trainedId = resumed.nextId;
         expect(applyCommand(resumed, { kind: 'train', player: 1, buildingId, unit: 'villager' }).ok).toBe(true);
         for (let i = 0; i < 1000 && (building.researching || building.training); i++) stepGame(resumed);
-        expect(resumed.players[1].researched).toContain('loom');
+        expect(playerFor(resumed, 1).researched).toContain('loom');
         expect(building.researching).toBeUndefined();
         expect(building.training).toBeUndefined();
         expect(resumed.entities.find(e => e.id === trainedId)?.kind).toBe('villager');
@@ -255,7 +256,7 @@ it.each([0, 1] as const)('rejects old peers and resumes a v5 checkpoint with Ara
         expect(resumed.mapgenVersion).toBe(mapgenVersion || undefined);
         expect(resumed).not.toHaveProperty('settlementReseedVersion');
         for (let i = 0; i < 600; i++) { stepGame(expected); stepGame(resumed); }
-        expect(resumed.players[1].researched).toContain('loom');
+        expect(playerFor(resumed, 1).researched).toContain('loom');
         expect(resumed.entities.filter(e => e.owner === 1 && e.kind === 'villager')).toHaveLength(4);
         for (const p of Object.values(resumed.players)) expect(p).not.toHaveProperty('retainedHousing');
         expect(checksumState(resumed)).toBe(checksumState(expected));

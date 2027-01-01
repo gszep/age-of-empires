@@ -7,7 +7,7 @@
  * (`senlac`, `windsor`) once enabled in `createArmyGame`.
  */
 import { createArmyGame, type ArmySeatSetup } from './army-scenario';
-import { armySeat, occupiedSeats } from './army-teams';
+import { armySeat, occupiedSeats, playerFor } from './army-teams';
 import { rulesForPlayer } from './civilizations';
 import { FALLBACK_RULES, isAnimal, isUnit, type GameRules } from './data';
 import { addStartingEntity, recalculatePopulation } from './game';
@@ -218,7 +218,7 @@ export function applyScenarioDifficulty(
   for (const seat of occupiedSeats(state)) {
     const info = armySeat(state, seat);
     if (!info || info.team === allyTeam) continue;
-    const player = state.players[seat];
+    const player = playerFor(state, seat);
     player.food += mod.enemyResourceBonus.food;
     player.wood += mod.enemyResourceBonus.wood;
     player.gold += mod.enemyResourceBonus.gold;

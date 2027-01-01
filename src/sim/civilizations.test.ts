@@ -9,6 +9,7 @@ import { observe } from './observe';
 import { runMatch, replayRecord, type Strategy } from '../headless/runner';
 import { SharedMatch } from '../shared/match';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 // Deliberately contrasting synthetic rules, not invented Frankish game data.
 function catalog(): GameRules {
@@ -82,13 +83,13 @@ function completeMill(state: GameState, owner: PlayerId): Entity {
 describe('per-player civilisation rules', () => {
   it('creates each side with its own resources, unit stats and population, keeping Gaia on root rules', () => {
     const state = arena();
-    expect(state.players[1].food).toBe(FALLBACK_RULES.startingResources.food);
-    expect(state.players[2].food).toBe(345);
+    expect(playerFor(state, 1).food).toBe(FALLBACK_RULES.startingResources.food);
+    expect(playerFor(state, 2).food).toBe(345);
     expect(workerOf(state, 1).maxHp).toBe(FALLBACK_RULES.units.villager.hp);
     expect(workerOf(state, 2).maxHp).toBe(80);
-    expect(state.players[1].population).toBe(4);
-    expect(state.players[2].population).toBe(7);
-    expect(state.players[2].populationCap).toBe(10 + state.rules.buildings['town-center'].popSupport);
+    expect(playerFor(state, 1).population).toBe(4);
+    expect(playerFor(state, 2).population).toBe(7);
+    expect(playerFor(state, 2).populationCap).toBe(10 + state.rules.buildings['town-center'].popSupport);
     expect(rulesForPlayer(state, 0)).toBe(state.rules);
     expect(observe(state, 2).civilization).toBe('fixture-other');
     expect(civilizationRules(state.rules, 'toString')).toBeUndefined();
@@ -98,12 +99,12 @@ describe('per-player civilisation rules', () => {
   it('charges, queues, refunds and spawns using the producer owner rather than player one', () => {
     const state = arena();
     for (const owner of [1, 2] as const) {
-      const tc = tcOf(state, owner), before = state.players[owner].food;
+      const tc = tcOf(state, owner), before = playerFor(state, owner).food;
       const price = rulesForPlayer(state, owner).units.villager.cost.food;
       for (let i = 0; i < 2; i++) expect(applyCommand(state, { kind: 'train', player: owner, buildingId: tc.id, unit: 'villager' }).ok).toBe(true);
-      expect(state.players[owner].food).toBe(before - 2 * price);
+      expect(playerFor(state, owner).food).toBe(before - 2 * price);
       expect(applyCommand(state, { kind: 'cancel-train', player: owner, buildingId: tc.id }).ok).toBe(true);
-      expect(state.players[owner].food).toBe(before - price);
+      expect(playerFor(state, owner).food).toBe(before - price);
     }
     run(state, 3);
     for (const owner of [1, 2] as const) {
@@ -123,12 +124,12 @@ describe('per-player civilisation rules', () => {
         position: { x: owner === 1 ? 40.5 : 80.5, y: 50.5 }, hp: rule.hp, maxHp: rule.hp,
         radius: rule.radius, activity: 'idle', order: { kind: 'idle' } };
       state.entities.push(barracks);
-      const before = { food: state.players[owner].food, gold: state.players[owner].gold };
+      const before = { food: playerFor(state, owner).food, gold: playerFor(state, owner).gold };
       expect(applyCommand(state, { kind: 'train', player: owner, buildingId: barracks.id, unit: 'militia' }).ok).toBe(owner === 1);
       expect(applyCommand(state, { kind: 'research', player: owner, buildingId: tcOf(state, owner).id, tech: 'loom' }).ok).toBe(owner === 1);
       if (owner === 2) {
-        expect(state.players[owner].food).toBe(before.food);
-        expect(state.players[owner].gold).toBe(before.gold);
+        expect(playerFor(state, owner).food).toBe(before.food);
+        expect(playerFor(state, owner).gold).toBe(before.gold);
         expect(barracks.training).toBeUndefined();
         expect(tcOf(state, owner).researching).toBeUndefined();
       }
@@ -141,9 +142,9 @@ describe('per-player civilisation rules', () => {
       const tc = tcOf(state, owner), worker = workerOf(state, owner);
       tc.garrison = [worker];
       state.entities = state.entities.filter(e => e.id !== worker.id);
-      const before = state.players[owner].gold;
+      const before = playerFor(state, owner).gold;
       expect(applyCommand(state, { kind: 'research', player: owner, buildingId: tc.id, tech: 'loom' }).ok).toBe(true);
-      expect(state.players[owner].gold).toBe(before - rulesForPlayer(state, owner).technologies.loom.cost.gold);
+      expect(playerFor(state, owner).gold).toBe(before - rulesForPlayer(state, owner).technologies.loom.cost.gold);
     }
     const resumed = JSON.parse(JSON.stringify(state)) as GameState;
     for (const match of [state, resumed]) {
@@ -164,15 +165,15 @@ describe('per-player civilisation rules', () => {
   it('constructs houses and farms with each owner’s cost, footprint, health, housing and food', () => {
     const state = arena();
     const houses = [1, 2].map(owner => {
-      const p = owner as PlayerId, before = state.players[p].wood;
+      const p = owner as PlayerId, before = playerFor(state, p).wood;
       const house = build(state, p, 'house');
-      expect(state.players[p].wood).toBe(before - rulesForPlayer(state, p).buildings.house.cost.wood);
+      expect(playerFor(state, p).wood).toBe(before - rulesForPlayer(state, p).buildings.house.cost.wood);
       return house;
     });
     for (let tick = 0; tick < 200 && houses.some(e => e.buildProgress !== undefined); tick++) stepGame(state);
     expect(houses.every(e => e.buildProgress === undefined)).toBe(true);
     expect(houses[1]).toMatchObject({ hp: 800, maxHp: 800, radius: 0.5 });
-    expect(state.players[2].populationCap).toBe(10 + state.rules.buildings['town-center'].popSupport + 12);
+    expect(playerFor(state, 2).populationCap).toBe(10 + state.rules.buildings['town-center'].popSupport + 12);
     for (const owner of [1, 2] as const) completeMill(state, owner);
     for (const owner of [1, 2] as const) {
       const farm = build(state, owner, 'farm');
@@ -190,7 +191,7 @@ describe('per-player civilisation rules', () => {
       const attacker = spawn(state, 'militia', owner, 60.5, 60.5);
       const victim = spawn(state, 'villager', owner === 1 ? 2 : 1, 61.3, 60.5);
       updateVisibility(state);
-      expect(state.visibility[owner].visible[60 * state.width + 69]).toBe(owner === 2 ? 1 : 0);
+      expect(visibilityFor(state, owner).visible[60 * state.width + 69]).toBe(owner === 2 ? 1 : 0);
       expect(applyCommand(state, { kind: 'order', player: owner, entityIds: [attacker.id], target: victim.position, targetId: victim.id }).ok).toBe(true);
       const before = victim.hp;
       for (let tick = 0; tick < 100 && victim.hp === before; tick++) stepGame(state);
@@ -241,7 +242,7 @@ describe('per-player civilisation rules', () => {
   it('preserves the selected sides when the shared host restarts', () => {
     const match = new SharedMatch(arena());
     match.restart(123, 'arabia');
-    expect(match.state.players[2].civilization).toBe('fixture-other');
+    expect(playerFor(match.state, 2).civilization).toBe('fixture-other');
     expect(workerOf(match.state, 2).maxHp).toBe(80);
   });
 

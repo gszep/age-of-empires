@@ -8,6 +8,7 @@ import { createGame } from '../sim/game';
 import { describeObservation, observe } from '../sim/observe';
 import type { Command } from '../sim/types';
 import type { StrategyInputMessage } from '../protocol/types';
+import { playerFor } from '../sim/army-teams';
 
 const model: OpenCodeModelRef = { id: 'fixture-model', providerID: 'fixture-provider', variant: 'fixture-variant' };
 const catalogue = { data: [{ ...model, type: 'chat', enabled: true }] };
@@ -92,12 +93,12 @@ function train(match: SharedMatch): Command {
   return { kind: 'train', player: 2, buildingId: tc!.id, unit: 'villager' };
 }
 function advance(match: SharedMatch, commands: Command[]) {
-  const food = match.state.players[2].food;
+  const food = playerFor(match.state, 2).food;
   const message = match.advance();
   expect(message.type).toBe('tick');
   if (message.type !== 'tick') throw new Error('Expected authoritative tick');
   expect(message.commands).toEqual(commands);
-  expect(match.state.players[2].food).toBe(food - commands.length * match.state.rules.units.villager.cost.food);
+  expect(playerFor(match.state, 2).food).toBe(food - commands.length * match.state.rules.units.villager.cost.food);
 }
 function attach(options: ConstructorParameters<typeof LiveController>[0]) {
   const controller = new LiveController(options);

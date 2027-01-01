@@ -11,6 +11,7 @@ import { pickTarget } from './selection';
 import { EffectPlayer } from './effects';
 import { createScatter, fillScatter } from './scatter';
 import { fakeAssets } from './test-helpers/sprite-assets';
+import { visibilityFor } from '../sim/army-teams';
 
 function terrain(elevation = [0, 0, 0, 4], width = 2, height = 2) {
   const state = createGame(350);
@@ -260,7 +261,7 @@ describe('sprite slope anchors (#350)', () => {
   it('anchors visible terrain plants and their shadows on the same noncoplanar triangle', () => {
     const state = terrain(), assets = walkingAssets();
     state.entities = [];
-    state.visibility[1].visible.fill(1); state.visibility[1].explored.fill(1);
+    visibilityFor(state, 1).visible.fill(1); visibilityFor(state, 1).explored.fill(1);
     assets.entities.grass = assets.entities.villager;
     assets.terrain.ground = { terrainId: 0, name: 'Grass', image: 'ground', texture: 'ground',
       dimensions: [1, 1], blendPriority: 1, blendType: 0, minimapColor: [0, 0, 0],

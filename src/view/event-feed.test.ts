@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGame } from '../sim/game';
 import { FALLBACK_RULES } from '../sim/data';
+import { playerFor } from '../sim/army-teams';
 import {
   EVENT_FEED_MAX_ROWS,
   EVENT_FEED_TTL_MS,
@@ -15,8 +16,8 @@ afterEach(() => {
 describe('AoE2:DE match milestone event feed', () => {
   it('stays silent on tick-0 baseline and viewer switches without emitting historical toasts', () => {
     const state = createGame(42, FALLBACK_RULES);
-    state.players[1].researched.push('loom');
-    state.players[2].researched.push('loom');
+    playerFor(state, 1).researched.push('loom');
+    playerFor(state, 2).researched.push('loom');
     const feed = new MatchEventFeedTracker();
 
     // First poll establishes silent baseline.
@@ -35,19 +36,19 @@ describe('AoE2:DE match milestone event feed', () => {
     expect(feed.poll(state, 1, 1000, names)).toEqual([]);
 
     // Enemy researches loom -> MUST NOT leak into player 1's event feed!
-    state.players[2].researched.push('loom');
+    playerFor(state, 2).researched.push('loom');
     expect(feed.poll(state, 1, 1500, names)).toEqual([]);
 
     // Own player researches loom -> emitted.
-    state.players[1].researched.push('loom');
+    playerFor(state, 1).researched.push('loom');
     let entries = feed.poll(state, 1, 2000, names);
     expect(entries).toHaveLength(1);
     expect(entries[0].kind).toBe('research');
     expect(entries[0].text).toContain('Loom');
 
     // Enemy advances to Feudal Age -> public milestone emitted!
-    state.players[2].age = 1;
-    state.players[2].researched.push('feudal-age');
+    playerFor(state, 2).age = 1;
+    playerFor(state, 2).researched.push('feudal-age');
     entries = feed.poll(state, 1, 2500, names);
     expect(entries).toHaveLength(2);
     expect(entries[1].kind).toBe('age-up');
@@ -89,7 +90,7 @@ describe('AoE2:DE match milestone event feed', () => {
     // Push 5 own research completions -> capped to latest 4.
     const techs = ['loom', 'wheelbarrow', 'fletching', 'forging', 'scale-mail-armor'];
     for (let i = 0; i < techs.length; i++) {
-      state.players[1].researched.push(techs[i]);
+      playerFor(state, 1).researched.push(techs[i]);
       feed.poll(state, 1, 1000 + i * 100);
     }
     const afterFive = feed.visible(1500);

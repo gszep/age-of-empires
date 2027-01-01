@@ -38,6 +38,7 @@ import {
 import { gridKey } from './command-grid';
 import { selectionStatsForEntity } from './hud';
 import { costLabel } from './names';
+import { playerFor } from '../sim/army-teams';
 
 const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
 
@@ -52,7 +53,7 @@ type BritonsGame = GameState & { tc: Entity };
 /** Walk a seat straight to an age the way the loaded rules resolve. */
 function atAge(rules: GameRules, seed: number, age: number, civilization = 'britons'): BritonsGame {
   const state = createGame(seed, rules, { 1: civilization, 2: civilization } as never);
-  const player = state.players[1];
+  const player = playerFor(state, 1);
   player.researched.push(...['feudal-age', 'castle-age', 'imperial-age'].slice(0, age));
   player.age = age;
   activateAutomaticTechnologies(state);
@@ -63,7 +64,7 @@ function atAge(rules: GameRules, seed: number, age: number, civilization = 'brit
 
 /** Enough of everything to afford any audited research. */
 function fund(state: GameState, owner: PlayerId, amount = 20000): void {
-  const player = state.players[owner];
+  const player = playerFor(state, owner);
   player.food = amount;
   player.wood = amount;
   player.gold = amount;
@@ -200,14 +201,14 @@ describe('Britons HUD: Town Center wood discount through the cost readers', () =
       expect(tcCost.stone).toBe(100);
       // The build button label and the tooltip's cost chips read the same price.
       expect(costLabel(tcCost)).toBe(`${expectedWood} wood, 100 stone`);
-      expect(costEntriesFor(tcCost, state.players[1])).toEqual([
+      expect(costEntriesFor(tcCost, playerFor(state, 1))).toEqual([
         { resource: 'wood', amount: expectedWood, available: 200, short: age < 2 },
         { resource: 'stone', amount: 100, available: 200, short: false },
       ]);
       // With a partial stockpile the shortfall line quotes the discounted price.
-      state.players[1].wood = 100;
-      state.players[1].stone = 100;
-      expect(resourceShortfallLines(tcCost, state.players[1]))
+      playerFor(state, 1).wood = 100;
+      playerFor(state, 1).stone = 100;
+      expect(resourceShortfallLines(tcCost, playerFor(state, 1)))
         .toEqual(age >= 2 ? ['Need 38 more wood (100/138)'] : ['Need 175 more wood (100/275)']);
       expect(evaluateBuildCommand(state, 1, 'town-center')).toEqual({ enabled: true });
     }
@@ -219,7 +220,7 @@ describe('Britons HUD: Town Center wood discount through the cost readers', () =
       const state = atAge(rules, 42, age);
       const tcCost = buildingRulesFor(state, 1, 'town-center').cost;
       expect(tcCost.wood).toBe(age >= 2 ? 138 : 275);
-      expect(costEntriesFor(tcCost, state.players[1]).find(c => c.resource === 'wood')?.amount)
+      expect(costEntriesFor(tcCost, playerFor(state, 1)).find(c => c.resource === 'wood')?.amount)
         .toBe(age >= 2 ? 138 : 275);
     }
     // The open fallback never discounts, at any age.
@@ -312,14 +313,14 @@ describe('Britons HUD: Warwolf research tooltip at the Castle', () => {
       ],
     });
     // Short resources quote the unpaid remainder of the DAT price.
-    state.players[1].wood = 200;
-    state.players[1].gold = 100;
+    playerFor(state, 1).wood = 200;
+    playerFor(state, 1).gold = 100;
     expect(evaluateResearchCommand(state, 1, [castle], 'warwolf').statusLines)
       .toEqual(['Need 600 more wood (200/800), 300 more gold (100/400)']);
     // After completion the button is gone and the unpacked trebuchet carries
     // Warwolf's blast radius and accuracy through the researched rules.
-    state.players[1].wood = 20000;
-    state.players[1].gold = 20000;
+    playerFor(state, 1).wood = 20000;
+    playerFor(state, 1).gold = 20000;
     researchNow(state, 1, castle, 'warwolf');
     expect(evaluateResearchCommand(state, 1, [castle], 'warwolf').visible).toBe(false);
     const trebuchet = unitRulesFor(state, 1, 'trebuchet');
@@ -479,7 +480,7 @@ describe('Britons HUD: tooltips render through textContent with zero innerHTML',
       enabled: true,
       tooltip: {
         title: 'Build Town Center',
-        costs: costEntriesFor(tcCost, state.players[1]),
+        costs: costEntriesFor(tcCost, playerFor(state, 1)),
         stats: [
           { kind: 'hp', label: 'HP', value: '2400' },
           { kind: 'range', label: 'Range', value: '6' },
@@ -505,8 +506,8 @@ describe('Britons HUD: tooltips render through textContent with zero innerHTML',
     const { element, tooltip } = mount();
     const state = atAge(britonsProfileRules(), 42, 3);
     const castle = addCompletedBuilding(state, 1, 'castle');
-    state.players[1].wood = 200;
-    state.players[1].gold = 100;
+    playerFor(state, 1).wood = 200;
+    playerFor(state, 1).gold = 100;
     const descriptor = researchCommandsForSelection(state, 1, [castle]).find(d => d.id === 'research-warwolf')!;
     expect(descriptor.enabled).toBe(false);
     tooltip.sync([descriptor]);

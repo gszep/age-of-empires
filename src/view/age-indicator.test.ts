@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createGame } from '../sim/game';
 import { FALLBACK_RULES, TICK_SECONDS } from '../sim/data';
+import { playerFor } from '../sim/army-teams';
 import {
   activeAgeAdvance,
   formatAgeBannerText,
@@ -49,7 +50,7 @@ describe('AoE2:DE topbar live age-advance progress readout & next-age tooltip', 
     expect(darkTip).toContain('Feudal Age');
     expect(darkTip).toContain('500 food');
 
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     expect(formatAgeBannerTooltip(state, 1)).toBe('Imperial Age (Maximum Age)');
   });
 });

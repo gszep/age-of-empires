@@ -7,6 +7,7 @@ import { observe } from './observe';
 import { updateVisibility } from './visibility';
 import { validateCommand, validateObservation } from '../protocol/validate';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const manifest = 'public/imported/aoe2/manifest.json';
 const modes: [string, GameRules][] = [['fallback', FALLBACK_RULES]];
@@ -50,13 +51,13 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     applyCommand(state, { kind: 'order', player: 1, entityIds: [workers[0].id], target: route, queue: true });
     const queue = structuredClone(workers[0].orderQueue);
     workers[0].carrying = { kind: 'wood', amount: 7 };
-    const bank = state.players[1].wood;
-    const population = state.players[1].population;
+    const bank = playerFor(state, 1).wood;
+    const population = playerFor(state, 1).population;
     bell(state, tc, true);
     bell(state, tc, true); // idempotent: must not overwrite the saved work
     until(state, () => tc.garrison?.length === 4);
-    expect(state.players[1].wood).toBe(bank + 7);
-    expect(state.players[1].population).toBe(population);
+    expect(playerFor(state, 1).wood).toBe(bank + 7);
+    expect(playerFor(state, 1).population).toBe(population);
     const clone = JSON.parse(JSON.stringify(state)) as GameState;
     bell(state, tc, false);
     bell(clone, clone.entities.find(e => e.id === tc.id)!, false);
@@ -111,15 +112,15 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
   it('holds newly trained units at a self-rally, counts their population, and releases them', () => {
     const { state, tc, put } = fixture(rules);
     const barracks = put('barracks', 8, 0);
-    state.players[1].food = 1000; state.players[1].gold = 1000;
+    playerFor(state, 1).food = 1000; playerFor(state, 1).gold = 1000;
     applyCommand(state, { kind: 'rally', player: 1, buildingId: barracks.id, target: barracks.position, targetId: barracks.id });
-    const population = state.players[1].population;
+    const population = playerFor(state, 1).population;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: barracks.id, unit: 'militia' }).ok).toBe(true);
     until(state, () => !!barracks.garrison?.length);
     const soldier = barracks.garrison![0];
     expect(soldier.kind).toBe('militia');
     expect(state.entities.some(e => e.id === soldier.id)).toBe(false);
-    expect(state.players[1].population).toBe(population + 1);
+    expect(playerFor(state, 1).population).toBe(population + 1);
     expect(canGarrison(state, soldier, barracks)).toBe(false); // type 0 is production-only
     expect(applyCommand(state, { kind: 'ungarrison', player: 1, buildingId: barracks.id }).ok).toBe(true);
     expect(state.entities.some(e => e.id === soldier.id)).toBe(true);
@@ -133,8 +134,8 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     for (let i = 0; i < 8; i++) put('house', -10 + i * 3, 12);
     const soldier = put('militia', 6, 0);
     barracks.garrison = Array.from({ length: 10 }, (_, i) => ({ ...soldier, id: state.nextId++ }));
-    state.players[1].populationCap = 45;
-    state.players[1].food = 1000; state.players[1].gold = 1000;
+    playerFor(state, 1).populationCap = 45;
+    playerFor(state, 1).food = 1000; playerFor(state, 1).gold = 1000;
     applyCommand(state, { kind: 'rally', player: 1, buildingId: barracks.id, target: barracks.position, targetId: barracks.id });
     applyCommand(state, { kind: 'train', player: 1, buildingId: barracks.id, unit: 'militia' });
     until(state, () => !barracks.training);
@@ -166,7 +167,7 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     const { state, tc, workers } = fixture(rules);
     bell(state, tc, true);
     until(state, () => tc.garrison?.length === workers.length);
-    state.visibility[2].visible.fill(1);
+    visibilityFor(state, 2).visible.fill(1);
     const enemy = observe(state, 2).entities.find(e => e.id === tc.id)!;
     expect(enemy.hasGarrison).toBe(true);
     expect(enemy).not.toHaveProperty('garrisoned');
@@ -176,7 +177,7 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     const observer = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
     observer.position = { x: tc.position.x + 3, y: tc.position.y };
     updateVisibility(state);
-    expect(state.visibility[2].memory[tc.id]?.hasGarrison).toBe(true);
+    expect(visibilityFor(state, 2).memory[tc.id]?.hasGarrison).toBe(true);
     observer.position = { x: state.width - 3, y: state.height - 3 };
     updateVisibility(state);
     bell(state, tc, false);
@@ -212,7 +213,7 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     expect(volleyArrows(state, tc)).toBe(0);
     tc.garrison = workers;
     expect(volleyArrows(state, tc)).toBe(3);
-    state.players[1].researched.push('fletching');
+    playerFor(state, 1).researched.push('fletching');
     // Fletching changes villager firepower (attribute 130) as well as the
     // building's damage. Ignoring the former used to drop this volley to two.
     expect(volleyArrows(state, tc)).toBe(3);
@@ -222,7 +223,7 @@ describe.each(modes)('%s garrison edges (#137)', (_mode, rules) => {
     const { state, tc, workers, put } = fixture(rules);
     tc.garrison = workers;
     state.entities = state.entities.filter(e => !workers.includes(e));
-    if (researched) state.players[1].researched.push('fletching');
+    if (researched) playerFor(state, 1).researched.push('fletching');
     const target = put('militia', 4, 0);
     target.owner = 2; target.hp = 1000; target.maxHp = 1000;
     until(state, () => state.projectiles.some(p => p.shooterId === tc.id));

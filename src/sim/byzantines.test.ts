@@ -8,6 +8,7 @@ import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const rules = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -17,7 +18,7 @@ function arena(age = 2, water = false) {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(water ? 23 : 0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
   activateAutomaticTechnologies(s); return s;
 }
 function home(s: GameState, kind: BuildingKind, owner: PlayerId = 1, x = 20, y = 20): Entity {
@@ -39,10 +40,10 @@ function order(s: GameState, actor: Entity, target: Entity) {
   expect(applyCommand(s, { kind: 'order', player: actor.owner as PlayerId, entityIds: [actor.id], targetId: target.id, target: target.position })).toEqual({ ok: true });
 }
 function research(s: GameState, building: Entity, tech: string) {
-  const owner = building.owner as PlayerId, before = { ...s.players[owner] }, cost = researchCostFor(s, owner, tech);
+  const owner = building.owner as PlayerId, before = { ...playerFor(s, owner) }, cost = researchCostFor(s, owner, tech);
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: building.id, tech }), tech).toEqual({ ok: true });
-  for (const r of ['food', 'wood', 'gold', 'stone'] as const) expect(before[r] - s.players[owner][r]).toBe(cost[r]);
-  until(s, () => s.players[owner].researched.includes(tech));
+  for (const r of ['food', 'wood', 'gold', 'stone'] as const) expect(before[r] - playerFor(s, owner)[r]).toBe(cost[r]);
+  until(s, () => playerFor(s, owner).researched.includes(tech));
 }
 function train(s: GameState, building: Entity, kind: UnitKind) {
   const owner = building.owner as PlayerId, first = s.nextId;
@@ -64,19 +65,19 @@ describe.skipIf(!rules?.civilizations?.byzantines)('owned Byzantine gameplay', (
       ['feudal-age', 500, 0, 1.1 * 1.0909], ['castle-age', 800, 200, 1.1 * 1.0909 * 1.0833],
       ['imperial-age', 670, 536, 1.1 * 1.0909 * 1.0833 * 1.0769],
     ] as const) {
-      const before = { ...s.players[1] }; research(s, tc, tech);
-      expect(before.food - s.players[1].food).toBe(food); expect(before.gold - s.players[1].gold).toBe(gold);
-      const ageName = ['dark', 'feudal', 'castle', 'imperial'][s.players[1].age];
+      const before = { ...playerFor(s, 1) }; research(s, tc, tech);
+      expect(before.food - playerFor(s, 1).food).toBe(food); expect(before.gold - playerFor(s, 1).gold).toBe(gold);
+      const ageName = ['dark', 'feudal', 'castle', 'imperial'][playerFor(s, 1).age];
       const hp = base.ageStats?.[ageName]?.hp ?? base.hp;
       expect(house.maxHp).toBeCloseTo(hp * multiplier, 2);
       expect(house.maxHp - house.hp).toBeCloseTo(17);
       expect(foundation.hp).toBeCloseTo(foundation.maxHp * .25);
       expect(tc.garrison?.[0].id).toBe(passenger.id);
-      expect(s.players[1].researched).toContain('town-watch');
+      expect(playerFor(s, 1).researched).toContain('town-watch');
     }
-    expect(s.players[1].researched).toContain('town-patrol');
-    expect(s.players[2].researched).not.toContain('town-watch');
-    updateVisibility(s); expect(s.visibility[1].visible[10 * s.width + 24]).toBe(1);
+    expect(playerFor(s, 1).researched).toContain('town-patrol');
+    expect(playerFor(s, 2).researched).not.toContain('town-watch');
+    updateVisibility(s); expect(visibilityFor(s, 1).visible[10 * s.width + 24]).toBe(1);
     const worker = unit(s, 'villager', 1, 59, 40);
     expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: 'house', target: { x: 60.5, y: 40.5 } }).ok).toBe(true);
     const site = s.entities.find(e => e.kind === 'house' && e.position.x === 60.5)!;
@@ -87,15 +88,15 @@ describe.skipIf(!rules?.civilizations?.byzantines)('owned Byzantine gameplay', (
     ['spearman', 'barracks', 1, 26, 19, 0], ['skirmisher', 'archery-range', 1, 19, 26, 0],
     ['dat-unit-329', 'stable', 2, 41, 0, 45], ['dat-unit-330', 'stable', 3, 41, 0, 45],
   ] as const)('%s trains at its discounted source price and refunds the paid receipt', (kind, venue, age, food, wood, gold) => {
-    const s = arena(age), building = home(s, venue), before = { ...s.players[1] };
+    const s = arena(age), building = home(s, venue), before = { ...playerFor(s, 1) };
     if (kind === 'dat-unit-330') research(s, building, 'heavy-camel-rider');
-    const bank = { ...s.players[1] };
+    const bank = { ...playerFor(s, 1) };
     expect(applyCommand(s, { kind: 'train', player: 1, buildingId: building.id, unit: kind }).ok).toBe(true);
-    expect(bank.food - s.players[1].food).toBe(food); expect(bank.wood - s.players[1].wood).toBe(wood); expect(bank.gold - s.players[1].gold).toBe(gold);
+    expect(bank.food - playerFor(s, 1).food).toBe(food); expect(bank.wood - playerFor(s, 1).wood).toBe(wood); expect(bank.gold - playerFor(s, 1).gold).toBe(gold);
     expect(applyCommand(s, { kind: 'cancel-train', player: 1, buildingId: building.id }).ok).toBe(true);
-    expect(s.players[1].food).toBe(bank.food); expect(s.players[1].wood).toBe(bank.wood); expect(s.players[1].gold).toBe(bank.gold);
+    expect(playerFor(s, 1).food).toBe(bank.food); expect(playerFor(s, 1).wood).toBe(bank.wood); expect(playerFor(s, 1).gold).toBe(bank.gold);
     const made = train(s, building, kind); expect(made.hp).toBe(made.maxHp);
-    expect(s.players[2].food).toBe(before.food);
+    expect(playerFor(s, 2).food).toBe(before.food);
   });
 
   it('monks actually restore twice as much health without spending faith or leaking the bonus to an opponent', () => {
@@ -181,9 +182,9 @@ describe.skipIf(!rules?.civilizations?.byzantines)('owned Byzantine gameplay', (
     monk.hp = monk.maxHp = 10000;
     cat.position = { x: 64, y: 50 }; order(s, monk, cat); until(s, () => cat.owner === 2, 400);
     expect(cat.convertedRules?.blastDamage).toBe(-5); expect(cat.convertedRules?.blastRadius).toBe(.5);
-    const foreignCastle = home(s, 'castle', 2, 80, 70), bank = s.players[2].gold;
+    const foreignCastle = home(s, 'castle', 2, 80, 70), bank = playerFor(s, 2).gold;
     expect(applyCommand(s, { kind: 'train', player: 2, buildingId: foreignCastle.id, unit: 'dat-unit-40' }).ok).toBe(false);
-    expect(s.players[2].gold).toBe(bank);
+    expect(playerFor(s, 2).gold).toBe(bank);
     const saved = JSON.parse(JSON.stringify(s));
     for (let i = 0; i < 100; i++) { stepGame(s); stepGame(saved); }
     expect(synchronizationHash(saved)).toBe(synchronizationHash(s));

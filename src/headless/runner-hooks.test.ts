@@ -5,6 +5,7 @@ import { FALLBACK_RULES } from '../sim/data';
 import { builtinStrategy } from './strategies';
 import { runMatch, type MatchHooks, type MatchStart } from './runner';
 import type { Command, PlayerId } from '../sim/types';
+import { playerFor } from '../sim/army-teams';
 
 describe('runMatch live hooks', () => {
   it('does not start another decision after abort and cleans up throwing init hooks', async () => {
@@ -43,7 +44,7 @@ describe('runMatch live hooks', () => {
     expect(inits).toHaveLength(1);
     expect(inits[0].seed).toBe(31);
     const fresh = createGame(31);
-    expect(inits[0].civilizations).toEqual({ 1: fresh.players[1].civilization, 2: fresh.players[2].civilization });
+    expect(inits[0].civilizations).toEqual({ 1: playerFor(fresh, 1).civilization, 2: playerFor(fresh, 2).civilization });
     expect(inits[0].map).toBe('arabia');
     expect(inits[0].decideIntervalSeconds).toBe(0.5);
     expect(inits[0].maxTimeSeconds).toBe(2);

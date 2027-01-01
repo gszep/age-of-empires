@@ -3,6 +3,7 @@ import { exampleAiCommands } from './ai';
 import { addNode, applyCommand, createGame, stepGame } from './game';
 import { observe } from './observe';
 import type { BuildingKind, Entity, GameState } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 type Camp = 'mill' | 'lumber-camp' | 'mining-camp';
 function fixture(kind: Camp = 'mill') {
@@ -29,11 +30,11 @@ function fixture(kind: Camp = 'mill') {
   }
   stepGame(state);
   state.tick = 48 * 20; // existing placement fan's 4.5-tile homeward candidate
-  state.players[1].populationCap = 20;
-  state.players[1].wood = 100;
-  state.players[1].food = 400;
-  state.visibility[1].visible.fill(1);
-  state.visibility[1].explored.fill(1); // visible remote camp sites have known terrain too
+  playerFor(state, 1).populationCap = 20;
+  playerFor(state, 1).wood = 100;
+  playerFor(state, 1).food = 400;
+  visibilityFor(state, 1).visible.fill(1);
+  visibilityFor(state, 1).explored.fill(1); // visible remote camp sites have known terrain too
   return { state, home, existing, node, building };
 }
 const camps = (state: GameState, kind: Camp) => exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))))
@@ -45,8 +46,8 @@ describe('AI drop-site placement (#147)', () => {
     const { state, home, building } = f;
     state.elevation.fill(0);
     building('archery-range', -12, -12); building('blacksmith', -16, -12);
-    state.players[1].age = 1;
-    Object.assign(state.players[1], { food: 0, wood: 80, gold: 200 });
+    playerFor(state, 1).age = 1;
+    Object.assign(playerFor(state, 1), { food: 0, wood: 80, gold: 200 });
     const remote = addNode(state, 'berries', { x: home.position.x + 45, y: home.position.y });
     const workers = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
     // Public gather targets identify a worked cluster, including the banking leg.
@@ -64,7 +65,7 @@ describe('AI drop-site placement (#147)', () => {
     expect(commands.some(c => c.kind === 'train' && c.unit === 'archer')).toBe(false);
     expect(commands.some(c => c.kind === 'build' && c.building === 'farm')).toBe(false);
     expect(commands.some(c => c.kind === 'build' && c.building === 'mill')).toBe(false);
-    state.players[1].wood = 100;
+    playerFor(state, 1).wood = 100;
     commands = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
     const mill = commands.find(c => c.kind === 'build' && c.building === 'mill');
     expect(mill).toBeDefined();
@@ -73,16 +74,16 @@ describe('AI drop-site placement (#147)', () => {
     expect(Math.hypot(mill.target.x - remote.position.x, mill.target.y - remote.position.y)).toBeLessThan(5);
     expect(commands.some(c => c.kind === 'train' && c.unit === 'archer')).toBe(false); // mill spending is counted once
     for (const c of commands) expect(applyCommand(state, c).ok).toBe(true);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
     const added = state.entities.find(e => e.kind === 'mill' && e.id !== existing.id)!;
     expect(added.buildProgress).toBeDefined();
     expect(camps(state, 'mill')).toEqual([]); // do not buy another while this one is pending
     let banked = false;
     for (let tick = 0; tick < 1800 && !banked; tick++) {
       if (tick % 10 === 0) for (const c of exampleAiCommands(observe(state, 1))) applyCommand(state, c);
-      const food = state.players[1].food, carried = near.carrying?.amount ?? 0;
+      const food = playerFor(state, 1).food, carried = near.carrying?.amount ?? 0;
       stepGame(state);
-      banked = carried > 0 && !near.carrying && state.players[1].food >= food + carried
+      banked = carried > 0 && !near.carrying && playerFor(state, 1).food >= food + carried
         && Math.hypot(near.position.x - added.position.x, near.position.y - added.position.y) < 3;
     }
     expect(added.buildProgress).toBeUndefined();
@@ -130,7 +131,7 @@ describe('AI drop-site placement (#147)', () => {
     expect(Math.hypot(command.target.x - existing.position.x, command.target.y - existing.position.y)).toBeGreaterThan(8);
     expect(Math.hypot(command.target.x - remote.position.x, command.target.y - remote.position.y)).toBeLessThan(5);
     expect(applyCommand(state, command).ok).toBe(true);
-    expect(state.players[1].wood).toBe(0);
+    expect(playerFor(state, 1).wood).toBe(0);
   });
 
   it.each(['lumber-camp', 'mining-camp'] as const)('allows a nearby %s when it shortens a long resource walk', kind => {

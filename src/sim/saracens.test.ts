@@ -8,6 +8,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
 import { legacyBimaristan } from './test-helpers/legacy-civ-effects';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const imported = existsSync(path) ? (() => {
@@ -22,7 +23,7 @@ function arena(age = 2, water = false, rival = 'britons', source = rules!) {
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.entities.forEach((e, i) => e.position = { x: 10 + i * 80, y: 10 });
   s.terrain.fill(water ? 23 : 0); s.elevation.fill(0);
-  for (const owner of [1, 2] as const) Object.assign(s.players[owner], { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
+  for (const owner of [1, 2] as const) Object.assign(playerFor(s, owner), { age, food: 30000, wood: 30000, gold: 30000, stone: 30000 });
   activateAutomaticTechnologies(s); return s;
 }
 function home(s: GameState, kind: BuildingKind, owner: PlayerId = 1, x = 20, y = 20) {
@@ -45,14 +46,14 @@ function order(s: GameState, actor: Entity, target: Entity) {
 }
 function research(s: GameState, building: Entity, tech: string) {
   expect(applyCommand(s, { kind: 'research', player: building.owner as PlayerId, buildingId: building.id, tech }), tech).toEqual({ ok: true });
-  until(s, () => s.players[building.owner as PlayerId].researched.includes(tech));
+  until(s, () => playerFor(s, building.owner as PlayerId).researched.includes(tech));
 }
 function bimaristan(s: GameState, castle: Entity, legacy: boolean) {
-  const before = { ...s.players[1] };
+  const before = { ...playerFor(s, 1) };
   if (legacy) {
     research(s, castle, 'bimaristan');
-    expect(before.wood - s.players[1].wood).toBe(300);
-    expect(before.gold - s.players[1].gold).toBe(200);
+    expect(before.wood - playerFor(s, 1).wood).toBe(300);
+    expect(before.gold - playerFor(s, 1).gold).toBe(200);
   } else {
     // #324 deliberately excludes185872's dynamic XS7 target mask; do not
     // reintroduce the48987 enumerated aura merely to make the owned test pass.
@@ -61,8 +62,8 @@ function bimaristan(s: GameState, castle: Entity, legacy: boolean) {
     expect(rules!.civilizations!.saracens.technologies.bimaristan).toBeUndefined();
     expect(applyCommand(s, { kind: 'research', player: 1, buildingId: castle.id, tech: 'bimaristan' }))
       .toEqual({ ok: false, reason: 'unknown technology bimaristan' });
-    expect(s.players[1]).toEqual(before);
-    expect(s.players[1].researched).not.toContain('bimaristan');
+    expect(playerFor(s, 1)).toEqual(before);
+    expect(playerFor(s, 1).researched).not.toContain('bimaristan');
   }
 }
 function train(s: GameState, building: Entity, kind: UnitKind) {
@@ -74,18 +75,18 @@ function train(s: GameState, building: Entity, kind: UnitKind) {
 
 describe.skipIf(!rules?.civilizations?.saracens)('owned Saracen gameplay', () => {
   it('builds a 75-wood market and exchanges at the five-percent fee without leaking it', () => {
-    const s = arena(1), worker = unit(s, 'villager', 1, 40, 40), before = s.players[1].wood;
+    const s = arena(1), worker = unit(s, 'villager', 1, 40, 40), before = playerFor(s, 1).wood;
     home(s, 'mill', 1, 30, 30);
     expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: 'market', target: { x: 43, y: 40 } }).ok).toBe(true);
-    expect(before - s.players[1].wood).toBe(75);
+    expect(before - playerFor(s, 1).wood).toBe(75);
     const market = s.entities.find(e => e.kind === 'market')!;
     until(s, () => market.buildProgress === undefined);
-    const gold = s.players[1].gold, food = s.players[1].food;
+    const gold = playerFor(s, 1).gold, food = playerFor(s, 1).food;
     expect(applyCommand(s, { kind: 'exchange', player: 1, marketId: market.id, resource: 'food', side: 'sell', amount: 100 }).ok).toBe(true);
-    expect(s.players[1].gold - gold).toBe(95); expect(food - s.players[1].food).toBe(100);
-    const other = home(s, 'market', 2, 80, 80), bank = s.players[2].gold;
+    expect(playerFor(s, 1).gold - gold).toBe(95); expect(food - playerFor(s, 1).food).toBe(100);
+    const other = home(s, 'market', 2, 80, 80), bank = playerFor(s, 2).gold;
     expect(applyCommand(s, { kind: 'exchange', player: 2, marketId: other.id, resource: 'wood', side: 'buy', amount: 100 }).ok).toBe(true);
-    expect(bank - s.players[2].gold).toBe(130);
+    expect(bank - playerFor(s, 2).gold).toBe(130);
   });
 
   it('the DAT team attack bonus damages buildings with archers and skirmishers', () => {
@@ -110,7 +111,7 @@ describe.skipIf(!rules?.civilizations?.saracens)('owned Saracen gameplay', () =>
     research(s, stable, 'bloodlines'); expect(a.maxHp).toBe(120);
     const foreign = home(s, 'castle', 2, 80, 80);
     expect(applyCommand(s, { kind: 'train', player: 2, buildingId: foreign.id, unit: 'dat-unit-282' }).ok).toBe(false);
-    expect(s.players[1].researched).not.toContain('zealotry');
+    expect(playerFor(s, 1).researched).not.toContain('zealotry');
   });
 
   it.each(['185872 excluded #324', '48987-shaped aura fixture'] as const)('Bimaristan healing/self/enemy/siege/boundary/stacking contract (%s)', version => {

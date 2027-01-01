@@ -358,7 +358,7 @@ describe('view hot-loop byte-for-byte equivalence', () => {
     updateVisibility(state);
 
     // Populate hills, high-id custom terrain (>255), explored shroud, and fog memory
-    const vis = state.visibility[1];
+    const vis = visibilityFor(state, 1);
     for (let i = 0; i < state.width * state.height; i++) {
       const x = i % state.width;
       const y = Math.floor(i / state.width);
@@ -418,12 +418,12 @@ describe('view hot-loop byte-for-byte equivalence', () => {
     const total = state.width * state.height;
     state.terrain = new Array(total).fill(0);
     state.elevation = new Array(total).fill(0);
-    state.visibility[1].visible = new Array(total).fill(0);
-    state.visibility[1].explored = new Array(total).fill(0);
+    visibilityFor(state, 1).visible = new Array(total).fill(0);
+    visibilityFor(state, 1).explored = new Array(total).fill(0);
 
     for (let i = 0; i < total; i++) {
-      if (i % 3 === 0) state.visibility[1].explored[i] = 1;
-      if (i % 6 === 0) state.visibility[1].visible[i] = 1;
+      if (i % 3 === 0) visibilityFor(state, 1).explored[i] = 1;
+      if (i % 6 === 0) visibilityFor(state, 1).visible[i] = 1;
     }
 
     const expectedBytes = (s: ReadonlyGameState) => {
@@ -448,10 +448,10 @@ describe('view hot-loop byte-for-byte equivalence', () => {
       expect(fog.texture.image.data as Uint8Array).toEqual(expectedBytes(state));
 
       // Mutate a handful of LOS & explored tiles -> texture version increments & bytes match
-      state.visibility[1].visible[0] = 0;
-      state.visibility[1].visible[17] = 1;
-      state.visibility[1].explored[17] = 1;
-      state.visibility[1].explored[total - 1] = 1;
+      visibilityFor(state, 1).visible[0] = 0;
+      visibilityFor(state, 1).visible[17] = 1;
+      visibilityFor(state, 1).explored[17] = 1;
+      visibilityFor(state, 1).explored[total - 1] = 1;
       fog.update(state);
       expect(fog.texture.version).toBe(initialVersion + 1);
       expect(fog.texture.image.data as Uint8Array).toEqual(expectedBytes(state));

@@ -4,6 +4,7 @@ import { FALLBACK_RULES, TICK_SECONDS, TICKS_PER_SECOND, rulesFromManifest, type
 import { addNode, applyCommand, createGame, placementLegal, stepGame, swingSeconds } from './game';
 import { checksumState } from './checksum';
 import type { BuildingKind, Entity, GameState, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const MANIFEST_PATH = 'public/imported/aoe2/manifest.json';
 const importedRules: GameRules | undefined = existsSync(MANIFEST_PATH)
@@ -67,31 +68,31 @@ describe('the Castle Age', () => {
     expect(castleAge.cost).toEqual({ food: 800, wood: 0, gold: 200, stone: 0 });
     expect(castleAge.researchSeconds).toBe(160);
 
-    state.players[1].food = 2000;
-    state.players[1].gold = 2000;
+    playerFor(state, 1).food = 2000;
+    playerFor(state, 1).gold = 2000;
     const early = applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'castle-age' });
     expect(early.ok).toBe(false);
     if (!early.ok) expect(early.reason).toContain('later age');
 
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'castle-age' }).ok).toBe(true);
     // It costs what it says, and the age arrives only when the research does.
-    expect(state.players[1].food).toBe(1200);
-    expect(state.players[1].gold).toBe(1800);
+    expect(playerFor(state, 1).food).toBe(1200);
+    expect(playerFor(state, 1).gold).toBe(1800);
     run(state, 160 * 20 - 1);
-    expect(state.players[1].age).toBe(1);
+    expect(playerFor(state, 1).age).toBe(1);
     run(state, 1);
-    expect(state.players[1].age).toBe(2);
-    expect(state.players[1].researched).toContain('castle-age');
+    expect(playerFor(state, 1).age).toBe(2);
+    expect(playerFor(state, 1).researched).toContain('castle-age');
   });
 
   it('gates its buildings and units behind the age, by name', () => {
     const state = createGame(52);
-    state.players[1].age = 1;
-    state.players[1].wood = 2000;
-    state.players[1].stone = 2000;
-    state.players[1].food = 2000;
-    state.players[1].gold = 2000;
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).wood = 2000;
+    playerFor(state, 1).stone = 2000;
+    playerFor(state, 1).food = 2000;
+    playerFor(state, 1).gold = 2000;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     for (const building of ['monastery', 'siege-workshop', 'castle'] as const) {
       const result = applyCommand(state, {
@@ -106,7 +107,7 @@ describe('the Castle Age', () => {
     expect(early.ok).toBe(false);
     if (!early.ok) expect(early.reason).toContain('later age');
 
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     // A completed Blacksmith satisfies the Siege Workshop prerequisite (#405);
     // Monastery and Castle have no building chains.
     place(state, 'blacksmith');
@@ -121,7 +122,7 @@ describe('the Castle Age', () => {
 
   it('trains each Castle Age unit at the building the DAT names', () => {
     const state = createGame(53);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const expected: Record<string, BuildingKind> = {
       knight: 'stable',
       'cavalry-archer': 'archery-range',
@@ -136,10 +137,10 @@ describe('the Castle Age', () => {
     // And each of those buildings actually produces it end to end.
     for (const [unit, building] of Object.entries(expected)) {
       const producer = place(state, building);
-      state.players[1].food = 5000;
-      state.players[1].wood = 5000;
-      state.players[1].gold = 5000;
-      state.players[1].populationCap = 200;
+      playerFor(state, 1).food = 5000;
+      playerFor(state, 1).wood = 5000;
+      playerFor(state, 1).gold = 5000;
+      playerFor(state, 1).populationCap = 200;
       const result = applyCommand(state, {
         kind: 'train', player: 1, buildingId: producer.id, unit: unit as UnitKind,
       });
@@ -151,7 +152,7 @@ describe('the Castle Age', () => {
 
   it('lets a castle shoot, and support population, as the DAT has it', () => {
     const state = createGame(54);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const rules = state.rules.buildings.castle;
     expect(rules.attack?.range).toBe(8);
     expect(rules.popSupport).toBe(20);
@@ -168,7 +169,7 @@ describe('the Castle Age', () => {
 describe('siege', () => {
   it('lets a ram hurt a building far more than it hurts a soldier', () => {
     const state = createGame(55);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const ram = state.rules.units['battering-ram'];
     const building = state.rules.buildings.house;
     const soldier = state.rules.units.militia;
@@ -182,7 +183,7 @@ describe('siege', () => {
 
   it("spreads a mangonel's stone over everything standing by the target", () => {
     const state = createGame(56);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     expect(state.rules.units.mangonel.blastRadius).toBeGreaterThan(0);
     const mangonel = spawn(state, 'mangonel', 1, { x: 30, y: 30 });
     const target = spawn(state, 'militia', 2, { x: 35, y: 30 });
@@ -200,7 +201,7 @@ describe('siege', () => {
 
   it('throws its stone with the blast the projectile carries', () => {
     const state = createGame(57);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const mangonel = spawn(state, 'mangonel', 1, { x: 30, y: 30 });
     const target = spawn(state, 'militia', 2, { x: 35, y: 30 });
     applyCommand(state, {
@@ -221,7 +222,7 @@ describe('siege', () => {
    * the tree, and an onager's fells the tree as well.
    */
   const stoneBeside = (state: GameState, engine: UnitKind) => {
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     const shooter = spawn(state, engine, 1, { x: 30, y: 30 });
     const target = spawn(state, 'militia', 2, { x: 35, y: 30 });
     const house = place(state, 'house', 2);
@@ -255,7 +256,7 @@ describe('siege', () => {
 
   it("does not reach anything with an archer's arrow: level 3 catches nothing", () => {
     const state = createGame(62);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     // No archer carries a blast radius, so nothing is spread at all. The
     // guard is on the rule rather than the roster: whatever the manifest
     // gives an archer, its arrow lands on one head.
@@ -325,7 +326,7 @@ describe('a shot that goes wide', () => {
     expect(rules.units.trebuchet.unpacked?.accuracyPercent).toBe(15);
     expect(rules.units.trebuchet.unpacked?.accuracyDispersion).toBe(0.2);
     const state = createGame(63, rules);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const archer = spawn(state, 'archer', 1, { x: 30, y: 30 });
     // Something that stands still to be shot at, so the aim is measured
     // against where the target actually is: a soldier would walk at the archer.
@@ -353,7 +354,7 @@ describe('a shot that goes wide', () => {
 describe('the monk', () => {
   it('has no attack, and is never given one by an order', () => {
     const state = createGame(58);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     expect(state.rules.units.monk.attacks.every(a => a.amount <= 0)).toBe(true);
     const monk = spawn(state, 'monk', 1, { x: 30, y: 30 });
     const boar = state.entities.find(e => e.kind === 'boar' && !e.dead);
@@ -373,7 +374,7 @@ describe('the monk', () => {
 
   it('heals a wounded ally back to full, a hit point at a time', () => {
     const state = createGame(59);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const monk = spawn(state, 'monk', 1, { x: 30, y: 30 });
     const hurt = spawn(state, 'militia', 1, { x: 31, y: 30 });
     hurt.hp = 5;
@@ -395,7 +396,7 @@ describe('the monk', () => {
 
   it("converts an enemy soldier inside the DAT's window, and never before it", () => {
     const state = createGame(60);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const convert = state.rules.units.monk.convert!;
     expect(convert.minSeconds).toBe(5);
     expect(convert.maxSeconds).toBe(9);
@@ -416,7 +417,7 @@ describe('the monk', () => {
 
   it('loses the work when the target walks out of reach', () => {
     const state = createGame(61);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const monk = spawn(state, 'monk', 1, { x: 30, y: 30 });
     const victim = spawn(state, 'militia', 2, { x: 32, y: 30 });
     applyCommand(state, {
@@ -432,7 +433,7 @@ describe('the monk', () => {
 
   it('counts a converted unit against its new owner and not its old', () => {
     const state = createGame(62);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const monk = spawn(state, 'monk', 1, { x: 30, y: 30 });
     const victim = spawn(state, 'militia', 2, { x: 32, y: 30 });
     applyCommand(state, {
@@ -445,8 +446,8 @@ describe('the monk', () => {
     const owned = (player: 1 | 2) => state.entities
       .filter(e => !e.dead && e.owner === player && e.kind !== 'resource')
       .reduce((total, e) => total + (state.rules.units[e.kind as UnitKind]?.popCost ?? 0), 0);
-    expect(state.players[1].population).toBe(owned(1));
-    expect(state.players[2].population).toBe(owned(2));
+    expect(playerFor(state, 1).population).toBe(owned(1));
+    expect(playerFor(state, 2).population).toBe(owned(2));
     expect(state.entities.filter(e => !e.dead && e.owner === 2 && e.kind === 'militia')).toHaveLength(0);
   });
 });
@@ -472,8 +473,8 @@ describe('the wonder', () => {
     // Omitted victory settings must preserve old recordings and saved matches.
     const state = createGame(130, importedRules);
     for (const player of [1, 2] as const) {
-      state.players[player].age = 3;
-      state.players[player].researched.push('feudal-age', 'castle-age', 'imperial-age');
+      playerFor(state, player).age = 3;
+      playerFor(state, player).researched.push('feudal-age', 'castle-age', 'imperial-age');
     }
     const rules = state.rules.buildings.wonder;
     const home = townCenter(state);
@@ -503,8 +504,8 @@ describe('the trebuchet', () => {
   // no attack at all; unpacked it shoots sixteen tiles and cannot move.
   const imperial = (state: GameState) => {
     for (const player of [1, 2] as const) {
-      state.players[player].age = 3;
-      state.players[player].researched.push('feudal-age', 'castle-age', 'imperial-age');
+      playerFor(state, player).age = 3;
+      playerFor(state, player).researched.push('feudal-age', 'castle-age', 'imperial-age');
     }
   };
 
@@ -661,8 +662,8 @@ describe('Castle Age determinism', () => {
     const seed = 84;
     const build = () => {
       const state = createGame(seed, importedRules);
-      state.players[1].age = 2;
-      state.players[2].age = 2;
+      playerFor(state, 1).age = 2;
+      playerFor(state, 2).age = 2;
       const monk = spawn(state, 'monk', 1, { x: 30, y: 30 });
       spawn(state, 'militia', 2, { x: 32, y: 30 });
       spawn(state, 'mangonel', 1, { x: 34, y: 34 });
@@ -696,31 +697,31 @@ describe('the Imperial Age', () => {
     expect(imperial.cost).toEqual({ food: 1000, wood: 0, gold: 800, stone: 0 });
     expect(imperial.researchSeconds).toBe(190);
 
-    state.players[1].food = 3000;
-    state.players[1].gold = 3000;
+    playerFor(state, 1).food = 3000;
+    playerFor(state, 1).gold = 3000;
     const early = applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'imperial-age' });
     expect(early.ok).toBe(false);
     if (!early.ok) expect(early.reason).toContain('later age');
 
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     // Imperial requires the Castle Age and a building-count shadow node.
     place(state, 'castle');
     stepGame(state);
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: tc.id, tech: 'imperial-age' }).ok).toBe(true);
-    expect(state.players[1].food).toBe(2000);
-    expect(state.players[1].gold).toBe(2200);
+    expect(playerFor(state, 1).food).toBe(2000);
+    expect(playerFor(state, 1).gold).toBe(2200);
     run(state, 190 * 20 - 1);
-    expect(state.players[1].age).toBe(2);
+    expect(playerFor(state, 1).age).toBe(2);
     run(state, 1);
-    expect(state.players[1].age).toBe(3);
-    expect(state.players[1].researched).toContain('imperial-age');
+    expect(playerFor(state, 1).age).toBe(3);
+    expect(playerFor(state, 1).researched).toContain('imperial-age');
   });
 
   it.skipIf(!importedRules)('holds its technologies back until the age arrives', () => {
     const state = createGame(62, importedRules);
-    state.players[1].age = 2;
-    state.players[1].food = 3000;
-    state.players[1].gold = 3000;
+    playerFor(state, 1).age = 2;
+    playerFor(state, 1).food = 3000;
+    playerFor(state, 1).gold = 3000;
     // The completed castle supplies its shadow prerequisite; Imperial Age
     // remains outstanding. Publishing a fixture building needs a sim tick.
     expect(state.rules.technologies['elite-longbowman'].requiresAge).toBe(3);
@@ -732,7 +733,7 @@ describe('the Imperial Age', () => {
     expect(early.ok).toBe(false);
     if (!early.ok) expect(early.reason).toContain('later age');
 
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     expect(applyCommand(state, {
       kind: 'research', player: 1, buildingId: castle.id, tech: 'elite-longbowman',
     }).ok).toBe(true);

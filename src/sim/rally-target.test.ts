@@ -4,6 +4,7 @@ import { checksumState } from './checksum';
 import { addNode, applyCommand, createGame, planContextCommand, stepGame } from './game';
 import { updateVisibility } from './visibility';
 import type { Entity, GameState, Point, ResourceKind } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function flatFixture(seed: number) {
   const state = createGame(seed);
@@ -14,12 +15,12 @@ function flatFixture(seed: number) {
   state.entities = [tc, enemyTc];
   state.terrain.fill(0);
   state.elevation.fill(0);
-  state.players[1].food = 500;
-  state.players[1].wood = 500;
-  state.players[1].gold = 500;
-  state.players[1].stone = 500;
-  state.players[1].population = 0;
-  state.players[1].populationCap = 20;
+  playerFor(state, 1).food = 500;
+  playerFor(state, 1).wood = 500;
+  playerFor(state, 1).gold = 500;
+  playerFor(state, 1).stone = 500;
+  playerFor(state, 1).population = 0;
+  playerFor(state, 1).populationCap = 20;
   updateVisibility(state);
   return { state, tc, enemyTc };
 }
@@ -84,10 +85,10 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
 
       const initialAmount = node.amount!;
       const villager = trainAndWaitSpawn(state, tc, 'villager');
-      const bankAfterTrain = state.players[1][resource];
+      const bankAfterTrain = playerFor(state, 1)[resource];
       expect(villager.order).toEqual({ kind: 'gather', targetId: node.id });
 
-      expect(runUntil(state, 2000, () => state.players[1][resource] > bankAfterTrain)).toBe(true);
+      expect(runUntil(state, 2000, () => playerFor(state, 1)[resource] > bankAfterTrain)).toBe(true);
       expect(node.amount!).toBeLessThan(initialAmount);
     },
   );
@@ -119,8 +120,8 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
     expect(villager!.position.x).toBeLessThan(tc.position.x);
     expect(villager!.order).toEqual({ kind: 'gather', targetId: sheep.id });
 
-    const foodAfterTrain = state.players[1].food;
-    expect(runUntil(state, 2000, () => state.players[1].food > foodAfterTrain)).toBe(true);
+    const foodAfterTrain = playerFor(state, 1).food;
+    expect(runUntil(state, 2000, () => playerFor(state, 1).food > foodAfterTrain)).toBe(true);
     expect(sheep.dead).toBe(true);
     expect(sheep.amount!).toBeLessThan(state.rules.units.sheep.foodAmount!);
   });
@@ -137,10 +138,10 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
     expect(tc.rally).toEqual({ target: sheep.position, targetId: sheep.id });
 
     const villager = trainAndWaitSpawn(state, tc, 'villager');
-    const foodAfterTrain = state.players[1].food;
+    const foodAfterTrain = playerFor(state, 1).food;
     expect(villager.order).toEqual({ kind: 'gather', targetId: sheep.id });
 
-    expect(runUntil(state, 2000, () => state.players[1].food > foodAfterTrain)).toBe(true);
+    expect(runUntil(state, 2000, () => playerFor(state, 1).food > foodAfterTrain)).toBe(true);
     expect(sheep.owner).toBe(1);
     expect(sheep.dead).toBe(true);
   });
@@ -160,9 +161,9 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
     expect(tc.rally).toEqual({ target: sheep.position, targetId: sheep.id });
 
     const villager = trainAndWaitSpawn(state, tc, 'villager');
-    const foodAfterTrain = state.players[1].food;
+    const foodAfterTrain = playerFor(state, 1).food;
     expect(villager.order).toEqual({ kind: 'gather', targetId: sheep.id });
-    expect(runUntil(state, 2000, () => state.players[1].food > foodAfterTrain)).toBe(true);
+    expect(runUntil(state, 2000, () => playerFor(state, 1).food > foodAfterTrain)).toBe(true);
   });
 
   it('preserves ordinary ground rally and self-garrison without regressions', () => {
@@ -248,7 +249,7 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
     const { state, tc } = flatFixture(395);
     // 1. Remembered Gaia gold mine in fog: rally snaps to remembered coords and villager gathers and banks gold.
     const gold = addNode(state, 'gold', { x: tc.position.x + 14, y: tc.position.y });
-    state.visibility[1].memory[gold.id] = {
+    visibilityFor(state, 1).memory[gold.id] = {
       id: gold.id, kind: 'resource', owner: 0,
       x: gold.position.x, y: gold.position.y,
       hp: 0, maxHp: 0, resource: 'gold', node: 'gold', amount: gold.amount, lastSeenAt: 0,
@@ -259,14 +260,14 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
     })).toEqual({ ok: true });
     expect(tc.rally).toEqual({ target: gold.position, targetId: gold.id });
     const miner = trainAndWaitSpawn(state, tc, 'villager');
-    const goldBefore = state.players[1].gold;
+    const goldBefore = playerFor(state, 1).gold;
     expect(miner.order).toEqual({ kind: 'gather', targetId: gold.id });
-    expect(runUntil(state, 2000, () => state.players[1].gold > goldBefore)).toBe(true);
+    expect(runUntil(state, 2000, () => playerFor(state, 1).gold > goldBefore)).toBe(true);
 
     // 2. Remembered Gaia resource vanished out of sight: accepted without refusal leak, villager walks to remembered spot.
     const ghostId = state.nextId++;
     const ghostSpot = { x: tc.position.x + 16, y: tc.position.y + 2 };
-    state.visibility[1].memory[ghostId] = {
+    visibilityFor(state, 1).memory[ghostId] = {
       id: ghostId, kind: 'resource', owner: 0, x: ghostSpot.x, y: ghostSpot.y,
       hp: 0, maxHp: 0, resource: 'stone', node: 'stone', amount: 350, lastSeenAt: 0,
     };
@@ -323,7 +324,7 @@ describe('TC rally snapping and villager work pipeline (#388)', () => {
       for (let i = 0; i < 150; i++) stepGame(state);
       const active = roundTrip ? JSON.parse(JSON.stringify(state)) as GameState : state;
       for (let i = 0; i < 1200; i++) stepGame(active);
-      return { hash: checksumState(active), food: active.players[1].food };
+      return { hash: checksumState(active), food: playerFor(active, 1).food };
     };
     const direct = runScenario(false);
     const restored = runScenario(true);

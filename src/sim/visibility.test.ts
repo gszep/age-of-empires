@@ -3,6 +3,7 @@ import { createGame } from './game';
 import { createVisibility, updateVisibility } from './visibility';
 import { observe } from './observe';
 import type { Entity } from './types';
+import { visibilityFor } from './army-teams';
 
 describe('last-seen building occupancy (#291)', () => {
   it.each(['relics', 'garrison'] as const)('remembers %s without exposing hidden changes or contents', storage => {
@@ -27,7 +28,7 @@ describe('last-seen building occupancy (#291)', () => {
     expect(visible()).not.toHaveProperty('garrisoned');
     expect(observe(state, 2).entities.find(e => e.id === monastery.id))
       .toHaveProperty(storage === 'relics' ? 'relics' : 'garrisoned', 1);
-    expect(state.visibility[1].memory[monastery.id].hasGarrison).toBe(true);
+    expect(visibilityFor(state, 1).memory[monastery.id].hasGarrison).toBe(true);
     scout.position = { x: 90, y: 90 };
     refresh();
     const lastSeen = structuredClone(remembered());
@@ -41,7 +42,7 @@ describe('last-seen building occupancy (#291)', () => {
     scout.position = { x: 40, y: 40 };
     refresh();
     expect(visible().hasGarrison).toBeUndefined();
-    expect(state.visibility[1].memory[monastery.id].hasGarrison).toBeUndefined();
+    expect(visibilityFor(state, 1).memory[monastery.id].hasGarrison).toBeUndefined();
     scout.position = { x: 90, y: 90 };
     refresh();
     const empty = structuredClone(remembered());
@@ -64,7 +65,7 @@ describe('fog-memory lookup lifetime (#165)', () => {
     for (const entity of state.entities) entity.position = { x: 40, y: 40 };
     state.visibility = createVisibility(state);
     updateVisibility(state);
-    for (const player of [1, 2] as const) expect(state.visibility[player].memory[sheep.id]).toBeDefined();
+    for (const player of [1, 2] as const) expect(visibilityFor(state, player).memory[sheep.id]).toBeDefined();
     return { state, sheep, scouts };
   }
 
@@ -75,7 +76,7 @@ describe('fog-memory lookup lifetime (#165)', () => {
     else state.entities = state.entities.filter(e => e !== sheep);
     updateVisibility(state);
     expect(state.tick).toBe(tick);
-    for (const player of [1, 2] as const) expect(state.visibility[player].memory[sheep.id]).toBeUndefined();
+    for (const player of [1, 2] as const) expect(visibilityFor(state, player).memory[sheep.id]).toBeUndefined();
   });
 
   it('drops moved/claimed memories independently for both players without retaining a stale entity reference', () => {
@@ -84,8 +85,8 @@ describe('fog-memory lookup lifetime (#165)', () => {
     state.entities[state.entities.indexOf(sheep)] = replacement;
     state.tick++;
     updateVisibility(state);
-    expect(state.visibility[1].memory[sheep.id]).toBeUndefined();
-    expect(state.visibility[2].memory[sheep.id]).toBeUndefined();
+    expect(visibilityFor(state, 1).memory[sheep.id]).toBeUndefined();
+    expect(visibilityFor(state, 2).memory[sheep.id]).toBeUndefined();
   });
 
   it('keeps a disappeared object remembered until its old tile is seen again', () => {
@@ -94,11 +95,11 @@ describe('fog-memory lookup lifetime (#165)', () => {
     state.entities = state.entities.filter(e => e !== sheep);
     state.tick++;
     updateVisibility(state);
-    for (const player of [1, 2] as const) expect(state.visibility[player].memory[sheep.id]).toBeDefined();
+    for (const player of [1, 2] as const) expect(visibilityFor(state, player).memory[sheep.id]).toBeDefined();
     scouts[0].position = { x: 40, y: 40 };
     updateVisibility(state);
-    expect(state.visibility[1].memory[sheep.id]).toBeUndefined();
-    expect(state.visibility[2].memory[sheep.id]).toBeDefined();
+    expect(visibilityFor(state, 1).memory[sheep.id]).toBeUndefined();
+    expect(visibilityFor(state, 2).memory[sheep.id]).toBeDefined();
   });
 
   it('refreshes visible objects and forgets a removed neighbour in the same tick', () => {
@@ -111,8 +112,8 @@ describe('fog-memory lookup lifetime (#165)', () => {
     neighbour.amount = 12;
     updateVisibility(state);
     for (const player of [1, 2] as const) {
-      expect(state.visibility[player].memory[sheep.id]).toBeUndefined();
-      expect(state.visibility[player].memory[neighbour.id]).toMatchObject({
+      expect(visibilityFor(state, player).memory[sheep.id]).toBeUndefined();
+      expect(visibilityFor(state, player).memory[neighbour.id]).toMatchObject({
         hp: neighbour.hp, amount: 12, x: 41, y: 40, lastSeenAt: state.tick,
       });
     }

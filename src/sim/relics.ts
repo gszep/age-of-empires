@@ -1,6 +1,7 @@
 import { isUnit, TICK_SECONDS } from './data';
 import { buildingRulesFor, playerAttributeFor } from './rules';
 import type { Entity, GameState, Order, Point } from './types';
+import { playerFor } from './army-teams';
 
 /** Owned Gaia DAT 285. Its identity survives every transfer and save. */
 export function addRelic(state: GameState, position: Point): Entity {
@@ -60,6 +61,6 @@ export function updateRelicIncome(state: GameState, monastery: Entity): void {
   const prev = Number.isFinite(monastery.relicGoldProgress) ? monastery.relicGoldProgress! : 0;
   const total = prev + rate * monastery.relics.length * TICK_SECONDS / 60;
   const earned = Math.floor(total + 1e-9);
-  state.players[monastery.owner].gold += earned;
+  playerFor(state, monastery.owner).gold += earned;
   monastery.relicGoldProgress = Math.max(0, total - earned);
 }

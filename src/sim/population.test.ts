@@ -7,6 +7,7 @@ import { validPopulationLimit } from './population';
 import { runMatch, replayRecord } from '../headless/runner';
 import { validateMatchConfig, validateMatchRecord } from '../protocol/validate';
 import { validMatchSetup } from '../match-setup';
+import { playerFor } from './army-teams';
 
 describe('match population ceiling', () => {
   it('holds paid production at the chosen ceiling despite houses, then releases exactly one unit after a loss and JSON resume', () => {
@@ -20,14 +21,14 @@ describe('match population ceiling', () => {
     const excess = { ...structuredClone(worker), id: state.nextId++ };
     state.entities.push(excess);
     expect(applyCommand(state, { kind: 'delete', player: 1, entityIds: [excess.id] }).ok).toBe(true);
-    expect(state.players[1].population).toBe(25);
-    expect(state.players[1].populationCap).toBe(25);
-    const food = state.players[1].food;
+    expect(playerFor(state, 1).population).toBe(25);
+    expect(playerFor(state, 1).populationCap).toBe(25);
+    const food = playerFor(state, 1).food;
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }).ok).toBe(true);
     for (let i = 0; i <= FALLBACK_RULES.units.villager.trainSeconds / TICK_SECONDS; i++) stepGame(state);
     expect(tc.training?.remainingTicks).toBe(0);
-    expect(state.players[1].population).toBe(25);
-    expect(state.players[1].food).toBe(food - FALLBACK_RULES.units.villager.cost.food!);
+    expect(playerFor(state, 1).population).toBe(25);
+    expect(playerFor(state, 1).food).toBe(food - FALLBACK_RULES.units.villager.cost.food!);
     const saved = JSON.parse(JSON.stringify(state));
     const loss = { kind: 'delete', player: 1, entityIds: [worker.id] } as const;
     for (const s of [state, saved]) {
@@ -35,7 +36,7 @@ describe('match population ceiling', () => {
       stepGame(s);
     }
     expect(tc.training).toBeUndefined();
-    expect(state.players[1].population).toBe(25);
+    expect(playerFor(state, 1).population).toBe(25);
     expect(checksumState(saved)).toBe(checksumState(state));
   });
 
@@ -44,7 +45,7 @@ describe('match population ceiling', () => {
     const original = JSON.stringify(rules);
     const state = createGame(253, rules, undefined, 'arabia', 'random-map', 500);
     expect(populationLimitFor(state, 1)).toBe(500);
-    expect(state.players[1].populationCap).toBe(createGame(253, rules).players[1].populationCap);
+    expect(playerFor(state, 1).populationCap).toBe(playerFor(createGame(253, rules), 1).populationCap);
     expect(JSON.stringify(rules)).toBe(original);
     delete rules.populationLimit;
     const legacy = createGame(253, rules);

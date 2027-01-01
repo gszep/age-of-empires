@@ -3,6 +3,7 @@ import { exampleAiCommands } from './ai';
 import { createGame, stepGame, applyCommand } from './game';
 import { observe } from './observe';
 import type { BuildingKind, Entity } from './types';
+import { playerFor } from './army-teams';
 
 function fixture(withRange: boolean) {
   const state = createGame(86);
@@ -23,9 +24,9 @@ function fixture(withRange: boolean) {
   add('house', -12, 12); add('house', -16, 12);
   add('farm', -6, -6);
   if (withRange) add('archery-range', 12, 18);
-  state.players[1].age = 1;
-  state.players[1].researched = ['feudal-age', 'loom'];
-  Object.assign(state.players[1], { food: 0, wood: 125, gold: 100, populationCap: 15 });
+  playerFor(state, 1).age = 1;
+  playerFor(state, 1).researched = ['feudal-age', 'loom'];
+  Object.assign(playerFor(state, 1), { food: 0, wood: 125, gold: 100, populationCap: 15 });
   stepGame(state);
   return { state, add };
 }
@@ -37,7 +38,7 @@ describe('AI Feudal infrastructure budget (#86)', () => {
     expect(commands.filter(c => c.kind === 'build')).toEqual([]);
     expect(commands.filter(c => c.kind === 'train' && c.unit === 'archer')).toEqual([]);
     const kind = withRange ? 'blacksmith' : 'archery-range';
-    state.players[1].wood = withRange ? 150 : 175;
+    playerFor(state, 1).wood = withRange ? 150 : 175;
     commands = exampleAiCommands(observe(state, 1));
     const build = commands.find(c => c.kind === 'build' && c.building === kind);
     expect(build).toBeDefined();
@@ -52,7 +53,7 @@ describe('AI Feudal infrastructure budget (#86)', () => {
 
   it('still buys urgent housing before the reserved military building', () => {
     const { state } = fixture(true);
-    state.players[1].populationCap = state.players[1].population;
+    playerFor(state, 1).populationCap = playerFor(state, 1).population;
     const builds = exampleAiCommands(observe(state, 1)).filter(c => c.kind === 'build');
     expect(builds).toHaveLength(1);
     expect(builds[0].building).toBe('house');

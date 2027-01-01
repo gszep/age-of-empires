@@ -10,6 +10,7 @@ import { FALLBACK_RULES } from './data';
 import { addStartingEntity, applyCommand } from './game';
 import { observe } from './observe';
 import { updateVisibility } from './visibility';
+import { playerFor } from './army-teams';
 
 const CIV = FALLBACK_RULES.civilization.key;
 
@@ -78,10 +79,10 @@ describe('co-op AI tactical roles & allied assistance', () => {
   it('sends bounded cooldown-gated tribute to a needy ally only when a completed Market and surplus exist', () => {
     const state = createArmyGame(42, FALLBACK_RULES, SEATS_2V1, { map: 'arabia' });
     const selfTc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
-    state.players[2].food = 700;
-    state.players[2].wood = 700;
-    state.players[2].gold = 700;
-    state.players[1].food = 40;
+    playerFor(state, 2).food = 700;
+    playerFor(state, 2).wood = 700;
+    playerFor(state, 2).gold = 700;
+    playerFor(state, 1).food = 40;
 
     // Without a completed Market, no tribute is emitted.
     updateVisibility(state);
@@ -106,7 +107,7 @@ describe('co-op AI tactical roles & allied assistance', () => {
       amount: 100,
     }]);
     expect(applyCommand(state, cmds[0]).ok).toBe(true);
-    expect(state.players[1].food).toBe(140);
+    expect(playerFor(state, 1).food).toBe(140);
 
     // Cooldown prevents spamming tribute immediately on the next tick.
     expect(planAlliedTributeCommands(observe(state, 2), {
@@ -117,7 +118,7 @@ describe('co-op AI tactical roles & allied assistance', () => {
     })).toEqual([]);
 
     // Reserve guard prevents draining self below role buffer.
-    state.players[2].food = 350;
+    playerFor(state, 2).food = 350;
     expect(planAlliedTributeCommands(observe(state, 2), {
       role: 'pocket-boom',
       allyResources: { 1: { food: 40, wood: 200, gold: 200 } },

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { FALLBACK_RULES, type GameRules } from '../src/sim/data';
 import { createGame, placementLegal } from '../src/sim/game';
+import { playerFor } from '../src/sim/army-teams';
 import { buildNavGrid, distance, findPath } from '../src/sim/nav';
 import { updateVisibility } from '../src/sim/visibility';
 import type { Command, Entity, GameState, Point } from '../src/sim/types';
@@ -38,7 +39,7 @@ export function relicJourneyFixture(rules: GameRules = FALLBACK_RULES) {
     .find(p => findPath(sea, departure.sea, p.sea)?.length);
   assert(arrival, 'transport route to resource land 20');
   const transport = add('transport-ship', departure.sea);
-  state.players[1].age = 2;
+  playerFor(state, 1).age = 2;
   updateVisibility(state);
   return { state, monk, monastery, transport, local, extra, departure, arrival };
 }
@@ -85,7 +86,7 @@ export async function runRelicJourney(f: ReturnType<typeof relicJourneyFixture>,
   await until('carrier landed at home', s => !!entity(s, f.monk) && !entity(s, f.transport)?.garrison?.length);
   await target(f.monk, f.monastery);
   await until('fifth relic deposited', s => !!entity(s, f.monastery)?.relics?.some(r => r.id === f.extra.id));
-  const before = (await api.snapshot()).players[1].gold;
+  const before = playerFor(await api.snapshot(), 1).gold;
   await api.step(1200);
-  assert.equal((await api.snapshot()).players[1].gold - before, 60, 'two deposited relics bank 60 gold/minute');
+  assert.equal(playerFor(await api.snapshot(), 1).gold - before, 60, 'two deposited relics bank 60 gold/minute');
 }

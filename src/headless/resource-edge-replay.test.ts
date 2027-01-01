@@ -14,6 +14,7 @@ import { MATCH_FORMAT_VERSION, type MatchRecord } from '../protocol/types';
 import type { Command } from '../sim/types';
 import { MatchView } from '../agents/client/match-view';
 import type { AgentMatchSnapshot } from '../agents/protocol';
+import { playerFor } from '../sim/army-teams';
 
 const SEED = 2989336821;
 
@@ -47,7 +48,7 @@ function recordedMatch(version: 17 | typeof MATCH_FORMAT_VERSION) {
   const attributed = new Map<number, { x: number; y: number }>();
   const separated = new Map<number, { x: number; y: number }>();
   let movements = 0, missed = 0, gathering = 0, separationOnly = 0;
-  const goldBefore = state.players[1].gold;
+  const goldBefore = playerFor(state, 1).gold;
   const previous = setLocomotionObserver((_, event) => {
     attributed.set(event.entityId, { ...event.from });
     expect(distance(event.from, event.to)).toBeLessThanOrEqual(event.budget + 1e-9);
@@ -80,7 +81,7 @@ function recordedMatch(version: 17 | typeof MATCH_FORMAT_VERSION) {
     setSeparationObserver(previousSeparation);
   }
   console.log(JSON.stringify({ version, seed, commandTick, movements, missed, separationOnly, gathering,
-    bankedGold: state.players[1].gold - goldBefore, loads: miners.map(e => e.carrying?.amount ?? 0) }));
+    bankedGold: playerFor(state, 1).gold - goldBefore, loads: miners.map(e => e.carrying?.amount ?? 0) }));
   expect(gathering).toBeGreaterThan(0);
   expect(movements).toBeGreaterThan(0);
   expect(missed).toBe(0);
@@ -88,13 +89,13 @@ function recordedMatch(version: 17 | typeof MATCH_FORMAT_VERSION) {
   // across this generated map. The frozen v17 control also has full carried
   // loads but no deposit by 900 ticks; banking is checked independently by
   // the fixed 2600-tick six-worker acceptance and the frozen 1800-tick record.
-  expect(state.players[1].gold - goldBefore + miners.reduce((sum, e) => sum + (e.carrying?.amount ?? 0), 0))
+  expect(playerFor(state, 1).gold - goldBefore + miners.reduce((sum, e) => sum + (e.carrying?.amount ?? 0), 0))
     .toBeGreaterThan(0);
   const record = {
     version,
     seed,
     rulesOrigin: 'fallback',
-    civilizations: { 1: state.players[1].civilization, 2: state.players[2].civilization },
+    civilizations: { 1: playerFor(state, 1).civilization, 2: playerFor(state, 2).civilization },
     mode: 'random-map',
     decideIntervalSeconds: 5,
     maxTimeSeconds: 90,
@@ -106,7 +107,7 @@ function recordedMatch(version: 17 | typeof MATCH_FORMAT_VERSION) {
       seed,
       timeSeconds: state.tick * 0.05,
       players: {
-        1: { food: 200, wood: 200, gold: state.players[1].gold, stone: 0, population: 4, entities: 5, age: 0, researched: [] },
+        1: { food: 200, wood: 200, gold: playerFor(state, 1).gold, stone: 0, population: 4, entities: 5, age: 0, researched: [] },
         2: { food: 200, wood: 200, gold: 100, stone: 0, population: 4, entities: 5, age: 0, researched: [] },
       },
       rejectedCommands: [],
@@ -166,7 +167,7 @@ it.each([17, 18] as const)('replays the independently frozen v%i mining checksum
     while (state.tick < (i + 1) * 100) stepGame(state);
     expect(checksumState(state), `frozen tick ${state.tick}`).toBe(hash);
   }
-  expect(state.players[1].gold).toBe(130);
+  expect(playerFor(state, 1).gold).toBe(130);
 });
 
 it('MatchView restores published v18/v19 starts and keeps the new marker for v20', () => {
@@ -178,7 +179,7 @@ it('MatchView restores published v18/v19 starts and keeps the new marker for v20
     status: 'running',
     start: {
       seed: SEED,
-      civilizations: { 1: modern.players[1].civilization, 2: modern.players[2].civilization },
+      civilizations: { 1: playerFor(modern, 1).civilization, 2: playerFor(modern, 2).civilization },
       map: 'arabia',
       mode: 'random-map',
       decideIntervalSeconds: 0.5,

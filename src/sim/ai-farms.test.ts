@@ -3,12 +3,13 @@ import { exampleAiCommands } from './ai';
 import { addNode, applyCommand, createGame, stepGame } from './game';
 import { observe } from './observe';
 import type { BuildingKind, Entity, GameState } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 function fixture() {
   const state = createGame(7);
   const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   state.entities = state.entities.filter(e => e.kind === 'town-center' || (e.owner === 1 && e.kind === 'villager'));
-  state.visibility[1].memory = {};
+  visibilityFor(state, 1).memory = {};
   state.terrain.fill(0); state.elevation.fill(0);
   const workers = state.entities.filter(e => e.kind === 'villager');
   for (let i = 0; i < 2; i++) {
@@ -27,12 +28,12 @@ function fixture() {
   const farm = put('farm', -5, -5);
   workers[0].order = { kind: 'gather', targetId: farm.id };
   workers[0].activity = 'moving';
-  Object.assign(state.players[1], { food: 0, wood: 0, gold: 0, populationCap: 20 });
+  Object.assign(playerFor(state, 1), { food: 0, wood: 0, gold: 0, populationCap: 20 });
   // Slots0,2,4 are food workers in the unchanged assignment policy.
   return { state, tc, workers, hungry: [workers[2], workers[4]], farm, put };
 }
 function decision(state: GameState) {
-  state.visibility[1].visible.fill(1); state.visibility[1].explored.fill(1);
+  visibilityFor(state, 1).visible.fill(1); visibilityFor(state, 1).explored.fill(1);
   return exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))));
 }
 
@@ -97,8 +98,8 @@ describe('AI farm reservations (#326)', () => {
     const { state, workers, farm, put } = fixture();
     const idleBefore = workers.filter(e => e.order.kind === 'idle').length;
     for (const [kind, dx] of [['mill', 10], ['barracks', 15], ['archery-range', 20], ['blacksmith', 25]] as const) put(kind, dx, 15);
-    state.players[1].age = 1;
-    state.players[1].wood = 60;
+    playerFor(state, 1).age = 1;
+    playerFor(state, 1).wood = 60;
     const commands = decision(state);
     expect(commands.some(c => c.kind === 'order' && c.targetId === farm.id)).toBe(false);
     const build = commands.find(c => c.kind === 'build' && c.building === 'farm');

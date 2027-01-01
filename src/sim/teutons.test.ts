@@ -9,6 +9,7 @@ import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import { replayRecord, runMatch, type Strategy } from '../headless/runner';
 import type { BuildingKind, Entity, GameState, PlayerId, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const path = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const imported = existsSync(path) ? rulesFromManifest(JSON.parse(readFileSync(path, 'utf8'))) : undefined;
@@ -17,7 +18,7 @@ function arena(age = 2) {
   const s = createGame(182, imported!, { 1: 'teutons', 2: 'goths' });
   s.entities = s.entities.filter(e => e.kind === 'town-center');
   s.terrain.fill(0); s.elevation.fill(0);
-  for (const owner of [1,2] as const) Object.assign(s.players[owner], { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
+  for (const owner of [1,2] as const) Object.assign(playerFor(s, owner), { age, food: 20000, wood: 20000, gold: 20000, stone: 20000 });
   activateAutomaticTechnologies(s); return s;
 }
 function building(s: GameState, kind: BuildingKind, owner: PlayerId, x = 20, y = 20): Entity {
@@ -39,28 +40,28 @@ function order(s: GameState, caster: Entity, target: Entity) {
   return applyCommand(s, { kind: 'order', player: caster.owner as PlayerId, entityIds: [caster.id], targetId: target.id, target: target.position });
 }
 function research(s: GameState, home: Entity, tech: string) {
-  const owner = home.owner as PlayerId, before = { ...s.players[owner] };
+  const owner = home.owner as PlayerId, before = { ...playerFor(s, owner) };
   expect(applyCommand(s, { kind: 'research', player: owner, buildingId: home.id, tech }).ok).toBe(true);
   const cost = rulesForPlayer(s, owner).technologies[tech].cost;
-  for (const r of ['food','wood','gold','stone'] as const) expect(before[r] - s.players[owner][r]).toBe(cost[r]);
-  until(s, () => s.players[owner].researched.includes(tech));
+  for (const r of ['food','wood','gold','stone'] as const) expect(before[r] - playerFor(s, owner)[r]).toBe(cost[r]);
+  until(s, () => playerFor(s, owner).researched.includes(tech));
 }
 
 describe.skipIf(!imported?.civilizations?.teutons)('owned Teutonic gameplay', () => {
   it('pays36 wood for a farm and grants eligible free research once without charging its residual DAT price', () => {
     const s = arena(), worker = unit(s, 'villager', 1, 39, 40);
     building(s, 'mill', 1, 30, 40);
-    const wood = s.players[1].wood;
+    const wood = playerFor(s, 1).wood;
     expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: 'farm', target: { x: 40.5, y: 40.5 } }).ok).toBe(true);
-    expect(wood - s.players[1].wood).toBe(36);
+    expect(wood - playerFor(s, 1).wood).toBe(36);
     until(s, () => s.entities.some(e => e.kind === 'farm' && e.buildProgress === undefined));
-    const before = { ...s.players[1] };
+    const before = { ...playerFor(s, 1) };
     building(s, 'university', 1); building(s, 'monastery', 1, 28, 20);
-    for (const tech of ['murder-holes','herbal-medicine']) expect(s.players[1].researched.filter(k => k === tech)).toHaveLength(1);
-    for (const r of ['food','wood','gold','stone'] as const) expect(s.players[1][r]).toBe(before[r]);
+    for (const tech of ['murder-holes','herbal-medicine']) expect(playerFor(s, 1).researched.filter(k => k === tech)).toHaveLength(1);
+    for (const r of ['food','wood','gold','stone'] as const) expect(playerFor(s, 1)[r]).toBe(before[r]);
     const saved = JSON.parse(JSON.stringify(s)); activateAutomaticTechnologies(saved);
-    expect(saved.players[1].researched).toEqual(s.players[1].researched);
-    expect(s.players[2].researched).not.toContain('murder-holes');
+    expect(playerFor(saved, 1).researched).toEqual(playerFor(s, 1).researched);
+    expect(playerFor(s, 2).researched).not.toContain('murder-holes');
   });
 
   it('heals at double normal range and admits25 TC /10 tower occupants through public orders', () => {
@@ -225,8 +226,8 @@ describe.skipIf(!imported?.civilizations?.teutons)('owned Teutonic gameplay', ()
   it('gates and builds Bombard Towers, then fires the owned cannon projectile for actual cannon damage', () => {
     const s=arena(3), university=building(s,'university',1), worker=unit(s,'villager',1,40,40);
     const build={kind:'build' as const,player:1 as const,builderIds:[worker.id],building:'bombard-tower' as const,target:{x:42.5,y:40.5}};
-    const gold=s.players[1].gold;
-    expect(applyCommand(s,build).ok).toBe(false);expect(s.players[1].gold).toBe(gold);
+    const gold=playerFor(s, 1).gold;
+    expect(applyCommand(s,build).ok).toBe(false);expect(playerFor(s, 1).gold).toBe(gold);
     research(s,university,'chemistry'); research(s,university,'bombard-tower');
     expect(applyCommand(s,build).ok).toBe(true);
     const tower=s.entities.find(e=>e.kind==='bombard-tower')!;

@@ -6,6 +6,7 @@ import { buildingRulesFor, unitRulesFor, unitRulesForEntity } from './rules';
 import { updateVisibility } from './visibility';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, EntityKind, GameState, Point } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const manifestPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
 const manifest = existsSync(manifestPath)
@@ -17,7 +18,7 @@ function arena(rules: GameRules) {
   const state = createGame(131, structuredClone(rules));
   state.entities = state.entities.filter(e => e.kind === 'town-center');
   state.terrain.fill(0); state.elevation.fill(0);
-  for (const player of [1, 2] as const) state.players[player].age = 3;
+  for (const player of [1, 2] as const) playerFor(state, player).age = 3;
   activateAutomaticTechnologies(state);
   const put = (kind: EntityKind, x: number, y: number, owner: 1 | 2 = 1): Entity => {
     if (kind === 'resource' || kind === 'relic') throw new Error('unit/building fixture');
@@ -118,7 +119,7 @@ describe.each(cases)('$mode trebuchet automation', ({ rules }) => {
     expect(applyCommand(state, { kind: 'pack', player: 1, entityIds: [treb.id], unpacked: true }).ok).toBe(true);
     until(state, () => !!treb.unpacked);
     target.owner = 2;
-    state.tick = Math.ceil(state.tick / 10) * 10 - 1; state.visibility[1].visible.fill(0);
+    state.tick = Math.ceil(state.tick / 10) * 10 - 1; visibilityFor(state, 1).visible.fill(0);
     stepGame(state);
     expect(treb.order.kind).toBe('idle');
     order(state, treb, { x: 40.5, y: 30.5 });
@@ -205,7 +206,7 @@ describe.each(cases)('$mode trebuchet automation', ({ rules }) => {
 
 it.skipIf(manifest === undefined)('ordered deployment uses Japanese Kataparuto setup time', () => {
   const { state, treb, target } = arena(rulesFromManifest(manifest.civilizations.japanese));
-  state.players[1].researched.push('kataparuto');
+  playerFor(state, 1).researched.push('kataparuto');
   const setup = unitRulesForEntity(state, treb).unpacked!.seconds;
   expect(setup).toBeCloseTo(50 / 18);
   order(state, treb, target);

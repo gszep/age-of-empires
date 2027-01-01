@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { FALLBACK_RULES, rulesFromManifest, type ContentManifest, type GameRules } from '../data';
 import { applyCommand, createGame, placementLegal, stepGame } from '../game';
 import type { BuildingKind, Entity, GameState, ResourceKind } from '../types';
+import { playerFor } from '../army-teams';
 
 
 export const MANIFEST_PATH = 'public/imported/aoe2/manifest.json';
@@ -28,8 +29,8 @@ export const run = (state: GameState, ticks: number) => {
  * `feudal age > gates` covers the gate itself.
  */
 export const inFeudal = (state: GameState) => {
-  state.players[1].age = 1;
-  state.players[2].age = 1;
+  playerFor(state, 1).age = 1;
+  playerFor(state, 2).age = 1;
 };
 
 export const villagerOf = (state: GameState) =>
@@ -70,7 +71,7 @@ export const parkScouts = (state: GameState) => {
 };
 
 export function totalOf(state: GameState, resource: ResourceKind): number {
-  const banked = state.players[1][resource] + state.players[2][resource];
+  const banked = playerFor(state, 1)[resource] + playerFor(state, 2)[resource];
   const inNodes = state.entities
     .filter(e => e.kind === 'resource' && e.resourceKind === resource)
     .reduce((sum, e) => sum + (e.amount ?? 0), 0);

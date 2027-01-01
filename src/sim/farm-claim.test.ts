@@ -7,6 +7,7 @@ import { synchronizationHash } from '../shared/checksum';
 import { contextCursor } from '../view/cursors';
 import { contextTargets } from '../view/selection';
 import type { Entity, GameState, PlayerId } from './types';
+import { playerFor, visibilityFor } from './army-teams';
 
 const modes: [string, GameRules][] = [['fallback', FALLBACK_RULES]];
 if (existsSync('public/imported/aoe2/manifest.json')) {
@@ -52,15 +53,15 @@ describe.each(modes)('%s abandoned farm capture (#156)', (_mode, rules) => {
     stepGame(state);
     expect(farm.owner).toBe(2); // no remote capture
     const clone = JSON.parse(JSON.stringify(state)) as GameState;
-    const food = [state.players[1].food, state.players[2].food];
-    for (let i = 0; i < 2000 && state.players[1].food === food[0]; i++) { stepGame(state); stepGame(clone); }
+    const food = [playerFor(state, 1).food, playerFor(state, 2).food];
+    for (let i = 0; i < 2000 && playerFor(state, 1).food === food[0]; i++) { stepGame(state); stepGame(clone); }
     expect(farm.owner).toBe(1);
     expect(farm.hp).toBe(rules.buildings.farm.hp - 37);
     expect(farm.maxHp).toBe(rules.buildings.farm.hp);
     expect(farm.amount).toBeLessThan(73);
-    expect(73 - farm.amount!).toBeCloseTo(state.players[1].food - food[0] + (worker.carrying?.amount ?? 0));
-    expect(state.players[1].food).toBeGreaterThan(food[0]);
-    expect(state.players[2].food).toBe(food[1]);
+    expect(73 - farm.amount!).toBeCloseTo(playerFor(state, 1).food - food[0] + (worker.carrying?.amount ?? 0));
+    expect(playerFor(state, 1).food).toBeGreaterThan(food[0]);
+    expect(playerFor(state, 2).food).toBe(food[1]);
     expect(synchronizationHash(state)).toBe(synchronizationHash(clone));
   });
 
@@ -106,8 +107,8 @@ describe.each(modes)('%s abandoned farm capture (#156)', (_mode, rules) => {
     state.entities.push({ id: state.nextId++, kind: 'mill', owner: 1,
       position: { x: home.position.x, y: home.position.y + 6 }, hp: millRule.hp, maxHp: millRule.hp,
       radius: millRule.radius, activity: 'idle', order: { kind: 'idle' } });
-    state.players[1].autoReseedFarms = true;
-    const wood = [state.players[1].wood, state.players[2].wood];
+    playerFor(state, 1).autoReseedFarms = true;
+    const wood = [playerFor(state, 1).wood, playerFor(state, 2).wood];
     farm.amount = 1;
     expect(order(state, 1, [workers[0]], farm).ok).toBe(true);
     workers[0].gatherProgress = 0.99;
@@ -120,8 +121,8 @@ describe.each(modes)('%s abandoned farm capture (#156)', (_mode, rules) => {
     expect(replacement?.owner).toBe(1);
     expect(replacement?.position).toEqual(farm.position);
     expect(replacement?.buildProgress).toBeDefined();
-    expect(state.players[1].wood).toBe(wood[0] - rules.buildings.farm.cost.wood);
-    expect(state.players[2].wood).toBe(wood[1]);
+    expect(playerFor(state, 1).wood).toBe(wood[0] - rules.buildings.farm.cost.wood);
+    expect(playerFor(state, 2).wood).toBe(wood[1]);
   });
 
   it('does not silently capture an enemy farm through automatic food continuation', () => {
@@ -145,7 +146,7 @@ describe.each(modes)('%s abandoned farm capture (#156)', (_mode, rules) => {
     farm.buildProgress = undefined; farm.amount = 0;
     expect(resolveUnitOrder(state, workers[0], farm.position, farm).kind).toBe('attack');
     farm.amount = 73;
-    state.visibility[1].visible.fill(0); state.visibility[1].explored.fill(0); state.visibility[1].memory = {};
+    visibilityFor(state, 1).visible.fill(0); visibilityFor(state, 1).explored.fill(0); visibilityFor(state, 1).memory = {};
     expect([...contextTargets(state, 1)].some(t => t.entity.id === farm.id)).toBe(false);
     expect(farm.owner).toBe(2);
   });

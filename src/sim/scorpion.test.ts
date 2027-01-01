@@ -6,6 +6,7 @@ import { checksumState } from './checksum';
 import { validateCommand, validateObservation } from '../protocol/validate';
 import { observe } from './observe';
 import type { Entity, GameState, UnitKind } from './types';
+import { playerFor } from './army-teams';
 
 const imported = existsSync('public/imported/aoe2/manifest.json')
   ? rulesFromManifest(JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8'))) : undefined;
@@ -60,7 +61,7 @@ describe('scorpion bolts', () => {
     const home = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
     const workshop: Entity = { ...home, id: state.nextId++, kind: 'siege-workshop', position: { x: 45, y: 50 } };
     state.entities.push(workshop);
-    const player = state.players[1];
+    const player = playerFor(state, 1);
     player.food = player.wood = player.gold = 10_000;
     player.age = 1;
     const train = { kind: 'train', player: 1, buildingId: workshop.id, unit: 'scorpion' } as const;

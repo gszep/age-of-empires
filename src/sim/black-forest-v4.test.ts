@@ -5,6 +5,7 @@ import { buildNavGrid, findPath } from './nav';
 import { BLACK_FOREST, descriptorForMapgen, generateMap, isOpenWater, TERRAIN_BEACH } from './mapgen';
 import { random01, seedFrom } from './random';
 import type { Entity, GameState } from './types';
+import { playerFor } from './army-teams';
 
 const seeds = [7, 42, 352, 1213];
 /** Reused seeds keep one immutable template; each caller gets its own copy so
@@ -231,20 +232,20 @@ describe('Black Forest v4 outcome', () => {
   });
 
   it.each(seeds)('seed%s lets both players order nearby wood and bank it at the TC', seed => {
-    const s = game(seed), before = [s.players[1].wood, s.players[2].wood];
+    const s = game(seed), before = [playerFor(s, 1).wood, playerFor(s, 2).wood];
     for (const player of [1, 2] as const) {
       const v = s.entities.find(e => e.kind === 'villager' && e.owner === player)!;
       const d = distances(s, v);
       const tree = wood(s).sort((a, b) => approach(s, d, a) - approach(s, d, b))[0];
       expect(applyCommand(s, { kind: 'order', player, entityIds: [v.id], target: tree.position, targetId: tree.id }).ok).toBe(true);
     }
-    for (let tick = 0; tick < 1000 && (s.players[1].wood <= before[0] || s.players[2].wood <= before[1]); tick++) stepGame(s);
-    expect(s.players[1].wood).toBeGreaterThan(before[0]);
-    expect(s.players[2].wood).toBeGreaterThan(before[1]);
+    for (let tick = 0; tick < 1000 && (playerFor(s, 1).wood <= before[0] || playerFor(s, 2).wood <= before[1]); tick++) stepGame(s);
+    expect(playerFor(s, 1).wood).toBeGreaterThan(before[0]);
+    expect(playerFor(s, 2).wood).toBeGreaterThan(before[1]);
   });
 
   it.each([352, 1213])('seed%s lets both players catch pond fish and bank food', seed => {
-    const s = game(seed), before = [s.players[1].food, s.players[2].food];
+    const s = game(seed), before = [playerFor(s, 1).food, playerFor(s, 2).food];
     const fish = s.entities.filter(e => e.node === 'shore-fish');
     expect(fish.length).toBeGreaterThanOrEqual(2);
     for (const player of [1, 2] as const) {
@@ -252,9 +253,9 @@ describe('Black Forest v4 outcome', () => {
       const target = fish.find(e => (e.position.x < s.width / 2) === (player === 1))!;
       expect(applyCommand(s, { kind: 'order', player, entityIds: [v.id], target: target.position, targetId: target.id }).ok).toBe(true);
     }
-    for (let tick = 0; tick < 1800 && (s.players[1].food <= before[0] || s.players[2].food <= before[1]); tick++) stepGame(s);
-    expect(s.players[1].food).toBeGreaterThan(before[0]);
-    expect(s.players[2].food).toBeGreaterThan(before[1]);
+    for (let tick = 0; tick < 1800 && (playerFor(s, 1).food <= before[0] || playerFor(s, 2).food <= before[1]); tick++) stepGame(s);
+    expect(playerFor(s, 1).food).toBeGreaterThan(before[0]);
+    expect(playerFor(s, 2).food).toBeGreaterThan(before[1]);
   });
 
   it('preserves the actual seed1213 fish delivery reproduction through a JSON continuation', () => {
@@ -265,10 +266,10 @@ describe('Black Forest v4 outcome', () => {
     expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [v.id], target: target.position, targetId: target.id }).ok).toBe(true);
     for (let i = 0; i < 500; i++) stepGame(s);
     const restored = JSON.parse(JSON.stringify(s));
-    for (let i = 500; i < 1800 && s.players[1].food <= 200; i++) {
+    for (let i = 500; i < 1800 && playerFor(s, 1).food <= 200; i++) {
       stepGame(s); stepGame(restored);
     }
-    expect(s.players[1].food).toBeGreaterThan(200);
+    expect(playerFor(s, 1).food).toBeGreaterThan(200);
     expect(target.amount).toBeLessThan(200);
     expect(checksumState(restored)).toBe(checksumState(s));
   }, 90_000);

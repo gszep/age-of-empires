@@ -11,6 +11,7 @@ import {
   updateFlagView, wallShape, WALL_JOINT, WALL_POST, WALL_RUN_X, WALL_RUN_Y, type EntityView,
 } from './sprites';
 import { fakeAssets, annexedAssets, atlas, addTextures } from './test-helpers/sprite-assets';
+import { playerFor } from '../sim/army-teams';
 
 describe('TC mixed cast-shadow/body deltas (#199)', () => {
   function fixture() {
@@ -43,7 +44,7 @@ describe('TC mixed cast-shadow/body deltas (#199)', () => {
     expect(view.annexes[0].mesh.visible).toBe(true);
     expect(view.annexes[1].mesh.visible).toBe(false);
     for (const [index, age] of ['feudal', 'castle', 'imperial'].entries()) {
-      state.players[1].age = index + 1;
+      playerFor(state, 1).age = index + 1;
       updateEntityView(view, assets, state, tc, index + 1);
       const lower = view.annexes[1], color = view.annexColors[1];
       expect(lower.textureImage).toBe(`idle-${age}-cast-body`);
@@ -66,7 +67,7 @@ describe('TC mixed cast-shadow/body deltas (#199)', () => {
 
   it('uses the existing building soot rule on the extra body, without painting over the TC back', () => {
     const { assets, state, tc, view } = fixture();
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     tc.hp = tc.maxHp / 4;
     updateEntityView(view, assets, state, tc, 0);
     const soot = view.layerDamage![1];
@@ -85,7 +86,7 @@ describe('TC mixed cast-shadow/body deltas (#199)', () => {
 
   it.each(['construction', 'death', 'dark-age'] as const)('retires pending lower-body pages on %s without fog resurrection', transition => {
     const { assets, state, tc, view, tcArt } = fixture();
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     tc.hp = tc.maxHp / 2;
     const image = 'idle-feudal-cast-body', texture = assets.textures.get(image)!;
     assets.textures.delete(image);
@@ -100,7 +101,7 @@ describe('TC mixed cast-shadow/body deltas (#199)', () => {
       tcArt.animations.construction = tcArt.animations.idle;
       tcArt.atlases.construction = tcArt.atlases.idle;
     } else if (transition === 'death') tc.dead = true;
-    else state.players[1].age = 0;
+    else playerFor(state, 1).age = 0;
     updateEntityView(view, assets, state, tc, 1);
     assets.textures.set(image, texture);
     assets.textures.set(sootImage, sootTexture);
@@ -204,13 +205,13 @@ describe('what a building wears in each age', () => {
     // what it draws is a question about the owner's age (issue #13).
     const state = createGame(70);
     const barracks = barracksOf(state);
-    state.players[1].age = 0;
+    playerFor(state, 1).age = 0;
     expect(chooseAnimation(state, barracks).name).toBe('idle');
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     expect(chooseAnimation(state, barracks).name).toBe('idle-feudal');
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     expect(chooseAnimation(state, barracks).name).toBe('idle-castle');
-    state.players[1].age = 3;
+    playerFor(state, 1).age = 3;
     expect(chooseAnimation(state, barracks).name).toBe('idle-imperial');
   });
 
@@ -222,17 +223,17 @@ describe('what a building wears in each age', () => {
     const barracks = barracksOf(state);
 
     const sparse = agedAssets(['idle', 'idle-castle']);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     const a = createEntityView(sparse, barracks);
     updateEntityView(a, sparse, state, barracks, 0);
     expect(a.animationState).toBe('barracks/idle');
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     updateEntityView(a, sparse, state, barracks, 1);
     expect(a.animationState).toBe('barracks/idle-castle');
 
     // Feudal art but no Castle art: the Castle Age keeps wearing the Feudal.
     const older = agedAssets(['idle', 'idle-feudal']);
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     const b = createEntityView(older, barracks);
     updateEntityView(b, older, state, barracks, 0);
     expect(b.animationState).toBe('barracks/idle-feudal');
@@ -253,7 +254,7 @@ describe('what a building wears in each age', () => {
     barracks.dead = true;
     barracks.activity = 'dying';
 
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     expect(chooseAnimation(state, barracks).name).toBe('death-feudal');
     const feudal = createEntityView(assets, barracks);
     updateEntityView(feudal, assets, state, barracks, 10);
@@ -262,7 +263,7 @@ describe('what a building wears in each age', () => {
     expect(feudal.animationState).toBe('barracks/decay-feudal');
 
     // Castle Age with no Castle collapse: the Feudal one, not the Dark Age one.
-    state.players[1].age = 2;
+    playerFor(state, 1).age = 2;
     expect(chooseAnimation(state, barracks).name).toBe('death-castle');
     const castle = createEntityView(assets, barracks);
     updateEntityView(castle, assets, state, barracks, 20);
@@ -271,7 +272,7 @@ describe('what a building wears in each age', () => {
     expect(castle.animationState).toBe('barracks/decay-feudal');
 
     // And in the Dark Age, the Dark Age art.
-    state.players[1].age = 0;
+    playerFor(state, 1).age = 0;
     const dark = createEntityView(assets, barracks);
     updateEntityView(dark, assets, state, barracks, 30);
     expect(dark.animationState).toBe('barracks/death');
@@ -326,7 +327,7 @@ describe('what a building wears in each age', () => {
     const view = createEntityView(assets, house);
 
     for (const age of [0, 1]) {
-      state.players[1].age = age;
+      playerFor(state, 1).age = age;
       updateEntityView(view, assets, state, house, 0);
       const first = view.frameIndex;
       expect(first).toBeLessThan(3);
@@ -340,7 +341,7 @@ describe('what a building wears in each age', () => {
   it('does not give every house on the street the same model', () => {
     const assets = houseAssets();
     const state = createGame(73);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     const drawn = new Set<number | undefined>();
     for (let i = 0; i < 6; i++) {
       const house = houseOf(state, 30.5 + i);
@@ -511,7 +512,7 @@ describe('garrison flag overlays (#137)', () => {
     expect(view.garrisonFlags![0].mesh.position.y).toBe(iso.y + 40);
     expect(view.garrisonColors![0].mesh.visible).toBe(true);
     expect(JSON.stringify(state)).toBe(before);
-    state.players[1].age = 1;
+    playerFor(state, 1).age = 1;
     updateEntityView(view, assets, state, tc, 1);
     expect(view.garrisonFlags!.filter(p => p.mesh.visible)).toHaveLength(2);
     expect(view.garrisonFlags![0].mesh.position.y).toBe(iso.y + 80);
