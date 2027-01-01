@@ -310,7 +310,7 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
       const useRed = uniform(initialTexture && isSingleChannelMask(initialTexture) ? 1 : 0);
       redChannelUniform = useRed;
       const coverage = mix(sheet.a, sheet.r, useRed);
-      material.colorNode = sheet.rgb.mul(materialColor);
+      material.colorNode = materialColor;
       material.opacityNode = coverage.mul(materialOpacity).mul(shade);
     } else {
       material.colorNode = sheet.rgb.mul(materialColor).mul(shade);

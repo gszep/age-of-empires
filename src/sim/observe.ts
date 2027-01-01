@@ -41,7 +41,7 @@ interface ObserveSeatRulesCache {
   researchedRef: readonly string[];
   researchedLen: number;
   techKeys: string[];
-  techRefs: (TechnologyRules | undefined)[];
+  techRefs: ReturnType<typeof technologyFor>[];
   techEffectLens: number[];
   techEffectSum: number;
   baseResearchCostMod: number | undefined;
@@ -115,7 +115,7 @@ function getObserveSeatRules(state: GameState, owner: PlayerId): ObserveSeatRule
   }
 
   const techKeys = new Array<string>(rLen);
-  const techRefs = new Array<TechnologyRules | undefined>(rLen);
+  const techRefs = new Array<ReturnType<typeof technologyFor>>(rLen);
   const techEffectLens = new Array<number>(rLen);
   let techEffectSum = 0;
   for (let i = 0; i < rLen; i++) {

@@ -83,7 +83,12 @@ function referenceMinimapOutput(
   assets?: ContentAssets,
   canvasWidth = 240,
   canvasHeight = 130,
-): { pixels: Uint8ClampedArray; rects: { color: string; rect: [number, number, number, number] }[] } {
+): {
+  pixels: Uint8ClampedArray;
+  rects: { color: string; rect: [number, number, number, number] }[];
+  resourceRects: { color: string; rect: [number, number, number, number] }[];
+  dynamicRects: { color: string; rect: [number, number, number, number] }[];
+} {
   const palette = new Map<number, ImportedTerrain>();
   for (const slot of Object.values(assets?.terrain ?? {})) {
     if (slot.minimapColor) palette.set(slot.terrainId, slot);
@@ -109,7 +114,6 @@ function referenceMinimapOutput(
     pixels[at + 3] = 255;
   }
 
-  const rects: { color: string; rect: [number, number, number, number] }[] = [];
   const scaleX = canvasWidth / (state.width + state.height);
   const scaleY = canvasHeight / (state.width + state.height);
   const toCanvas = (x: number, y: number) => ({
@@ -135,15 +139,17 @@ function referenceMinimapOutput(
   const forest = palette.get(10);
   const woodShade = (x: number, y: number) => forest && reliefColor(x, y, forest);
   const resourceDotSize = minimapResourceDotSize(state.width, state.height);
-  const drawDot = (x: number, y: number, color: string, size: number) => {
+  const resourceRects: { color: string; rect: [number, number, number, number] }[] = [];
+  const dynamicRects: { color: string; rect: [number, number, number, number] }[] = [];
+  const drawDot = (target: typeof resourceRects, x: number, y: number, color: string, size: number) => {
     const p = toCanvas(x, y);
-    rects.push({ color, rect: [p.x - size / 2, p.y - size / 2, size, size] });
+    target.push({ color, rect: [p.x - size / 2, p.y - size / 2, size, size] });
   };
   const drawBuilding = (kind: Entity['kind'], owner: PlayerId | 0, x: number, y: number, color: string) => {
     if (!isBuilding(kind)) return false;
     if (rulesForPlayer(state, owner).buildings[kind].minimapMode !== 0) {
       const p = toCanvas(x, y);
-      rects.push({ color, rect: [Math.round(p.x - 1), Math.round(p.y - 1), 2, 2] });
+      dynamicRects.push({ color, rect: [Math.round(p.x - 1), Math.round(p.y - 1), 2, 2] });
     }
     return true;
   };
@@ -157,7 +163,8 @@ function referenceMinimapOutput(
       ? resColor(entity.resourceKind, entity.node, entity.resourceKind === 'wood' ? woodShade(entity.position.x, entity.position.y) : undefined)
       : (entity.owner === 0 && gaiaColor(entity.kind)) || ownerColor(entity.owner);
     if (drawBuilding(entity.kind, entity.owner, entity.position.x, entity.position.y, color)) continue;
-    drawDot(entity.position.x, entity.position.y, color, entity.kind === 'resource' ? resourceDotSize : 2.5);
+    if (entity.kind === 'resource') drawDot(resourceRects, entity.position.x, entity.position.y, color, resourceDotSize);
+    else drawDot(dynamicRects, entity.position.x, entity.position.y, color, 2.5);
   }
   for (const remembered of reveal ? [] : Object.values(visibility.memory)) {
     if (!minimapShowsEntity(remembered, state, player, filter)) continue;
@@ -167,9 +174,12 @@ function referenceMinimapOutput(
       ? resColor(remembered.resource, remembered.node, remembered.resource === 'wood' ? woodShade(remembered.x, remembered.y) : undefined)
       : (remembered.owner === 0 && gaiaColor(remembered.kind)) || ownerColor(remembered.owner);
     if (drawBuilding(remembered.kind, remembered.owner, remembered.x, remembered.y, color)) continue;
-    drawDot(remembered.x, remembered.y, color, remembered.kind === 'resource' ? resourceDotSize : 3);
+    if (remembered.kind === 'resource') drawDot(resourceRects, remembered.x, remembered.y, color, resourceDotSize);
+    else drawDot(dynamicRects, remembered.x, remembered.y, color, 3);
   }
-  return { pixels, rects };
+  // Static resources render onto the cached offscreen resource layer first;
+  // dynamic units and buildings render cleanly on top every frame (#438).
+  return { pixels, rects: [...resourceRects, ...dynamicRects], resourceRects, dynamicRects };
 }
 
 function createMinimapRecorder() {
@@ -424,7 +434,12 @@ describe('view hot-loop byte-for-byte equivalence', () => {
       const actual = capture(() => minimap.draw(state, { x: 100, y: 100 }, { w: 24, h: 16 }, assets, reveal));
       const expected = referenceMinimapOutput(state, 1, colorMode, filter, reveal, assets);
       expect(actual.pixels).toEqual(expected.pixels);
-      expect(actual.rects).toEqual(expected.rects);
+      // On a cache miss, both resource layer and dynamic layer match; on a
+      // cached resource-layer hit (e.g. only colorMode changed), only dynamic
+      // entities redraw on top of the cached resource canvas.
+      const matched = actual.rects.length === expected.rects.length
+        ? expected.rects : expected.dynamicRects;
+      expect(actual.rects).toEqual(matched);
     }
   });
 

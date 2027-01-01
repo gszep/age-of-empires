@@ -417,12 +417,12 @@ describe('sim units/garrison/nav/observe/AI optimization parity (#438)', () => {
       { id: 5 as PlayerId, team: 2 as const, civ: 'britons' },
     ];
 
-    const bfA = createArmyGame(42, rules, seats, { map: 'black-forest', populationLimit: 200 });
+    const bfA = createArmyGame(42, rules, seats, { map: 'black-forest', mapgenVersion: 4, populationLimit: 200 });
     for (let i = 0; i < 100; i++) stepGame(bfA);
     expect(checksumState(bfA)).toBe('ec11b404');
     expect(synchronizationHash(bfA)).toBe('a2547a7a');
 
-    const bfB = createArmyGame(42, rules, seats, { map: 'black-forest', populationLimit: 200 });
+    const bfB = createArmyGame(42, rules, seats, { map: 'black-forest', mapgenVersion: 4, populationLimit: 200 });
     const roles = new Map([...assignTeamRoles(bfB, 1), ...assignTeamRoles(bfB, 2)]);
     const aiSeats = occupiedSeats(bfB).filter(id => id !== 1 && id !== 2);
     let applied = 0;
