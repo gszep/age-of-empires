@@ -432,6 +432,41 @@ def damage_stages(dat: DatFile, unit: Any) -> list[dict[str, Any]]:
     return stages
 
 
+def ambient_particles(dat: DatFile, unit: Any) -> list[dict[str, Any]]:
+    """The particle emitters a completed building plays on its standing art.
+
+    The DAT hangs a building's ambient effects as deltas of its standing
+    graphic, each a flipbook graphic DE draws as the particle it names
+    (`particle_effect_name`) at an offset from the hotspot in sprite pixels,
+    y down -- the blacksmith's chimney is delta 5314 'Effect Blacksmith',
+    particle `smoke_chimney`; the dock's gulls are `dock_seagulls` at
+    (0, -120) on every age's art. These sit exactly where a damaged
+    building's flames do (issue #73), but on the pristine building, so they
+    are recorded beside `damageStages`, keyed by the idle art they belong to.
+    A construction foundation's dust delta is a different list
+    (`feedback_effect_links`); the fires of a hurt building are
+    `damage_stages`, not this (#441).
+    """
+    emitters: list[dict[str, Any]] = []
+    standing = unit.standing_graphic[0] if unit.standing_graphic else None
+    if standing is None or standing < 0:
+        return emitters
+    parent = dat.graphics[standing]
+    if parent is None:
+        return emitters
+    for delta in parent.deltas or []:
+        if delta.graphic_id < 0:
+            continue
+        emitter = dat.graphics[delta.graphic_id]
+        if emitter is None or not emitter.particle_effect_name:
+            continue
+        emitters.append({
+            "effect": emitter.particle_effect_name,
+            "offset": [int(delta.offset_x), int(delta.offset_y)],
+        })
+    return emitters
+
+
 def feedback_effect_links(dat: DatFile, unit: Any) -> dict[str, str]:
     """DAT links shared by full extraction and the isolated feedback probe."""
     result: dict[str, str] = {}
@@ -1165,6 +1200,21 @@ def extract_entity(
             raise ValueError(f"unreviewed trebuchet packing task on {unit.id}")
     if spec["key"] == "trebuchet-unpacked":
         entity["workRate"] = rounded(unit.bird.work_rate)
+    if spec["key"] in ("trebuchet", "trebuchet-unpacked"):
+        # The transition's art (#442): task 125 (`cTaskTypeUnpackAndAttack`,
+        # the packed unit's own task) names no graphics -- every task graphic
+        # slot is -1 -- and the DAT gives the packed and the unpacked engine
+        # one shared `construction_graphic_id` (137, 'Foundation
+        # Trebuchet'), whose three zero-duration frames are the assembly
+        # stages. The frames advance by the work the task clocks
+        # (`packingWork` over `workRate`), not by their own timer, so
+        # frameSeconds is 0 exactly as a building foundation's is; packing
+        # replays them backwards, which is a runtime interpretation recorded
+        # in the ledger, not a source fact.
+        construction = unit.building.construction_graphic_id
+        if construction is None or construction < 0:
+            raise ValueError(f"unit {unit.id} names no pack/unpack construction graphic")
+        entity["animations"]["pack"] = animation_entry(dat, graphics_dir, construction, hashes)
     if spec["key"] == "fish-trap":
         entity["foodAmount"] = rounded(dat.civs[1].resources[88])
         task = find_task(civ_units[13], {"actionType": 101, "unitId": 199})
@@ -1295,6 +1345,13 @@ def extract_entity(
         stages = damage_stages(dat, unit)
         if stages:
             entity["damageStages"] = {"idle": stages}
+        # What it plays while it simply stands there (#441): the chimney
+        # smoke a blacksmith keeps on every age's picture, keyed by that
+        # picture exactly as the fires above are, so the renderer's age chain
+        # finds each age's own placement.
+        ambient = ambient_particles(dat, unit)
+        if ambient:
+            entity["ambientParticles"] = {"idle": ambient}
         last_death = unit.dying_graphic
         last_decay = dead_standing_graphic(civ_units, unit)
         composed = spec["animations"].get("idle", {}).get("slot") == "base"
@@ -1318,6 +1375,10 @@ def extract_entity(
             if variant_stages and variant_stages != stages:
                 entity.setdefault("damageStages", {})[f"idle-{age}"] = variant_stages
                 stages = variant_stages
+            variant_ambient = ambient_particles(dat, variant)
+            if variant_ambient and variant_ambient != ambient:
+                entity.setdefault("ambientParticles", {})[f"idle-{age}"] = variant_ambient
+                ambient = variant_ambient
             if "death" in spec["animations"] and variant.dying_graphic >= 0 \
                     and variant.dying_graphic != last_death:
                 entity["animations"][f"death-{age}"] = animation_entry(
@@ -2850,6 +2911,14 @@ def extract(
     flame_names.update(e["researchingEffect"] for e in entities.values() if "researchingEffect" in e)
     flame_names.update(e["researchCompleteEffect"] for e in entities.values() if "researchCompleteEffect" in e)
     flame_names.update(e["constructionEffect"] for e in entities.values() if "constructionEffect" in e)
+    # The standing buildings' own effects (#441): the blacksmith's chimney
+    # smoke, the dock's gulls. Their flipbooks publish with the fires'.
+    flame_names.update(
+        emitter["effect"]
+        for entity in entities.values()
+        for emitters in entity.get("ambientParticles", {}).values()
+        for emitter in emitters
+    )
     flame_names.update(FEEDBACK_PARTICLES)
     particles = particle_effects(dat_path.parent.parent / "particles", flame_names, hashes)
     for entity in entities.values():
