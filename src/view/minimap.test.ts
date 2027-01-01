@@ -275,3 +275,212 @@ describe('minimap privacy across every filter and terrain mode', () => {
     });
   });
 });
+
+describe('minimap offscreen terrain & static-resource caching (#438)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function makeLayeredFixture(width = 64, height = 64) {
+    let putImageDataCalls = 0;
+    let displayDrawImageCalls = 0;
+    let offscreenResourceFillRects = 0;
+    let displayFillRects = 0;
+    const offscreenDots: { color: string; rect: number[] }[] = [];
+    const displayDots: { color: string; rect: number[] }[] = [];
+    let latestPixels = new Uint8ClampedArray();
+
+    const makeDisplayCtx = () => {
+      const ctx = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+        clearRect() {},
+        save() {},
+        restore() {},
+        setTransform() {},
+        drawImage() { displayDrawImageCalls++; },
+        fillRect(x: number, y: number, w: number, h: number) {
+          displayFillRects++;
+          displayDots.push({ color: ctx.fillStyle, rect: [x, y, w, h] });
+        },
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        closePath() {},
+        stroke() {},
+        arc() {},
+      };
+      return ctx;
+    };
+
+    const makeOffscreenCtx = () => {
+      const ctx = {
+        fillStyle: '',
+        clearRect() {},
+        createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData(image: ImageData) {
+          putImageDataCalls++;
+          latestPixels = new Uint8ClampedArray(image.data);
+        },
+        fillRect(x: number, y: number, w: number, h: number) {
+          offscreenResourceFillRects++;
+          offscreenDots.push({ color: ctx.fillStyle, rect: [x, y, w, h] });
+        },
+      };
+      return ctx;
+    };
+
+    vi.stubGlobal('document', {
+      createElement: () => {
+        const ctx = makeOffscreenCtx();
+        return { width: 0, height: 0, getContext: () => ctx };
+      },
+    });
+    const displayCtx = makeDisplayCtx();
+    const canvas = { width: 240, height: 130, getContext: () => displayCtx } as unknown as HTMLCanvasElement;
+    const state = createGame(438);
+    state.width = width;
+    state.height = height;
+    state.terrain = new Array(width * height).fill(0);
+    state.elevation = new Array(width * height).fill(0);
+    const vis = visibilityFor(state, 1);
+    vis.explored = new Array(width * height).fill(0);
+    vis.visible = new Array(width * height).fill(0);
+    vis.memory = {};
+    const resetCounters = () => {
+      putImageDataCalls = 0;
+      displayDrawImageCalls = 0;
+      offscreenResourceFillRects = 0;
+      displayFillRects = 0;
+      offscreenDots.length = 0;
+      displayDots.length = 0;
+    };
+    return {
+      canvas,
+      state,
+      vis,
+      resetCounters,
+      counts: () => ({
+        putImageDataCalls,
+        displayDrawImageCalls,
+        offscreenResourceFillRects,
+        displayFillRects,
+        offscreenDots: [...offscreenDots],
+        displayDots: [...displayDots],
+        latestPixels,
+      }),
+    };
+  }
+
+  it('caches static terrain and resource dots offscreen, draws dynamic units on top, and invalidates on tree chop or fog change', () => {
+    const { canvas, state, vis, resetCounters, counts } = makeLayeredFixture(32, 32);
+    const vil: Entity = {
+      id: 1, kind: 'villager', owner: 1, position: { x: 4.5, y: 4.5 },
+      hp: 25, maxHp: 25, radius: 0.2, activity: 'idle', order: { kind: 'idle' },
+    };
+    const trees: Entity[] = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 + i, kind: 'resource', owner: 0, resourceKind: 'wood', node: 'tree', amount: 100,
+      position: { x: 2 + (i % 5), y: 2 + Math.floor(i / 5) },
+      hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+    }));
+    // Place an unseen tree outside sight to verify fog privacy of the cached layer.
+    const hiddenTree: Entity = {
+      id: 200, kind: 'resource', owner: 0, resourceKind: 'gold', node: 'gold', amount: 800,
+      position: { x: 28.5, y: 28.5 },
+      hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities = [vil, ...trees, hiddenTree];
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+      vis.explored[y * 32 + x] = 1;
+      vis.visible[y * 32 + x] = 1;
+    }
+
+    const map = new Minimap(canvas, 1);
+
+    // 1) Initial draw: cold cache builds terrain (putImageData=1) + 20 visible trees offscreen + 1 villager on display.
+    resetCounters();
+    map.draw(state, { x: 4, y: 4 }, { w: 10, h: 10 });
+    let c = counts();
+    expect(c.putImageDataCalls).toBe(1);
+    expect(c.offscreenResourceFillRects).toBe(20); // hiddenTree excluded
+    expect(c.displayFillRects).toBe(1); // dynamic villager drawn on top of cached layers
+    expect(c.displayDrawImageCalls).toBe(2); // terrain + cached static resources
+
+    // 2) Steady redraw (camera panned, villager moved inside sight): zero putImageData, zero resource fillRects!
+    vil.position = { x: 5.5, y: 5.5 };
+    resetCounters();
+    map.draw(state, { x: 8, y: 8 }, { w: 10, h: 10 });
+    c = counts();
+    expect(c.putImageDataCalls).toBe(0);
+    expect(c.offscreenResourceFillRects).toBe(0);
+    expect(c.displayFillRects).toBe(1);
+    expect(c.displayDrawImageCalls).toBe(2);
+
+    // 3) Chopping a visible tree invalidates ONLY the static resource layer (terrain unchanged!).
+    trees[0].dead = true;
+    resetCounters();
+    map.draw(state, { x: 8, y: 8 }, { w: 10, h: 10 });
+    c = counts();
+    expect(c.putImageDataCalls).toBe(0);
+    expect(c.offscreenResourceFillRects).toBe(19);
+    expect(c.displayFillRects).toBe(1);
+
+    // 4) Exploring and seeing the hidden gold tile invalidates both terrain and static resources.
+    vis.explored[28 * 32 + 28] = 1;
+    vis.visible[28 * 32 + 28] = 1;
+    resetCounters();
+    map.draw(state, { x: 8, y: 8 }, { w: 10, h: 10 });
+    c = counts();
+    expect(c.putImageDataCalls).toBe(1);
+    expect(c.offscreenResourceFillRects).toBe(20); // 19 trees + 1 newly seen gold
+
+    // 5) Switching to military filter hides the cached resource layer without rebuilding it, and switching back reuses it!
+    map.filter = 'military';
+    resetCounters();
+    map.draw(state, { x: 8, y: 8 }, { w: 10, h: 10 });
+    c = counts();
+    expect(c.offscreenResourceFillRects).toBe(0);
+    expect(c.displayDrawImageCalls).toBe(1); // terrain only
+    map.filter = 'all';
+    resetCounters();
+    map.draw(state, { x: 8, y: 8 }, { w: 10, h: 10 });
+    c = counts();
+    expect(c.offscreenResourceFillRects).toBe(0); // cache still warm!
+    expect(c.displayDrawImageCalls).toBe(2);
+  });
+
+  it('keeps steady-state redraw fast with 5,500+ trees and 150 dynamic units/buildings on a giant board', () => {
+    const { canvas, state, vis, resetCounters, counts } = makeLayeredFixture(200, 200);
+    const entities: Entity[] = [];
+    let id = 1;
+    for (let i = 0; i < 150; i++) {
+      entities.push({
+        id: id++, kind: i < 20 ? 'house' : 'villager', owner: (i % 2 === 0 ? 1 : 2) as PlayerId,
+        position: { x: 20 + (i % 30), y: 20 + Math.floor(i / 30) },
+        hp: 40, maxHp: 40, radius: 0.25, activity: 'idle', order: { kind: 'idle' },
+      });
+    }
+    for (let i = 0; i < 5500; i++) {
+      entities.push({
+        id: id++, kind: 'resource', owner: 0, resourceKind: 'wood', node: 'tree', amount: 100,
+        position: { x: (i * 7) % 198 + 1, y: Math.floor((i * 7) / 198) % 198 + 1 },
+        hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+      });
+    }
+    state.entities = entities;
+    for (let y = 10; y < 70; y++) for (let x = 10; x < 70; x++) {
+      vis.explored[y * 200 + x] = 1;
+      vis.visible[y * 200 + x] = 1;
+    }
+    const map = new Minimap(canvas, 1);
+    // Warm up caches
+    map.draw(state, { x: 50, y: 50 }, { w: 24, h: 16 }, undefined, true);
+    resetCounters();
+    map.draw(state, { x: 52, y: 51 }, { w: 24, h: 16 }, undefined, true);
+    const c = counts();
+    expect(c.putImageDataCalls).toBe(0);
+    expect(c.offscreenResourceFillRects).toBe(0);
+    expect(c.displayFillRects).toBe(150);
+    expect(c.displayDrawImageCalls).toBe(2);
+  });
+});

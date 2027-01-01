@@ -1133,6 +1133,22 @@ function bicubic(map: ReturnType<typeof textureNode>, width: number, height: num
     .add(g1.y.mul(g0.x.mul(at(h0.x, h1.y)).add(g1.x.mul(at(h1.x, h1.y)))));
 }
 
+const FOG_PACK_BYTES = new Uint8Array(4);
+const FOG_PACK_I32 = new Int32Array(FOG_PACK_BYTES.buffer);
+function packFogPair(r0: number, g0: number, r1: number, g1: number): number {
+  FOG_PACK_BYTES[0] = r0;
+  FOG_PACK_BYTES[1] = g0;
+  FOG_PACK_BYTES[2] = r1;
+  FOG_PACK_BYTES[3] = g1;
+  return FOG_PACK_I32[0];
+}
+const FOG_R0 = packFogPair(255, 0, 0, 0);
+const FOG_G0 = packFogPair(0, 255, 0, 0);
+const FOG_R1 = packFogPair(0, 0, 255, 0);
+const FOG_G1 = packFogPair(0, 0, 0, 255);
+const FOG_BOTH_EXPLORED = FOG_G0 | FOG_G1;
+const FOG_BOTH_VISIBLE = FOG_R0 | FOG_G0 | FOG_R1 | FOG_G1;
+
 /**
  * Fog overlay: a black quad-grid over the ground whose opacity comes from a
  * visibility texture, one texel per tile, filtered across the tiles and
@@ -1181,6 +1197,7 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   // Two bytes a tile: red is seen now, green is ever seen. Both are filtered,
   // so the explored/unseen edge is shaped exactly like the seen/explored one.
   const flags = new Uint8Array(size * 2);
+  const flags32 = new Int32Array(flags.buffer, flags.byteOffset, size >>> 1);
   const visibilityTexture = new THREE.DataTexture(flags, width, height, THREE.RGFormat);
   visibilityTexture.magFilter = THREE.LinearFilter;
   visibilityTexture.minFilter = THREE.LinearFilter;
@@ -1202,19 +1219,87 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   // This is ground fog. Bodies are shown as whole sprites according to their
   // anchor's authoritative visibility; a ground contour must not slice a crown.
   mesh.renderOrder = GROUND_FOG_ORDER;
+  // Fog geometry is static over the board; freeze local/world matrices.
+  mesh.updateMatrix();
+  mesh.matrixWorld.copy(mesh.matrix);
+  mesh.matrixAutoUpdate = false;
+  mesh.matrixWorldAutoUpdate = false;
 
   let initialized = false;
+  const pairs = size >>> 1;
+  const pairs4 = pairs & ~3;
   const update = (current: ReadonlyGameState) => {
     const { visible, explored } = visibilityFor(current, player);
     let changed = false;
-    for (let index = 0, out = 0; index < size; index++, out += 2) {
-      const r = visible[index] ? 255 : 0;
-      if (flags[out] !== r) {
-        flags[out] = r;
+    let p = 0;
+    let i = 0;
+    // Scan 8 tiles (4 packed 32-bit RG pairs) per iteration with fast paths for
+    // uniform unexplored, explored-unseen, and fully-visible spans. Only bumps
+    // `needsUpdate` when at least one texel actually flipped.
+    for (; p < pairs4; p += 4, i += 8) {
+      const v0 = visible[i], v1 = visible[i + 1], v2 = visible[i + 2], v3 = visible[i + 3];
+      const v4 = visible[i + 4], v5 = visible[i + 5], v6 = visible[i + 6], v7 = visible[i + 7];
+      const e0 = explored[i], e1 = explored[i + 1], e2 = explored[i + 2], e3 = explored[i + 3];
+      const e4 = explored[i + 4], e5 = explored[i + 5], e6 = explored[i + 6], e7 = explored[i + 7];
+      if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) === 0) {
+        if ((e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) === 0) {
+          if ((flags32[p] | flags32[p + 1] | flags32[p + 2] | flags32[p + 3]) !== 0) {
+            flags32[p] = 0;
+            flags32[p + 1] = 0;
+            flags32[p + 2] = 0;
+            flags32[p + 3] = 0;
+            changed = true;
+          }
+          continue;
+        }
+        if ((e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
+          if (((flags32[p] ^ FOG_BOTH_EXPLORED) | (flags32[p + 1] ^ FOG_BOTH_EXPLORED)
+            | (flags32[p + 2] ^ FOG_BOTH_EXPLORED) | (flags32[p + 3] ^ FOG_BOTH_EXPLORED)) !== 0) {
+            flags32[p] = FOG_BOTH_EXPLORED;
+            flags32[p + 1] = FOG_BOTH_EXPLORED;
+            flags32[p + 2] = FOG_BOTH_EXPLORED;
+            flags32[p + 3] = FOG_BOTH_EXPLORED;
+            changed = true;
+          }
+          continue;
+        }
+      } else if ((v0 & v1 & v2 & v3 & v4 & v5 & v6 & v7 & e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
+        if (((flags32[p] ^ FOG_BOTH_VISIBLE) | (flags32[p + 1] ^ FOG_BOTH_VISIBLE)
+          | (flags32[p + 2] ^ FOG_BOTH_VISIBLE) | (flags32[p + 3] ^ FOG_BOTH_VISIBLE)) !== 0) {
+          flags32[p] = FOG_BOTH_VISIBLE;
+          flags32[p + 1] = FOG_BOTH_VISIBLE;
+          flags32[p + 2] = FOG_BOTH_VISIBLE;
+          flags32[p + 3] = FOG_BOTH_VISIBLE;
+          changed = true;
+        }
+        continue;
+      }
+      const w0 = (v0 ? FOG_R0 : 0) | (e0 ? FOG_G0 : 0) | (v1 ? FOG_R1 : 0) | (e1 ? FOG_G1 : 0);
+      const w1 = (v2 ? FOG_R0 : 0) | (e2 ? FOG_G0 : 0) | (v3 ? FOG_R1 : 0) | (e3 ? FOG_G1 : 0);
+      const w2 = (v4 ? FOG_R0 : 0) | (e4 ? FOG_G0 : 0) | (v5 ? FOG_R1 : 0) | (e5 ? FOG_G1 : 0);
+      const w3 = (v6 ? FOG_R0 : 0) | (e6 ? FOG_G0 : 0) | (v7 ? FOG_R1 : 0) | (e7 ? FOG_G1 : 0);
+      if (((flags32[p] ^ w0) | (flags32[p + 1] ^ w1) | (flags32[p + 2] ^ w2) | (flags32[p + 3] ^ w3)) !== 0) {
+        flags32[p] = w0;
+        flags32[p + 1] = w1;
+        flags32[p + 2] = w2;
+        flags32[p + 3] = w3;
         changed = true;
       }
-      const g = explored[index] ? 255 : 0;
-      if (flags[out + 1] !== g) {
+    }
+    for (; p < pairs; p++, i += 2) {
+      const w = (visible[i] ? FOG_R0 : 0) | (explored[i] ? FOG_G0 : 0)
+        | (visible[i + 1] ? FOG_R1 : 0) | (explored[i + 1] ? FOG_G1 : 0);
+      if (flags32[p] !== w) {
+        flags32[p] = w;
+        changed = true;
+      }
+    }
+    if ((size & 1) !== 0) {
+      const out = (size - 1) * 2;
+      const r = visible[size - 1] ? 255 : 0;
+      const g = explored[size - 1] ? 255 : 0;
+      if (flags[out] !== r || flags[out + 1] !== g) {
+        flags[out] = r;
         flags[out + 1] = g;
         changed = true;
       }

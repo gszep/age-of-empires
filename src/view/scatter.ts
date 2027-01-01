@@ -16,12 +16,15 @@
  * wood. Which object each pass strews is the biome's, from `MAP_CONSTANTS`.
  */
 import * as THREE from 'three/webgpu';
-import { groundLayerOrder, spriteLayerOrder } from './render-order';
+import {
+  attribute, materialColor, materialOpacity, mix, positionLocal, step, texture as textureNode, uniform, uv, vec2,
+} from 'three/tsl';
+import { groundLayerOrder } from './render-order';
 import { ARABIA_BIOMES_LEGACY, selectArabiaBiome, TERRAIN_BEACH, isOpenWater, type BiomeSpec } from '../sim/mapgen';
 import { random01, seedFrom } from '../sim/random';
 import { isBuilding } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
-import type { Entity, GameState, ReadonlyGameState, PlayerId } from '../sim/types';
+import type { Entity, ReadonlyGameState, PlayerId } from '../sim/types';
 import { visibilityFor } from '../sim/army-teams';
 import { getSpatialEntities } from '../sim/visibility';
 import { atlasPage, spriteTexture, type Atlas, type ContentAssets, type ImportedTerrain } from './assets';
@@ -153,75 +156,242 @@ export function terrainPlantPlacements(state: ReadonlyGameState, terrain: Record
   return placed;
 }
 
-/** One static sprite per placement, from the object's own idle frames. */
+/** Per-batch instanced scatter metadata exposed on each `InstancedMesh`'s
+ * `userData.scatterBatch` for `fillScatter` and test inspection. */
+export interface ScatterBatchData {
+  readonly page: string;
+  readonly shadow: boolean;
+  readonly count: number;
+  readonly tiles: Int32Array;
+  /** Terrain slot id for DAT terrain plants, or -1 for RMS aesthetic scatter. */
+  readonly terrainIds: Int32Array;
+  readonly keys: readonly string[];
+  readonly uvRectAttr: THREE.InstancedBufferAttribute;
+  readonly shadeAttr: THREE.InstancedBufferAttribute;
+  readonly mapNode: { value: THREE.Texture };
+  readonly redChannelUniform?: { value: number };
+}
+
+interface ScatterEntry {
+  key: string;
+  tile: number;
+  terrainId: number;
+  depth: number;
+  w: number;
+  h: number;
+  px: number;
+  py: number;
+  left: number;
+  bottom: number;
+  widthU: number;
+  heightV: number;
+}
+
+/** 1x1 transparent stand-in until a lazy atlas page arrives. */
+const placeholderTexture = (): THREE.DataTexture => {
+  const texture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+  texture.needsUpdate = true;
+  return texture;
+};
+
+/** Scope r180's cached sampler template to the bound page's lifetime (#172). */
+function scopePageBindings(material: THREE.Material, current: () => THREE.Texture | null): void {
+  const baseKey = material.customProgramCacheKey.bind(material);
+  material.customProgramCacheKey = () => `${baseKey()}:scatter-page:${current()?.uuid ?? 'none'}`;
+}
+
+/** BC4/RGTC1 (and single-channel Red) shadow masks store coverage in `.r` instead of `.a`. */
+function isSingleChannelMask(texture: THREE.Texture): boolean {
+  return texture.format === THREE.RED_RGTC1_Format || texture.format === THREE.RedFormat;
+}
+
+/** GPU-instanced static scatter batches grouped by (shadow/body layer, atlas page). */
 export function createScatter(state: ReadonlyGameState, assets: ContentAssets | undefined): THREE.Group {
   const group = new THREE.Group();
   if (!assets) return group;
-  const layers = [...scatterPlacements(state), ...terrainPlantPlacements(state, assets.terrain)].flatMap(placement => {
+
+  const batches = new Map<string, { page: string; shadow: boolean; entries: ScatterEntry[] }>();
+  const placements: ({ key: string; x: number; y: number } | { key: string; x: number; y: number; terrainId: number })[] = [
+    ...scatterPlacements(state),
+    ...terrainPlantPlacements(state, assets.terrain),
+  ];
+
+  for (let p = 0, pLen = placements.length; p < pLen; p++) {
+    const placement = placements[p];
     const { key, x, y } = placement;
     const atlases = assets.entities[key]?.atlases;
-    if (!atlases?.idle) return [];
+    if (!atlases?.idle) continue;
     // Use the same variant index for body and shadow, with each layer's own
     // frame box and hotspot. A missing/empty mask never invents a shadow.
     const hash = (Math.imul(Math.floor(x * 7), 73_856_093) ^ Math.imul(Math.floor(y * 7), 19_349_663)) >>> 0;
     const index = hash % atlases.idle.frames.length;
-    return ['idle-shadow', 'idle'].flatMap(name => {
-      const atlas: Atlas | undefined = atlases[name];
-      return atlas ? [{ placement, atlas, frame: atlas.frames[index], shadow: name === 'idle-shadow' }] : [];
-    });
-  });
-  for (const { placement, atlas, frame, shadow } of layers) {
-    const { key, x, y } = placement;
-    if (!frame || frame.w === 0 || frame.h === 0) continue;
-    const page = atlasPage(atlas, frame);
-    // The page may still be loading (`spriteTexture`): the mesh is built
-    // now, hidden, and `fillScatter` shows it once the page lands.
-    const texture = spriteTexture(assets, page.image);
-    const [atlasWidth, atlasHeight] = page.size;
-    const geometry = new THREE.PlaneGeometry(1, 1);
-    const uv = geometry.getAttribute('uv') as THREE.BufferAttribute;
-    const insetX = 0.5 / atlasWidth;
-    const insetY = 0.5 / atlasHeight;
-    const left = frame.x / atlasWidth + insetX;
-    const right = (frame.x + frame.w) / atlasWidth - insetX;
-    const top = 1 - frame.y / atlasHeight - insetY;
-    const bottom = 1 - (frame.y + frame.h) / atlasHeight + insetY;
-    uv.setXY(0, left, top);
-    uv.setXY(1, right, top);
-    uv.setXY(2, left, bottom);
-    uv.setXY(3, right, bottom);
-    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-      map: texture ?? null, transparent: true, depthWrite: false, depthTest: false,
-    }));
-    mesh.visible = false; // fillScatter applies authoritative tile visibility
-    mesh.userData.page = page.image;
-    mesh.userData.tile = Math.floor(y) * state.width + Math.floor(x);
-    mesh.userData.shadow = shadow;
-    if ('terrainId' in placement) mesh.userData.terrainId = placement.terrainId;
-    const scale = atlas.scale ?? 1;
-    const w = frame.w / scale;
-    const h = frame.h / scale;
-    mesh.scale.set(w, h, 1);
     const iso = worldToIso(x, y);
     iso.y += interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS;
-    mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y - h / 2 + frame.cy / scale, 0);
-    // Scatter sprites never move; freeze local and world matrices so Three.js
-    // skips 11,000+ per-frame matrix updates across shadow and main passes.
+    const tile = Math.floor(y) * state.width + Math.floor(x);
+    const depth = isoDepth(x, y);
+    const terrainId = 'terrainId' in placement ? placement.terrainId : -1;
+
+    for (let layerIdx = 0; layerIdx < 2; layerIdx++) {
+      const shadow = layerIdx === 0;
+      const atlas: Atlas | undefined = atlases[shadow ? 'idle-shadow' : 'idle'];
+      if (!atlas) continue;
+      const frame = atlas.frames[index];
+      if (!frame || frame.w === 0 || frame.h === 0) continue;
+      const page = atlasPage(atlas, frame);
+      const [atlasWidth, atlasHeight] = page.size;
+      const insetX = 0.5 / atlasWidth;
+      const insetY = 0.5 / atlasHeight;
+      const left = frame.x / atlasWidth + insetX;
+      const right = (frame.x + frame.w) / atlasWidth - insetX;
+      const top = 1 - frame.y / atlasHeight - insetY;
+      const bottom = 1 - (frame.y + frame.h) / atlasHeight + insetY;
+      const scale = atlas.scale ?? 1;
+      const w = frame.w / scale;
+      const h = frame.h / scale;
+      const px = iso.x + w / 2 - frame.cx / scale;
+      const py = iso.y - h / 2 + frame.cy / scale;
+
+      const batchKey = `${shadow ? 'S' : 'B'}:${page.image}`;
+      let bucket = batches.get(batchKey);
+      if (!bucket) {
+        bucket = { page: page.image, shadow, entries: [] };
+        batches.set(batchKey, bucket);
+      }
+      bucket.entries.push({
+        key, tile, terrainId, depth, w, h, px, py,
+        left, bottom, widthU: right - left, heightV: top - bottom,
+      });
+    }
+  }
+
+  // Deterministic order: shadow batches before body batches, sorted by page.
+  const ordered = [...batches.values()].sort((a, b) =>
+    Number(b.shadow) - Number(a.shadow) || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0));
+
+  for (const { page, shadow, entries } of ordered) {
+    // Back-to-front painter's order within each instanced batch.
+    entries.sort((a, b) => a.depth - b.depth || a.tile - b.tile);
+    const count = entries.length;
+    const geometry = new THREE.PlaneGeometry(1, 1);
+    const uvRects = new Float32Array(count * 4);
+    const shades = new Float32Array(count); // 0 = hidden until fillScatter applies visibility
+    const tiles = new Int32Array(count);
+    const terrainIds = new Int32Array(count);
+    const keys: string[] = new Array(count);
+
+    const uvRectAttr = new THREE.InstancedBufferAttribute(uvRects, 4);
+    const shadeAttr = new THREE.InstancedBufferAttribute(shades, 1);
+    shadeAttr.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('aUvRect', uvRectAttr);
+    geometry.setAttribute('aShade', shadeAttr);
+
+    const initialTexture = assets.textures.get(page);
+    const uvRect = attribute('aUvRect', 'vec4');
+    const shade = attribute('aShade', 'float');
+    const visibleMask = step(0.001, shade);
+    const sampleUv = vec2(
+      uvRect.x.add(uv().x.mul(uvRect.z)),
+      uvRect.y.add(uv().y.mul(uvRect.w)),
+    );
+    const sheet = textureNode(initialTexture ?? placeholderTexture(), sampleUv);
+    // Explicit uvNode disables TextureNode.updateMatrix by default in r180;
+    // re-enable it so BC1/BC4 compressed textures' repeat.y = -1 / offset.y = 1
+    // UV flip applies automatically (setUpdateMatrix exists at runtime in r180
+    // but is omitted from @types/three's TextureNode.d.ts).
+    (sheet as unknown as { setUpdateMatrix(value: boolean): void }).setUpdateMatrix(true);
+    const material = new THREE.MeshBasicNodeMaterial({
+      transparent: true, depthWrite: false, depthTest: false,
+    });
+    // Collapse hidden instances (aShade === 0) in vertex stage so the GPU
+    // rasterizer discards zero-area triangles before fragment shading.
+    material.positionNode = positionLocal.mul(visibleMask);
+    let redChannelUniform: { value: number } | undefined;
+    if (shadow) {
+      const useRed = uniform(initialTexture && isSingleChannelMask(initialTexture) ? 1 : 0);
+      redChannelUniform = useRed;
+      const coverage = mix(sheet.a, sheet.r, useRed);
+      material.colorNode = sheet.rgb.mul(materialColor);
+      material.opacityNode = coverage.mul(materialOpacity).mul(shade);
+    } else {
+      material.colorNode = sheet.rgb.mul(materialColor).mul(shade);
+      material.opacityNode = sheet.a.mul(materialOpacity).mul(visibleMask);
+    }
+    scopePageBindings(material, () => sheet.value);
+
+    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    const mats = mesh.instanceMatrix.array as Float32Array;
+    let firstTerrainId = -1;
+    for (let i = 0; i < count; i++) {
+      const entry = entries[i];
+      const m = i * 16;
+      mats[m] = entry.w;
+      mats[m + 5] = entry.h;
+      mats[m + 10] = 1;
+      mats[m + 12] = entry.px;
+      mats[m + 13] = entry.py;
+      mats[m + 15] = 1;
+      const u = i * 4;
+      uvRects[u] = entry.left;
+      uvRects[u + 1] = entry.bottom;
+      uvRects[u + 2] = entry.widthU;
+      uvRects[u + 3] = entry.heightV;
+      tiles[i] = entry.tile;
+      terrainIds[i] = entry.terrainId;
+      keys[i] = entry.key;
+      if (firstTerrainId < 0 && entry.terrainId >= 0) firstTerrainId = entry.terrainId;
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingBox();
+    mesh.computeBoundingSphere();
+
+    mesh.count = 0;
+    mesh.visible = false; // fillScatter applies authoritative tile visibility
+    mesh.frustumCulled = false;
+    // Shadows sit in the ground shadow layer (< GROUND_FOG_ORDER = 900);
+    // bodies draw above ground fog (900) and selection rings (950), cleanly
+    // beneath dynamic entity bodies (1000..1001).
+    mesh.renderOrder = shadow
+      ? groundLayerOrder(500, entries[0].depth)
+      : groundLayerOrder(990, entries[0].depth);
+    mesh.name = `scatter-${shadow ? 'shadow' : 'body'}-${page}`;
+    mesh.userData.page = page;
+    mesh.userData.shadow = shadow;
+    mesh.userData.tile = tiles[0];
+    if (firstTerrainId >= 0) mesh.userData.terrainId = firstTerrainId;
+    mesh.userData.scatterBatch = {
+      page, shadow, count, tiles, terrainIds, keys, uvRectAttr, shadeAttr,
+      mapNode: sheet,
+      ...(redChannelUniform ? { redChannelUniform } : {}),
+    } satisfies ScatterBatchData;
+
+    // Scatter batches never move; freeze local and world matrices.
     mesh.updateMatrix();
     mesh.matrixWorld.copy(mesh.matrix);
     mesh.matrixAutoUpdate = false;
     mesh.matrixWorldAutoUpdate = false;
-    // Among the entity bodies, at its own depth, so a villager walks in
-    // front of a bush and behind the next one.
-    mesh.renderOrder = shadow ? groundLayerOrder(500, isoDepth(x, y)) : spriteLayerOrder(isoDepth(x, y));
-    mesh.name = `scatter-${key}${shadow ? '-shadow' : ''}`;
     group.add(mesh);
   }
+
   group.updateMatrix();
   group.matrixWorld.copy(group.matrix);
   group.matrixAutoUpdate = false;
   group.matrixWorldAutoUpdate = false;
   return group;
+}
+
+/** Monotonic tile stamp buffer for building/fallow-farm plant covering; avoids
+ * per-call Set allocations and hash lookups across 11,000+ scatter instances. */
+let coverMarks = new Uint32Array(0);
+let coverStamp = 0;
+
+function acquireCoverStamp(size: number): number {
+  if (coverMarks.length < size) coverMarks = new Uint32Array(size);
+  coverStamp++;
+  if (coverStamp === 0 || coverStamp >= 0xffffffff) {
+    coverMarks.fill(0);
+    coverStamp = 1;
+  }
+  return coverStamp;
 }
 
 /** Whole scenery sprites obey their anchor tile's visibility, just like
@@ -235,12 +405,20 @@ export function fillScatter(
 ): boolean {
   if (!assets) return false;
   const visibility = visibilityFor(state, player);
+  const width = state.width;
+  const height = state.height;
   // Cover plants under known foundations/farms without leaking unseen enemy
   // construction or demolition through a change in remembered decoration.
-  const covered = new Set<number>();
+  let stamp = 0;
   const cover = (x: number, y: number, rx: number, ry: number) => {
-    for (let ty = Math.max(0, Math.floor(y - ry)); ty < Math.min(state.height, Math.ceil(y + ry)); ty++) {
-      for (let tx = Math.max(0, Math.floor(x - rx)); tx < Math.min(state.width, Math.ceil(x + rx)); tx++) covered.add(ty * state.width + tx);
+    if (stamp === 0) stamp = acquireCoverStamp(width * height);
+    const minY = Math.max(0, Math.floor(y - ry));
+    const maxY = Math.min(height, Math.ceil(y + ry));
+    const minX = Math.max(0, Math.floor(x - rx));
+    const maxX = Math.min(width, Math.ceil(x + rx));
+    for (let ty = minY; ty < maxY; ty++) {
+      const row = ty * width;
+      for (let tx = minX; tx < maxX; tx++) coverMarks[row + tx] = stamp;
     }
   };
   const nonRes = nonResourceEntities ?? getSpatialEntities(state).nonResRefs;
@@ -248,7 +426,7 @@ export function fillScatter(
     const entity = nonRes[i];
     if (!isBuilding(entity.kind) || entity.dead) continue;
     const { x, y } = entity.position;
-    if (!reveal && entity.owner !== player && !visibility.visible[Math.floor(y) * state.width + Math.floor(x)]) continue;
+    if (!reveal && entity.owner !== player && !visibility.visible[Math.floor(y) * width + Math.floor(x)]) continue;
     cover(x, y, entity.footprint?.x ?? entity.radius, entity.footprint?.y ?? entity.radius);
   }
   if (!reveal) {
@@ -256,12 +434,18 @@ export function fillScatter(
     for (const key in memory) {
       if (!Object.hasOwn(memory, key)) continue;
       const remembered = memory[key];
-      if (!remembered || !isBuilding(remembered.kind) || visibility.visible[Math.floor(remembered.y) * state.width + Math.floor(remembered.x)]) continue;
+      if (!remembered || !isBuilding(remembered.kind) || visibility.visible[Math.floor(remembered.y) * width + Math.floor(remembered.x)]) continue;
       const radius = rulesForPlayer(state, remembered.owner).buildings[remembered.kind].radius;
       cover(remembered.x, remembered.y, radius, radius);
     }
   }
-  for (const plot of extraCovered ?? []) cover(plot.x, plot.y, plot.radius, plot.radius);
+  if (extraCovered) {
+    for (let i = 0, len = extraCovered.length; i < len; i++) {
+      const plot = extraCovered[i];
+      cover(plot.x, plot.y, plot.radius, plot.radius);
+    }
+  }
+
   let pendingTextures = false;
   const shadowStrength = assets.shadows?.strength ?? 1;
   const shadowColor = assets.shadows?.color ?? [0, 0, 0];
@@ -269,20 +453,93 @@ export function fillScatter(
   const explored = visibility.explored;
   const visible = visibility.visible;
   const terrain = state.terrain;
+  const dimShade = 1 - FOG_EXPLORED;
+
   for (let i = 0, len = group.children.length; i < len; i++) {
     const child = group.children[i];
     const ud = child.userData;
+    const batch = ud.scatterBatch as ScatterBatchData | undefined;
+    if (batch) {
+      const mesh = child as THREE.InstancedMesh;
+      const { count, tiles, terrainIds, shadeAttr, shadow, page, mapNode, redChannelUniform } = batch;
+      const shades = shadeAttr.array as Float32Array;
+      let anyVisible = false;
+      let lastVisible = -1;
+      let firstVisibleTile = -1;
+      let dirty = false;
+
+      for (let j = 0; j < count; j++) {
+        const tile = tiles[j];
+        let nextShade = 0;
+        if (reveal || explored[tile]) {
+          const tId = terrainIds[j];
+          if (tId < 0 || ((stamp === 0 || coverMarks[tile] !== stamp) && tId === terrain[tile])) {
+            nextShade = shadow || reveal || visible[tile] ? 1 : dimShade;
+            if (!anyVisible) {
+              anyVisible = true;
+              firstVisibleTile = tile;
+            }
+            lastVisible = j;
+          }
+        }
+        if (shades[j] !== nextShade) {
+          shades[j] = nextShade;
+          dirty = true;
+        }
+      }
+
+      if (!anyVisible) {
+        mesh.visible = false;
+        mesh.count = 0;
+        if (dirty) shadeAttr.needsUpdate = true;
+        continue;
+      }
+
+      const texture = spriteTexture(assets, page);
+      if (!texture) {
+        mesh.visible = false;
+        mesh.count = 0;
+        pendingTextures = true;
+        if (dirty) shadeAttr.needsUpdate = true;
+        continue;
+      }
+
+      const material = mesh.material as THREE.MeshBasicNodeMaterial;
+      if (mapNode.value !== texture) {
+        mapNode.value = texture;
+        if (redChannelUniform) redChannelUniform.value = isSingleChannelMask(texture) ? 1 : 0;
+        material.needsUpdate = true;
+      }
+      if (shadow) {
+        // Like entity shadows, these already receive ground fog. The owned mask
+        // contains its soft coverage; do not attenuate or dim it a second time.
+        if (ud.lastShadowStrength !== shadowStrength || ud.lastShadowR !== shadowR
+          || ud.lastShadowG !== shadowG || ud.lastShadowB !== shadowB) {
+          material.opacity = shadowStrength;
+          material.color.setRGB(shadowR, shadowG, shadowB);
+          ud.lastShadowStrength = shadowStrength;
+          ud.lastShadowR = shadowR;
+          ud.lastShadowG = shadowG;
+          ud.lastShadowB = shadowB;
+        }
+      }
+      if (dirty) shadeAttr.needsUpdate = true;
+      ud.tile = firstVisibleTile;
+      mesh.count = lastVisible + 1;
+      mesh.visible = true;
+      continue;
+    }
+
+    // Legacy single-mesh scatter child fallback (e.g. synthetic meshes in unit tests).
     const tile = ud.tile as number;
     if (!reveal && !explored[tile]) { child.visible = false; continue; }
-    if (ud.terrainId !== undefined && (covered.has(tile)
+    if (ud.terrainId !== undefined && ((stamp !== 0 && coverMarks[tile] === stamp)
       || ud.terrainId !== terrain[tile])) { child.visible = false; continue; }
     const texture = spriteTexture(assets, ud.page as string);
     if (!texture) { child.visible = false; pendingTextures = true; continue; }
     const material = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
     if (material.map !== texture) { material.map = texture; material.needsUpdate = true; }
     if (ud.shadow) {
-      // Like entity shadows, these already receive ground fog. The owned mask
-      // contains its soft coverage; do not attenuate or dim it a second time.
       if (ud.lastShadowStrength !== shadowStrength || ud.lastShadowR !== shadowR
         || ud.lastShadowG !== shadowG || ud.lastShadowB !== shadowB) {
         material.opacity = shadowStrength;
@@ -295,7 +552,7 @@ export function fillScatter(
     } else {
       const lit = (reveal || visible[tile]) ? 1 : 2;
       if (ud.lastLit !== lit) {
-        material.color.setScalar(lit === 1 ? 1 : 1 - FOG_EXPLORED);
+        material.color.setScalar(lit === 1 ? 1 : dimShade);
         ud.lastLit = lit;
       }
     }
