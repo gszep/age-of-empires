@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { rendererPerfStats } from '../dev-debug';
 import { createArmyGame } from '../sim/army-scenario';
 import { FALLBACK_RULES, isBuilding, NODE_OF_RESOURCE, type NodeKind } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
@@ -7,7 +8,24 @@ import { visibilityFor } from '../sim/army-teams';
 import { updateVisibility } from '../sim/visibility';
 import type { Entity, GameState, PlayerId, ReadonlyGameState, ResourceKind, UnitKind } from '../sim/types';
 import type { ContentAssets, ImportedTerrain } from './assets';
-import { isoDepth } from './iso';
+import { Hud, type ProductionItem, type SelectionInfo } from './hud';
+import { isoDepth, worldToIso } from './iso';
+import {
+  computeViewportIsoBounds,
+  expandViewportIsoBounds,
+  formatWebGpuAdapterDesc,
+  hardwareRequiredLimits,
+  isWorldPointInViewport,
+  LocalOrderFeedbackDeduper,
+  orderFeedbackKey,
+  probeWebGpuAdapter,
+  UnitMotion,
+  VIEWPORT_CULL_HYSTERESIS,
+  VIEWPORT_CULL_MARGIN_BOTTOM,
+  VIEWPORT_CULL_MARGIN_TOP,
+  VIEWPORT_CULL_MARGIN_X,
+  worldPointElevatedIsoY,
+} from './unit-motion';
 import {
   Minimap,
   MINIMAP_UNEXPLORED,
@@ -671,5 +689,397 @@ describe('view hot-loop byte-for-byte equivalence', () => {
     liveTcView.shadow.mesh.position.x += 24;
     scene.updateMatrixWorld();
     expectSynced(liveTcView.shadow.mesh);
+  });
+});
+
+describe('camera viewport culling, instant feedback deduplication, UnitMotion, HUD dirty checks, and renderer telemetry', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('computes padded iso bounds across zoom levels, includes edge tall sprites and elevated hills, and culls >90% of a 392x392 map', () => {
+    const center = worldToIso(196, 196);
+    const bounds08 = computeViewportIsoBounds(center, 0.8, 1920, 1080);
+    const bounds10 = computeViewportIsoBounds(center, 1.0, 1920, 1080);
+    const bounds20 = computeViewportIsoBounds(center, 2.0, 1920, 1080);
+
+    // Zooming in shrinks visible half-extents while preserving generous fixed iso-pixel edge margins.
+    expect(bounds08.maxX - bounds08.minX).toBeCloseTo(1920 / 0.8 + 2 * VIEWPORT_CULL_MARGIN_X, 6);
+    expect(bounds08.maxY - bounds08.minY).toBeCloseTo(1080 / 0.8 + VIEWPORT_CULL_MARGIN_TOP + VIEWPORT_CULL_MARGIN_BOTTOM, 6);
+    expect(bounds10.maxX - bounds10.minX).toBeLessThan(bounds08.maxX - bounds08.minX);
+    expect(bounds20.maxX - bounds20.minX).toBeLessThan(bounds10.maxX - bounds10.minX);
+
+    // Bottom margin exceeds top margin so tall castles/wonders below screen bottom stay mounted.
+    expect(VIEWPORT_CULL_MARGIN_BOTTOM).toBeGreaterThanOrEqual(VIEWPORT_CULL_MARGIN_TOP);
+    expect(VIEWPORT_CULL_MARGIN_X).toBeGreaterThanOrEqual(320);
+
+    // Centre is inside; point 3 tiles outside screen edge is still inside padded margin;
+    // far corners of a 392x392 board are cleanly culled.
+    expect(isWorldPointInViewport(196, 196, bounds08)).toBe(true);
+    expect(isWorldPointInViewport(196, 196 + 26, bounds08)).toBe(true); // near right edge + margin
+    expect(isWorldPointInViewport(10, 10, bounds08)).toBe(false);
+    expect(isWorldPointInViewport(380, 380, bounds08)).toBe(false);
+
+    // Elevation lift brings a tile on a high hill into the bottom of the viewport.
+    const mapW = 64, mapH = 64;
+    const flatElev = new Float32Array(mapW * mapH);
+    const hillElev = new Float32Array(mapW * mapH);
+    const probeTile = { x: 48, y: 48 };
+    const hillCenter = worldToIso(32, 32);
+    const tightBounds = computeViewportIsoBounds(hillCenter, 1.0, 1280, 800, { x: 100, top: 100, bottom: 200 });
+    // Flat tile at (48, 48) is 16*48 = 768 iso px below (32, 32) > halfH (400) + bottom (200) = 600 -> culled flat.
+    expect(isWorldPointInViewport(probeTile.x, probeTile.y, tightBounds, flatElev, mapW, mapH)).toBe(false);
+    // Raising tile (48, 48) to elevation 10 lifts it by +240 iso px into the viewport!
+    hillElev[probeTile.y * mapW + probeTile.x] = 10;
+    expect(worldPointElevatedIsoY(probeTile.x, probeTile.y, hillElev, mapW, mapH)
+      - worldPointElevatedIsoY(probeTile.x, probeTile.y, flatElev, mapW, mapH)).toBe(10 * ELEVATION_PIXELS);
+    expect(isWorldPointInViewport(probeTile.x, probeTile.y, tightBounds, hillElev, mapW, mapH)).toBe(true);
+
+    // Hysteresis band keeps already-mounted edge views alive during small camera nudges.
+    const keepBounds = expandViewportIsoBounds(bounds08, VIEWPORT_CULL_HYSTERESIS);
+    const edgeIsoX = bounds08.maxX + VIEWPORT_CULL_HYSTERESIS * 0.5;
+    const edgeTile = { x: 196 - edgeIsoX / 96, y: 196 + edgeIsoX / 96 };
+    expect(isWorldPointInViewport(edgeTile.x, edgeTile.y, bounds08)).toBe(false);
+    expect(isWorldPointInViewport(edgeTile.x, edgeTile.y, keepBounds)).toBe(true);
+
+    // Simulate 6,000 entities distributed uniformly across a 392x392 Windsor-scale map:
+    // viewport culling retains <5% of entities (>95% views.size reduction).
+    let kept = 0;
+    const total = 6000;
+    for (let i = 0; i < total; i++) {
+      const x = ((i * 73) % 392) + 0.5;
+      const y = ((i * 151) % 392) + 0.5;
+      if (isWorldPointInViewport(x, y, bounds08)) kept++;
+    }
+    expect(kept).toBeGreaterThan(30);
+    expect(kept).toBeLessThan(total * 0.05);
+  });
+
+  it('deduplicates instant local pointerdown feedback against authoritative ticks without suppressing distinct rapid clicks', () => {
+    const deduper = new LocalOrderFeedbackDeduper(500, 25, 16);
+
+    const moveKey = orderFeedbackKey({ kind: 'move', actorIds: [12, 5], point: { x: 42.12, y: 19.88 } });
+    // Order of actorIds is normalized so [5, 12] matches [12, 5] and sub-quarter-tile jitter matches.
+    const moveKeyEcho = orderFeedbackKey({ kind: 'move', actorIds: [5, 12], point: { x: 42.10, y: 19.90 } });
+    expect(moveKeyEcho).toBe(moveKey);
+
+    // Pointerdown emits immediately (returns true).
+    expect(deduper.recordLocal(moveKey, 1000)).toBe(true);
+    // Accidental same-gesture duplicate within 25ms bounce window is suppressed.
+    expect(deduper.recordLocal(moveKeyEcho, 1010)).toBe(false);
+    // Authoritative tick echo 30ms later consumes the pending local entry and returns false (no double-play!).
+    expect(deduper.consumeAuthoritative(moveKeyEcho, 1030)).toBe(false);
+    expect(deduper.size).toBe(0);
+
+    // A second authoritative event with no preceding local pointerdown plays normally (returns true).
+    expect(deduper.consumeAuthoritative(moveKeyEcho, 1060)).toBe(true);
+
+    // Distinct rapid right-clicks (different points, targets, or kinds) emit crisply every time.
+    const attackKey = orderFeedbackKey({ kind: 'attack', actorIds: [5], targetId: 99, point: { x: 50, y: 50 } });
+    const gatherKey = orderFeedbackKey({ kind: 'gather', actorIds: [5], targetId: 200, point: { x: 52, y: 50 } });
+    const buildKey = orderFeedbackKey({ kind: 'build', tag: 'construction-dust', point: { x: 60.5, y: 60.5 } });
+    const rallyKey = orderFeedbackKey({ kind: 'rally', actorIds: [1], point: { x: 70, y: 70 } });
+    expect(deduper.recordLocal(attackKey, 2000)).toBe(true);
+    expect(deduper.recordLocal(gatherKey, 2005)).toBe(true);
+    expect(deduper.recordLocal(buildKey, 2010)).toBe(true);
+    expect(deduper.recordLocal(rallyKey, 2015)).toBe(true);
+    expect(deduper.consumeAuthoritative(buildKey, 2045)).toBe(false);
+    // Expired local entry (>500ms) no longer suppresses authoritative cues.
+    expect(deduper.consumeAuthoritative(attackKey, 2600)).toBe(true);
+
+    // Bounded capacity and reset().
+    for (let i = 0; i < 30; i++) {
+      deduper.recordLocal(orderFeedbackKey({ kind: 'move', actorIds: [i], point: { x: i, y: i } }), 3000 + i);
+    }
+    expect(deduper.size).toBeLessThanOrEqual(16);
+    deduper.reset();
+    expect(deduper.size).toBe(0);
+  });
+
+  it('keeps UnitMotion O(1) target-facing lookup bit-identical on a 6,000-entity board including target movement and removal', () => {
+    const state = createGame(438);
+    const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const tree = state.entities.find(e => e.kind === 'resource' && e.resourceKind === 'wood')!;
+    // Pad board to >6,000 entities to exercise the WeakMap O(1) ID lookup path.
+    while (state.entities.length < 6000) {
+      state.entities.push({
+        id: state.nextId++,
+        kind: 'resource',
+        owner: 0,
+        position: { x: (state.entities.length % 100) + 0.5, y: Math.floor(state.entities.length / 100) + 0.5 },
+        hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+        resourceKind: 'wood', node: 'tree', amount: 100,
+      });
+    }
+    const targetTree = state.entities[5500];
+    villager.position = { x: targetTree.position.x - 1, y: targetTree.position.y - 2 };
+    villager.activity = 'gathering';
+    villager.order = { kind: 'gather', targetId: targetTree.id };
+
+    const motion = new UnitMotion();
+    const facing1 = motion.update(state, villager, villager.position, 0, 0);
+    const expected1 = Math.atan2(targetTree.position.y - villager.position.y, targetTree.position.x - villager.position.x);
+    expect(facing1).toBeCloseTo(expected1, 10);
+    expect(motion.displayFacing).toBeCloseTo(expected1, 10);
+
+    // Target shifts position -> O(1) lookup sees updated coordinates.
+    targetTree.position = { x: villager.position.x + 3, y: villager.position.y - 1 };
+    state.tick++;
+    const facing2 = motion.update(state, villager, villager.position, 0.05, facing1);
+    const expected2 = Math.atan2(targetTree.position.y - villager.position.y, targetTree.position.x - villager.position.x);
+    expect(facing2).toBeCloseTo(expected2, 10);
+
+    // Target removed from state.entities -> retains prior facing cleanly instead of stale cache hit.
+    state.entities.splice(5500, 1);
+    state.tick++;
+    const facing3 = motion.update(state, villager, villager.position, 0.10, facing2);
+    expect(facing3).toBe(facing2);
+    expect(tree.id).not.toBe(targetTree.id);
+  });
+
+  it('updates Hud.updateProduction progress bars in place without DOM recreation and skips idle setSelection / updateResources writes', () => {
+    class TrackedNode extends EventTarget {
+      id = '';
+      className = '';
+      private _text = '';
+      private _innerHTML = '';
+      title = '';
+      hidden = false;
+      disabled = false;
+      dataset: Record<string, string | undefined> = {};
+      attributes: Record<string, string> = {};
+      style: Record<string, string> = {};
+      children: TrackedNode[] = [];
+      parentElement: TrackedNode | null = null;
+      innerHTMLWrites = 0;
+      replaceChildrenCalls = 0;
+      classList = {
+        add: (...names: string[]) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          this.className = [...set].join(' ');
+        },
+        remove: (...names: string[]) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(' ');
+        },
+        toggle: (name: string, force?: boolean) => {
+          const has = this.classList.contains(name);
+          const want = force ?? !has;
+          if (want) this.classList.add(name); else this.classList.remove(name);
+          return want;
+        },
+        contains: (name: string) => this.className.split(/\s+/).includes(name),
+      };
+      constructor(readonly tagName: string) { super(); }
+      get textContent(): string { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; }
+      set textContent(v: string) { this._text = v; this.children = []; }
+      get innerHTML(): string { return this._innerHTML; }
+      set innerHTML(v: string) { this.innerHTMLWrites++; this._innerHTML = v; }
+      append(...nodes: TrackedNode[]): void { for (const n of nodes) { n.parentElement = this; this.children.push(n); } }
+      appendChild(node: TrackedNode): TrackedNode { this.append(node); return node; }
+      replaceChildren(...nodes: TrackedNode[]): void {
+        this.replaceChildrenCalls++;
+        this.children = [];
+        this.append(...nodes);
+      }
+      setAttribute(name: string, value: string): void { this.attributes[name] = value; }
+      matches(selector: string): boolean {
+        if (selector.startsWith('#')) return this.id === selector.slice(1);
+        if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
+        const attr = /^\[([a-z-]+)(?:="([^"]*)")?\]$/.exec(selector);
+        if (attr) {
+          const [, key, val] = attr;
+          const actual = key.startsWith('data-')
+            ? this.dataset[key.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())]
+            : this.attributes[key];
+          return val === undefined ? actual !== undefined : actual === val;
+        }
+        return false;
+      }
+      closest(selector: string): TrackedNode | null {
+        let cur: TrackedNode | null = this;
+        while (cur) { if (cur.matches(selector)) return cur; cur = cur.parentElement; }
+        return null;
+      }
+      all(): TrackedNode[] { return [this, ...this.children.flatMap(c => c.all())]; }
+      querySelector(selector: string): TrackedNode | null { return this.all().slice(1).find(n => n.matches(selector)) ?? null; }
+      querySelectorAll(selector: string): TrackedNode[] { return this.all().slice(1).filter(n => n.matches(selector)); }
+    }
+
+    vi.stubGlobal('document', { createElement: (tag: string) => new TrackedNode(tag) });
+    vi.stubGlobal('innerWidth', 1920);
+    vi.stubGlobal('innerHeight', 1080);
+    vi.stubGlobal('devicePixelRatio', 1);
+
+    const root = new TrackedNode('div');
+    const popValue = new TrackedNode('span'); popValue.dataset.value = 'population';
+    const popFlash = new TrackedNode('div'); popFlash.id = 'population-flash';
+    const warning = new TrackedNode('div'); warning.id = 'production-warning';
+    const warningText = new TrackedNode('span'); warningText.className = 'warning-text';
+    warning.append(warningText);
+    const queue = new TrackedNode('div'); queue.id = 'global-production';
+    const selPanel = new TrackedNode('div'); selPanel.id = 'selection-panel';
+    const selContent = new TrackedNode('div'); selContent.id = 'selection-content';
+    const trainActive = new TrackedNode('div'); trainActive.id = 'training-active';
+    const trainQueue = new TrackedNode('div'); trainQueue.id = 'training-queue';
+    selPanel.append(selContent, trainActive, trainQueue);
+    root.append(popValue, popFlash, warning, queue, selPanel);
+
+    const resourceValues: Record<string, TrackedNode> = {
+      wood: new TrackedNode('span'),
+      food: new TrackedNode('span'),
+      gold: new TrackedNode('span'),
+      stone: new TrackedNode('span'),
+      population: popValue,
+    };
+    let sdfSetCalls = 0;
+    const hud = Object.create(Hud.prototype) as Hud;
+    Object.assign(hud as unknown as Record<string, unknown>, {
+      root,
+      strings: {},
+      productionSignature: '',
+      selectionPanel: selContent,
+      lastSelectionIdentity: '',
+      lastQueueSignature: '',
+      lastGarrisonSignature: '',
+      commandTooltip: { hide: () => {} },
+      resourceValues,
+      sdfLabels: { resize: () => {}, set: () => { sdfSetCalls++; } },
+      setResourceText: () => { sdfSetCalls++; },
+      texture: () => 'none',
+    });
+
+    // 1. updateProduction: first render builds DOM once; subsequent progress ticks update in place!
+    const baseItems: ProductionItem[] = [
+      { producer: 10, kind: 'villager', name: 'Villager', icon: "url('v.png')", fraction: 0.25, blocked: false, count: 1 },
+      { producer: 10, kind: 'villager', name: 'Villager', icon: "url('v.png')", fraction: 0, blocked: false, pending: true, count: 1 },
+    ];
+    hud.updateProduction(baseItems);
+    expect(queue.replaceChildrenCalls).toBe(1);
+    const firstButton = queue.querySelector('.production-item')!;
+    expect(firstButton.querySelector('.production-progress')!.style.height).toBe('25%');
+
+    // Progress advances 25% -> 60%: reuses exact same button & progress node without replaceChildren!
+    hud.updateProduction([
+      { ...baseItems[0], fraction: 0.6 },
+      baseItems[1],
+    ]);
+    expect(queue.replaceChildrenCalls).toBe(1);
+    expect(queue.querySelector('.production-item')).toBe(firstButton);
+    expect(firstButton.querySelector('.production-progress')!.style.height).toBe('60%');
+    expect(firstButton.title).toContain('(60%)');
+
+    // Structural change (second pending villager queued) rebuilds DOM cleanly.
+    hud.updateProduction([
+      { ...baseItems[0], fraction: 0.65 },
+      baseItems[1],
+      baseItems[1],
+    ]);
+    expect(queue.replaceChildrenCalls).toBe(2);
+
+    // 2. setSelection: repeated identical calls write innerHTML only once; HP change writes again.
+    const info: SelectionInfo = { name: 'Villager', hp: 25, maxHp: 25, details: [] };
+    hud.setSelection(info);
+    hud.setSelection({ ...info });
+    hud.setSelection({ ...info });
+    expect(selContent.innerHTMLWrites).toBe(1);
+    hud.setSelection({ ...info, hp: 20 });
+    expect(selContent.innerHTMLWrites).toBe(2);
+
+    // 3. updateResources: idle repeated calls with same tick/stockpiles/status do zero redundant writes.
+    const state = createGame(443);
+    const status = {
+      workers: { wood: 1, food: 2, gold: 0, stone: 0 },
+      villagers: 3, idle: 0, ageName: 'Dark Age', ageShield: 'AgeDark', ageProgress: 0,
+    };
+    hud.updateResources(state, 1, status);
+    const writesAfterFirst = sdfSetCalls;
+    expect(writesAfterFirst).toBeGreaterThan(0);
+    hud.updateResources(state, 1, status);
+    hud.updateResources(state, 1, status);
+    expect(sdfSetCalls).toBe(writesAfterFirst);
+    state.players[1]!.wood += 10;
+    hud.updateResources(state, 1, status);
+    expect(sdfSetCalls).toBeGreaterThan(writesAfterFirst);
+  });
+
+  it('reports read-only renderer telemetry (backend, drawCalls, triangles, viewsCount, adapterDesc, isFallbackAdapter) and retries cold WebGPU adapter startup', async () => {
+    expect(rendererPerfStats(undefined, 0)).toEqual({
+      backend: 'webgl2',
+      drawCalls: 0,
+      triangles: 0,
+      viewsCount: 0,
+    });
+    expect(rendererPerfStats({
+      backend: { isWebGPUBackend: true } as never,
+      info: { render: { drawCalls: 142, triangles: 284.4 } } as never,
+    }, 95, { adapterDesc: 'nvidia / lovelace', isFallbackAdapter: false })).toEqual({
+      backend: 'webgpu',
+      drawCalls: 142,
+      triangles: 284,
+      viewsCount: 95,
+      adapterDesc: 'nvidia / lovelace',
+      isFallbackAdapter: false,
+    });
+    expect(rendererPerfStats({
+      backend: { isWebGLBackend: true } as never,
+      info: { render: { drawCalls: 88, triangles: 176 } } as never,
+    }, 44)).toEqual({
+      backend: 'webgl2',
+      drawCalls: 88,
+      triangles: 176,
+      viewsCount: 44,
+    });
+
+    // Absent navigator.gpu resolves immediately with empty result (clean WebGL2 fallback).
+    expect(await probeWebGpuAdapter(undefined)).toEqual({});
+
+    // Cold-start transient null on attempt 0 recovers on attempt 1 and unlocks hardware requiredLimits.
+    const waits: number[] = [];
+    let calls = 0;
+    const recovered = await probeWebGpuAdapter({
+      async requestAdapter(opts) {
+        expect(opts).toEqual({ powerPreference: 'high-performance' });
+        calls++;
+        if (calls === 1) return null;
+        return {
+          info: { vendor: 'nvidia', architecture: 'lovelace', device: '', description: '' },
+          limits: {
+            maxTextureDimension2D: 16384,
+            maxTextureArrayLayers: 2048,
+            maxComputeInvocationsPerWorkgroup: 1024,
+          },
+        };
+      },
+    }, { attempts: 6, delayMs: 100, sleep: async ms => { waits.push(ms); } });
+    expect(calls).toBe(2);
+    expect(waits).toEqual([100]);
+    expect(recovered).toEqual({
+      adapterDesc: 'nvidia / lovelace',
+      isFallbackAdapter: false,
+      requiredLimits: {
+        maxTextureDimension2D: 16384,
+        maxTextureArrayLayers: 2048,
+        maxComputeInvocationsPerWorkgroup: 1024,
+      },
+    });
+
+    // Persistent fallback adapter exhausts retries and omits requiredLimits while still reporting telemetry.
+    const fbWaits: number[] = [];
+    const fallback = await probeWebGpuAdapter({
+      async requestAdapter() {
+        return {
+          info: { vendor: 'google', architecture: 'swiftshader', isFallbackAdapter: true },
+          limits: { maxTextureDimension2D: 8192 },
+        };
+      },
+    }, { attempts: 3, delayMs: 50, sleep: async ms => { fbWaits.push(ms); } });
+    expect(fbWaits).toEqual([50, 50]);
+    expect(fallback).toEqual({
+      adapterDesc: 'google / swiftshader',
+      isFallbackAdapter: true,
+    });
+    expect(formatWebGpuAdapterDesc({ vendor: 'amd', architecture: 'rdna3', device: 'amd' })).toBe('amd / rdna3');
+    expect(hardwareRequiredLimits({ maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 })).toBeUndefined();
   });
 });

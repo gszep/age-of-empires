@@ -41,6 +41,7 @@ export interface DebugContext {
   select(ids: number[]): void;
   lookAt(point: Point): void;
   renderer: THREE.WebGPURenderer;
+  adapterInfo?: WebGpuAdapterTelemetry;
   scene: THREE.Scene;
   camera: THREE.Camera;
   views: Map<string, {
@@ -60,7 +61,7 @@ export interface DebugContext {
 }
 
 interface DebugQuery {
-  type: 'sim' | 'snapshot' | 'resync' | 'entities' | 'pixels' | 'edge' | 'textures' | 'command' | 'select' | 'look';
+  type: 'sim' | 'perf' | 'snapshot' | 'resync' | 'entities' | 'pixels' | 'edge' | 'textures' | 'command' | 'select' | 'look';
   id?: number;
   owner?: number;
   kind?: string;
@@ -77,6 +78,38 @@ interface DebugQuery {
   dead?: boolean;
   command?: Command;
   ids?: number[];
+}
+
+export interface WebGpuAdapterTelemetry {
+  adapterDesc?: string;
+  isFallbackAdapter?: boolean;
+}
+
+export interface RendererPerfStats {
+  backend: 'webgpu' | 'webgl2';
+  drawCalls: number;
+  triangles: number;
+  viewsCount: number;
+  adapterDesc?: string;
+  isFallbackAdapter?: boolean;
+}
+
+/** Lightweight read-only renderer telemetry for `/__debug` `sim` and `perf`. */
+export function rendererPerfStats(
+  renderer: Pick<THREE.WebGPURenderer, 'backend' | 'info'> | undefined,
+  viewsCount: number,
+  adapterInfo?: WebGpuAdapterTelemetry,
+): RendererPerfStats {
+  const backendObj = renderer?.backend as { isWebGPUBackend?: boolean } | undefined;
+  const render = renderer?.info?.render as { drawCalls?: number; calls?: number; triangles?: number } | undefined;
+  return {
+    backend: backendObj?.isWebGPUBackend === true ? 'webgpu' : 'webgl2',
+    drawCalls: render?.drawCalls ?? render?.calls ?? 0,
+    triangles: Math.round(render?.triangles ?? 0),
+    viewsCount,
+    ...(adapterInfo?.adapterDesc !== undefined ? { adapterDesc: adapterInfo.adapterDesc } : {}),
+    ...(adapterInfo?.isFallbackAdapter !== undefined ? { isFallbackAdapter: adapterInfo.isFallbackAdapter } : {}),
+  };
 }
 
 /** Read-only sprite residency plus format counts for the content texture map.
@@ -312,6 +345,14 @@ export function installDebug(context: DebugContext): void {
   async function handle(query: DebugQuery): Promise<unknown> {
     if (query.type === 'resync') { context.resync?.(); return { ok: true }; }
     if (query.type === 'snapshot') return context.game();
+    if (query.type === 'perf') {
+      const memory = context.renderer.info?.memory;
+      return {
+        ...rendererPerfStats(context.renderer, context.views.size, context.adapterInfo),
+        geometries: memory?.geometries ?? 0,
+        textures: memory?.textures ?? 0,
+      };
+    }
     const game = context.game();
     if (query.type === 'sim') {
       const counts: Record<string, Record<string, number>> = {};
@@ -348,6 +389,7 @@ export function installDebug(context: DebugContext): void {
         // rule is "somebody else's only", and this is how that is checked
         // without hunting for a two-tenths-of-a-second blink in pixels.
         flashTarget: context.flashTarget(),
+        renderer: rendererPerfStats(context.renderer, context.views.size, context.adapterInfo),
       };
     }
     if (query.type === 'entities') {

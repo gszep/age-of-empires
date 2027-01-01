@@ -439,6 +439,24 @@ export class Hud {
   private defeatTimer?: number;
   private stopEmbers?: () => void;
   private productionSignature = '';
+  private lastMenuTechtreeCiv?: string;
+  private lastSelectionContentSignature?: string;
+  private lastSelectionPanelDisplay?: string;
+  private lastSelectionPanelPlaced?: boolean;
+  private lastResourcesSignature?: string;
+  private lastResourcesState?: ReadonlyGameState;
+  private lastAgeShield?: string;
+  private lastProductionBlocked?: boolean;
+  private lastProductionWarningText?: string;
+  private lastProductionStructure?: string;
+  private prodProgressEls?: HTMLElement[];
+  private prodButtonEls?: HTMLButtonElement[];
+  private prodLastFractions?: number[];
+  private prodWarningEl?: HTMLElement | null;
+  private prodWarningTextEl?: HTMLElement | null;
+  private prodPopValueEl?: HTMLElement | null;
+  private prodPopFlashEl?: HTMLElement | null;
+  private prodQueueEl?: HTMLElement | null;
   private lastEventFeedSignature = '';
   private ecoHealth = new EcoHealthTracker();
   private resolveConfirmation?: (result: ConfirmationResult) => void;
@@ -620,6 +638,7 @@ export class Hud {
   private syncMenuButtons(): void {
     const menuPanel = this.root.querySelector<HTMLElement>('#menu-panel');
     if (!menuPanel) return;
+    this.lastMenuTechtreeCiv = this.civilizationName;
     const menuArt: Record<string, string> = {
       techtree: menuTechtreeMaterial(this.ui, this.civilizationName),
       objectives: 'MenuObjectives',
@@ -633,7 +652,8 @@ export class Hud {
       const base = icon ? menuArt[icon] : undefined;
       if (!base) continue;
       const state = icon === 'techtree' ? '' : (button.disabled ? 'Disabled' : 'Normal');
-      button.style.backgroundImage = this.texture(base + state);
+      const nextBg = this.texture(base + state);
+      if (button.style.backgroundImage !== nextBg) button.style.backgroundImage = nextBg;
     }
   }
 
@@ -647,9 +667,11 @@ export class Hud {
       ?.querySelector<HTMLButtonElement>(`[data-icon="${icon}"]`);
     if (!button) return;
     const changed = button.disabled === enabled;
-    button.disabled = !enabled;
-    if (title !== undefined) button.title = title;
-    if (changed || icon === 'techtree') this.syncMenuButtons();
+    if (changed) button.disabled = !enabled;
+    if (title !== undefined && button.title !== title) button.title = title;
+    if (changed || (icon === 'techtree' && this.lastMenuTechtreeCiv !== this.civilizationName)) {
+      this.syncMenuButtons();
+    }
   }
 
   private updateMinimapButtons(): void {
@@ -1878,22 +1900,38 @@ export class Hud {
     }
     this.setTrainingQueue(info?.trainingQueue, info?.progress?.name !== undefined);
     const activeFill = this.root.querySelector<HTMLElement>('.production-progress');
-    if (activeFill) activeFill.style.width = `${Math.max(0, Math.min(1, info?.progress?.fraction ?? 0)) * 100}%`;
+    if (activeFill) {
+      const nextWidth = `${Math.max(0, Math.min(1, info?.progress?.fraction ?? 0)) * 100}%`;
+      if (activeFill.style.width !== nextWidth) activeFill.style.width = nextWidth;
+    }
     // The parchment is always there in the reference; only what is written
     // on it comes and goes. The open fallback, with no art, hides the panel.
     const panel = this.root.querySelector<HTMLElement>('#selection-panel')!;
     const placed = widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped') !== undefined;
-    panel.classList.toggle('placed', placed);
-    panel.style.display = info || placed ? '' : 'none';
+    if (this.lastSelectionPanelPlaced !== placed) {
+      this.lastSelectionPanelPlaced = placed;
+      panel.classList.toggle('placed', placed);
+    }
+    const nextDisplay = info || placed ? '' : 'none';
+    if (this.lastSelectionPanelDisplay !== nextDisplay) {
+      this.lastSelectionPanelDisplay = nextDisplay;
+      panel.style.display = nextDisplay;
+    }
     this.setGarrisonPanel(
       info && (!info.members || info.members.length <= 1) ? info.garrison : undefined,
       Boolean(info?.progress || info?.trainingQueue),
       placed,
     );
     if (!info) {
-      this.selectionPanel.innerHTML = '';
+      if (this.lastSelectionContentSignature !== '') {
+        this.lastSelectionContentSignature = '';
+        this.selectionPanel.innerHTML = '';
+      }
       return;
     }
+    const contentSignature = selectionContentSignature(info, placed);
+    if (contentSignature === this.lastSelectionContentSignature) return;
+    this.lastSelectionContentSignature = contentSignature;
     // A group is shown as its members, not as whichever of them happens to be
     // first: one portrait per selected unit, each with what is left of it.
     if (info.members && info.members.length > 1) {
@@ -2290,24 +2328,34 @@ export class Hud {
 
   updateResources(state: ReadonlyGameState, player: PlayerId, status?: ResourceStatus): void {
     const p = seatValue(state.players, player);
+    const scale = Math.max(0.24, Math.min(innerHeight / 2160, innerWidth / REFERENCE_WIDTH));
+    const dpr = devicePixelRatio;
     // A DPR change can occur when moving the window between screens, without resize.
-    this.sdfLabels.resize(Math.max(0.24, Math.min(innerHeight / 2160, innerWidth / REFERENCE_WIDTH)), devicePixelRatio);
+    this.sdfLabels.resize(scale, dpr);
+    const statusSig = status
+      ? `${status.workers.wood},${status.workers.food},${status.workers.gold},${status.workers.stone},${status.villagers},${status.idle},${status.ageName},${status.ageShield},${status.ageProgress}`
+      : '';
+    const resSig = `${state.tick}|${player}|${p.wood},${p.food},${p.gold},${p.stone},${p.population},${p.populationCap},${p.age}|${statusSig}|${scale}|${dpr}`;
+    if (this.lastResourcesState === state && this.lastResourcesSignature === resSig) return;
+    this.lastResourcesState = state;
+    this.lastResourcesSignature = resSig;
+
     const ecoTooltips = resourceSlotTooltips(state, player);
     for (const resource of ['wood', 'food', 'gold', 'stone'] as const) {
       this.setResourceText(this.resourceValues[resource], String(p[resource]));
       const slot = this.root.querySelector<HTMLElement>(`.resource-slot[data-resource="${resource}"]`);
-      if (slot) slot.title = ecoTooltips[resource];
+      if (slot && slot.title !== ecoTooltips[resource]) slot.title = ecoTooltips[resource];
     }
     this.setResourceText(this.resourceValues.population, `${p.population}/${p.populationCap}`);
     const eco = (this.ecoHealth ??= new EcoHealthTracker()).update(state, player);
     const popValueEl = this.resourceValues.population;
     if (popValueEl) {
       popValueEl.classList.toggle('pop-housed', eco.housed);
-      popValueEl.title = eco.tooltip;
+      if (popValueEl.title !== eco.tooltip) popValueEl.title = eco.tooltip;
       const popSlot = popValueEl.closest<HTMLElement>('.resource-slot');
       if (popSlot) {
         popSlot.classList.toggle('pop-housed', eco.housed);
-        popSlot.title = eco.tooltip;
+        if (popSlot.title !== eco.tooltip) popSlot.title = eco.tooltip;
       }
     }
     if (!status) return;
@@ -2315,38 +2363,52 @@ export class Hud {
     // under the population icon it writes how many villagers there are.
     for (const resource of ['wood', 'food', 'gold', 'stone'] as const) {
       const count = this.root.querySelector<HTMLElement>(`[data-workers="${resource}"]`);
-      if (count) count.textContent = String(status.workers[resource]);
+      const next = String(status.workers[resource]);
+      if (count && count.textContent !== next) count.textContent = next;
     }
     const villagers = this.root.querySelector<HTMLElement>('[data-workers="villagers"]');
-    if (villagers) villagers.textContent = String(status.villagers);
+    const nextVillagers = String(status.villagers);
+    if (villagers && villagers.textContent !== nextVillagers) villagers.textContent = nextVillagers;
     const idleBanners = describeIdleHudBanners(state, player, status.idle);
     const idle = this.root.querySelector<HTMLElement>('[data-workers="idle"]');
     if (idle) {
-      idle.textContent = status.idle ? String(status.idle) : '';
+      const nextIdle = status.idle ? String(status.idle) : '';
+      if (idle.textContent !== nextIdle) idle.textContent = nextIdle;
       idle.classList.toggle('idle-alert', idleBanners.villagers.alert);
     }
     const idleButton = this.root.querySelector<HTMLButtonElement>('.idle-villager');
     if (idleButton) {
       idleButton.classList.toggle('idle-alert', idleBanners.villagers.alert);
       idleButton.classList.toggle('idle-calm', idleBanners.villagers.dimmed);
-      idleButton.dataset.idleVillagers = String(idleBanners.villagers.count);
-      idleButton.dataset.idleMilitary = String(idleBanners.military.count);
-      idleButton.title = idleBanners.combinedTooltip;
-      idleButton.setAttribute('aria-label', idleBanners.combinedTooltip);
+      const nextIdleV = String(idleBanners.villagers.count);
+      const nextIdleM = String(idleBanners.military.count);
+      if (idleButton.dataset.idleVillagers !== nextIdleV) idleButton.dataset.idleVillagers = nextIdleV;
+      if (idleButton.dataset.idleMilitary !== nextIdleM) idleButton.dataset.idleMilitary = nextIdleM;
+      if (idleButton.title !== idleBanners.combinedTooltip) {
+        idleButton.title = idleBanners.combinedTooltip;
+        idleButton.setAttribute('aria-label', idleBanners.combinedTooltip);
+      }
     }
-    const shield = this.root.querySelector<HTMLElement>('[data-age-shield]');
-    if (shield) shield.style.backgroundImage = this.texture(status.ageShield);
+    if (this.lastAgeShield !== status.ageShield) {
+      this.lastAgeShield = status.ageShield;
+      const shield = this.root.querySelector<HTMLElement>('[data-age-shield]');
+      if (shield) shield.style.backgroundImage = this.texture(status.ageShield);
+    }
     const text = this.root.querySelector<HTMLElement>('[data-age-text]');
     const advancing = activeAgeAdvance(state, player);
     if (text) this.setResourceText(text, formatAgeBannerText(state, player, status.ageName));
     const ageBar = this.root.querySelector<HTMLElement>('.age-bar');
     if (ageBar) {
       ageBar.classList.toggle('age-advancing', advancing !== undefined);
-      ageBar.title = formatAgeBannerTooltip(state, player);
+      const nextAgeTitle = formatAgeBannerTooltip(state, player);
+      if (ageBar.title !== nextAgeTitle) ageBar.title = nextAgeTitle;
     }
     const fill = this.root.querySelector<HTMLElement>('.age-fill');
     const progress = advancing ? advancing.fraction : status.ageProgress;
-    if (fill) fill.style.width = `${(Math.max(0, Math.min(1, progress)) * 100).toFixed(1)}%`;
+    if (fill) {
+      const nextWidth = `${(Math.max(0, Math.min(1, progress)) * 100).toFixed(1)}%`;
+      if (fill.style.width !== nextWidth) fill.style.width = nextWidth;
+    }
   }
 
   showEnd(outcome: MatchOutcome, army: boolean, summary?: PostGameSummary): void {
@@ -2389,20 +2451,81 @@ export class Hud {
   }
 
   updateProduction(items: ProductionItem[]): void {
-    const blocked = items.some(item => item.blocked);
-    const warning = this.root.querySelector<HTMLElement>('#production-warning')!;
-    warning.hidden = !blocked;
-    warning.querySelector('.warning-text')!.textContent = this.strings.productionHoused ?? 'You need more houses to continue unit production.';
-    this.root.querySelector('[data-value="population"]')!.classList.toggle('production-blocked', blocked);
-    this.root.querySelector<HTMLElement>('#population-flash')!.hidden = !blocked;
-    const signature = JSON.stringify(items);
-    if (signature === this.productionSignature) return;
-    this.productionSignature = signature;
-    const queue = this.root.querySelector<HTMLElement>('#global-production')!;
-    queue.hidden = items.length === 0;
-    queue.replaceChildren();
-    const activeItems = items.filter(item => !item.pending);
+    const len = items.length;
+    let blocked = false;
+    for (let i = 0; i < len; i++) {
+      if (items[i].blocked) { blocked = true; break; }
+    }
+    const warningMessage = this.strings.productionHoused ?? 'You need more houses to continue unit production.';
+    if (this.lastProductionBlocked !== blocked || this.lastProductionWarningText !== warningMessage) {
+      this.lastProductionBlocked = blocked;
+      this.lastProductionWarningText = warningMessage;
+      const warning = (this.prodWarningEl ??= this.root.querySelector<HTMLElement>('#production-warning'));
+      if (warning) {
+        warning.hidden = !blocked;
+        const textEl = (this.prodWarningTextEl ??= warning.querySelector<HTMLElement>('.warning-text'));
+        if (textEl && textEl.textContent !== warningMessage) textEl.textContent = warningMessage;
+      }
+      const popVal = (this.prodPopValueEl ??= this.root.querySelector<HTMLElement>('[data-value="population"]'));
+      popVal?.classList.toggle('production-blocked', blocked);
+      const popFlash = (this.prodPopFlashEl ??= this.root.querySelector<HTMLElement>('#population-flash'));
+      if (popFlash) popFlash.hidden = !blocked;
+    }
+
+    if (len === 0) {
+      if (this.lastProductionStructure === '' && this.productionSignature === '[]') return;
+      this.productionSignature = '[]';
+      this.lastProductionStructure = '';
+      this.prodProgressEls = [];
+      this.prodButtonEls = [];
+      this.prodLastFractions = [];
+      const queue = (this.prodQueueEl ??= this.root.querySelector<HTMLElement>('#global-production'));
+      if (queue) {
+        queue.hidden = true;
+        queue.replaceChildren();
+      }
+      return;
+    }
+
+    const activeItems: ProductionItem[] = [];
+    let structSig = '';
+    for (let i = 0; i < len; i++) {
+      const item = items[i];
+      if (!item.pending) {
+        activeItems.push(item);
+        structSig += `A:${item.producer}:${item.kind ?? ''}:${item.name}:${item.icon ?? ''}:${item.blocked ? 1 : 0}:${item.count ?? ''}|`;
+      }
+    }
     const pendingItems = condensePendingProductionItems(items);
+    for (let i = 0; i < pendingItems.length; i++) {
+      const item = pendingItems[i];
+      structSig += `P:${item.producer}:${item.kind ?? ''}:${item.name}:${item.icon ?? ''}:${item.blocked ? 1 : 0}:${item.count ?? ''}|`;
+    }
+
+    // Fast path: when only active progress fractions advanced, update the
+    // existing progress bars & tooltips in place without rebuilding the DOM.
+    if (structSig === this.lastProductionStructure
+      && this.prodProgressEls && this.prodButtonEls && this.prodLastFractions
+      && this.prodProgressEls.length === activeItems.length) {
+      for (let i = 0; i < activeItems.length; i++) {
+        const clamped = Math.max(0, Math.min(1, activeItems[i].fraction));
+        if (this.prodLastFractions[i] !== clamped) {
+          this.prodLastFractions[i] = clamped;
+          this.prodProgressEls[i].style.height = `${clamped * 100}%`;
+          this.prodButtonEls[i].title = formatGlobalQueueTitle(activeItems[i]);
+        }
+      }
+      return;
+    }
+
+    this.lastProductionStructure = structSig;
+    this.productionSignature = structSig;
+    const queue = (this.prodQueueEl ??= this.root.querySelector<HTMLElement>('#global-production'))!;
+    queue.hidden = false;
+    queue.replaceChildren();
+    const progressEls: HTMLElement[] = [];
+    const buttonEls: HTMLButtonElement[] = [];
+    const lastFractions: number[] = [];
     for (const [pending, rowItems] of [[false, activeItems], [true, pendingItems]] as const) {
       const row = document.createElement('div'); row.className = 'production-row';
       for (const item of rowItems) {
@@ -2415,8 +2538,14 @@ export class Hud {
         if (item.icon) button.style.backgroundImage = item.icon;
         else button.textContent = item.name;
         const progress = document.createElement('span'); progress.className = 'production-progress';
-        progress.style.height = `${Math.max(0, Math.min(1, item.fraction)) * 100}%`;
+        const clamped = Math.max(0, Math.min(1, item.fraction));
+        progress.style.height = `${clamped * 100}%`;
         button.append(progress);
+        if (!pending) {
+          progressEls.push(progress);
+          buttonEls.push(button);
+          lastFractions.push(clamped);
+        }
         if (item.count !== undefined) {
           const count = document.createElement('span'); count.className = 'production-count'; count.textContent = String(item.count); button.append(count);
         }
@@ -2424,6 +2553,9 @@ export class Hud {
       }
       queue.append(row);
     }
+    this.prodProgressEls = progressEls;
+    this.prodButtonEls = buttonEls;
+    this.prodLastFractions = lastFractions;
   }
 
   /**
@@ -2464,7 +2596,8 @@ export class Hud {
   updateMatchClock(snapshot: MatchClockSnapshot): void {
     const panel = this.root.querySelector<HTMLElement>('#match-clock');
     if (!panel) return;
-    panel.hidden = !this.clockShown;
+    if (panel.hidden !== !this.clockShown) panel.hidden = !this.clockShown;
+    if (!this.clockShown) return;
     const display = formatMatchClockDisplay(snapshot);
     const sig = `${display.line}|${snapshot.paused ? 1 : 0}`;
     if (sig === this.lastClockSignature) return;
@@ -2508,6 +2641,30 @@ export class Hud {
       : ownedIconUrl(this.ui, this.playerColors, category, index, owner);
     return url ? `url('${url}')` : undefined;
   }
+}
+
+/** Compact dirty-check key for `#selection-content` innerHTML + listeners. */
+function selectionContentSignature(info: SelectionInfo, placed: boolean): string {
+  if (info.members && info.members.length > 1) {
+    let sig = placed ? 'G1|' : 'G0|';
+    for (let i = 0; i < info.members.length; i++) {
+      const m = info.members[i];
+      sig += `${m.id}:${m.name}:${m.icon ?? ''}:${m.hp}:${m.maxHp}:${m.hpColor ?? ''}:${m.controlGroup ?? ''}|`;
+    }
+    return sig;
+  }
+  let sig = `${placed ? 'S1' : 'S0'}|${info.name}|${info.icon ?? ''}|${info.hp ?? ''}/${info.maxHp ?? ''}|${info.hpColor ?? ''}|${info.ownerLabel ?? ''}|${info.ownerColor ?? ''}|${info.controlGroup ?? ''}|${info.details.join('\x1f')}`;
+  if (info.stats?.length) {
+    sig += '|st:';
+    for (let i = 0; i < info.stats.length; i++) {
+      const s = info.stats[i];
+      sig += `${s.icon}:${s.value}:${s.title};`;
+    }
+  }
+  if (info.progress) {
+    sig += `|pr:${info.progress.label}:${info.progress.name ?? ''}:${(info.progress.fraction * 100).toFixed(1)}`;
+  }
+  return sig;
 }
 
 /**

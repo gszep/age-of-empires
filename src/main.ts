@@ -14,7 +14,7 @@ import type { HistoricalScenarioId } from './sim/historical-scenarios';
 import { connectSharedMatch } from './shared/client';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { MAPS } from './sim/mapgen';
-import { getSpatialEntities, isTileVisible } from './sim/visibility';
+import { getSpatialEntities, isTileVisible, type RememberedEntity } from './sim/visibility';
 import { checksumState } from './sim/checksum';
 import { createReplayGame, validRecordedMapgen } from './sim/replay';
 import type { MatchRecord } from './protocol/types';
@@ -64,7 +64,18 @@ import { techTreeModel } from './view/techtree';
 import { buildObjectivesBriefing } from './view/objectives-dialog';
 import { civilizationRules } from './sim/civilizations';
 import { profileArtKey, renderShotPosition } from './view/sprites';
-import { sharedMotionTime } from './view/unit-motion';
+import {
+  computeViewportIsoBounds,
+  expandViewportIsoBounds,
+  isWorldPointInViewport,
+  LocalOrderFeedbackDeduper,
+  orderFeedbackKey,
+  probeWebGpuAdapter,
+  sharedMotionTime,
+  VIEWPORT_CULL_HYSTERESIS,
+  worldPointElevatedIsoY,
+  type WebGpuLike,
+} from './view/unit-motion';
 import {
   MILL_ADD_FARM_ACTION,
   MILL_AUTO_RESEED_ACTION,
@@ -188,7 +199,17 @@ loading.className = 'show';
 loading.textContent = 'Loading artwork…';
 app.appendChild(loading);
 
-const renderer = new THREE.WebGPURenderer({ antialias: false });
+// Warm up navigator.gpu with a bounded retry so cold Linux Chrome 162 Vulkan
+// GPU-process startup doesn't transiently return null and fall back to WebGL2,
+// while unlocking hardware texture/workgroup limits when available (#438).
+const webgpuProbe = await probeWebGpuAdapter(
+  typeof navigator !== 'undefined' ? (navigator as Navigator & { gpu?: WebGpuLike }).gpu : undefined,
+);
+const renderer = new THREE.WebGPURenderer({
+  antialias: false,
+  powerPreference: 'high-performance',
+  ...(webgpuProbe.requiredLimits ? { requiredLimits: webgpuProbe.requiredLimits } : {}),
+});
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.domElement.classList.add('battlefield');
@@ -531,8 +552,10 @@ scene.add(statusBarOverlay.group);
 const rallyOverlay = new RallyOverlay();
 scene.add(rallyOverlay.group);
 const effectCache = createEffectTriggerCache();
+const orderFeedbackDeduper = new LocalOrderFeedbackDeduper();
 function resetFeedbackEffects(): void {
   effectCache.reset();
+  orderFeedbackDeduper.reset();
   effectPlayer.reset(game.seed);
   rallyOverlay.clear();
 }
@@ -608,6 +631,10 @@ function selectionMarker(entity: Entity): { shape: 'round' | 'square'; half: { x
  * `docs/ledger.md`. Timed on the game clock like every other view animation.
  */
 const targetFlashes = new TargetFlashTracker();
+/** Real-time clock in shared multiplayer so target/move confirmation rings
+ * animate immediately on pointerdown without waiting for tick drain; game
+ * clock in solo mode so paused solo probes keep deterministic timing. */
+const flashClock = (): number => (shared ? performance.now() / 1000 : gameTimeSeconds(game));
 
 /**
  * Placement preview: the building's own art where it will stand, over the tile
@@ -1275,9 +1302,15 @@ async function installDevelopmentDebug(): Promise<void> {
     lookAt: point => {
       cameraCenter = elevatedWorldToIso(game, point.x, point.y);
       camera.position.set(cameraCenter.x, cameraCenter.y, 10);
+      camera.zoom = zoom;
+      camera.updateProjectionMatrix();
       camera.updateMatrixWorld();
+      syncScene(gameTimeSeconds(game));
     },
     renderer,
+    adapterInfo: webgpuProbe.adapterDesc !== undefined || webgpuProbe.isFallbackAdapter !== undefined
+      ? { adapterDesc: webgpuProbe.adapterDesc, isFallbackAdapter: webgpuProbe.isFallbackAdapter }
+      : undefined,
     scene,
     camera,
     views,
@@ -1784,10 +1817,12 @@ function orientationOf(kind: BuildingKind, at: Point): 'x' | 'y' {
 }
 
 function placeBuilding(kind: BuildingKind, targets: Point[], queue = false): boolean {
+  if (shared && matchOver(game)) { reject('Match is already over'); return false; }
   const builders = ownSelected().filter(e => e.kind === (playerRules().buildings[kind].builderKind ?? 'villager')).map(e => e.id);
   if (!builders.length) { reject('Select a villager first'); return false; }
   let failure: string | undefined;
   let accepted = false;
+  const acceptedTargets: Point[] = [];
   for (let i = 0; i < targets.length; i++) {
     const target = targets[i];
     const orientation = orientationOf(kind, target);
@@ -1806,10 +1841,36 @@ function placeBuilding(kind: BuildingKind, targets: Point[], queue = false): boo
       ...((queue || i > 0) ? { queue: true } : {}),
     });
     if (!result.ok) failure ??= result.reason;
-    else accepted = true;
+    else {
+      accepted = true;
+      acceptedTargets.push(target);
+    }
   }
   if (failure) reject(failure);
-  if (accepted) acknowledge('attack');
+  if (accepted) {
+    const nowMs = performance.now();
+    const firstTarget = acceptedTargets[0];
+    const buildKey = orderFeedbackKey({ kind: 'build', actorIds: builders, point: firstTarget, tag: kind });
+    if (orderFeedbackDeduper.recordLocal(buildKey, nowMs)) {
+      acknowledge('attack');
+      if (firstTarget) {
+        targetFlashes.trigger({ orderKind: 'build', point: firstTarget, startedAt: flashClock() });
+      }
+      if (shared) {
+        const fx = importedEntity(kind)?.constructionEffect;
+        if (fx) {
+          const gameNow = gameTimeSeconds(game);
+          const realNow = nowMs / 1000;
+          for (let i = 0; i < acceptedTargets.length; i++) {
+            const pt = acceptedTargets[i];
+            if (orderFeedbackDeduper.recordLocal(orderFeedbackKey({ kind: 'build', tag: fx, point: pt }), nowMs)) {
+              effectPlayer.spawn(fx, pt, gameNow, realNow);
+            }
+          }
+        }
+      }
+    }
+  }
   return accepted;
 }
 
@@ -1870,7 +1931,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
       if (!result.ok) reject(result.reason);
       else {
         acknowledge('attack');
-        targetFlashes.trigger({ orderKind: 'attack-ground', point, startedAt: gameTimeSeconds(game) });
+        targetFlashes.trigger({ orderKind: 'attack-ground', point, startedAt: flashClock() });
       }
     }
     groundAttackers = []; return;
@@ -1888,7 +1949,12 @@ renderer.domElement.addEventListener('pointerdown', event => {
         if (!result.ok) reject(result.reason);
         else accepted = true;
       }
-      if (accepted) playSound('gatherpoint_set');
+      if (accepted) {
+        playSound('gatherpoint_set');
+        const rallyPoint = target ? target.position : point;
+        const gatherRally = target !== undefined && (target.kind === 'resource' || target.kind === 'farm');
+        targetFlashes.trigger({ orderKind: gatherRally ? 'gather' : 'move', point: rallyPoint, startedAt: flashClock() });
+      }
     }
     return;
   }
@@ -1900,7 +1966,7 @@ renderer.domElement.addEventListener('pointerdown', event => {
         if (!result.ok) reject(result.reason);
         else unloaded = true;
       }
-      if (unloaded) targetFlashes.trigger({ orderKind: 'unload', point, startedAt: gameTimeSeconds(game) });
+      if (unloaded) targetFlashes.trigger({ orderKind: 'unload', point, startedAt: flashClock() });
       unloadShips = [];
       return;
     }
@@ -2063,17 +2129,27 @@ addEventListener('pointerup', event => {
 
 function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
   if (isSpectatorMode()) return; // spectating: inputs must not perturb the command stream
+  if (shared && matchOver(game)) { reject('Match is already over'); return; }
   const selection = ownSelected();
   // A minimap right press (#391) never picks an entity or inherits Alt.
   const target = mode.groundOnly ? undefined : pickEntity(point);
+  const nowMs = performance.now();
   const multiRallies = planMultiBuildingRallyCommands(game, localPlayer, selectedIds, point, target, mode);
   if (multiRallies.length) {
     for (const cmd of multiRallies) {
       const result = applyCommand(game, cmd);
       if (!result.ok) { reject(result.reason); return; }
     }
-    hud.showMessage('Rally point set');
-    playSound('gatherpoint_set');
+    const rallyPoint = target ? target.position : point;
+    const rallyKey = orderFeedbackKey({
+      kind: 'rally', actorIds: selectedIds, targetId: target?.id, point: rallyPoint,
+    });
+    if (orderFeedbackDeduper.recordLocal(rallyKey, nowMs)) {
+      hud.showMessage('Rally point set');
+      playSound('gatherpoint_set');
+      const gatherRally = target !== undefined && (target.kind === 'resource' || target.kind === 'farm');
+      targetFlashes.trigger({ orderKind: gatherRally ? 'gather' : 'move', point: rallyPoint, startedAt: flashClock() });
+    }
     return;
   }
   const flashIntent = resolveOrderFlashIntent(game, localPlayer, selection, point, target, mode);
@@ -2086,22 +2162,40 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
   for (const { result } of outcomes) if (!result.ok) { reject(result.reason); return; }
   const [{ command, groundMove }] = outcomes;
   if (command.kind === 'rally') {
-    hud.showMessage('Rally point set');
-    playSound('gatherpoint_set');
+    const rallyPoint = target ? target.position : point;
+    const rallyKey = orderFeedbackKey({
+      kind: 'rally', actorIds: [command.buildingId], targetId: target?.id, point: rallyPoint,
+    });
+    if (orderFeedbackDeduper.recordLocal(rallyKey, nowMs)) {
+      hud.showMessage('Rally point set');
+      playSound('gatherpoint_set');
+      const gatherRally = target !== undefined && (target.kind === 'resource' || target.kind === 'farm');
+      targetFlashes.trigger({ orderKind: gatherRally ? 'gather' : 'move', point: rallyPoint, startedAt: flashClock() });
+    }
     return;
   }
   const hostile = target !== undefined && hostileTarget(game, localPlayer, target.owner);
   const isMove = !hostile && ((command.kind === 'order' && command.boardRam === true)
     || !target || (target.kind !== 'resource' && target.kind !== 'farm'
     && target.buildProgress === undefined && !selection.some(e => isRepairable(game, e, target))));
+  const feedbackKind = hostile ? 'attack'
+    : (target && (target.kind === 'resource' || target.kind === 'farm')) ? 'gather'
+    : isMove ? 'move' : 'attack';
+  const feedbackKey = orderFeedbackKey({
+    kind: feedbackKind,
+    actorIds: command.kind === 'order' ? command.entityIds : selectedIds,
+    targetId: target?.id,
+    point: target ? target.position : point,
+  });
+  if (!orderFeedbackDeduper.recordLocal(feedbackKey, nowMs)) return;
   if (selection.some(e => isUnit(e.kind))) acknowledge(isMove ? 'move' : 'attack');
   else hud.showMessage(hostile ? 'Target set' : 'Target cleared');
   if (flashIntent) {
-    targetFlashes.trigger({ ...flashIntent, startedAt: gameTimeSeconds(game) });
+    targetFlashes.trigger({ ...flashIntent, startedAt: flashClock() });
   }
   // Spawn move marker for successful move orders (cosmetic feedback only)
   if (groundMove) {
-    effectPlayer.spawn('move', point, gameTimeSeconds(game), performance.now() / 1000);
+    effectPlayer.spawn('move', point, gameTimeSeconds(game), nowMs / 1000);
   }
 }
 
@@ -3222,8 +3316,14 @@ let lastVisResGame: GameState | undefined;
 let lastVisResPlayer: PlayerId | undefined;
 let lastVisResReveal = false;
 let lastVisResLen = -1;
+let lastVisMemoryRef: Record<number, RememberedEntity> | undefined;
 let cachedNonResRefs: Entity[] = [];
 let cachedVisibleResources: Entity[] = [];
+let cachedVisResIsoX = new Float32Array(0);
+let cachedVisResIsoY = new Float32Array(0);
+let cachedFogMemory: RememberedEntity[] = [];
+let cachedFogMemIsoX = new Float32Array(0);
+let cachedFogMemIsoY = new Float32Array(0);
 const wantedViews = new Set<string>();
 const visibleLiveEntities: Entity[] = [];
 const liveEntityKeyCache: (string | undefined)[] = new Array(65536);
@@ -3242,6 +3342,7 @@ function invalidateFrameCaches(): void {
   scatterPendingTextures = true;
   lastVisResTick = -1;
   lastVisResGame = undefined;
+  lastVisMemoryRef = undefined;
 }
 
 function syncScene(time: number): void {
@@ -3251,12 +3352,25 @@ function syncScene(time: number): void {
   const visTiles = localVis.visible;
   const mapW = game.width;
   const mapH = game.height;
+  const elevation = game.elevation;
   const tileSeenFast = (x: number, y: number): boolean => {
     const tx = Math.floor(x), ty = Math.floor(y);
     return tx >= 0 && ty >= 0 && tx < mapW && ty < mapH && visTiles[ty * mapW + tx] === 1;
   };
   const entityVisibleFast = (entity: Entity): boolean =>
     revealMap || entity.owner === localPlayer || tileSeenFast(entity.position.x, entity.position.y);
+
+  // Padded camera viewport bounds in iso/world space (+ hysteresis band for
+  // already-mounted views) so offscreen entities across large maps never
+  // consume scene graph / shadow-pass / main-pass traversal.
+  const viewportWidth = Math.max(1, camera.right - camera.left);
+  const viewportHeight = Math.max(1, camera.top - camera.bottom);
+  const viewportBounds = computeViewportIsoBounds(cameraCenter, zoom, viewportWidth, viewportHeight);
+  const keepBounds = expandViewportIsoBounds(viewportBounds, VIEWPORT_CULL_HYSTERESIS);
+  const vpMinX = viewportBounds.minX, vpMaxX = viewportBounds.maxX;
+  const vpMinY = viewportBounds.minY, vpMaxY = viewportBounds.maxY;
+  const keepMinX = keepBounds.minX, keepMaxX = keepBounds.maxX;
+  const keepMinY = keepBounds.minY, keepMaxY = keepBounds.maxY;
 
   // Detect effect triggers only when simulation state, viewer, reveal, or local commands change (#423, #426).
   const effects = effectCache.poll(
@@ -3266,13 +3380,19 @@ function syncScene(time: number): void {
       visible: entityVisibleFast(e),
     })
   );
+  const nowMs = performance.now();
+  const nowSec = nowMs / 1000;
   for (const req of effects) {
     if (req.type === 'spawn') {
-      effectPlayer.spawn(req.name, req.position, time, performance.now() / 1000, { entityId: req.entityId });
+      if (shared && !orderFeedbackDeduper.consumeAuthoritative(
+        orderFeedbackKey({ kind: 'build', tag: req.name, point: req.position }),
+        nowMs,
+      )) continue;
+      effectPlayer.spawn(req.name, req.position, time, nowSec, { entityId: req.entityId });
     } else if (req.type === 'start') {
-      effectPlayer.start(req.entityId, req.name, req.position, time, performance.now() / 1000);
+      effectPlayer.start(req.entityId, req.name, req.position, time, nowSec);
     } else if (req.type === 'stop') {
-      effectPlayer.stop(req.entityId, time, performance.now() / 1000);
+      effectPlayer.stop(req.entityId, time, nowSec);
     }
   }
 
@@ -3280,14 +3400,16 @@ function syncScene(time: number): void {
   const wanted = wantedViews;
   visibleLiveEntities.length = 0;
   const soundPoses = new Map<number, SoundPose>();
+  const memory = localVis.memory;
   if (lastVisResGame !== game || lastVisResTick !== game.tick
     || lastVisResPlayer !== localPlayer || lastVisResReveal !== revealMap
-    || lastVisResLen !== game.entities.length) {
+    || lastVisResLen !== game.entities.length || lastVisMemoryRef !== memory) {
     lastVisResGame = game;
     lastVisResTick = game.tick;
     lastVisResPlayer = localPlayer;
     lastVisResReveal = revealMap;
     lastVisResLen = game.entities.length;
+    lastVisMemoryRef = memory;
     const spatial = getSpatialEntities(game);
     cachedNonResRefs = spatial.nonResRefs;
     cachedVisibleResources = [];
@@ -3298,8 +3420,38 @@ function syncScene(time: number): void {
         cachedVisibleResources.push(entity);
       }
     }
+    const resLen = cachedVisibleResources.length;
+    if (cachedVisResIsoX.length < resLen) {
+      cachedVisResIsoX = new Float32Array(resLen);
+      cachedVisResIsoY = new Float32Array(resLen);
+    }
+    const halfTileW = TILE_W * 0.5;
+    for (let i = 0; i < resLen; i++) {
+      const pos = cachedVisibleResources[i].position;
+      cachedVisResIsoX[i] = (pos.y - pos.x) * halfTileW;
+      cachedVisResIsoY[i] = worldPointElevatedIsoY(pos.x, pos.y, elevation, mapW, mapH);
+    }
+    cachedFogMemory = [];
+    if (!revealMap) {
+      for (const memKey in memory) {
+        if (!Object.hasOwn(memory, memKey)) continue;
+        const remembered = memory[memKey as unknown as number];
+        if (!remembered || tileSeenFast(remembered.x, remembered.y)) continue;
+        cachedFogMemory.push(remembered);
+      }
+      const memLen = cachedFogMemory.length;
+      if (cachedFogMemIsoX.length < memLen) {
+        cachedFogMemIsoX = new Float32Array(memLen);
+        cachedFogMemIsoY = new Float32Array(memLen);
+      }
+      for (let i = 0; i < memLen; i++) {
+        const r = cachedFogMemory[i];
+        cachedFogMemIsoX[i] = (r.y - r.x) * halfTileW;
+        cachedFogMemIsoY[i] = worldPointElevatedIsoY(r.x, r.y, elevation, mapW, mapH);
+      }
+    }
   }
-  const syncLiveEntity = (entity: Entity): void => {
+  const syncLiveEntity = (entity: Entity, sample: Point = shared?.renderPosition(entity) ?? entity.position): void => {
     visibleLiveEntities.push(entity);
     const key = liveKeyFor(entity.id);
     wanted.add(key);
@@ -3315,7 +3467,6 @@ function syncScene(time: number): void {
       views.set(key, entityView);
       scene.add(entityView.group);
     }
-    const sample = shared?.renderPosition(entity) ?? entity.position;
     view.updateEntityView(entityView, assets, game, entity, time, undefined, sample, motionTime);
     buildingShadows?.include(entityView);
     if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
@@ -3328,10 +3479,25 @@ function syncScene(time: number): void {
     const entity = nonResRefs[i];
     if (!entityVisibleFast(entity)) continue;
     if (isDepletedFarm(entity)) continue;
-    syncLiveEntity(entity);
+    const sample = shared?.renderPosition(entity) ?? entity.position;
+    const key = liveKeyFor(entity.id);
+    const existing = views.get(key);
+    const bounds = existing ? keepBounds : viewportBounds;
+    let inView = isWorldPointInViewport(sample.x, sample.y, bounds, elevation, mapW, mapH);
+    if (!inView && existing?.motion && existing.motion.state === game) {
+      inView = isWorldPointInViewport(existing.motion.position.x, existing.motion.position.y, bounds, elevation, mapW, mapH);
+    }
+    if (!inView) continue;
+    syncLiveEntity(entity, sample);
   }
   for (let i = 0, len = cachedVisibleResources.length; i < len; i++) {
-    syncLiveEntity(cachedVisibleResources[i]);
+    const ix = cachedVisResIsoX[i];
+    if (ix < keepMinX || ix > keepMaxX) continue;
+    const iy = cachedVisResIsoY[i];
+    if (iy < keepMinY || iy > keepMaxY) continue;
+    const entity = cachedVisibleResources[i];
+    if ((ix < vpMinX || ix > vpMaxX || iy < vpMinY || iy > vpMaxY) && !views.has(liveKeyFor(entity.id))) continue;
+    syncLiveEntity(entity, entity.position);
   }
   for (const cue of worldSounds.poll(soundPoses)) {
     const pose = soundPoses.get(cue.id)!;
@@ -3343,19 +3509,21 @@ function syncScene(time: number): void {
   const ambientEvent = Object.values(assets?.terrain ?? {}).find(slot => slot.terrainId === terrainId)?.soundEvent;
   audioPlayer.ambient(!paused && !document.hidden && ambientEvent
     && isAmbientTileAudible(game, localPlayer, center.x, center.y) ? `terrain/${ambientEvent}` : undefined,
-  performance.now() / 1000);
+  nowSec);
   // Remembered entities render as whole, dimmed static snapshots. Ground fog
   // sits beneath bodies, so it cannot cut through their crowns and roofs.
   // A revealed board draws the real entities, so the snapshots stand down.
   if (!revealMap) {
-    const memory = localVis.memory;
-    for (const memKey in memory) {
-      if (!Object.hasOwn(memory, memKey)) continue;
-      const remembered = memory[memKey as unknown as number];
-      if (!remembered || tileSeenFast(remembered.x, remembered.y)) continue;
+    for (let i = 0, len = cachedFogMemory.length; i < len; i++) {
+      const ix = cachedFogMemIsoX[i];
+      if (ix < keepMinX || ix > keepMaxX) continue;
+      const iy = cachedFogMemIsoY[i];
+      if (iy < keepMinY || iy > keepMaxY) continue;
+      const remembered = cachedFogMemory[i];
       const key = memKeyFor(remembered.id);
-      wanted.add(key);
       let entityView = views.get(key);
+      if (!entityView && (ix < vpMinX || ix > vpMaxX || iy < vpMinY || iy > vpMaxY)) continue;
+      wanted.add(key);
       if (!entityView) {
         const fake: Entity = {
           id: remembered.id, kind: remembered.kind, owner: remembered.owner,
@@ -3460,10 +3628,13 @@ function syncScene(time: number): void {
   // Spent/fallow farm plots: view-only ground patches kept past the 3 s dead
   // entity window and cleared immediately when replaced by a visible building.
   const activeFallow = fallowFarms.sync(game, localPlayer, revealMap, time);
-  for (const plot of activeFallow) {
+  for (let i = 0; i < activeFallow.length; i++) {
+    const plot = activeFallow[i];
     const key = `fallow-${plot.id}`;
-    wanted.add(key);
     let entityView = views.get(key);
+    const bounds = entityView ? keepBounds : viewportBounds;
+    if (!isWorldPointInViewport(plot.x, plot.y, bounds, elevation, mapW, mapH)) continue;
+    wanted.add(key);
     const synthetic = fallowFarmEntity(plot);
     if (!entityView) {
       entityView = view.createEntityView(assets, synthetic);
@@ -3575,9 +3746,19 @@ function syncScene(time: number): void {
       if (entity.kind !== 'farm') outline.position.set(iso.x, iso.y, 0);
     }
   };
-  for (const id of selectedIds) {
-    const entity = game.entities.find(e => e.id === id && (!e.dead || isCarcass(e)));
-    if (entity) drawMarker(entity);
+  if (selectedIds.length > 0) {
+    for (let s = 0; s < selectedIds.length; s++) {
+      const id = selectedIds[s];
+      let entity: Entity | undefined;
+      for (let i = 0, len = nonResRefs.length; i < len; i++) {
+        const candidate = nonResRefs[i];
+        if (candidate.id === id && (!candidate.dead || isCarcass(candidate))) { entity = candidate; break; }
+      }
+      if (!entity) {
+        entity = game.entities.find(e => e.id === id && (!e.dead || isCarcass(e)));
+      }
+      if (entity) drawMarker(entity);
+    }
   }
   // Animate red-tinted pulsing ground rings for Attack-Move and Patrol clicks.
   if (groundOrderRings.length) {
@@ -3602,7 +3783,7 @@ function syncScene(time: number): void {
 
   // AoE2:DE color-coded target-order confirmation pulses (Attack crimson,
   // Gather/Drop gold, Garrison/Repair cyan, Move green shrinking ring).
-  for (const flash of targetFlashes.sample(game, localPlayer, time, {
+  for (const flash of targetFlashes.sample(game, localPlayer, flashClock(), {
     revealAll: revealMap,
     positionOf: entity => renderPosition(entity as Entity),
   })) {
