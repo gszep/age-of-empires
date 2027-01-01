@@ -5,6 +5,12 @@
  * terrain on explored tiles, currently visible/allied static obstacles, and
  * fogged memory snapshots — never unexplored terrain or hidden enemy/Gaia
  * entities. Zero simulation RNG is consumed; ties break by tile index.
+ *
+ * Exploration spirals outward from the home Town Center in expanding rings
+ * (#428): the innermost unexplored band around the TC is cleared first —
+ * the opening's sheep, berries, gold, stone and woodlines — then the next
+ * band out, and only then the map rim, rather than running one radial
+ * corridor into the nearest corner.
  */
 import { groundAllows, isBuilding, isUnit, NODE_OF_RESOURCE, restrictionOf } from './data';
 import { rulesForPlayer } from './civilizations';
@@ -23,6 +29,14 @@ const AUTO_SCOUT_KINDS = new Set<string>([
   'scout-cavalry', 'light-cavalry', 'dat-unit-441',
   'dat-unit-2550', 'dat-unit-2588', 'dat-unit-2552', 'dat-unit-2554',
 ]);
+
+/** Score cost per tile a candidate lies off the target ring band around the
+ * home Town Center (#428). The band sits `RING_STEP` tiles outside the
+ * innermost unexplored radius: circling there reveals the whole inner band
+ * (LOS reaches back over it) while the wake presses the frontier outward,
+ * so rings complete before the scout moves out, without re-walking them. */
+const RING_WEIGHT = 1.5;
+const RING_STEP = 2;
 
 /** Whether this owned living unit supports the Auto Scout command. */
 export function canAutoScout(state: ReadonlyGameState, entity: DeepReadonly<Entity>): boolean {
@@ -146,24 +160,44 @@ function prepareBfs(size: number): BfsWorkspace {
   return bfsWorkspace;
 }
 
-/** Deterministic starting heading when a scout has no prior Auto Scout heading. */
-function initialHeading(state: GameState, entity: Entity): Point {
-  const owner = entity.owner as PlayerId;
+/** The owning player's home Town Center for exploration shaping: the nearest
+ * living one to `from` (#428). Auto Scout's rings emanate from here. Ties
+ * break by entity id, as the pre-#428 heading selection did. */
+function homeTownCenter(state: GameState, owner: PlayerId, from: Point): Entity | undefined {
   let home: Entity | undefined;
   let best = Infinity;
   for (const candidate of state.entities) {
     if (candidate.dead || candidate.owner !== owner || candidate.kind !== 'town-center') continue;
-    const d = distance(entity.position, candidate.position);
+    const d = distance(from, candidate.position);
     if (d < best || (d === best && home && candidate.id < home.id)) {
       best = d;
       home = candidate;
     }
   }
-  if (home && best > 0.5) {
-    return {
-      x: (entity.position.x - home.position.x) / best,
-      y: (entity.position.y - home.position.y) / best,
-    };
+  return home;
+}
+
+/** Deterministic starting heading when a scout has no prior Auto Scout heading:
+ * tangential to the circle around the home Town Center (#428). A radial
+ * heading aimed the first leg — and with it the whole exploration — straight
+ * at the nearest map edge, parking the scout in a corner while the ground
+ * around its own TC stayed dark. Perpendicular to the radius, the scout
+ * starts orbiting its TC instead; the rotation direction alternates with
+ * entity id so concurrently scouting units spread over both directions.
+ * Without a home TC (or standing on one) the golden-angle fallback stands. */
+function initialHeading(state: GameState, entity: Entity): Point {
+  const owner = entity.owner as PlayerId;
+  const home = homeTownCenter(state, owner, entity.position);
+  if (home) {
+    const dx = entity.position.x - home.position.x;
+    const dy = entity.position.y - home.position.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 0.5) {
+      const rx = dx / len;
+      const ry = dy / len;
+      // Rotate the outward radius ±90°: a unit vector, so already normalized.
+      return entity.id % 2 === 0 ? { x: -ry, y: rx } : { x: ry, y: -rx };
+    }
   }
   const angle = ((entity.id * 2.399963229728653) % (Math.PI * 2));
   return { x: Math.cos(angle), y: Math.sin(angle) };
@@ -207,6 +241,11 @@ export interface AutoScoutChoice {
  * - Tier 2 (fallback only when Tier 1 is empty): reachable known-walkable tile
  *   along a shoreline or thin barrier whose line of sight still uncovers at
  *   least one unexplored tile beyond the barrier.
+ *
+ * Scoring prefers the innermost unexplored band around the home Town Center
+ * (#428) so the scout sweeps expanding rings outward from its TC; travel
+ * cost, heading momentum and unexplored density shape the choice within a
+ * band, keeping the sweep smooth instead of thrashing between pockets.
  *
  * Returns `undefined` when no reachable unexplored ground remains.
  */
@@ -260,6 +299,39 @@ export function pickAutoScoutTarget(
     ? entity.order.heading
     : initialHeading(state, entity);
 
+  // Expanding-ring preference around the home Town Center (#428). `ringBase`
+  // is the innermost still-unexplored distance from home (in the same
+  // unexplored sense as the frontier itself, so post-arrival picks that
+  // ignore tiles about to be revealed track the same band). The scout
+  // prefers a band `RING_STEP` tiles further out: line of sight reaches
+  // back over the innermost ring, so circling the band completes it before
+  // the next one outward opens up. Candidates pay per tile off the band,
+  // which sweeps rings outward in order instead of running one radial
+  // corridor to a corner. Without a home TC the term vanishes and heading
+  // momentum alone guides.
+  const home = homeTownCenter(state, owner, entity.position);
+  const hasHome = home !== undefined;
+  const hx = home ? home.position.x : 0;
+  const hy = home ? home.position.y : 0;
+  let ringBase = 0;
+  if (home) {
+    let minDistSq = Infinity;
+    for (let i = 0; i < size; i++) {
+      const x = i % w;
+      const y = (i - x) / w;
+      if (!isUnexplored(x, y)) continue;
+      const dx = x + 0.5 - hx;
+      const dy = y + 0.5 - hy;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < minDistSq) minDistSq = dSq;
+    }
+    ringBase = minDistSq === Infinity ? 0 : Math.sqrt(minDistSq);
+  }
+  const bandRadius = ringBase + RING_STEP;
+  const ringPenaltyOf = (px: number, py: number): number => hasHome
+    ? RING_WEIGHT * Math.abs(Math.hypot(px - hx, py - hy) - bandRadius)
+    : 0;
+
   const ws = prepareBfs(size);
   const { dist, queue, border } = ws;
   const startIdx = start.y * w + start.x;
@@ -275,8 +347,9 @@ export function pickAutoScoutTarget(
     const current = queue[head++];
     const d = dist[current];
     // Lower bound on any future tile's score is `d - 2.5 - 2.0` (dot <= 1,
-    // unexploredNeighbors <= 8, otherPenalty >= 0). Stop expanding once no
-    // deeper frontier can ever improve `bestScore` (exact equivalence, #423).
+    // unexploredNeighbors <= 8, otherPenalty >= 0, ringPenalty >= 0 — the
+    // ring term is never negative, so #423's bound stays valid). Stop
+    // expanding once no deeper frontier can ever improve `bestScore`.
     if (bestIdx !== -1 && d > bestScore + 4.5 + 1e-6) break;
     const x = current % w;
     const y = (current - x) / w;
@@ -323,7 +396,7 @@ export function pickAutoScoutTarget(
         break;
       }
     }
-    const score = d - dot * 2.5 - unexploredNeighbors * 0.25 + otherPenalty;
+    const score = d - dot * 2.5 - unexploredNeighbors * 0.25 + otherPenalty + ringPenaltyOf(px, py);
     if (score < bestScore - 1e-9 || (Math.abs(score - bestScore) <= 1e-9 && (bestIdx === -1 || current < bestIdx))) {
       bestScore = score;
       bestIdx = current;
@@ -376,7 +449,7 @@ export function pickAutoScoutTarget(
           break;
         }
       }
-      const score = d - dot * 2.5 + otherPenalty;
+      const score = d - dot * 2.5 + otherPenalty + ringPenaltyOf(px, py);
       if (score < bestScore - 1e-9 || (Math.abs(score - bestScore) <= 1e-9 && (bestIdx === -1 || current < bestIdx))) {
         bestScore = score;
         bestIdx = current;

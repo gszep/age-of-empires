@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, groundAllows, restrictionOf, type GameRules } from './data';
 import { applyCommand, canAutoScout, createGame, stepGame } from './game';
-import { createArmyGame } from './army-scenario';
+import { createArmyGame, type ArmySeatSetup } from './army-scenario';
 import { observe } from './observe';
 import { checksumState } from './checksum';
 import { createReplayGame } from './replay';
@@ -204,6 +204,132 @@ describe('Auto Scout (#387)', () => {
       step(state, 60);
       expect(scout.order.kind).toBe('idle');
       expect(scout.position).toEqual(restPos);
+    });
+  });
+
+  describe('expanding rings around the home Town Center (#428)', () => {
+    /** Explored fraction of the tile disk `radius` tiles around `center`. */
+    function exploredDiskFraction(state: GameState, player: PlayerId, center: Point, radius: number): number {
+      const explored = visibilityFor(state, player).explored;
+      let hit = 0;
+      let total = 0;
+      for (let y = 0; y < state.height; y++) {
+        for (let x = 0; x < state.width; x++) {
+          const dx = x + 0.5 - center.x;
+          const dy = y + 0.5 - center.y;
+          if (dx * dx + dy * dy > radius * radius) continue;
+          total++;
+          if (explored[y * state.width + x] === 1) hit++;
+        }
+      }
+      return total > 0 ? hit / total : 1;
+    }
+
+    /** Explored fraction per 45-degree sector of the annulus `[inner, outer]`
+     * around `center`: `min` catches a dark wedge a single corridor leaves. */
+    function exploredAnnulusSectors(
+      state: GameState, player: PlayerId, center: Point, inner: number, outer: number,
+    ): { min: number; avg: number } {
+      const explored = visibilityFor(state, player).explored;
+      const hit = new Array(8).fill(0);
+      const total = new Array(8).fill(0);
+      for (let y = 0; y < state.height; y++) {
+        for (let x = 0; x < state.width; x++) {
+          const dx = x + 0.5 - center.x;
+          const dy = y + 0.5 - center.y;
+          const d = Math.hypot(dx, dy);
+          if (d < inner || d > outer) continue;
+          const sector = Math.min(7, Math.floor(((Math.atan2(dy, dx) + Math.PI) / (Math.PI * 2)) * 8));
+          total[sector]++;
+          if (explored[y * state.width + x] === 1) hit[sector]++;
+        }
+      }
+      const fractions = hit.map((h, i) => (total[i] > 0 ? h / total[i] : 1));
+      return { min: Math.min(...fractions), avg: fractions.reduce((a, b) => a + b, 0) / fractions.length };
+    }
+
+    /** Fraction of living entities matching `matches` within `radius` of
+     * `center` that stand on explored tiles (1 when there are none). */
+    function discoveredFraction(
+      state: GameState, player: PlayerId, center: Point, radius: number,
+      matches: (entity: Entity) => boolean,
+    ): number {
+      const explored = visibilityFor(state, player).explored;
+      let found = 0;
+      let total = 0;
+      for (const entity of state.entities) {
+        if (entity.dead || !matches(entity)) continue;
+        if (distance(center, entity.position) > radius) continue;
+        total++;
+        const tx = Math.floor(entity.position.x);
+        const ty = Math.floor(entity.position.y);
+        if (explored[ty * state.width + tx] === 1) found++;
+      }
+      return total > 0 ? found / total : 1;
+    }
+
+    it.each([
+      ['arabia', () => createGame(7, FALLBACK_RULES, undefined, 'arabia')],
+      ['5-player black-forest', () => createArmyGame(7, FALLBACK_RULES,
+        [1, 2, 3, 4, 5].map((id): ArmySeatSetup => ({ id: id as PlayerId, team: id, civ: 'open' })),
+        { map: 'black-forest' })],
+    ] as const)('sweeps expanding rings outward from the TC on %s instead of bee-lining into a corner', (_label, make) => {
+      const state = make();
+      const scout = scoutOf(state, 1);
+      const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+      const distFromTc = () => distance(scout.position, tc.position);
+      expect(applyCommand(state, { kind: 'auto-scout', player: 1, entityIds: [scout.id] })).toEqual({ ok: true });
+
+      // The first leg leaves tangentially — at least 45 degrees off the TC
+      // radius — where the pre-#428 radial heading set out for the map edge.
+      expect(scout.order.kind).toBe('auto-scout');
+      if (scout.order.kind === 'auto-scout' && scout.order.target) {
+        const radial = { x: scout.position.x - tc.position.x, y: scout.position.y - tc.position.y };
+        const leg = { x: scout.order.target.x - scout.position.x, y: scout.order.target.y - scout.position.y };
+        const cos = (radial.x * leg.x + radial.y * leg.y) / (Math.hypot(radial.x, radial.y) * Math.hypot(leg.x, leg.y));
+        expect(Math.abs(cos)).toBeLessThanOrEqual(Math.SQRT1_2);
+      }
+
+      // First 400 ticks: the scout circles the innermost ring around its TC
+      // rather than running one radial corridor toward a corner.
+      let maxDist = 0;
+      for (let t = 1; t <= 400; t++) {
+        stepGame(state);
+        maxDist = Math.max(maxDist, distFromTc());
+      }
+      expect(exploredDiskFraction(state, 1, tc.position, 12)).toBeGreaterThanOrEqual(0.65);
+      expect(maxDist).toBeLessThanOrEqual(20);
+
+      // By 800 ticks the inner disk is thoroughly uncovered from all sides.
+      for (let t = 401; t <= 800; t++) {
+        stepGame(state);
+        maxDist = Math.max(maxDist, distFromTc());
+      }
+      expect(scout.order.kind).toBe('auto-scout');
+      expect(exploredDiskFraction(state, 1, tc.position, 10)).toBeGreaterThanOrEqual(0.88);
+      expect(exploredDiskFraction(state, 1, tc.position, 12)).toBeGreaterThanOrEqual(0.85);
+      expect(exploredAnnulusSectors(state, 1, tc.position, 6, 16).avg).toBeGreaterThanOrEqual(0.55);
+      expect(maxDist).toBeLessThanOrEqual(25);
+      const maxDist800 = maxDist;
+
+      // By 1600 ticks every sector of the ring is swept and the opening's
+      // nearby sheep, berries, gold, stone and woodlines all stand on
+      // explored ground — the resource-shaped hole the radial corridor left.
+      for (let t = 801; t <= 1600; t++) {
+        stepGame(state);
+        maxDist = Math.max(maxDist, distFromTc());
+      }
+      expect(exploredAnnulusSectors(state, 1, tc.position, 4, 12).min).toBeGreaterThanOrEqual(0.9);
+      expect(exploredDiskFraction(state, 1, tc.position, 12)).toBeGreaterThanOrEqual(0.95);
+      expect(discoveredFraction(state, 1, tc.position, 12, e => e.kind === 'resource')).toBeGreaterThanOrEqual(0.95);
+      expect(discoveredFraction(state, 1, tc.position, 12,
+        e => e.kind === 'resource' && e.resourceKind !== 'wood')).toBeGreaterThanOrEqual(0.95);
+      expect(discoveredFraction(state, 1, tc.position, 12,
+        e => e.kind === 'sheep' || e.kind === 'deer' || e.kind === 'boar')).toBeGreaterThanOrEqual(0.95);
+      // The spiral keeps emanating outward — past its 800-tick radius, but
+      // still in rings: nowhere near the map's corners yet.
+      expect(maxDist).toBeGreaterThan(maxDist800);
+      expect(maxDist).toBeLessThanOrEqual(32);
     });
   });
 
