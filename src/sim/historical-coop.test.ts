@@ -3,6 +3,7 @@ import { createArmyGame, type ArmySeatSetup } from './army-scenario';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES } from './data';
 import { createGame, placementLegal, stepGame } from './game';
+import { isOpenWater } from './mapgen';
 import { buildNavGrid, findPath } from './nav';
 import type { Entity, GameState, PlayerId } from './types';
 import { visibilityFor } from './army-teams';
@@ -111,11 +112,18 @@ describe('historical geography co-op maps', () => {
     const w2v1 = assertHistoricalCoopInvariants('windsor', COOP_2V1, 42, 392, 52);
     assertHistoricalCoopInvariants('windsor', COOP_2V2, 17, 392, 52);
 
-    // Surveyed Gaia landmarks survive untouched.
+    // Surveyed Gaia landmarks survive untouched, and Thames river spawns deterministic fish (#432).
     const castle = w2v1.entities.find(e => e.owner === 0 && e.kind === 'castle');
     const horse = w2v1.entities.find(e => e.owner === 0 && e.kind === 'scout-cavalry');
     expect(castle?.position).toEqual({ x: 158.543, y: 183.007 });
     expect(horse?.position).toEqual({ x: 375.5, y: 375.5 });
+    const windsorFish = w2v1.entities.filter(e =>
+      e.node === 'shore-fish' || e.node === 'fish-salmon' || e.node === 'fish');
+    expect(windsorFish.length).toBeGreaterThanOrEqual(40);
+    for (const fish of windsorFish) {
+      const tile = Math.floor(fish.position.y) * w2v1.width + Math.floor(fish.position.x);
+      expect(isOpenWater(w2v1.terrain[tile])).toBe(true);
+    }
 
     // Deterministic replay on the same seed.
     const replay = createArmyGame(42, FALLBACK_RULES, COOP_2V1, { map: 'windsor' });

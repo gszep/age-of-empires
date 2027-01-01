@@ -116,6 +116,9 @@ const GOLDEN: Record<string, readonly string[]> = {
     '2c4f9bd0', '39b20880', 'b71aaa8f', '659b59d6', 'd4506866',
   ],
   'army5-black-forest': [
+    'd4304877', '4eb3773e', 'e8469c68', 'd8f90720', 'ea8c2f63',
+  ],
+  'army5-black-forest-v4': [
     'f1c1fc0e', '098f69b0', '95a1654d', '7fb07ee1', '41b61f51',
   ],
   'army4-arabia': [
@@ -128,9 +131,15 @@ const GOLDEN: Record<string, readonly string[]> = {
     'c0d2dbaa', 'e4ce0076',
   ],
   'army3-black-forest': [
+    '9399fb20', '53b51f4a',
+  ],
+  'army3-black-forest-v4': [
     'ba268025', '68eb594f',
   ],
   'army2-black-forest': [
+    'b59dc9a7', '15365d44',
+  ],
+  'army2-black-forest-v4': [
     '136059e2', 'c3aa74f5',
   ],
 };
@@ -150,8 +159,10 @@ describe('bit-identical mapgen optimization parity across map types, versions, a
       version?: Version, gridSpawn?: 0 | 1) =>
       (seed: number): string => checksumState(createGame(seed, FALLBACK_RULES, undefined,
         map, mode, undefined, undefined, version, gridSpawn));
-    const army = (roster: typeof seats5, map: 'arabia' | 'black-forest') =>
-      (seed: number): string => checksumState(createArmyGame(seed, FALLBACK_RULES, roster, { map }));
+    const army = (roster: typeof seats5, map: 'arabia' | 'black-forest', mapgenVersion?: 4 | 5) =>
+      (seed: number): string => checksumState(createArmyGame(seed, FALLBACK_RULES, roster, {
+        map, ...(mapgenVersion ? { mapgenVersion } : {}),
+      }));
     const generators: [string, (seed: number) => string][] = [
       ['arabia-v5', game('arabia')],
       ['arabia-v5-regicide', game('arabia', 'regicide')],
@@ -184,11 +195,14 @@ describe('bit-identical mapgen optimization parity across map types, versions, a
       ['painted-proof-regicide', game('painted-proof', 'regicide')],
       ['army5-arabia', army(seats5, 'arabia')],
       ['army5-black-forest', army(seats5, 'black-forest')],
+      ['army5-black-forest-v4', army(seats5, 'black-forest', 4)],
       ['army4-arabia', army(seats4, 'arabia')],
       ['army3-arabia', army(seats3, 'arabia')],
       ['army2-arabia', army(seats2, 'arabia')],
       ['army3-black-forest', army(seats3, 'black-forest')],
+      ['army3-black-forest-v4', army(seats3, 'black-forest', 4)],
       ['army2-black-forest', army(seats2, 'black-forest')],
+      ['army2-black-forest-v4', army(seats2, 'black-forest', 4)],
     ];
 
     for (const [suite, run] of generators) {

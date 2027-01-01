@@ -88,6 +88,50 @@ const VALID_OBJECTIVE_TYPES = new Set<BattleObjectiveType>([
   'conquest', 'control-zone', 'survive-ticks', 'preserve-allied-tcs',
 ]);
 
+/** Whether `kind` exists in `seatRules.units` and is not excluded by the civ's tech tree. */
+function unitAvailableForSeat(seatRules: GameRules, kind: UnitKind): boolean {
+  if (!Object.hasOwn(seatRules.units, kind)) return false;
+  const spec = seatRules.units[kind];
+  const datId = spec.treeUnitId ?? spec.datId;
+  return datId === undefined || !seatRules.civilization.unavailable.units.includes(datId);
+}
+
+/**
+ * Resolve a scenario starting unit to a civ-legal unit kind for `seatId` (#433).
+ * Never returns a civ-unavailable unit: when `fallbackCiv` is true, Barracks
+ * button-1 lines (`militia` <-> Inca `dat-unit-2550` Champi Scout) map cleanly
+ * onto the civ's legal Dark-Age Barracks button-1 line; otherwise fails closed.
+ */
+function resolveStartingUnitKind(
+  seatRules: GameRules,
+  seatId: PlayerId,
+  requested: UnitKind,
+  fallbackCiv: boolean,
+): UnitKind {
+  if (unitAvailableForSeat(seatRules, requested)) return requested;
+  if (fallbackCiv) {
+    const requestedSpec = Object.hasOwn(seatRules.units, requested) ? seatRules.units[requested] : undefined;
+    const isBarracksLine = requested === 'militia' || requested === 'dat-unit-2550'
+      || (requestedSpec?.trainedAt === 'barracks' && requestedSpec.trainButton === 1);
+    if (isBarracksLine) {
+      const scout = seatRules.civilization.startingScout;
+      if (scout && unitAvailableForSeat(seatRules, scout)
+        && seatRules.units[scout].trainedAt === 'barracks'
+        && seatRules.units[scout].trainButton === 1) {
+        return scout;
+      }
+      if (unitAvailableForSeat(seatRules, 'militia')) return 'militia';
+      for (const [kind, spec] of Object.entries(seatRules.units) as [UnitKind, GameRules['units'][UnitKind]][]) {
+        if (spec.trainedAt === 'barracks' && spec.trainButton === 1 && (spec.age ?? 0) === 0
+          && unitAvailableForSeat(seatRules, kind)) {
+          return kind;
+        }
+      }
+    }
+  }
+  throw new Error(`seat ${seatId} starting unit "${requested}" is unavailable for civ "${seatRules.civilization.key}"`);
+}
+
 /**
  * Fail-closed validator for structured battle accounts (including untrusted
  * JSON or LLM-generated specs). Never throws on malformed input.
@@ -131,9 +175,12 @@ export function validateBattleAccount(raw: unknown, rules?: GameRules): BattleAc
         else if (seenSeats.has(seat.id)) errors.push(`duplicate seat id ${seat.id}`);
         else seenSeats.add(seat.id);
 
+        const seatRules = rules && typeof seat.civ === 'string' && seat.civ.trim()
+          ? civilizationRules(rules, seat.civ)
+          : undefined;
         if (typeof seat.civ !== 'string' || !seat.civ.trim()) {
           errors.push(`seat ${seat.id} civ must be a non-empty string`);
-        } else if (rules && !civilizationRules(rules, seat.civ)) {
+        } else if (rules && !seatRules) {
           errors.push(`seat ${seat.id} civ "${seat.civ}" is not loaded in rules`);
         }
         if (seat.startingAge !== undefined && (!Number.isInteger(seat.startingAge) || seat.startingAge < 0 || seat.startingAge > 3)) {
@@ -158,10 +205,15 @@ export function validateBattleAccount(raw: unknown, rules?: GameRules): BattleAc
             let unitTotal = 0;
             for (const group of seat.startingUnits) {
               if (!group || typeof group !== 'object') { errors.push(`seat ${seat.id} unit group must be an object`); continue; }
-              if (typeof group.kind !== 'string' || !isUnit(group.kind) || isAnimal(group.kind)) {
+              if (typeof group.kind !== 'string' || !isUnit(group.kind) || isAnimal(group.kind, seatRules ?? rules)) {
                 errors.push(`seat ${seat.id} invalid starting unit kind "${String(group.kind)}"`);
-              } else if (rules && !Object.hasOwn(rules.units, group.kind)) {
-                errors.push(`seat ${seat.id} unit kind "${group.kind}" not present in rules`);
+              } else if (rules) {
+                const lookupRules = seatRules ?? rules;
+                if (!Object.hasOwn(lookupRules.units, group.kind)) {
+                  errors.push(`seat ${seat.id} unit kind "${group.kind}" not present in rules`);
+                } else if (seatRules && !unitAvailableForSeat(seatRules, group.kind)) {
+                  errors.push(`seat ${seat.id} unit kind "${group.kind}" is unavailable for civ "${seat.civ}"`);
+                }
               }
               if (!Number.isInteger(group.count) || group.count < 1 || group.count > MAX_UNIT_GROUP_COUNT) {
                 errors.push(`seat ${seat.id} unit group count must be 1..${MAX_UNIT_GROUP_COUNT}`);
@@ -299,10 +351,11 @@ export function compileBattleAccountToGame(
     if (tc && seat.startingUnits?.length) {
       const seatRules = rulesForPlayer(state, seat.id);
       for (const group of seat.startingUnits) {
-        const unitSpec = seatRules.units[group.kind];
+        const resolvedKind = resolveStartingUnitKind(seatRules, seat.id, group.kind, Boolean(options.fallbackCiv));
+        const unitSpec = seatRules.units[resolvedKind];
         for (let i = 0; i < group.count; i++) {
           const pos = findFreeGuardTile(state, grid.blocked, tc.position, newlyPlaced);
-          addStartingEntity(state, group.kind, seat.id, pos, unitSpec);
+          addStartingEntity(state, resolvedKind, seat.id, pos, unitSpec);
           newlyPlaced.push(pos);
           placedCount++;
         }
@@ -399,7 +452,7 @@ export const WINDSOR_1216_ACCOUNT: BattleAccountSpec = {
         {
           id: 2, civ: 'incas', startingAge: 1,
           resourceDelta: { food: 100, wood: 100 },
-          startingUnits: [{ kind: 'spearman', count: 3 }, { kind: 'militia', count: 2 }],
+          startingUnits: [{ kind: 'spearman', count: 3 }, { kind: 'dat-unit-2550', count: 2 }],
         },
       ],
     },
@@ -466,7 +519,7 @@ export const WINDSOR_1216_GRAND_SIEGE_ACCOUNT: BattleAccountSpec = {
         {
           id: 2, civ: 'incas', startingAge: 1,
           resourceDelta: { food: 150, wood: 150, gold: 100 },
-          startingUnits: [{ kind: 'spearman', count: 4 }, { kind: 'militia', count: 2 }],
+          startingUnits: [{ kind: 'spearman', count: 4 }, { kind: 'dat-unit-2550', count: 2 }],
         },
       ],
     },
@@ -561,5 +614,104 @@ export const ARABIA_COOP_3V2_ACCOUNT: BattleAccountSpec = {
     'Team 1 unites two human commanders (Britons + Inca) with an allied AI partner on Seat 3.',
     'Use Enter / Shift+Enter for All & Team chat, allied flares, and F7 Market tribute to coordinate.',
     'Defeat both enemy AI powers on Team 2 (Seats 4 and 5) to claim shared team victory.',
+  ],
+};
+
+export const BLACK_FOREST_COOP_2V3_ACCOUNT: BattleAccountSpec = {
+  id: 'black-forest-coop-2v3',
+  title: 'Black Forest (2v3 Standard Co-Op)',
+  year: 1216,
+  summary: 'Standard 5-player 200×200 Black Forest: Ysgramor (Britons) + Artemis (Inca) vs 3 enemy AI powers.',
+  map: 'black-forest',
+  defaultSeed: 523,
+  sides: [
+    {
+      team: 1,
+      name: 'Allied Coalition',
+      seats: [
+        { id: 1, civ: 'britons', startingAge: 0 },
+        { id: 2, civ: 'incas', startingAge: 0 },
+      ],
+    },
+    {
+      team: 2,
+      name: 'Forest Coalition',
+      seats: [
+        { id: 3, civ: 'britons', startingAge: 0 },
+        { id: 4, civ: 'incas', startingAge: 0 },
+        { id: 5, civ: 'britons', startingAge: 0 },
+      ],
+    },
+  ],
+  objectives: [
+    {
+      id: 'conquer-forest-coalition',
+      kind: 'primary',
+      type: 'conquest',
+      title: 'Defeat All Three Enemy Powers',
+      description: 'Wall the forest lanes, boom your economies, and defeat Seats 3, 4, and 5.',
+    },
+    {
+      id: 'preserve-allied-tcs',
+      kind: 'bonus',
+      type: 'preserve-allied-tcs',
+      title: 'Preserve Both Allied Town Centers',
+      description: 'Keep both Ysgramor and Artemis Town Centers standing through victory.',
+    },
+  ],
+  briefingBeats: [
+    'Standard 5-player (200×200) generated Black Forest — Dark Age start, standard resources, clearing ponds & shore fish.',
+    'Seat 1 (Ysgramor, Britons) and Seat 2 (Artemis, Inca) share an allied forest flank with full team vision.',
+    'Three AI powers (Seats 3, 4, 5) hold the opposite forest clearings with coordinated Flank, Pocket, and Frontline roles.',
+    'Use early scouts to claim and wall both forest chokepoints, coordinate flares/chat, and share F7 Market tribute.',
+  ],
+};
+
+export const BLACK_FOREST_COOP_3V2_ACCOUNT: BattleAccountSpec = {
+  id: 'black-forest-coop-3v2',
+  title: 'Black Forest (3v2 Standard Co-Op)',
+  year: 1216,
+  summary: 'Standard 5-player 200×200 Black Forest: Ysgramor (Britons) + Artemis (Inca) + Allied AI vs 2 enemy AIs.',
+  map: 'black-forest',
+  defaultSeed: 524,
+  sides: [
+    {
+      team: 1,
+      name: 'Allied Coalition',
+      seats: [
+        { id: 1, civ: 'britons', startingAge: 0 },
+        { id: 2, civ: 'incas', startingAge: 0 },
+        { id: 3, civ: 'britons', startingAge: 0 },
+      ],
+    },
+    {
+      team: 2,
+      name: 'Rival Coalition',
+      seats: [
+        { id: 4, civ: 'britons', startingAge: 0 },
+        { id: 5, civ: 'incas', startingAge: 0 },
+      ],
+    },
+  ],
+  objectives: [
+    {
+      id: 'conquer-rival-coalition',
+      kind: 'primary',
+      type: 'conquest',
+      title: 'Defeat Both Enemy Powers',
+      description: 'Coordinate with your human ally and allied AI partner to eliminate Seats 4 and 5.',
+    },
+    {
+      id: 'preserve-allied-tcs',
+      kind: 'bonus',
+      type: 'preserve-allied-tcs',
+      title: 'Preserve Allied Town Centers',
+      description: 'Keep all three Team 1 Town Centers standing through victory.',
+    },
+  ],
+  briefingBeats: [
+    'Standard 5-player (200×200) generated Black Forest — Dark Age start with an allied AI partner on Seat 3.',
+    'Team 1 unites Ysgramor (Britons), Artemis (Inca), and Seat 3 AI against two opposing AI powers.',
+    'Use Enter / Shift+Enter chat, allied flares, and Market tribute to break through both forest lanes.',
   ],
 };
