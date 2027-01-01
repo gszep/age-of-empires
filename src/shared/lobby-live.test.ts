@@ -780,11 +780,11 @@ describe('private live lobby host', () => {
       .toEqual([[1, 1, 'human'], [2, 1, 'human'], [3, 2, 'live-model']]);
     expect(h.last('lobby')!.snapshot.lobby.settings)
       .toMatchObject({ seed: 316, map: 'arabia', populationLimit: 200 });
-    // The opponent plays at the full local rate — its concession is timed
-    // in game time, and the grant must match the slot exactly.
-    lobby(h, { type: 'perMinute', seat: 3, value: 60 });
-    await h.until(() => h.last('lobby')!.snapshot.lobby.models[3]?.grant === 'server-match-grant'
-      && h.last('lobby')!.snapshot.lobby.models[3]?.perMinute === 60);
+    // Pre-dealt co-op opponents align with their pre-authorized grant out of
+    // the box so two humans can Ready and Start without manually tuning rate caps.
+    expect(h.last('lobby')!.snapshot.lobby.models[3]?.grant).toBe('server-match-grant');
+    expect(h.last('lobby')!.snapshot.lobby.models[3]?.perMinute).toBe(60);
+    expect(h.last('lobby')!.blockers).toEqual([]);
     ready(h, 1);
     ready(g.client, g.seat);
     await h.until(() => h.ready().length === 2);

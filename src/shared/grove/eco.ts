@@ -14,6 +14,31 @@ export interface EconomyParams {
   investSmith: boolean;
   development: 'boom' | 'balanced' | 'pressure';
 }
+
+/** Per-match ledger of wood relocations (#420). The engine's automatic
+ * continuation moves a worker off a proposed tree it cannot stand at (no
+ * perimeter slot, sealed approach) to a standable neighbour of the same
+ * family. That choice is the engine's answer for this worker: re-proposing
+ * the rejected tree re-clears the productive route every decision. One
+ * instance per policy/seat, like the tactics/scout/recovery state. */
+export interface WoodRelocations {
+  /** villager id -> wood node id of the last wood order proposed for it. */
+  proposed: Map<number, number>;
+  /** `${villager}:${node}` pairs the engine has already moved a worker off. */
+  bounced: Set<string>;
+}
+
+export function createWoodRelocations(): WoodRelocations {
+  return { proposed: new Map(), bounced: new Set() };
+}
+
+/** A villager's own same-family continuation bound: lineOfSight 4 x 3
+ * (`autoContinueRange` in game.ts, docs/ledger #413). Inside this range the
+ * engine walks a gatherer from tree to tree on its own, so a served tree in
+ * the same clump as the node a lumberjack already works cannot hold a
+ * retask: the continuation walks the worker straight back and the order only
+ * cleared the active route (#420, measured on Arabia 7). */
+const WOOD_CONTINUATION_RANGE = 12;
 const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
 const resources = ['food', 'wood', 'gold', 'stone'] as const;
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -32,7 +57,8 @@ const techs: Record<string, { at: BuildingKind; age: number; cost: Cost; gate?: 
   'horse-collar': { at: 'mill', age: 1, cost: cost(75, 75) },
 };
 
-export function economy(o: PlayerObservation, p: EconomyParams, commands: Command[]): Command[] {
+export function economy(o: PlayerObservation, p: EconomyParams, commands: Command[],
+  wood?: WoodRelocations): Command[] {
   if (o.winner || o.draw) return [];
   const own = o.entities.filter(e => e.owner === o.player && e.hp > 0);
   const byId = new Map(own.map(e => [e.id, e]));
@@ -53,6 +79,21 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const safe = (e: ObservedEntity) => (e.order === 'idle' || e.order === 'gather')
     && e.buildTargetId === undefined && e.activity !== 'attacking';
   const protectedWorkers = new Set(workers.filter(e => !safe(e)).map(e => e.id));
+  // Bounce detection (#420): a wood target that differs from the node this
+  // worker was last proposed, without the worker having stopped gathering
+  // wood, is the engine's automatic continuation/bounce. Every order this
+  // stage emits refreshes the record below, so the change was not ours.
+  if (wood) for (const w of workers) {
+    const proposed = wood.proposed.get(w.id);
+    if (proposed === undefined) continue;
+    const node = known.get(w.gatherTargetId ?? -1);
+    if (node?.resource === 'wood') {
+      if (node.id !== proposed) {
+        wood.bounced.add(`${w.id}:${proposed}`);
+        wood.proposed.delete(w.id);
+      }
+    } else if (w.order !== 'gather') wood.proposed.delete(w.id);
+  }
   // Preserve all tactical/scout/herding orders, and protect both existing and
   // proposed builders. Replace only ordinary resource-directed worker orders.
   const orders: Command[] = [];
@@ -339,15 +380,28 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   // per call, with a surplus margin; never interrupt a banking load.
   const counts = { food: 0, wood: 0, gold: 0, stone: 0 };
   workers.forEach(e => { const r = currentResource(e); if (e.order === 'gather' && r) counts[r]++; });
+  // A wood relocation must be a genuine patch change (#420): outside the
+  // engine's continuation range of the node the lumberjack already works,
+  // worth its one-time walk out of the saved loaded+empty bank trip, holding
+  // at least one load, and not a tree the engine already moved this worker
+  // off. Anything less clears an active route to save seconds of banking.
+  const relocatable = (w: ObservedEntity, from: ObservedEntity | undefined,
+    n: ObservedEntity): boolean => !!from
+    && distance(from, n) > WOOD_CONTINUATION_RANGE
+    && 2 * (bankDistance(from) - bankDistance(n)) > distance(w, n)
+    && (n.amount ?? 0) >= FALLBACK_RULES.carryCapacity
+    && !wood?.bounced.has(`${w.id}:${n.id}`);
   let retasked = false;
   for (const w of workers.filter(e => safe(e) && !protectedWorkers.has(e.id))
     .sort((a, b) => Number(a.order !== 'idle') - Number(b.order !== 'idle') || a.id - b.id)) {
     const current = currentResource(w);
     const currentNode = known.get(w.gatherTargetId ?? -1);
     // Empty lumberjacks may relocate to a served patch, including on a return
-    // leg. Do not abandon a load or oscillate within one camp.
+    // leg. Do not abandon a load, and do not oscillate within one camp: only
+    // a worthwhile patch change may clear the route the engine already has
+    // this worker walking or chopping (#420).
     const relocateWood = current === 'wood' && currentNode && !served(currentNode)
-      && sources.some(n => n.resource === 'wood' && served(n));
+      && sources.some(n => n.resource === 'wood' && served(n) && relocatable(w, currentNode, n));
     // An empty return leg is the reliable post-deposit opportunity. Requiring
     // "not moving" misses it, while waiting for a surplus of two can leave zero
     // gold miners forever. Count target assignments BEFORE the first deposit.
@@ -365,7 +419,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     for (const r of ranked) {
       if (w.order !== 'idle' && !(relocateWood && r === 'wood') && (r === current || counts[r] >= desired[r])) continue;
       target = sources.filter(e => e.resource === r && (e.kind !== 'farm' || !occupiedFarms.has(e.id))
-        && (!(relocateWood && r === 'wood') || served(e)))
+        && (!(relocateWood && r === 'wood') || (served(e) && relocatable(w, currentNode, e))))
         .sort((a, b) => Number(!served(a)) - Number(!served(b))
           || (distance(w, a) + 2 * bankDistance(a)) - (distance(w, b) + 2 * bankDistance(b))
           || Number(!visible.has(a.id)) - Number(!visible.has(b.id))
@@ -373,7 +427,9 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
           || distance(w, a) - distance(w, b) || a.id - b.id)[0];
       if (target) break;
     }
-    if (!target) continue;
+    // No worthwhile served patch: keep chopping the tree the engine chose
+    // rather than falling through to an unrelated resource swap.
+    if (!target || (relocateWood && target.resource !== 'wood')) continue;
     if (w.order !== 'idle') { retasked = true; if (current) counts[current]--; }
     counts[target.resource!]++;
     if (target.kind === 'farm') occupiedFarms.add(target.id);
@@ -410,6 +466,19 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
       const available = miners.filter(w => safe(w) && !protectedWorkers.has(w.id)
         && !named.has(w.id) && !w.carrying?.amount && !w.carryingRelic && !screen.dangerous(w));
       if (!screen.dangerous(home)) place('farm', cost(0, 60), available);
+    }
+  }
+  // Record every wood order this stage proposes so a later observation can
+  // tell an engine bounce (target moved off our proposal) from our own retask.
+  // Non-wood orders clear the record: the next target change is ours, not a
+  // rejection. Coordinate-only orders are unclassifiable and clear too.
+  if (wood) for (const c of orders) {
+    if (c.kind !== 'order') continue;
+    for (const id of c.entityIds) {
+      if (byId.get(id)?.kind !== 'villager') continue;
+      const at = c.targetId === undefined ? undefined : known.get(c.targetId);
+      if (at?.resource === 'wood') wood.proposed.set(id, at.id);
+      else wood.proposed.delete(id);
     }
   }
   return [...orders, ...out];

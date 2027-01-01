@@ -53,11 +53,17 @@ on to the shared team victory — plus a lockstep 2v2 replay),
 actions) and `src/shared/lobby-live.test.ts` (the preset room over real
 sockets: allied vision on the wire, allied flares both ways, invalid spots
 refused, team-only delivery, a scripted concession ends the match for both
-allies, and the recording replays from seed 316). Limits: the private live
-host is loopback-only by design, so two-machine Ysgramor+Artemis play needs a
-deliberate binding/origin decision; opponents are injected strategies (the
-builtin observation-only example AI in the tool — no provider, no difficulty
-calibration); Regicide and Wonder victory stay unavailable in army matches.
+allies, and the recording replays from seed 316). `tools/lobby_live.mts` binds
+`127.0.0.1` fail-closed by default and accepts explicit `--host <ip>` /
+`--public-host <ip>` with same-origin `Host`/`Origin` admission for household
+LAN play; pre-dealt co-op rooms align opponent grants at startup so two humans
+can Ready and Start directly, and allied flares render in both the marker board
+and isometric (`?view=iso`) views. Authored historical co-op scenarios
+(Hastings 1066 2v1, Windsor 1216 2v2, Grand Siege of Windsor 2v3) are playable
+through the setup picker and verified deterministically via
+`tools/campaign-cli.mjs --verify`. Limits: Regicide and Wonder victory stay
+unavailable in army matches, and opponents in `tools/lobby_live.mts --coop-*`
+default to the local example AI unless `--live-model` is explicitly authorized.
 
 ## Play
 
@@ -71,17 +77,18 @@ calibration); Regicide and Wonder victory stay unavailable in army matches.
   F10 settings select map/seed/civilisations/mode without editing the URL.
    Shared setup is controlled by player one. Controls are in [play](play.md).
 
-The installed household release (Ysgramor, protocol 10 since October 18; a live
-Artemis join remains unverified) and the automatic public deployment are recorded in
-[shared play](shared-play.md#installed-arrangement) and [handoff](handoff.md);
-this page does not restate release versions. Code and JSON metadata are
-release-pinned; bulk art/dependencies remain shared local resources.
+The installed household release (Ysgramor `:5173` shared host, `:5175` live
+model 1v1, Artemis `:5174` gateway) and the automatic public deployment are
+recorded in [shared play](shared-play.md#installed-arrangement) and
+[handoff](handoff.md); this page does not restate release versions. Code and
+JSON metadata are release-pinned; bulk art/dependencies remain shared local
+resources.
 
 ## Delivered scope
 
 | Area | Working scope | Evidence and limits |
 | --- | --- | --- |
-| Simulation | Fixed-20Hz deterministic economy, construction/repair, production/refunds, gathering/hunting/farms, combat/projectiles/armour/elevation, garrisons/transports, research (queued per building, paid at queue time, #293) and fog memory; manual-derived player score (#139); per-step cost-effect rounding (#301) and floored discounted research (#302/#260); DAT-derived trebuchet packing (#259); packed idle trebuchets no longer auto-deploy (#131); Siphons charge kept vs buildings (#242); first-full/half-extra monk healing stacking (#267); Mangonel-family automatic friendly-blast avoidance; DAT building-prerequisite chains, Shift-queued plan preemption and solid gold/stone/berries stand-off with co-worker spacing (format 19, #405/#406/#413); walking/settling/boarding separation and melee approach spacing (formats 16–18, #373/#384/#383/#365); cached blocked-endpoint path queries (#175) | `src/sim/`; public-command outcome tests and deterministic replay; behaviour changes are recording-version gated (legacy recordings replay unchanged); targeting prediction/legacy-order boundaries in ledger |
+| Simulation | Fixed-20Hz deterministic economy, construction/repair, production/refunds, gathering/hunting/farms, combat/projectiles/armour/elevation, garrisons/transports, research (queued per building, paid at queue time, #293) and fog memory; manual-derived player score (#139); per-step cost-effect rounding (#301) and floored discounted research (#302/#260); DAT-derived trebuchet packing (#259); packed idle trebuchets no longer auto-deploy (#131); Siphons charge kept vs buildings (#242); first-full/half-extra monk healing stacking (#267); Mangonel-family automatic friendly-blast avoidance; DAT building-prerequisite chains, Shift-queued plan preemption, solid gold/stone/berries stand-off with 6-co-miner unstack spacing, and gate lock/unlock (formats 19–20, #405/#406/#413); sparse per-seat state accessors (#382); walking/settling/boarding separation and melee approach spacing (formats 16–18, #373/#384/#383/#365); cached blocked-endpoint path queries (#175) | `src/sim/`; public-command outcome tests and deterministic replay; behaviour changes are recording-version gated (legacy recordings replay unchanged); targeting prediction/legacy-order boundaries in ledger |
 | Civilisations | Britons, Franks, Goths, Teutons, Japanese, Chinese, Byzantines, Saracens, Turks, Vikings, Mongols, Celts and Inca (first playable slice, #199) with roster/research/bonus/art integration | [coverage](civilization-coverage.md), [bonus contract](civilization-bonuses.md); October 5–6 current-build (185872) calibrations: Turks #302, Vikings #301, Mongols #305 (Nomads persistent housing), Byzantines #267, Chinese #260, Saracen Bimaristan #285, conversion stats #178; Celts livestock #304 and Stronghold geometry #306 remain open, shared Trade Cart audio gaps #271; Inca free-llama team bonus delivered (observation v12, shared v10); Settlement auto-reseed toggle delivered (#321, recording v13/shared v11; marker-less saves remain Mill-only), counted farm queues remain #345; wider catalogue is inventory only |
 | Buildings/specialists | Additional TCs, fortifications with authoritative automatic gate state, monasteries/relics (stored relics raise the building flag, #291), siege, ram foot-gunner crews (#302), conversion snapshots, nested cargo capacity and owner-preserving mobile-carrier conversion | [buildings](civ-buildings-integration.md), [specialists](civ-specialists-integration.md), [conversion](conversion-reference-checklist.md); gate trigger distance/timing remain inferred ([ledger](ledger.md), [gate calibration](gate-calibration.md)) |
 | Naval | Briton dock roster, transports, trade cogs and fish traps; enabled profiles' regional ships; distinct snapper/salmon/dorado and shore fish | Owned DAT/task/art imports; all four fish identities gather/deplete/bank in open and imported modes and retain original art in fog; no claim of every native exception |
@@ -90,8 +97,8 @@ release-pinned; bulk art/dependencies remain shared local resources.
 | Rendering | Owned x1/x2 sprites and ordinary A/B attack graphics, masks/contours/shadows, fog memory, source-backed water/foam, native blend families with composed blend windows joined across tile edges (#320, the #284 tile-grid seams) and shoreline tile-grid correction (#284), terrain plants and their shadows, Town Center DAT cast-shadow deltas and annex shadows (#288), ground-cast tree/unit/ship/rally-flag/scatter shadows through the shared clamp-and-double pass (#395/#396), and draped sloped farms over world hillshade (#404/#417); multi-layer projectiles (#297), staged farm construction terrains (#296) and per-age annex player colour (#294) | [blend coverage and shoreline evidence](terrain-blend-coverage.md), [decode contract](block-decode-contract.md), October 5 smokes in [handoff](handoff.md); farm stage thresholds are inferred; native compositor and exact calibration remain open |
 | UI | Native command cells/icons/cursors, garrison/training/production controls, notifications/confirmation/end screens, map menu and persistent options; units selectable over farms while right-click retains crop targeting (#289); research shown in the production slot and cancelled with a refund (#295), with queued research icons and indexed cancel (#293); in-game command help with the immediate next age's prerequisite status (#392), minimap right-click and Shift-queued ground orders (#391), the one-shot flare with exclusive armed intents (#389) and the ram Garrison board intent (#418); score panel totals (#139); owned-mode technology tree from CivTechTrees (#138); top-bar labels from the owned distance-font atlas (#92); `Ctrl+Alt+R` solo resource cheat for testing | [UI reference](ui-reference.md), [feedback review](reviews/2026-09-24-issue58.md), owned/fallback `tools/farm_selection_smoke.mts`, `tools/research_cancel_smoke.mts`; browser text rasterisation and some surfaces remain approximations |
 | Audio | Voices, combat/construction/ambient playback, layered action timing, herdable-discovery cue and villager work foley (#400), and 27-track soundtrack | [audio reference](audio-reference.md); missing streams and native mix/spatial behaviour remain tracked |
-| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return, bounded late-game castle/trebuchet production and attacks, and the #124 finishing repertoire: full blacksmith attack/armour lines, the four economy technologies, unit upgrades (pinned Britons/Inca prices, `finishing` A/B control) and a Castle-Age siege-workshop/ram follow-through | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege and ram chains pass; AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281); deterministic repertoire, ram-plan and faster-decisive-victory tests in `src/sim/ai-finishing.test.ts`; the Dark-Age integrated acceptance now passes on the open ruleset | natural-start progression/balance remains #124 (a queue/Market slice was measured and not merged) |
-| Agents/replays | Browser/Node share commands; versioned observations (protocol 12: research queues, scores, own effective ceiling, announced Wonder timers and optional livestock identity) and records (format 19: DAT building prerequisites, Shift-queue preemption, manual drop-off, tower aim, fallow-reseed patience and solid resource stand-off; formats 14–18 added in-field farm motion and the separation family; historical formats retain their simulation policies), subprocess/WebSocket/MCP agents, deterministic batch/replay tools | Provider-dependent tests opt-in; open fallback stops at Castle Age |
+| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return, bounded late-game castle/trebuchet production and attacks, and the #124 finishing repertoire: full blacksmith attack/armour lines, the four economy technologies, unit upgrades (pinned Britons/Inca prices, `finishing` A/B control) and a Castle-Age siege-workshop/ram follow-through | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege and ram chains pass; AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281); deterministic repertoire, ram-plan and faster-decisive-victory tests in `src/sim/ai-finishing.test.ts`; #124 closed and Dark-Age integrated acceptance passes under `AI_PROGRESS_ACCEPTANCE=1` (`src/sim/economy-strategy.test.ts`) |
+| Agents/replays | Browser/Node share commands; versioned observations (protocol 12: research queues, scores, own effective ceiling, announced Wonder timers and optional livestock identity) and records (format 20: gate lock/unlock, co-miner unstack, DAT building prerequisites, Shift-queue preemption, manual drop-off, tower aim, fallow-reseed patience and solid resource stand-off; formats 14–18 added in-field farm motion and the separation family; historical formats retain their simulation policies), subprocess/WebSocket/MCP agents, deterministic batch/replay tools | Provider-dependent tests opt-in; open fallback stops at Castle Age |
 
 <!-- current-claims:start -->
 - #179 (CLOSED): Briton scoped roster/research completion; native conversion exceptions remain separate.
@@ -216,15 +223,17 @@ HEAD` lists mapped scenarios and unmapped changed paths; `run <scenario>
 `check HEAD` rejects stale/missing selected receipts. The registry is deliberately
 explicit about known gaps and endurance tiers; it is not universal coverage.
 Review its generated scope diff for changes to assertions, supplied state and
-time limits. #124's Dark-Age-start acceptance remains opt-in and failing, separate
-from the green Feudal-start component fixture.
+time limits. #124's Dark-Age-start acceptance (`tools/acceptance.json`
+`ai-progression`) now passes under `AI_PROGRESS_ACCEPTANCE=1` alongside the
+Feudal-start component fixture.
 
 The first-15-minutes playtest sweep (#378, `tools/playtest-sweep/`) complements
 those: the headless `sim-sweep` plays real openings through public commands and
 reports every opening invariant, and the private-browser `browser-sweep` adds
 real DOM and WebGPU pixel checks plus an eight-view visual oracle against the
-reference captures. Batch 14's run passed 39/39 browser checks and 8/8 oracle
-captures, and its lumberjack parity check banked first wood at 88.4/89.8 s
+reference captures. The combined `tools/playtest-sweep/regression-gate.mjs` gate
+passes 184/184 sim invariants, 57/57 browser checks, and 8/8 visual-oracle PNG
+diffs, and its lumberjack parity check banked first wood at 88.4/89.8 s
 against Steam DE's measured 93.0 s. Owned verification also runs its waves
 concurrently when host capacity permits, and Python importer tests shard in
 parallel behind a pre-fork copy-on-write DAT warm-up (#378).
@@ -269,7 +278,9 @@ are checked against the tracker and the mirrored block above by
 `node tools/check-current-docs.mjs`. Targeted #264 wording guards also read
 status, handoff, backlog and overnight; reviews, ledger and other prose are
 excluded. This bounded regression check does not certify arbitrary prose as fresh.
-Not yet delivered: campaigns, public multiplayer, selectable formations,
+Not yet delivered: historical campaigns generated dynamically from arbitrary
+battle accounts and geography (hand-authored Hastings 1066 and Windsor 1216
+co-op scenarios are delivered), public multiplayer, selectable formations,
 unlocked diplomatic relations/cooperative victories, native final compositing,
 all owned civilisations, complete RMS/elevation fidelity and several HUD surfaces.
 The Wonder has an opt-in fixed 200-year completion countdown with owned banners,

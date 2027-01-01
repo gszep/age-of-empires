@@ -308,6 +308,17 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
       const applied = room.dispatch(host.sessionToken, action);
       if (!applied.ok) throw new Error(`the co-op scenario could not be dealt: ${applied.error}`);
     }
+    for (const seat of preset.opponents) {
+      const grant = Object.hasOwn(models, seat) ? models[seat] : undefined;
+      if (!grant) continue;
+      for (const action of [
+        { type: 'inFlight' as const, seat, value: grant.inFlight },
+        { type: 'perMinute' as const, seat, value: grant.perMinute },
+      ]) {
+        const applied = room.dispatch(host.sessionToken, action);
+        if (!applied.ok) throw new Error(`the co-op scenario limits could not be dealt: ${applied.error}`);
+      }
+    }
   }
   // No browser is attached yet: the host must authenticate like everyone else.
   room.seatDisconnected(HOST_SEAT);
@@ -348,6 +359,7 @@ export async function startPrivateLobbyHost(options: PrivateLobbyHostOptions): P
       if (granted !== allowed) room.authorizeModel(seat.id, allowed);
     }
   }
+  if (preset) reconcileGrants();
 
   /** Why this draft cannot launch here. Empty means the host can build it. */
   function launchBlockers(lobby: LobbyState): string[] {

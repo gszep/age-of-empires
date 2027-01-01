@@ -21,7 +21,11 @@ hashes of the port.
   now use repository modules and `opposition.ts` owns duel assumptions
   (including how to present an observation to the existing baseline routine).
   `exampleAiCommands` is the qualified policy's proposal source on every
-  call, never a substitute strategy after model failure.
+  call, never a substitute strategy after model failure. `eco`'s lumberjack
+  relocation has since gained the #420 guards: a retask must leave the
+  engine's tree-to-tree continuation range, pay for its walk and hold a
+  load, and a tree the engine bounced a worker off is never re-proposed
+  (`eco-wood-420.test.ts`); the original stage had none of these.
 - `plan.ts` keeps the eight-field parser from `learn/agent` and the tested
   opening in `grove-pair/match`. `executor.ts` combines `second-plot/agent`
   and `second-plot/executor`. The seat checks time, identity and profile

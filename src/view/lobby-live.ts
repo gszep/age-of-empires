@@ -84,10 +84,18 @@ function live() {
   /** How long a flare stays lit; a few seconds, as played in the HUD. */
   const FLARE_MS = 6000;
   let flareArmed = false;
+  let flareFrame: number | undefined;
   const setFlareArmed = (armed: boolean) => {
     flareArmed = armed;
     flare.classList.toggle('active', armed);
     flare.textContent = armed ? 'Flare: click the board' : 'Flare for your ally';
+  };
+  const scheduleFlareTick = () => {
+    if (flareFrame !== undefined || !flares.length) return;
+    flareFrame = requestAnimationFrame(() => {
+      flareFrame = undefined;
+      draw();
+    });
   };
 
   const send = (message: LiveClientMessage) => {
@@ -130,7 +138,20 @@ function live() {
   function draw() {
     syncControls();
     if (!view || !observation) return;
-    if (seated) return seated.render({ launch, view, seat, selected, observation });
+    const lit = performance.now();
+    while (flares.length && lit - flares[0].at >= FLARE_MS) flares.shift();
+    if (seated) {
+      const activeFlares = flares.map(beacon => ({
+        x: beacon.x,
+        y: beacon.y,
+        seat: beacon.seat,
+        alpha: Math.max(0, 1 - (lit - beacon.at) / FLARE_MS),
+        radius: 38 + 20 * Math.sin(lit / 130),
+      }));
+      seated.render({ launch, view, seat, selected, observation, flares: activeFlares });
+      scheduleFlareTick();
+      return;
+    }
     const { mapWidth, mapHeight } = view;
     context.fillStyle = '#050605';
     context.fillRect(0, 0, board.width, board.height);
@@ -164,8 +185,6 @@ function live() {
       }
     }
     // Allied flares (#316): the sender's colour, a pulse that fades out.
-    const lit = performance.now();
-    while (flares.length && lit - flares[0].at >= FLARE_MS) flares.shift();
     for (const beacon of flares) {
       const at = toScreen(beacon.x, beacon.y);
       context.globalAlpha = Math.max(0, 1 - (lit - beacon.at) / FLARE_MS);
@@ -176,10 +195,14 @@ function live() {
       context.stroke();
       context.globalAlpha = 1;
     }
+    scheduleFlareTick();
   }
 
   /** Drop every cached observation, pick and selection for a new epoch. */
   function clearObservation() {
+    if (flareFrame !== undefined) { cancelAnimationFrame(flareFrame); flareFrame = undefined; }
+    flares.length = 0;
+    setFlareArmed(false);
     view = undefined;
     tick = 0;
     observation = undefined;
@@ -423,6 +446,11 @@ function live() {
         canvas: seatedCanvas, resources: seatedResources, scores: seatedScores, selection: seatedSelection,
         colorOf,
         isActive: () => !liveRoot.hidden,
+        isFlareArmed: () => flareArmed,
+        onFlare: spot => {
+          setFlareArmed(false);
+          send({ type: 'flare', ...spot });
+        },
         onSelect: id => { selected = reconcileSelection(id, view, seat); draw(); },
         onOrder: order, onFallback: fallback,
       });
@@ -462,6 +490,7 @@ function live() {
       stored: sessionStorage.getItem(key) !== null, fragment: location.hash.length,
       food: view?.food, population: view?.population, result: result?.outcome,
       trainEnabled: !train.disabled, deleteEnabled: !remove.disabled, bar: bar.textContent, outcome: outcome.textContent,
+      flares: flares.length,
       colors: Object.fromEntries((launch?.seats ?? []).map(info => [info.id, info.color])),
       enemiesSeen: (view?.entities ?? []).filter(entity => entity.owner !== 0
         && launch?.seats.find(info => info.id === entity.owner)?.team !== launch?.seats.find(info => info.id === seat)?.team).length,

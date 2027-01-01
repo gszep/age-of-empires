@@ -202,14 +202,14 @@ async function exerciseLauncher(browser: Browser, args: string[], signal: NodeJS
   try {
     const deadline = Date.now() + 90_000;
     let path: string | undefined;
-    while (!(path = /Private links[^\n]*: (\/\S+)/.exec(output)?.[1])) {
+    while (!(path = /Private(?: seat join)? links[^\n]*: (\/\S+)/.exec(output)?.[1])) {
       check(child.exitCode === null && Date.now() < deadline, 'the launcher did not print its link file path');
       await delay(100);
     }
     step(`launcher ${args.join(' ') || 'default'}: link file written`);
     const text = readFileSync(path, 'utf8');
-    const hostLink = /^(http:\/\/127\.0\.0\.1:(\d+)\/lobby-live\.html\?port=(\d+)&room=[0-9a-f]{16})#host=([0-9a-f]{64})$/m.exec(text);
-    const inviteLink = /^http:\/\/127\.0\.0\.1:\d+\/lobby-live\.html\?port=\d+&room=[0-9a-f]{16}#invite=([0-9a-f]{64})$/m.exec(text);
+    const hostLink = /(http:\/\/127\.0\.0\.1:(\d+)\/lobby-live\.html\?port=(\d+)&room=[0-9a-f]{16})#host=([0-9a-f]{64})$/m.exec(text);
+    const inviteLink = /http:\/\/127\.0\.0\.1:\d+\/lobby-live\.html\?port=\d+&room=[0-9a-f]{16}#invite=([0-9a-f]{64})$/m.exec(text);
     check(hostLink && inviteLink, 'the link file does not hold a host link and an invitation');
     const secrets = [hostLink[4], inviteLink[1]];
     const lobbyUrl = `http://127.0.0.1:${hostLink[3]}/`;
@@ -220,7 +220,7 @@ async function exerciseLauncher(browser: Browser, args: string[], signal: NodeJS
       outsideRepository: !path.startsWith(root),
       vitePort: Number(hostLink[2]),
       consoleCredentialLines: count(output.split('\n'), secrets) + output.split('\n').filter(line => /#(host|invite)=/.test(line)).length,
-      labelled: args.includes('--fixture') ? /TEST FIXTURES/.test(output) && /not live models/.test(output) : /five humans/.test(output),
+      labelled: args.includes('--fixture') ? /TEST FIXTURES/.test(output) && /not live models/.test(output) : /(?:five|5) humans/i.test(output),
       saysMemoryOnly: /nothing is saved to disk/i.test(output),
       pageStatus: (await get(hostLink[1])).status,
       lobbyStatus: (await get(lobbyUrl)).status,

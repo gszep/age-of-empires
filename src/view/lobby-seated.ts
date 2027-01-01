@@ -4,12 +4,13 @@
  * marker board in `lobby-live.ts` is left as before.
  */
 import type { LiveLaunchInfo, LiveView } from '../shared/lobby-live-protocol';
+import type { Point } from '../sim/types';
 import { scoreTeamTotals } from './diplomacy';
 import {
   ownResources, panCamera, projectTile, reconcileSelection,
   seatedScoreRows, seatedSelectionInfo, tileAtScreen, type SeatedCamera, type TerrainObservation,
 } from './seated-model';
-import { SeatedScene } from './seated-scene';
+import { SeatedScene, type SeatedFlare } from './seated-scene';
 
 export interface SeatedState {
   launch?: LiveLaunchInfo;
@@ -17,6 +18,7 @@ export interface SeatedState {
   observation: TerrainObservation;
   seat: number;
   selected?: number;
+  flares?: readonly SeatedFlare[];
 }
 
 export interface SeatedOptions {
@@ -26,6 +28,8 @@ export interface SeatedOptions {
   selection: HTMLElement;
   colorOf: (seatId: number) => string;
   isActive: () => boolean;
+  isFlareArmed?: () => boolean;
+  onFlare?: (spot: Point) => void;
   onSelect: (id: number | undefined) => void;
   onOrder: (target: { x: number; y: number }, targetId?: number) => void;
   onFallback: () => void;
@@ -118,8 +122,8 @@ export function createSeatedView(options: SeatedOptions): SeatedController {
   function paint(): void {
     frame = undefined;
     if (!state) return;
-    const { view, seat, selected, launch, observation } = state;
-    scene.render(observation, view.entities, selected, camera, zoom);
+    const { view, seat, selected, launch, observation, flares } = state;
+    scene.render(observation, view.entities, selected, camera, zoom, flares);
     paintedCamera = camera;
     paintedZoom = zoom;
     const resources = ownResources(view)!;
@@ -167,6 +171,14 @@ export function createSeatedView(options: SeatedOptions): SeatedController {
     if (event.button !== 0 || !state || !options.isActive()) return;
     const { view, seat } = state;
     const at = tileAt(event.clientX, event.clientY);
+    if (options.isFlareArmed?.()) {
+      const spot = {
+        x: Math.max(0.5, Math.min(view.mapWidth - 0.5, at.x)),
+        y: Math.max(0.5, Math.min(view.mapHeight - 0.5, at.y)),
+      };
+      options.onFlare?.(spot);
+      return;
+    }
     options.onSelect(scene.pick(at, id => reconcileSelection(id, view, seat) !== undefined, 0.9));
   };
   const onContextMenu = (event: MouseEvent) => {

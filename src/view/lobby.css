@@ -1,5 +1,6 @@
 /* Standalone Lab skin. Only the inspection page loads these rules. */
-body { overflow: auto; background: radial-gradient(ellipse at top, #343c32, #141713); }
+html, body { height: auto; min-height: 100%; overflow: auto; }
+body { background: radial-gradient(ellipse at top, #343c32, #141713); }
 #lobby {
   --ui-scale: .5; --text-scale: .35;
   position: relative; inset: auto; transform: none;

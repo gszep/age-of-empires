@@ -4,26 +4,36 @@ Current operational pointers; delivered scope is in [status](status.md), and the
 tracker is the queue. Keep checkpoint narratives in feature evidence or dated
 reviews. Do not append old test counts here as if they describe the latest tree.
 
-## Source, releases and deployment (October 18)
+## Source, releases and deployment (January 1, 2027)
 
 ### Integrated main and served versions
 
-- Main is at **`8542c81`** (October 18). The AoE2DE binary-audit learnings
-  program landed through PRs #335–#343, each behind a green owned checkpoint and
-  green CI: the local checksum-mismatch receipt (#332), the formation-slots
-  measured no-adopt evaluation (#333), shift-queue regression tests and
-  Shift-queued building placement (#290), the native-machinery decompile notes,
-  the 90 s relic-journey test timeout, and the public deploy pipeline.
-- **Household host** (Ysgramor) serves `.local/releases/autonomous-20261018-364824c`
-  (source `364824c`, protocol 10, fingerprint `163697cb…`, recorded in
-  [shared-play](shared-play.md)); the previous release remains for rollback.
-- **Public client** is deployed automatically from GitHub Actions:
-  `empires.gszep.com` serves revision `empires-00004-knw` from main. The
-  workflow (`.github/workflows/deploy.yml`) authenticates via Workload Identity
-  Federation scoped to this repository — no stored secrets, no human account —
-  and gates on `verify:full` plus `deploy/gcp.sh`'s public-only boundary check.
-  Failed deploys never dark the site; watch runs with
-  `gh run list --workflow=deploy.yml`.
+- `main` carries the full Path 1 sprint through Batch 18 (format 20, protocol
+  12): 40 pure-view AoE2:DE UX improvements, zero-seam terrain/shoreline blend
+  windows (`#113`/`#284`/`#320`), hand-authored historical co-op campaigns
+  (Hastings 1066 2v1, Windsor 1216 2v2, Grand Siege of Windsor 2v3), household
+  LAN co-op lobby with out-of-band All/Team chat (`#318`) and isometric/board
+  allied flares (`#316`), Example AI `#124` finishing repertoire & passing
+  `AI_PROGRESS_ACCEPTANCE=1`, `#413` 6-co-miner unstack, `#382` sparse seat
+  accessors, native `.aoe2scenario` reader (`#309`), `#420` Grove wood-retask
+  fix, and the `#354`/`#378` safe-point compression round (`verify:owned`
+  reduced `1413.9s -> 1138.1s`, `-19.5%`; `test_import_aoe2.py` split into five
+  focused test modules).
+- **Household endpoints**:
+  - Ysgramor `:5173` (`open-empires-shared.service`) serves the latest
+    `play-20270101-*` pinned release with byte-identical backup verification of
+    `.local/shared-match.json` on every rollout; previous releases remain for
+    rollback via `node tools/install-shared.mjs host <releaseDir>`.
+  - Ysgramor `:5175` runs Live 1v1 vs Astra 6.3 Fast (`MATCH_LIVE_MIND=1`,
+    `/__match/ai/status`).
+  - Artemis `:5174` runs `tools/shared-join.mjs` against Ysgramor.
+  - Note: Ysgramor's live `public/imported/aoe2/blends/` still carries the
+    classic blend sheets (covered cleanly by the renderer's classic fallback)
+    until an explicit owned-asset blend import rollout is run on Ysgramor.
+- **Public client** is deployed automatically from GitHub Actions
+  (`.github/workflows/deploy.yml`) via Workload Identity Federation scoped to
+  this repository, gating on `verify:full` plus `deploy/gcp.sh`'s public-only
+  boundary check; watch runs with `gh run list --workflow=deploy.yml`.
 
 ### Environment facts you will hit immediately
 
@@ -113,14 +123,18 @@ committing hours.
 
 ## Standing follow-ups
 
-- #290: confirm Shift-queued placement in play and close, or name the actual
-  failing interaction.
-- Deploy-gate consolidation: the deploy workflow re-runs `verify:full` although
-  the same commit's CI already did; gating on that result brings deploys from
-  ~13–18 min toward ~7 and CI/build near the 10-minute target.
-- The post-batch safe-point compression round is due (seven PRs landed
-  October 18).
-- The improvement queue after that is the tracker's: Inca follow-ups (#321,
-  #322), in-game chat (#318), the smallest two-human co-op scenario (#316),
-  and the #333-recommended movement mechanics (slowest-member speed limiting,
-  garrison-position preservation) behind replay-compat gates.
+- **Human decisions:** `#323` (keep/drop BC4 mask sidecars, +9.7 GB) and `#357`
+  (retire or retain old-replay compatibility markers).
+- **Live human verification:** `#375` (shared multiplayer right-click delay —
+  fixed in `66d3fd2`, kept open awaiting live confirmation in a reloaded tab).
+- **Native Steam AoE2:DE private single-player telemetry captures** (`#349`,
+  `#272`, `#322`): strictly private single-player overlay only; unattended
+  launch cleanly aborted on Steam's `SynchronizingCloud "syncfailed"` dialog
+  with fail-closed overlay cleanup (`cleanup.ok: true`). Requires one human
+  click on Steam Cloud Sync before automated single-player capture runs.
+- **Ysgramor owned-blend sync:** run or sync `#113` zero-seam blend imports
+  (`npm run import:aoe2`) onto Ysgramor during a planned maintenance window to
+  replace the classic fallback blend sheets live on Ysgramor.
+- **Deploy-gate consolidation:** `.github/workflows/deploy.yml` re-runs
+  `verify:full` after CI; gating on the same commit's CI receipt can trim deploy
+  time.

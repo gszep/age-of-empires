@@ -10,7 +10,7 @@ import {
   projectTile, reconcileSelection, seatedScoreRows, seatedSelectionInfo, tileAtScreen,
   updateTerrainObservation, visibleTerrain,
 } from './seated-model';
-import { SeatedActors } from './seated-scene';
+import { SeatedActors, SeatedFlares } from './seated-scene';
 
 function entity(id: number, owner: number, kind: ObservedEntity['kind'] = 'villager', x = 0, y = 0,
   extra: Partial<ObservedEntity> = {}): ObservedEntity {
@@ -237,6 +237,25 @@ describe('seated Three pieces (#380)', () => {
     actors.sync([{ ...unit, owner: 2, kind: 'town-center' }]);
     expect(mesh(actors, unit.id).geometry).not.toBe(converted);
     actors.dispose();
+  });
+
+  it('draws, updates and disposes team-coloured allied flares above terrain (#316)', () => {
+    const flares = new SeatedFlares(owner => owner === 1 ? '#668dff' : '#ff6767');
+    expect(flares.sync([])).toBe(false);
+    expect(flares.sync([{ x: 18, y: 18, seat: 2, alpha: 0.85, radius: 44 }])).toBe(true);
+    expect(flares.children).toHaveLength(1);
+    const ring = flares.children[0] as Mesh;
+    expect(ring.position.z).toBe(2.5);
+    expect(ring.scale.x).toBe(44);
+    expect(ring.scale.y).toBe(22);
+    expect(ring.userData.seat).toBe(2);
+    let materialDisposed = 0;
+    (ring.material as { addEventListener(type: string, fn: () => void): void }).addEventListener('dispose', () => materialDisposed++);
+    expect(flares.sync([])).toBe(true);
+    expect(flares.children).toHaveLength(0);
+    expect(materialDisposed).toBe(1);
+    expect(flares.sync([])).toBe(false);
+    flares.dispose();
   });
 });
 

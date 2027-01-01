@@ -186,11 +186,61 @@ function terrainGeometry(observation: TerrainObservation): THREE.BufferGeometry 
   return geometry;
 }
 
+export interface SeatedFlare {
+  readonly x: number;
+  readonly y: number;
+  readonly seat: number;
+  readonly alpha: number;
+  readonly radius: number;
+}
+
+/** Team-colored ground rings for allied flares (#316) in the seated isometric view. */
+export class SeatedFlares extends THREE.Group {
+  private readonly geometry = new THREE.RingGeometry(0.72, 1, 36);
+  private readonly meshes: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>[] = [];
+
+  constructor(private readonly colorOf: (owner: number) => string) {
+    super();
+  }
+
+  sync(flares: readonly SeatedFlare[]): boolean {
+    if (!flares.length && !this.meshes.length) return false;
+    while (this.meshes.length > flares.length) {
+      const mesh = this.meshes.pop()!;
+      this.remove(mesh);
+      mesh.material.dispose();
+    }
+    for (let i = 0; i < flares.length; i++) {
+      const flare = flares[i]!;
+      let mesh = this.meshes[i];
+      if (!mesh) {
+        mesh = new THREE.Mesh(this.geometry, new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false }));
+        this.meshes.push(mesh);
+        this.add(mesh);
+      }
+      const at = worldToIso(flare.x, flare.y);
+      mesh.material.color.set(this.colorOf(flare.seat));
+      mesh.material.opacity = Math.max(0, Math.min(1, flare.alpha));
+      mesh.scale.set(flare.radius, flare.radius / 2, 1);
+      mesh.position.set(at.x, at.y, 2.5);
+      mesh.userData.seat = flare.seat;
+    }
+    return true;
+  }
+
+  dispose(): void {
+    this.sync([]);
+    this.geometry.dispose();
+    this.clear();
+  }
+}
+
 export class SeatedScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000);
   private actors?: SeatedActors;
+  private flares?: SeatedFlares;
   private terrain?: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
   private observation?: TerrainObservation;
 
@@ -204,9 +254,11 @@ export class SeatedScene {
   }
 
   render(observation: TerrainObservation, entities: readonly ObservedEntity[], selected: number | undefined,
-    camera: SeatedCamera, zoom: number): void {
+    camera: SeatedCamera, zoom: number, flares: readonly SeatedFlare[] = []): void {
     if (!this.actors) this.scene.add(this.actors = new SeatedActors(this.colorOf));
+    if (!this.flares) this.scene.add(this.flares = new SeatedFlares(this.colorOf));
     let changed = this.actors.sync(entities, selected);
+    if (this.flares.sync(flares)) changed = true;
     if (this.observation !== observation) {
       this.observation = observation;
       const geometry = terrainGeometry(observation);
@@ -238,6 +290,8 @@ export class SeatedScene {
   clear(): void {
     this.actors?.dispose();
     this.actors = undefined;
+    this.flares?.dispose();
+    this.flares = undefined;
     this.terrain?.geometry.dispose();
     this.terrain?.material.dispose();
     this.terrain = undefined;

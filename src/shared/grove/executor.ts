@@ -6,12 +6,13 @@ import { execute } from './base';
 import { parseStrategy, type Strategy } from './plan';
 import { createTactics } from './tactics';
 import { infrastructure, constructionScreen } from './sites';
-import { economy } from './eco';
+import { createWoodRelocations, economy } from './eco';
 import { createScout } from './scout';
 import { protectHome } from './repair';
 
 export function createPolicy() {
   const tactics = createTactics(), scout = createScout(), recovery = createRecovery();
+  const wood = createWoodRelocations();
   return (o: PlayerObservation, plan: Strategy, decisionTime: number): Command[] => {
     const full = parseStrategy(plan);
     // Defer the siege option, not age research, until the agreed economy goal.
@@ -26,7 +27,7 @@ export function createPolicy() {
     const screen = siege ? constructionScreen(o) : null;
     const funded = screen ? routine.filter(c => c.kind !== 'build' || (screen.validSite(c.building, c.target)
       && c.builderIds.every(id => o.entities.some(e => e.id === id && screen.approach(e, c.target)))))
-      : economy(o, full, infrastructure(o, full, routine));
+      : economy(o, full, infrastructure(o, full, routine), wood);
     const seen = new Set(o.entities.map(e => e.id));
     const mine = new Set(o.entities.filter(e => e.owner === o.player).map(e => e.id));
     const proposals = protectHome(o, scout(o, tactics(o, full, funded))).map(cmd => {
