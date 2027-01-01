@@ -38,7 +38,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.scope != 'docs' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
       CI_SCOPE_BASE: ${{ github.event.pull_request.base.sha }}

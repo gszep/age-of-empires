@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { assignTeamRoles, coopAiCommands } from '../src/sim/ai-roles.ts';
 import { occupiedSeats } from '../src/sim/army-teams.ts';
 import {
+  ARABIA_COOP_3V2_ACCOUNT,
   compileBattleAccountToGame,
   HASTINGS_1066_ACCOUNT,
   WINDSOR_1216_ACCOUNT,
@@ -29,6 +30,7 @@ import { isOpenWater, TERRAIN_BEACH } from '../src/sim/mapgen.ts';
 import { observe } from '../src/sim/observe.ts';
 
 export const BUILTIN_ACCOUNTS = {
+  'arabia-coop-3v2': ARABIA_COOP_3V2_ACCOUNT,
   'hastings-1066': HASTINGS_1066_ACCOUNT,
   'windsor-1216': WINDSOR_1216_ACCOUNT,
   'windsor-1216-grand-siege': WINDSOR_1216_GRAND_SIEGE_ACCOUNT,

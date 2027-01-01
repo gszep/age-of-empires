@@ -5,7 +5,9 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Plugin } from 'vite';
 import { FALLBACK_RULES, rulesFromManifest, TICK_SECONDS } from '../sim/data';
 import { humanSeatsForLive, launchHumanGame, LaunchError } from '../launch-game';
-import { launchSeed, validGameMode, validMatchSetup } from '../match-setup';
+import { launchSeed, MAX_MAP_SEED, validGameMode, validMatchSetup } from '../match-setup';
+import { validateBattleAccount, type BattleAccountSpec } from '../sim/battle-account';
+import type { CampaignDifficulty } from '../sim/historical-scenarios';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
@@ -124,7 +126,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
           || !validPopulationLimit(saved.state?.populationLimit) || !validWonderVictory(saved.state?.wonderVictory)) {
           throw new SharedCheckpointError(checkpoint, 'uses different rules/version');
         }
-        try { assertSeatInvariant(saved.state, true); }
+        try { assertSeatInvariant(saved.state, controlledSeats.length > 0); }
         catch { throw new SharedCheckpointError(checkpoint, 'has an invalid seat reference'); }
         match = new SharedMatch({ ...saved.state, rules }, undefined, controllers);
         if (profile1 && playerFor(match.state, 1).civilization !== profile1) {
@@ -393,7 +395,7 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 if (pristine && player === 1 && resume && Number.isInteger(resume.tick)
                   && Array.isArray(resume.entities) && resume.players && resume.visibility
                   && createHash('sha256').update(JSON.stringify(resume.rules)).digest('hex') === rulesHash) {
-                  try { assertSeatInvariant(resume, true); }
+                  try { assertSeatInvariant(resume, controlledSeats.length > 0); }
                   catch { error('Invalid seat reference in resume'); return; }
                   match.state = { ...resume, rules };
                   match.setup = validMatchSetup(message.setup) ? message.setup : undefined;
@@ -457,6 +459,29 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
                 updateLiveActivity();
                 broadcast(match.snapshot());
                 save();
+              } else if (message.type === 'restart-campaign' && player === 1) {
+                if (controlledSeats.length > 0) {
+                  error('Live-agent hosts stay 1v1; use the household host for multi-seat co-op matches'); return;
+                }
+                const difficulty = message.difficulty ?? 'standard';
+                if (difficulty !== 'standard' && difficulty !== 'moderate' && difficulty !== 'hard') {
+                  error('Invalid co-op difficulty'); return;
+                }
+                const seed = message.seed;
+                if (seed !== undefined && (!Number.isInteger(seed) || seed < 1 || seed > MAX_MAP_SEED)) {
+                  error('Invalid map seed'); return;
+                }
+                const check = validateBattleAccount(message.account);
+                if (!check.ok) {
+                  error(`Invalid co-op battle account: ${check.errors[0]}`); return;
+                }
+                match.restartCampaign(message.account as BattleAccountSpec, difficulty as CampaignDifficulty, seed);
+                liveMind?.resetMatch();
+                updateLiveActivity();
+                broadcast(match.snapshot());
+                save();
+              } else if (message.type === 'restart-campaign' && player !== 1) {
+                error('Only Player 1 (host) can launch a shared co-op match');
               }
             } catch (cause) { error(cause instanceof LaunchError ? cause.message : 'Invalid match message'); }
           });

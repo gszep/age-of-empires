@@ -13,6 +13,7 @@ describe('playable historical co-op campaign picker', () => {
   it('lists Hastings (1066) and Windsor (1216) with objectives and briefing beats, with zero innerHTML', () => {
     const campaigns = listPlayableCampaigns();
     expect(campaigns.map(c => [c.id, c.account.map, c.layoutLabel])).toEqual([
+      ['arabia-coop-3v2', 'arabia', '3v2 Co-Op'],
       ['senlac-1066', 'senlac', '2v1 Co-Op'],
       ['windsor-1216', 'windsor', '2v2 Co-Op'],
       ['windsor-1216-grand-siege', 'windsor', '2v3 Co-Op'],

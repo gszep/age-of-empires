@@ -9,7 +9,7 @@ describe('headless historical campaign CLI', () => {
     const list = runCampaignCli(['--list']);
     expect(list.exitCode).toBe(0);
     expect(list.payload.accounts.map((a: { id: string }) => a.id)).toEqual([
-      'hastings-1066', 'windsor-1216', 'windsor-1216-grand-siege',
+      'arabia-coop-3v2', 'hastings-1066', 'windsor-1216', 'windsor-1216-grand-siege',
     ]);
 
     const dir = mkdtempSync(join(tmpdir(), 'oel-campaign-cli-'));

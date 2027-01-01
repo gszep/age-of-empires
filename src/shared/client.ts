@@ -252,7 +252,7 @@ export class SharedClient {
         socket.onmessage = event => {
           const message = JSON.parse(event.data) as HostMessage;
           if (message.type === 'snapshot') {
-            try { assertSeatInvariant(message.state, true); }
+            try { assertSeatInvariant(message.state, false); }
             catch { this.onNotice?.('Invalid seat reference in snapshot'); socket.close(); return; }
             if (!validGameMode(message.state.mode)) { this.onNotice?.('Invalid game mode in snapshot'); socket.close(); return; }
             if (!validPopulationLimit(message.state.populationLimit)) { this.onNotice?.('Invalid population limit in snapshot'); socket.close(); return; }

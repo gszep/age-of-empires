@@ -517,3 +517,49 @@ export const WINDSOR_1216_GRAND_SIEGE_ACCOUNT: BattleAccountSpec = {
     'Eliminate the eastern siege camps before their combined economy overwhelms the garrison.',
   ],
 };
+
+export const ARABIA_COOP_3V2_ACCOUNT: BattleAccountSpec = {
+  id: 'arabia-coop-3v2',
+  title: 'Arabia Frontier (3v2 Co-Op)',
+  year: 1216,
+  summary: 'Two allied humans (Ysgramor + Artemis) with one allied AI commander face two enemy AI powers on open Arabia.',
+  map: 'arabia',
+  defaultSeed: 325,
+  sides: [
+    {
+      team: 1,
+      name: 'Allied Coalition',
+      seats: [
+        { id: 1, civ: 'britons', startingAge: 0 },
+        { id: 2, civ: 'incas', startingAge: 0 },
+        { id: 3, civ: 'britons', startingAge: 0 },
+      ],
+    },
+    {
+      team: 2,
+      name: 'Rival Coalition',
+      seats: [
+        { id: 4, civ: 'britons', startingAge: 0 },
+        { id: 5, civ: 'incas', startingAge: 0 },
+      ],
+    },
+  ],
+  objectives: [
+    {
+      id: 'defeat-rival-coalition', kind: 'primary', type: 'conquest',
+      title: 'Defeat Both Enemy Powers',
+      description: 'Coordinate with your human ally and allied AI commander to eliminate Seats 4 and 5.',
+    },
+    {
+      id: 'preserve-allied-tcs', kind: 'bonus', type: 'preserve-allied-tcs',
+      title: 'Preserve Allied Town Centers',
+      description: 'Keep all three Team 1 Town Centers standing through the match.',
+    },
+  ],
+  briefingBeats: [
+    'Full 5-seat (3v2) Arabia skirmish playable solo or across two machines (Ysgramor Seat 1 + Artemis Seat 2).',
+    'Team 1 unites two human commanders (Britons + Inca) with an allied AI partner on Seat 3.',
+    'Use Enter / Shift+Enter for All & Team chat, allied flares, and F7 Market tribute to coordinate.',
+    'Defeat both enemy AI powers on Team 2 (Seats 4 and 5) to claim shared team victory.',
+  ],
+};

@@ -6,6 +6,7 @@
 import { assignTeamRoles, coopAiCommands, type CoopAiRole } from '../sim/ai-roles';
 import { occupiedSeats, playerFor } from '../sim/army-teams';
 import {
+  ARABIA_COOP_3V2_ACCOUNT,
   compileBattleAccountToGame,
   HASTINGS_1066_ACCOUNT,
   WINDSOR_1216_ACCOUNT,
@@ -46,6 +47,7 @@ export interface LaunchedCampaign {
 }
 
 const CAMPAIGN_ENTRIES: readonly PlayableCampaignEntry[] = [
+  { id: 'arabia-coop-3v2', account: ARABIA_COOP_3V2_ACCOUNT, layoutLabel: '3v2 Co-Op' },
   { id: 'senlac-1066', scenarioId: 'senlac-1066', account: HASTINGS_1066_ACCOUNT, layoutLabel: '2v1 Co-Op' },
   { id: 'windsor-1216', scenarioId: 'windsor-1216', account: WINDSOR_1216_ACCOUNT, layoutLabel: '2v2 Co-Op' },
   { id: 'windsor-1216-grand-siege', scenarioId: 'windsor-1216', account: WINDSOR_1216_GRAND_SIEGE_ACCOUNT, layoutLabel: '2v3 Co-Op' },
@@ -143,7 +145,7 @@ export class CampaignPickerPanel {
 
     const title = document.createElement('h3');
     title.id = 'campaign-picker-title';
-    title.textContent = 'Historical Co-Op Campaigns';
+    title.textContent = 'Co-Op Campaigns & 3v2 / 2v3 Battles';
 
     this.cardsEl = document.createElement('div');
     this.cardsEl.className = 'setup-card-grid';
@@ -242,7 +244,9 @@ export class CampaignPickerPanel {
   }
 
   private render(): void {
-    const playable = this.enabled && !this.shared;
+    // In shared household mode, Player 1 (host, enabled=true) can launch any
+    // 2v1/2v2/2v3/3v2 co-op scenario for both machines; Player 2 (guest) sees it disabled.
+    const playable = this.enabled;
     this.cardsEl.replaceChildren();
     for (const entry of this.entries) {
       const btn = document.createElement('button');
@@ -321,8 +325,9 @@ export class CampaignPickerPanel {
 
     this.launchBtn.disabled = !playable;
     this.importBtn.disabled = !playable;
+    this.launchBtn.textContent = this.shared ? 'Launch Shared Co-Op Match' : 'Launch Historical Co-Op Campaign';
     this.launchBtn.title = playable
-      ? `Launch ${active.account.title} (${this.difficulty})`
-      : 'Historical solo campaigns launch in standalone mode; shared rooms use the lobby.';
+      ? `Launch ${active.account.title} (${this.difficulty})${this.shared ? ' for both shared players' : ''}`
+      : 'Host (Player 1) controls shared co-op match setup.';
   }
 }

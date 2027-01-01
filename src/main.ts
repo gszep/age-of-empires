@@ -909,7 +909,25 @@ function createHud(): Hud {
     },
     onSound: alias => playSound(alias),
     onLaunchCampaign: (entry, difficulty) => {
-      if (shared) { hud.showMessage('Historical solo campaigns launch in standalone mode'); return false; }
+      if (shared) {
+        if (localPlayer !== 1 || shared.spectator) {
+          hud.showMessage('Only Player 1 (host) can launch a shared co-op match');
+          return false;
+        }
+        if (Object.keys(shared.liveSeats).length > 0) {
+          hud.showMessage('Live-agent hosts stay 1v1; use the household host for multi-seat co-op matches');
+          return false;
+        }
+        if (!shared.send({ type: 'restart-campaign', account: entry.account, difficulty, seed: entry.account.defaultSeed })) {
+          hud.showMessage('Disconnected from shared host');
+          return false;
+        }
+        activeCampaign = entry.scenarioId ? { scenarioId: entry.scenarioId, roles: new Map() } : undefined;
+        hud.toggleMenu(false);
+        startScreen.close();
+        hud.showMessage(`Launching shared ${entry.account.title} (${difficulty})…`);
+        return true;
+      }
       try {
         const launched = launchBattleAccount(entry.account, { difficulty, rules, scenarioId: entry.scenarioId });
         replay = undefined;

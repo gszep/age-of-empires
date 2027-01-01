@@ -15,8 +15,10 @@ import { entitiesWithGarrison } from '../sim/garrison';
 import type { GameState } from '../sim/types';
 import { ARABIA_ADDED_TERRAINS, FALLBACK_RULES } from '../sim/data';
 import { sharedMatchPlugin } from './server';
+import { SharedMatch } from './match';
 import { SHARED_CHECKPOINT_VERSION, SHARED_VERSION } from './protocol';
-import { playerFor } from '../sim/army-teams';
+import { occupiedSeats, playerFor, teamOfSeat } from '../sim/army-teams';
+import { ARABIA_COOP_3V2_ACCOUNT } from '../sim/battle-account';
 
 const directories: string[] = [];
 function fixture() {
@@ -418,5 +420,113 @@ describe('in-game chat relay (#318)', () => {
       for (const socket of sockets) { socket.terminate(); }
       await server.close();
     }
+  });
+});
+
+describe('shared multi-seat 3v2 / 2v3 co-op matches', () => {
+  it('lets host Player 1 launch a 5-seat 3v2 co-op match for two humans + 3 AIs, routes team chat/flares, drives AI seats 3-5 only, and survives checkpoint restart', async () => {
+    const { directory, checkpoint } = fixture();
+    const server = await createServer({ root: directory, configFile: false, logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 }, plugins: [sharedMatchPlugin(directory, checkpoint)] });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    const sockets: WebSocket[] = [];
+    const connect = async (player: 1 | 2) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}/__match/socket?player=${player}`);
+      sockets.push(socket);
+      const packets = new EventEmitter();
+      socket.on('message', bytes => {
+        const packet = JSON.parse(bytes.toString());
+        packets.emit(packet.type, packet);
+      });
+      await once(socket, 'open', { signal: AbortSignal.timeout(10_000) });
+      const request = async (message: object, response: string) => {
+        const next = once(packets, response, { signal: AbortSignal.timeout(10_000) });
+        socket.send(JSON.stringify(message));
+        return (await next)[0] as Record<string, unknown>;
+      };
+      return { socket, packets, request };
+    };
+    try {
+      const one = await connect(1);
+      const two = await connect(2);
+      await one.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      await two.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+
+      // Guest (Seat 2) cannot launch a co-op match, and invalid battle accounts fail closed.
+      const guestErr = await two.request({ type: 'restart-campaign', account: ARABIA_COOP_3V2_ACCOUNT, difficulty: 'standard' }, 'error');
+      expect(guestErr.reason).toContain('Only Player 1');
+      const badErr = await one.request({ type: 'restart-campaign', account: { id: 'bad' }, difficulty: 'standard' }, 'error');
+      expect(badErr.reason).toContain('Invalid co-op battle account');
+
+      // Host launches 5-seat 3v2 (Team 1: seats 1, 2, 3; Team 2: seats 4, 5).
+      const snapOneP = once(one.packets, 'snapshot', { signal: AbortSignal.timeout(15_000) });
+      const snapTwoP = once(two.packets, 'snapshot', { signal: AbortSignal.timeout(15_000) });
+      one.socket.send(JSON.stringify({ type: 'restart-campaign', account: ARABIA_COOP_3V2_ACCOUNT, difficulty: 'standard' }));
+      const snapOne = (await snapOneP)[0] as { state: GameState };
+      const snapTwo = (await snapTwoP)[0] as { state: GameState };
+      expect(occupiedSeats(snapOne.state)).toEqual([1, 2, 3, 4, 5]);
+      expect(occupiedSeats(snapTwo.state)).toEqual([1, 2, 3, 4, 5]);
+      expect([1, 2, 3].map(s => teamOfSeat(snapOne.state, s as 1 | 2 | 3))).toEqual([1, 1, 1]);
+      expect([4, 5].map(s => teamOfSeat(snapOne.state, s as 4 | 5))).toEqual([2, 2]);
+      expect(playerFor(snapOne.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(snapOne.state, 2).autoReseedFarms).toBe(true);
+
+      // Team chat and allied flares both deliver between Seat 1 and Seat 2.
+      const teamChatTwo = once(two.packets, 'chat', { signal: AbortSignal.timeout(10_000) });
+      one.socket.send(JSON.stringify({ type: 'chat', audience: 'team', text: 'pushing west with seat 3' }));
+      expect(((await teamChatTwo)[0] as { chat: unknown }).chat)
+        .toEqual({ from: 1, audience: 'team', text: 'pushing west with seat 3' });
+
+      const flareTwo = once(two.packets, 'flare', { signal: AbortSignal.timeout(10_000) });
+      one.socket.send(JSON.stringify({ type: 'flare', x: 12.5, y: 18.5 }));
+      expect((await flareTwo)[0]).toMatchObject({ type: 'flare', player: 1, x: 12.5, y: 18.5 });
+
+      // Disconnect both sockets to flush checkpoint, then verify reload restores all 5 seats cleanly.
+      one.socket.close();
+      two.socket.close();
+      await Promise.all([once(one.socket, 'close'), once(two.socket, 'close')]);
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      await server.close();
+    }
+
+    // Reopen server from saved 5-seat checkpoint and confirm seats 1..5 survive intact.
+    const restarted = await createServer({ root: directory, configFile: false, logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 }, plugins: [sharedMatchPlugin(directory, checkpoint)] });
+    await restarted.listen();
+    const addr2 = restarted.httpServer!.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('missing restarted address');
+    const rejoin = new WebSocket(`ws://127.0.0.1:${addr2.port}/__match/socket?player=1`);
+    try {
+      const packets = new EventEmitter();
+      rejoin.on('message', bytes => { const p = JSON.parse(bytes.toString()); packets.emit(p.type, p); });
+      await once(rejoin, 'open', { signal: AbortSignal.timeout(10_000) });
+      const snapP = once(packets, 'snapshot', { signal: AbortSignal.timeout(10_000) });
+      rejoin.send(JSON.stringify({ type: 'join', version: SHARED_VERSION }));
+      const restored = ((await snapP)[0] as { state: GameState }).state;
+      expect(occupiedSeats(restored)).toEqual([1, 2, 3, 4, 5]);
+    } finally {
+      rejoin.terminate();
+      await restarted.close();
+    }
+
+    // Directly prove SharedMatch.advance() drives AI on seats 3, 4, 5 and never steals human seats 1 or 2.
+    const match = new SharedMatch(createGame(7, FALLBACK_RULES));
+    match.humanTwo = true;
+    match.restartCampaign(ARABIA_COOP_3V2_ACCOUNT, 'standard', 325);
+    const acted = new Set<number>();
+    for (let i = 0; i < 40; i++) {
+      const tick = match.advance();
+      if (tick.type === 'tick') {
+        for (const cmd of tick.commands) acted.add(cmd.player);
+      }
+    }
+    expect(acted.has(1)).toBe(false);
+    expect(acted.has(2)).toBe(false);
+    expect(acted.has(3)).toBe(true);
+    expect(acted.has(4)).toBe(true);
+    expect(acted.has(5)).toBe(true);
   });
 });
