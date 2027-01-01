@@ -105,13 +105,13 @@ describe('technologies', () => {
 
     // And now the same building goes up, for this player only.
     expect(applyCommand(state, {
-      kind: 'build', player: 1, builderIds: builders, building: 'market',
-      target: freeSpot(state, 'market', { x: 12, y: 12 }),
+      kind: 'build', player: 1, builderIds: builders, building: 'blacksmith',
+      target: freeSpot(state, 'blacksmith', { x: 12, y: 12 }),
     }).ok).toBe(true);
     const theirs = applyCommand(state, {
       kind: 'build', player: 2,
       builderIds: state.entities.filter(e => e.owner === 2 && e.kind === 'villager').map(e => e.id),
-      building: 'market', target: freeSpot(state, 'market', { x: 22, y: 12 }),
+      building: 'blacksmith', target: freeSpot(state, 'blacksmith', { x: 22, y: 12 }),
     });
     expect(theirs.ok).toBe(false);
     if (!theirs.ok) expect(theirs.reason).toContain('later age');

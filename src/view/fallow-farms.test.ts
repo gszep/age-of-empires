@@ -45,6 +45,17 @@ function flatBoard(seed = 393): GameState {
   state.terrain.fill(0);
   state.elevation.fill(0);
   state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
+  // A completed Mill per side, clear of every farm offset used below, so farm
+  // placement obeys the real format-19 prerequisite (#405).
+  for (const owner of [1, 2] as const) {
+    const tc = state.entities.find(e => e.owner === owner && e.kind === 'town-center')!;
+    const rules = state.rules.buildings.mill;
+    state.entities.push({
+      id: state.nextId++, kind: 'mill', owner,
+      position: { x: tc.position.x + 5.5, y: tc.position.y - 4.5 },
+      hp: rules.hp, maxHp: rules.hp, radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
+    });
+  }
   state.players[1].wood = 1000;
   state.players[2].wood = 1000;
   updateVisibility(state);

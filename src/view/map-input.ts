@@ -94,6 +94,33 @@ export interface ArmedIntentController {
   escape(): boolean;
 }
 
+export interface BuildModeRightClickBindings {
+  isBuildArmed(): boolean;
+  cancelBuildMode(): void;
+  issueQueuedContextOrder(): void;
+}
+
+/**
+ * Right-click handling on the battlefield canvas while `buildMode` is armed (#406):
+ * - When `buildMode` is NOT armed, returns `false` so normal `contextOrder(point, shiftKey)` runs.
+ * - When `buildMode` IS armed:
+ *   - Always disarms `buildMode` (and any wall drag anchor) so the ghost does
+ *     not stay stuck active and the next left-click cannot place an unwanted building.
+ *   - Without Shift, consumes the press as a pure cancel (`issueQueuedContextOrder`
+ *     is NOT called, preserving the villager's active/queued build plan).
+ *   - With Shift, also dispatches the Shift+right-click queued context order
+ *     behind the Shift-placed foundation(s).
+ */
+export function handleBuildModeRightClick(
+  shiftKey: boolean,
+  bindings: BuildModeRightClickBindings,
+): boolean {
+  if (!bindings.isBuildArmed()) return false;
+  bindings.cancelBuildMode();
+  if (shiftKey) bindings.issueQueuedContextOrder();
+  return true;
+}
+
 /**
  * Coordinate mutually exclusive armed intents — command modes and the flare
  * button (#391 review): only one armed intent ever exists, so the click after

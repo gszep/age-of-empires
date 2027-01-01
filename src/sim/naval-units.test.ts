@@ -175,6 +175,92 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     expect(replacement.amount).toBe(700);
   });
 
+  it('a queued order preempts the return to a swept fishing ground (#406)', () => {
+    const exercise = (legacy: boolean) => {
+      const { state, add } = sea(rules);
+      if (legacy) delete state.orderQueueVersion;
+      const ship = add('fishing-ship', 1, { x: 20.5, y: 11.5 });
+      const ground = (x: number, y: number, amount: number): Entity => {
+        const e: Entity = { id: state.nextId++, kind: 'resource', owner: 0, position: { x, y },
+          radius: 0.4, hp: 1, maxHp: 1, resourceKind: 'food', amount, node: 'fish',
+          activity: 'idle', order: { kind: 'idle' } };
+        state.entities.push(e);
+        return e;
+      };
+      const home = ground(25.5, 15.5, 700);
+      const neighbour = ground(24.5, 16.5, 700);
+      const waypoint = { x: 40.5, y: 20.5 };
+      expect(order(state, ship, home).ok).toBe(true);
+      until(state, () => ship.activity === 'gathering');
+      // A full hold for the dock, and the fishing ground swept away while the
+      // ship is out banking it -- the case the return guard exists for.
+      ship.carrying = { kind: 'food', amount: holdOf(state, ship) };
+      home.amount = 0;
+      expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [ship.id], target: waypoint, queue: true }).ok).toBe(true);
+      for (let i = 0; i < 4000 && !(ship.order.kind === 'idle' && ship.orderQueue === undefined); i++) stepGame(state);
+      return { state, ship, home, neighbour, waypoint };
+    };
+
+    // Current rules: once the load is banked the ship keeps its own plan and
+    // ends at the queued waypoint; the neighbouring ground is never visited.
+    const current = exercise(false);
+    expect(current.ship.orderQueue).toBeUndefined();
+    expect(Math.hypot(current.ship.position.x - current.waypoint.x, current.ship.position.y - current.waypoint.y)).toBeLessThan(0.5);
+    expect(current.neighbour.amount).toBe(700);
+    expect(current.home.amount).toBe(0);
+
+    // Legacy rules: the ship first sails back to where its fish were, and the
+    // ordinary visible-target search picks up the neighbour instead.
+    const legacy = exercise(true);
+    expect(legacy.neighbour.amount).toBeLessThan(700);
+    expect(Math.hypot(legacy.ship.position.x - legacy.waypoint.x, legacy.ship.position.y - legacy.waypoint.y)).toBeGreaterThan(1);
+  });
+
+  it('a queued plan preempts the fish-trap fisher assignment when the trap completes (#406)', () => {
+    const exercise = (legacy: boolean) => {
+      const { state, add } = sea(rules);
+      if (legacy) delete state.orderQueueVersion;
+      const ship = add('fishing-ship', 1, { x: 20.5, y: 11.5 });
+      const ground: Entity = { id: state.nextId++, kind: 'resource', owner: 0, position: { x: 25.5, y: 15.5 },
+        radius: 0.4, hp: 1, maxHp: 1, resourceKind: 'food', amount: 3, node: 'fish',
+        activity: 'idle', order: { kind: 'idle' } };
+      state.entities.push(ground);
+      const target = { x: 21.5, y: 11.5 };
+      const waypoint = { x: 40.5, y: 20.5 };
+      expect(order(state, ship, ground).ok).toBe(true);
+      until(state, () => ship.activity === 'gathering');
+      // Shift-place the trap behind the catch, then queue a waypoint behind that.
+      expect(applyCommand(state, { kind: 'build', player: 1, builderIds: [ship.id], building: 'fish-trap', target, queue: true }).ok).toBe(true);
+      expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [ship.id], target: waypoint, queue: true }).ok).toBe(true);
+      const trap = state.entities.find(e => e.kind === 'fish-trap')!;
+      if (!legacy) {
+        expect(ship.orderQueue).toEqual([
+          { target, targetId: trap.id, build: true },
+          { target: waypoint, targetId: undefined },
+        ]);
+      }
+      for (let i = 0; i < 8000 && !(ship.order.kind === 'idle' && ship.orderQueue === undefined); i++) stepGame(state);
+      return { state, ship, trap, waypoint };
+    };
+
+    // Current rules: the spent ground banks and releases the ship onto the
+    // queued trap, and the finished trap never farms it out: the ship keeps
+    // walking its plan and ends at the waypoint with the trap untouched.
+    const current = exercise(false);
+    const trapAmount = rules.buildings['fish-trap'].fishTrapAmount!;
+    expect(current.trap.buildProgress).toBeUndefined();
+    expect(current.trap.amount).toBe(trapAmount);
+    expect(current.ship.orderQueue).toBeUndefined();
+    expect(Math.hypot(current.ship.position.x - current.waypoint.x, current.ship.position.y - current.waypoint.y)).toBeLessThan(0.5);
+
+    // Legacy rules: the completing ship is assigned to gather the trap it
+    // just built, and the queued waypoint stays stuck behind that work.
+    const legacy = exercise(true);
+    expect(legacy.trap.buildProgress).toBeUndefined();
+    expect(legacy.trap.amount).toBeLessThan(trapAmount);
+    expect(Math.hypot(legacy.ship.position.x - legacy.waypoint.x, legacy.ship.position.y - legacy.waypoint.y)).toBeGreaterThan(1);
+  });
+
   it('boards only twenty passengers from a group order and never boards enemy units', () => {
     const { state, add } = sea(rules);
     state.players[1].age = 0; // base hold; owned Castle/Imperial bonuses increase it

@@ -1129,8 +1129,10 @@ function updateFarmView(
     if (view.patch) view.group.add(view.patch);
   }
   if (!view.patch) return;
+  // The patch vertices already carry the absolute terrain heights; anchor the
+  // local geometry at its world origin without adding a centre lift again.
   const iso = worldToIso(entity.position.x - entity.radius, entity.position.y - entity.radius);
-  view.patch.position.set(iso.x, iso.y + interpolatedElevationAt(state, entity.position.x, entity.position.y) * ELEVATION_PIXELS, 0);
+  view.patch.position.set(iso.x, iso.y, 0);
   // Sit below live/building farms (200) and ground fog (900) so neighbouring
   // crops cleanly overlap a spent border and explored fog dims fallow soil.
   view.patch.renderOrder = groundLayerOrder(fallow ? 190 : 200, isoDepth(entity.position.x, entity.position.y));

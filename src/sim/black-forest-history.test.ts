@@ -29,14 +29,24 @@ const frozen = {
 function v14Hash(state: ReturnType<typeof createGame>) {
   // The archived v14 games predate the attack-motion marker; never
   // regenerate their hashes for a change unrelated to map generation.
+  // The same holds for every marker newer than the archived format,
+  // including v19's orderQueue preemption (#406).
+  expect(state.controlFeelVersion).toBe(1);
+  expect(state.solidResourceVersion).toBe(1);
   expect(state.attackMotionVersion).toBe(1);
   expect(state.movingSeparationVersion).toBe(2);
   expect(state.boardingSeparationVersion).toBe(1);
   expect(state.meleeSpacingVersion).toBe(1);
+  expect(state.orderQueueVersion).toBe(1);
+  expect(state.buildingPrereqVersion).toBe(1);
+  delete state.controlFeelVersion;
+  delete state.solidResourceVersion;
   delete state.attackMotionVersion;
   delete state.movingSeparationVersion;
   delete state.boardingSeparationVersion;
   delete state.meleeSpacingVersion;
+  delete state.orderQueueVersion;
+  delete state.buildingPrereqVersion;
   return checksumState(state);
 }
 it.each(Object.keys(frozen) as (keyof typeof frozen)[])('freezes generation0–3 of %s', map => {

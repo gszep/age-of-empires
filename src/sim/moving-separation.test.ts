@@ -61,6 +61,8 @@ it.each(['legacy', 'individual', 'group', 'nearby', 'gap', 'crossing'])(
   'six stacked men-at-arms: %s orders across twenty tiles', scenario => {
     const { state, units } = lane(scenario === 'crossing' ? 12 : 6);
     if (scenario === 'legacy') {
+      delete state.controlFeelVersion;
+      delete state.solidResourceVersion;
       delete state.movingSeparationVersion;
       delete state.boardingSeparationVersion;
       delete state.meleeSpacingVersion;

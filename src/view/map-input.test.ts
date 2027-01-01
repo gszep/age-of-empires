@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createArmedIntentController, minimapCanvasPoint, minimapOrderTarget, wireMinimapPointer } from './map-input';
+import { createArmedIntentController, handleBuildModeRightClick, minimapCanvasPoint, minimapOrderTarget, wireMinimapPointer } from './map-input';
 import { Minimap } from './minimap';
 import { createGame } from '../sim/game';
 
@@ -311,5 +311,42 @@ describe('mutually exclusive armed intents (#391 review)', () => {
     state.setFlare(true);
     state.controller.clear(true);
     expect(state.snapshot().flareArmed).toBe(false);
+  });
+});
+
+describe('right-click while buildMode is armed (#406)', () => {
+  it('cancels buildMode without issuing a context order on plain right-click', () => {
+    let buildMode: string | undefined = 'house';
+    let wallStart: { x: number; y: number } | undefined = { x: 4, y: 5 };
+    const queuedOrder = vi.fn();
+
+    const handled = handleBuildModeRightClick(false, {
+      isBuildArmed: () => buildMode !== undefined,
+      cancelBuildMode: () => { buildMode = undefined; wallStart = undefined; },
+      issueQueuedContextOrder: queuedOrder,
+    });
+
+    expect(handled).toBe(true);
+    expect(buildMode).toBeUndefined();
+    expect(wallStart).toBeUndefined();
+    expect(queuedOrder).not.toHaveBeenCalled();
+  });
+
+  it('disarms buildMode AND dispatches the queued context order on Shift+right-click, then yields when unarmed', () => {
+    let buildMode: string | undefined = 'house';
+    const queuedOrder = vi.fn();
+    const bindings = {
+      isBuildArmed: () => buildMode !== undefined,
+      cancelBuildMode: () => { buildMode = undefined; },
+      issueQueuedContextOrder: queuedOrder,
+    };
+
+    expect(handleBuildModeRightClick(true, bindings)).toBe(true);
+    expect(buildMode).toBeUndefined();
+    expect(queuedOrder).toHaveBeenCalledTimes(1);
+
+    // Next right-click sees buildMode disarmed and falls through to normal contextOrder
+    expect(handleBuildModeRightClick(false, bindings)).toBe(false);
+    expect(queuedOrder).toHaveBeenCalledTimes(1);
   });
 });

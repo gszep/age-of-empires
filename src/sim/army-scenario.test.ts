@@ -323,7 +323,7 @@ describe('army match scenario (#374 first slice)', () => {
     assertSeatInvariant(state);
   });
 
-  it.each([14, 15, 16, 17, 18] as const)('checks v%s replay seat references before accepting the command stream', version => {
+  it.each([14, 15, 16, 17, 18, 19] as const)('checks v%s replay seat references before accepting the command stream', version => {
     const start = { version, seed: 42, civilizations: { 1: 'open', 2: 'open' } };
     const state = createReplayGame(start);
     assertSeatInvariant(state);
@@ -331,6 +331,9 @@ describe('army match scenario (#374 first slice)', () => {
     expect(state.movingSeparationVersion).toBe(version === 16 ? 1 : version >= 17 ? 2 : undefined);
     expect(state.boardingSeparationVersion).toBe(version >= 18 ? 1 : undefined);
     expect(state.meleeSpacingVersion).toBe(version >= 18 ? 1 : undefined);
+    expect(state.orderQueueVersion).toBe(version >= 19 ? 1 : undefined);
+    expect(state.controlFeelVersion).toBe(version >= 19 ? 1 : undefined);
+    expect(state.solidResourceVersion).toBe(version >= 19 ? 1 : undefined);
     expect(() => createReplayGame({ ...start, commands: [
       { tick: 0, command: { kind: 'stop', player: 3, entityIds: [1] } },
     ] })).toThrow('Invalid seat reference: replay command');

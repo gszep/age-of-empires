@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, TICK_SECONDS } from './data';
 import { checksumState } from './checksum';
-import { applyCommand, computeDamage, createGame, placementLegal, notYetUpgradedInto, stepGame, unitRulesFor } from './game';
-import type { Entity } from './types';
+import { applyCommand, computeDamage, createGame, planContextCommand, placementLegal, notYetUpgradedInto, stepGame, unitRulesFor } from './game';
+import type { BuildingKind, Entity, GameState } from './types';
 import { importedRules, run, inFeudal, villagerOf, parkScouts, freeSpot } from './test-helpers/economy';
 
 
@@ -289,6 +289,18 @@ describe('the stable', () => {
     inFeudal(state);
     state.players[1].wood = 1000;
     state.players[1].food = 1000;
+    // Stable requires a completed Barracks (#405).
+    state.entities.push({
+      id: state.nextId++,
+      kind: 'barracks',
+      owner: 1,
+      position: { x: 4, y: 4 },
+      hp: state.rules.buildings.barracks.hp,
+      maxHp: state.rules.buildings.barracks.hp,
+      radius: state.rules.buildings.barracks.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    });
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     let target: { x: number; y: number } | undefined;
     for (let step = 0; step < 12 && !target; step += 0.5) {
@@ -605,5 +617,139 @@ describe('a tower has a minimum range, and Murder Holes takes it away', () => {
     expect(holes.effects.some(e => e.unit === 'watch-tower' && e.attribute === 'minRange'
       && e.operation === 'set' && e.amount === 0)).toBe(true);
     expect(towerAndVictim(true)).toBeGreaterThan(0);
+  });
+});
+
+describe('directing defensive fire by right-click (#419)', () => {
+  /** A completed shooting building of `kind`, with the scouts parked so a
+   * test about what it shoots stays about the order, not the acquisition.
+   * Staged directly: the DAT gates guard towers and keeps behind their
+   * upgrade lines, and this suite tests aiming, not construction. */
+  const towerAt = (state: GameState, kind: BuildingKind): Entity => {
+    const age = state.rules.buildings[kind].age ?? 0;
+    if (age) state.players[1].age = Math.max(state.players[1].age, age);
+    const rules = state.rules.buildings[kind];
+    const builder = villagerOf(state);
+    const tower: Entity = { id: state.nextId++, kind, owner: 1,
+      position: freeSpot(state, kind, builder.position), hp: rules.hp, maxHp: rules.hp,
+      radius: rules.radius, activity: 'idle', order: { kind: 'idle' } };
+    state.entities.push(tower);
+    parkScouts(state);
+    return tower;
+  };
+
+  /** The exact chain `contextOrder` runs: the shared right-click plan, then
+   * the applied command. */
+  const aimsFire = (state: GameState, tower: Entity, target: Entity) => {
+    const command = planContextCommand(state, 1, [tower], { ...target.position }, target);
+    expect(command?.kind).toBe('order');
+    expect(command && 'targetId' in command && command.targetId).toBe(target.id);
+    expect(applyCommand(state, command!)).toEqual({ ok: true });
+    expect(tower.order).toEqual({ kind: 'attack', targetId: target.id });
+  };
+
+  it.skipIf(!importedRules)('directs every tier of tower and the castle onto a clicked unit before its own choice', () => {
+    for (const kind of ['watch-tower', 'guard-tower', 'keep', 'bombard-tower', 'castle'] as BuildingKind[]) {
+      if (!importedRules!.buildings[kind]?.attack) { expect(kind, 'present with an attack').toBe(kind); continue; }
+      const state = createGame(419, importedRules);
+      const tower = towerAt(state, kind);
+      const enemies = state.entities.filter(e => e.owner === 2 && e.kind === 'villager');
+      const near = enemies[0], far = enemies[1];
+      near.position = { x: tower.position.x + 1, y: tower.position.y };
+      far.position = { x: tower.position.x + 5, y: tower.position.y };
+      const nearHp = near.hp, farHp = far.hp;
+      aimsFire(state, tower, far);
+      run(state, 100);
+      // The click directs the fire: the ordered, farther villager is hit while
+      // the tower's own nearer choice is left standing.
+      expect(far.hp, kind).toBeLessThan(farHp);
+      expect(near.hp, kind).toBe(nearHp);
+    }
+  });
+
+  it('aims a watch tower at a clicked enemy building and keeps shooting it', () => {
+    const state = createGame(420);
+    inFeudal(state);
+    const tower = towerAt(state, 'watch-tower');
+    const enemyTc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+    enemyTc.position = { x: tower.position.x + 4, y: tower.position.y };
+    for (const unit of state.entities.filter(e => e.owner === 2 && e.kind === 'villager')) {
+      unit.position = { x: state.width - 1, y: 1 };
+    }
+    const before = enemyTc.hp;
+    aimsFire(state, tower, enemyTc);
+    run(state, 200);
+    expect(enemyTc.hp).toBeLessThan(before);
+  });
+
+  it('takes a shift-clicked enemy as the aim at once, with no waypoint parked', () => {
+    const state = createGame(421);
+    inFeudal(state);
+    const tower = towerAt(state, 'watch-tower');
+    const enemies = state.entities.filter(e => e.owner === 2 && e.kind === 'villager');
+    const near = enemies[0], far = enemies[1];
+    near.position = { x: tower.position.x + 1, y: tower.position.y };
+    far.position = { x: tower.position.x + 4, y: tower.position.y };
+    aimsFire(state, tower, near);
+
+    // The right-click planner never attaches the queue flag to a defensive
+    // building -- a tower cannot run waypoints -- so the shift-click is the
+    // same aim-now order, in this format and in legacy ones alike.
+    const command = planContextCommand(state, 1, [tower], { ...far.position }, far, true);
+    expect(command?.kind).toBe('order');
+    expect(command && 'queue' in command ? command.queue : undefined).toBeUndefined();
+    expect(applyCommand(state, command!)).toEqual({ ok: true });
+    expect(tower.order).toEqual({ kind: 'attack', targetId: far.id });
+    expect(tower.orderQueue).toBeUndefined();
+    const nearHp = near.hp, farHp = far.hp;
+    run(state, 100);
+    expect(far.hp).toBeLessThan(farHp);
+    expect(near.hp).toBe(nearHp);
+  });
+
+  it('keeps that direct aim for a protocol shift-click onto a legacy recording', () => {
+    const state = createGame(422);
+    inFeudal(state);
+    delete (state as { controlFeelVersion?: 1 }).controlFeelVersion;
+    const tower = towerAt(state, 'watch-tower');
+    const enemies = state.entities.filter(e => e.owner === 2 && e.kind === 'villager');
+    const near = enemies[0], far = enemies[1];
+    near.position = { x: tower.position.x + 1, y: tower.position.y };
+    far.position = { x: tower.position.x + 4, y: tower.position.y };
+    aimsFire(state, tower, near);
+
+    // A protocol client may send the queue flag itself; pre-v19 it queued the
+    // click behind the running order, which the recording replays as played.
+    applyCommand(state, { kind: 'order', player: 1, entityIds: [tower.id], target: far.position, targetId: far.id, queue: true });
+    expect(tower.order).toEqual({ kind: 'attack', targetId: near.id });
+    expect(tower.orderQueue).toEqual([{ target: far.position, targetId: far.id }]);
+  });
+
+  it('right-clicking ground or a friendly resource keeps a producer rally and releases a bare tower', () => {
+    const state = createGame(423);
+    inFeudal(state);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    // Ground with a town center selected: a rally, not an order.
+    const groundCommand = planContextCommand(state, 1, [tc], { x: tc.position.x + 8, y: tc.position.y });
+    expect(groundCommand?.kind).toBe('rally');
+    expect(applyCommand(state, groundCommand!)).toEqual({ ok: true });
+    expect(tc.rally).toEqual({ target: { x: tc.position.x + 8, y: tc.position.y } });
+
+    // A friendly (or wild) food animal snaps the rally onto it, as before.
+    const herd = state.entities.find(e => e.kind === 'sheep' && !e.dead)
+      ?? state.entities.find(e => e.kind === 'resource' && e.resourceKind === 'food')!;
+    const rallyCommand = planContextCommand(state, 1, [tc], { ...herd.position }, herd);
+    expect(rallyCommand?.kind).toBe('rally');
+    expect(rallyCommand && 'targetId' in rallyCommand ? rallyCommand.targetId : undefined).toBe(herd.id);
+    expect(applyCommand(state, rallyCommand!)).toEqual({ ok: true });
+    expect(tc.rally?.targetId).toBe(herd.id);
+
+    // A bare watch tower releases to its own judgement on ground, as before.
+    const tower = towerAt(state, 'watch-tower');
+    aimsFire(state, tower, state.entities.find(e => e.owner === 2 && e.kind === 'villager')!);
+    const release = planContextCommand(state, 1, [tower], { x: 1, y: 1 });
+    expect(release?.kind).toBe('order');
+    expect(applyCommand(state, release!)).toEqual({ ok: true });
+    expect(tower.order).toEqual({ kind: 'idle' });
   });
 });

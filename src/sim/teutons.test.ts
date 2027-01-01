@@ -49,6 +49,7 @@ function research(s: GameState, home: Entity, tech: string) {
 describe.skipIf(!imported?.civilizations?.teutons)('owned Teutonic gameplay', () => {
   it('pays36 wood for a farm and grants eligible free research once without charging its residual DAT price', () => {
     const s = arena(), worker = unit(s, 'villager', 1, 39, 40);
+    building(s, 'mill', 1, 30, 40);
     const wood = s.players[1].wood;
     expect(applyCommand(s, { kind: 'build', player: 1, builderIds: [worker.id], building: 'farm', target: { x: 40.5, y: 40.5 } }).ok).toBe(true);
     expect(wood - s.players[1].wood).toBe(36);

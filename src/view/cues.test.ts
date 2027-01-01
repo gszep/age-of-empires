@@ -11,6 +11,18 @@ const run = (state: GameState, ticks: number) => {
 };
 const seconds = (state: GameState) => state.tick * 0.05;
 
+function addMill(state: GameState, owner: 1 | 2 = 1): Entity {
+  const mill = state.entities.find(e => !e.dead && e.owner === owner && e.kind === 'mill' && e.buildProgress === undefined);
+  if (mill) return mill;
+  const rules = state.rules.buildings.mill;
+  const entity: Entity = {
+    id: state.nextId++, kind: 'mill', owner, position: { x: 2, y: 2 },
+    hp: rules.hp, maxHp: rules.hp, radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
+  };
+  state.entities.push(entity);
+  return entity;
+}
+
 const AUDIO_PATH = 'public/imported/aoe2/audio/manifest.json';
 const importedAudio: { audio: Record<string, unknown> } | undefined = existsSync(AUDIO_PATH)
   ? JSON.parse(readFileSync(AUDIO_PATH, 'utf8')) as { audio: Record<string, unknown> }
@@ -163,6 +175,7 @@ describe('feedback cues', () => {
 
   it('notices a farm running out', () => {
     const state = createGame(57);
+    addMill(state);
     state.players[1].wood = 500;
     const builders = state.entities.filter(e => e.owner === 1 && e.kind === 'villager').map(e => e.id);
     let target: { x: number; y: number } | undefined;
@@ -257,6 +270,7 @@ describe('feedback cues', () => {
     // so announcing the emptying cried about every farm the option exists to
     // stop the player having to think about.
     const state = createGame(57);
+    addMill(state);
     state.players[1].wood = 500;
     const at = { x: 9, y: 12 };
     expect(placementLegal(state, 'farm', at).ok).toBe(true);
@@ -296,6 +310,9 @@ describe('feedback cues', () => {
      */
     const setupBankingWalkFarm = (rules = FALLBACK_RULES, minRadius = 6, maxRadius = 6) => {
       const state = createGame(57, rules);
+      // A completed Mill, so the farm build obeys the real format-19
+      // prerequisite (#405) instead of a rule override.
+      addMill(state);
       state.players[1].wood = 2000;
       state.players[1].food = 2000;
       const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
@@ -466,8 +483,12 @@ describe('feedback cues', () => {
       expect(shortHeard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
     });
 
-    it('still emits farm_depleted if the spent farm expires before a remote farmer banks', () => {
+    it('still emits farm_depleted if the spent farm expires before a remote farmer banks on pre-v19 formats', () => {
       const { state, farm } = setupBankingWalkFarm(FALLBACK_RULES, 7, 9);
+      // Pre-v19 formats had no fallow-plot memory (#410), so an expired corpse
+      // could not re-seed and legitimately alerted farm_depleted.
+      delete state.controlFeelVersion;
+      delete state.solidResourceVersion;
       state.players[1].autoReseedFarms = true;
       state.players[1].wood = 500;
       const emptiedId = farm.id;
@@ -483,6 +504,25 @@ describe('feedback cues', () => {
 
       expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(false);
       expect(heard.filter(c => c === 'farm_depleted')).toEqual(['farm_depleted']);
+    });
+
+    it('reseeds an outer farm cleanly without farm_depleted in v19 (#410/#408)', () => {
+      const { state, farm } = setupBankingWalkFarm(FALLBACK_RULES, 7, 9);
+      state.players[1].autoReseedFarms = true;
+      state.players[1].wood = 500;
+      const emptiedId = farm.id;
+
+      const watcher = createCueWatcher();
+      pollCues(watcher, state, 1, seconds(state));
+
+      const heard: Cue[] = [];
+      for (let i = 0; i < 400; i++) {
+        stepGame(state);
+        heard.push(...pollCues(watcher, state, 1, seconds(state)));
+      }
+
+      expect(state.entities.some(e => e.kind === 'farm' && e.id !== emptiedId && !e.dead)).toBe(true);
+      expect(heard.filter(c => c === 'farm_depleted')).toEqual([]);
     });
   });
 

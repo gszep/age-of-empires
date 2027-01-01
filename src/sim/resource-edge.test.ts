@@ -1,0 +1,863 @@
+/**
+ * Solid resource stand-off (#413): villagers mining or foraging gold, stone
+ * and berries keep every pile's disc clear while approaching, working and
+ * banking, keep disc contact with co-workers while gathering, recover from
+ * saves loaded inside a pile over legal steps, and hand over honestly when a
+ * pile is sealed or spent. Pre-v19 games keep the anchored-gatherer rules.
+ *
+ * Every scene is built from the public simulation alone; nothing here reads
+ * private fixtures. The criteria mirror the black-box acceptance: stand-off
+ * is the sum of radii, pairs are at contact, steps never exceed the tick
+ * budget, and banking is real loads delivered to a drop site.
+ */
+import { expect, it } from 'vitest';
+import { applyCommand, createGame, setLocomotionObserver, stepGame, unitRulesForEntity } from './game';
+import { canonicalSnapshot, checksumState } from './checksum';
+import { buildNavGrid, distance, separateUnits } from './nav';
+import { TICK_SECONDS } from './data';
+import { TERRAIN_WATER } from './mapgen';
+import { isEntityVisible, updateVisibility } from './visibility';
+import { moveSolidGatherer, solidContext, solidSegmentClear, solidWorkLegal, solidWorkSlot } from './resource-edge';
+import { createReplayGame } from './replay';
+import { MATCH_FORMAT_VERSION } from '../protocol/types';
+import type { Entity, GameState, Point } from './types';
+
+const SEED = 2989336821;
+/** Villager 0.2 + pile 0.5: the stand-off the acceptance metric uses. */
+const STAND_OFF = 0.7;
+const CONTACT = 0.4;
+
+interface Scene { state: GameState; workers: Entity[]; piles: Entity[]; camp: Entity }
+
+function miningScene(
+  kind: 'gold' | 'stone' | 'berries',
+  options: { cluster?: boolean; workers?: number; workerAt?: (i: number) => Point; amounts?: number[] } = {},
+): Scene {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  const rules = state.rules.units.villager;
+  const count = options.workers ?? 6;
+  const workers = Array.from({ length: count }, (_, i): Entity => {
+    const at = options.workerAt ? options.workerAt(i) : { x: 29.5, y: 65.25 + i * 0.5 };
+    return { id: state.nextId++, kind: 'villager', owner: 1, hp: rules.hp, maxHp: rules.hp,
+      radius: rules.radius, position: at, order: { kind: 'idle' }, activity: 'idle' } as Entity;
+  });
+  const venue = kind === 'berries' ? 'mill' : 'mining-camp';
+  const building = state.rules.buildings[venue];
+  const camp = { ...workers[0]!, id: state.nextId++, kind: venue, hp: building.hp, maxHp: building.hp,
+    radius: building.radius, position: { x: 28, y: 66 } } as Entity;
+  const offsets = options.cluster ? [[0, 0], [-1, 0], [0, -1], [1, -1]] : [[0, 0]];
+  const piles = offsets.map(([dx, dy], i): Entity =>
+    ({ ...workers[0]!, id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5,
+      amount: options.amounts?.[i] ?? 10000, node: kind,
+      position: { x: 33.5 + dx, y: 66.5 + dy }, resourceKind: kind === 'berries' ? 'food' : kind } as Entity));
+  state.entities.push(camp, ...piles, ...workers);
+  updateVisibility(state);
+  return { state, workers, piles, camp };
+}
+
+it('v19 refuses a melee sidestep into the pile without changing v18 or unrelated walkers', () => {
+  for (const mode of ['legacy', 'miner', 'loaded', 'walker'] as const) {
+    const { state, workers: [worker, ally], piles: [pile] } = miningScene('gold', { workers: 2 });
+    if (mode === 'legacy') delete state.solidResourceVersion;
+    worker.order = mode === 'walker' || mode === 'loaded'
+      ? { kind: 'move', target: { x: 32.79, y: 68 } } : { kind: 'gather', targetId: pile.id };
+    worker.activity = 'moving';
+    if (mode === 'loaded') worker.carrying = { kind: 'gold', node: 'gold', amount: 2 };
+    const start = { x: 32.79, y: 66.46 };
+    worker.position = { x: start.x, y: 66.5 };
+    ally.activity = 'attacking';
+    ally.position = { x: 32.5, y: 66.5 };
+    separateUnits(state, [worker, ally], buildNavGrid(state), [start, { ...ally.position }]);
+    const clearance = distance(worker.position, pile.position);
+    if (mode === 'miner' || mode === 'loaded') expect(clearance).toBeGreaterThanOrEqual(STAND_OFF);
+    else expect(clearance).toBeLessThan(STAND_OFF);
+    expect(distance(start, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
+    expect(ally.position).toEqual({ x: 32.5, y: 66.5 });
+  }
+});
+
+const order = (scene: Scene, target: Entity) => {
+  expect(applyCommand(scene.state, { kind: 'order', player: 1,
+    entityIds: scene.workers.map(w => w.id), target: { ...target.position }, targetId: target.id }).ok).toBe(true);
+};
+
+const stepBudget = (state: GameState, worker: Entity): number =>
+  unitRulesForEntity(state, worker).speed * TICK_SECONDS;
+
+function orderQueueMove(scene: Scene, target: Point) {
+  expect(applyCommand(scene.state, { kind: 'order', player: 1, entityIds: scene.workers.map(w => w.id),
+    target, queue: true }).ok).toBe(true);
+}
+
+it('six villagers mine a clustered bank without clipping piles or each other', () => {
+  const scene = miningScene('gold', { cluster: true });
+  order(scene, scene.piles[0]!);
+  const { state, workers, piles } = scene;
+  const budget = stepBudget(state, workers[0]!);
+  const banked = workers.map(() => 0);
+  let badPile = 0, badPair = 0, mostWorking = 0, peakStep = 0;
+  for (let t = 0; t < 2600; t++) {
+    const before = workers.map(w => ({ ...w.position, load: w.carrying?.amount }));
+    stepGame(state);
+    const working = workers.filter(w => w.activity === 'gathering');
+    mostWorking = Math.max(mostWorking, working.length);
+    for (const [i, w] of workers.entries()) {
+      if (before[i].load && !w.carrying) banked[i]++;
+      peakStep = Math.max(peakStep, distance(before[i], w.position));
+      if (Math.min(...piles.map(p => distance(w.position, p.position))) < STAND_OFF - 1e-7) badPile++;
+      for (const other of w.activity === 'gathering' ? working : []) {
+        if (w.id < other.id && distance(w.position, other.position) < CONTACT - 1e-7) badPair++;
+      }
+    }
+  }
+  expect(badPile).toBe(0);
+  expect(badPair).toBe(0);
+  expect(peakStep).toBeLessThanOrEqual(budget + 1e-7);
+  expect(mostWorking).toBeGreaterThanOrEqual(3);
+  expect(Math.min(...banked)).toBeGreaterThanOrEqual(3);
+});
+
+it('a worker loaded inside a pile recovers outward over attributed, budget-legal steps', () => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers, piles } = scene;
+  const pile = piles[0]!;
+  const initialGold = state.players[1].gold;
+  // The exact centre is the worst case: the escape gradient has no direction.
+  workers[0]!.position = { ...pile.position };
+  order(scene, pile);
+  const budget = stepBudget(state, workers[0]!);
+  const events: { from: Point; to: Point; budget: number }[] = [];
+  const previousObserver = setLocomotionObserver((_, event) => {
+    events.push({ from: { ...event.from }, to: { ...event.to }, budget: event.budget });
+  });
+  const outside = (p: Point) => distance(p, pile.position) >= STAND_OFF - 1e-7;
+  let cleared = 0;
+  try {
+    for (let t = 0; t < 1600; t++) {
+      const before = { ...workers[0]!.position };
+      const eventsBefore = events.length;
+      stepGame(state);
+      const moved = distance(before, workers[0]!.position);
+      expect(moved).toBeLessThanOrEqual(budget + 1e-7);   // no teleport, ever
+      if (moved > 1e-9) {
+        // Every accepted step reports through the existing locomotion audit.
+        const attributed = events.slice(eventsBefore).some(event =>
+          distance(event.from, before) < 1e-9 && distance(event.to, workers[0]!.position) < 1e-9);
+        expect(attributed).toBe(true);
+      }
+      for (const event of events.slice(eventsBefore)) {
+        expect(distance(event.from, event.to)).toBeLessThanOrEqual(event.budget + 1e-9);
+      }
+      if (!cleared && outside(workers[0]!.position)) cleared = t + 1;
+    }
+  } finally { setLocomotionObserver(previousObserver); }
+  expect(cleared).toBeGreaterThan(0);
+  expect(cleared).toBeLessThanOrEqual(60);               // recovery is prompt, not a shuffle
+  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+});
+
+it('a forager whose bush runs out continues on another bush, never a nearer farm', () => {
+  const scene = miningScene('berries', { cluster: true, workers: 1, amounts: [4, 10000, 10000, 10000] });
+  const { state, workers, piles } = scene;
+  const initialFood = state.players[1].food;
+  const farmRules = state.rules.buildings.farm;
+  const farm = { ...workers[0]!, id: state.nextId++, kind: 'farm', owner: 1, hp: farmRules.hp,
+    maxHp: farmRules.hp, radius: farmRules.radius, resourceKind: 'food', amount: 400,
+    position: { x: 31.5, y: 66.5 } } as Entity;
+  state.entities.push(farm);
+  updateVisibility(state);
+  order(scene, piles[0]!);
+  const bushes = new Set(piles.slice(1).map(p => p.id));
+  let retargeted = 0;
+  for (let t = 0; t < 1400; t++) {
+    stepGame(state);
+    if (workers[0]!.order.kind === 'gather' && bushes.has((workers[0]!.order as { targetId: number }).targetId)) {
+      retargeted = t + 1;
+      break;
+    }
+    expect((workers[0]!.order as { targetId?: number }).targetId).not.toBe(farm.id);
+  }
+  expect(retargeted).toBeGreaterThan(0);
+  for (let t = retargeted; t < 1400; t++) stepGame(state);
+  expect(state.players[1].food - initialFood).toBeGreaterThanOrEqual(10);
+});
+
+it('a sealed pile hands the worker to a reachable pile of the same family', () => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
+  const { state, workers, piles } = scene;
+  const sealed = piles[0]!;
+  const initialGold = state.players[1].gold;
+  // A dense ring of stone piles leaves no standable ground within reach.
+  for (let k = 0; k < 12; k++) {
+    const angle = k * Math.PI / 6;
+    state.entities.push({ ...workers[0]!, id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5,
+      amount: 10000, node: 'stone', resourceKind: 'stone',
+      position: { x: sealed.position.x + Math.cos(angle) * 1.15, y: sealed.position.y + Math.sin(angle) * 1.15 } } as Entity);
+  }
+  const reach = { ...workers[0]!, id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5,
+    amount: 10000, node: 'gold', resourceKind: 'gold', position: { x: 31.5, y: 69.5 } } as Entity;
+  state.entities.push(reach);
+  updateVisibility(state);
+  expect(isEntityVisible(state, 1, reach)).toBe(true);
+  expect(solidWorkSlot(state, buildNavGrid(state), workers[0]!, reach, solidContext(state)).standing).toBe(true);
+  order(scene, sealed);
+  let handed = 0;
+  for (let t = 0; t < 1200; t++) {
+    stepGame(state);
+    const targetId = (workers[0]!.order as { targetId?: number }).targetId;
+    if (targetId === reach.id) { handed = t + 1; break; }
+    expect(targetId).toBe(sealed.id);   // it keeps the explicit order until the handover
+  }
+  expect(handed).toBeGreaterThan(0);
+  for (let t = 0; t < 900; t++) stepGame(state);
+  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+});
+
+it('a sealed pile with no alternative parks and keeps the player\'s queued order', () => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
+  const { state, workers, piles } = scene;
+  const sealed = piles[0]!;
+  for (let k = 0; k < 12; k++) {
+    const angle = k * Math.PI / 6;
+    state.entities.push({ ...workers[0]!, id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5,
+      amount: 10000, node: 'stone', resourceKind: 'stone',
+      position: { x: sealed.position.x + Math.cos(angle) * 1.15, y: sealed.position.y + Math.sin(angle) * 1.15 } } as Entity);
+  }
+  updateVisibility(state);
+  order(scene, sealed);
+  const queued = { x: 31.5, y: 68.5 };
+  orderQueueMove(scene, queued);
+  let parked = 0;
+  for (let t = 0; t < 300; t++) {
+    stepGame(state);
+    if (workers[0]!.order.kind === 'idle') parked = t + 1;
+  }
+  expect(parked).toBeGreaterThan(0);                       // it parks honestly
+  for (let t = 0; t < 400; t++) stepGame(state);
+  expect(distance(workers[0]!.position, queued)).toBeLessThan(1.2);
+});
+
+it.each(['blocked', 'expired'] as const)('%s solid targets yield to a queued click before a visible alternative', reason => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
+  const { state, workers, piles } = scene;
+  const target = piles[0]!, worker = workers[0]!;
+  if (reason === 'blocked') for (let k = 0; k < 12; k++) {
+    const angle = k * Math.PI / 6;
+    state.entities.push({ ...target, id: state.nextId++, node: 'stone', resourceKind: 'stone',
+      position: { x: target.position.x + Math.cos(angle) * 1.15,
+        y: target.position.y + Math.sin(angle) * 1.15 } });
+  }
+  const alternative = { ...target, id: state.nextId++, position: { x: 31.5, y: 69.5 } };
+  state.entities.push(alternative);
+  updateVisibility(state);
+  expect(isEntityVisible(state, 1, alternative)).toBe(true);
+  order(scene, target);
+  const queued = { x: 29.5, y: 69.5 };
+  orderQueueMove(scene, queued);
+  worker.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 2 };
+  if (reason === 'expired') target.amount = 0;
+  let sawQueuedMove = false;
+  for (let t = 0; t < 300; t++) {
+    stepGame(state);
+    expect(worker.order.kind === 'gather' && worker.order.targetId === alternative.id).toBe(false);
+    if (worker.order.kind === 'move') {
+      sawQueuedMove = true;
+      expect(worker.order.target).toEqual(queued);
+    }
+  }
+  expect(sawQueuedMove).toBe(true);
+  expect(distance(worker.position, queued)).toBeLessThan(1.2);
+  expect(worker.carrying?.amount).toBe(2); // explicit movement does not destroy the load
+});
+
+it.each([false, true])('banks a partial load from a sealed target before parking, without remote deposit (exhausted: %s)', exhausted => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
+  const { state, workers, piles, camp } = scene;
+  const worker = workers[0]!, target = piles[0]!, beforeGold = state.players[1].gold;
+  for (let k = 0; k < 12; k++) {
+    const angle = k * Math.PI / 6;
+    state.entities.push({ ...target, id: state.nextId++, node: 'stone', resourceKind: 'stone',
+      position: { x: target.position.x + Math.cos(angle) * 1.15,
+        y: target.position.y + Math.sin(angle) * 1.15 } });
+  }
+  updateVisibility(state);
+  order(scene, target);
+  worker.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 2 };
+  if (exhausted) {
+    worker.stuckTicks = 91;
+    worker.pathGoal = { ...target.position };
+  }
+  for (let t = 0; t < 300; t++) {
+    const before = { ...worker.position }, load = worker.carrying?.amount;
+    stepGame(state);
+    expect(distance(before, worker.position)).toBeLessThanOrEqual(stepBudget(state, worker) + 1e-7);
+    if (load && !worker.carrying) expect(distance(worker.position, camp.position))
+      .toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
+  }
+  expect(state.players[1].gold - beforeGold).toBe(2);
+  expect(worker.order.kind).toBe('idle');
+});
+
+it('a trapped partial carrier tries a fresh banking route once, then parks with its cargo', () => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers: [worker], piles: [pile] } = scene;
+  worker.position = { ...pile.position };
+  for (let y = 65; y <= 67; y++) for (let x = 32; x <= 34; x++) {
+    state.terrain[y * state.width + x] = TERRAIN_WATER;
+  }
+  updateVisibility(state);
+  order(scene, pile);
+  worker.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 2 };
+  const gold = state.players[1].gold;
+  let triedReturn = false;
+  for (let t = 0; t < 250; t++) {
+    stepGame(state);
+    if (worker.solidReturnTarget === pile.id && worker.activity === 'carrying') triedReturn = true;
+  }
+  expect(triedReturn).toBe(true);
+  expect(worker.order.kind).toBe('idle');
+  expect(worker.solidReturnTarget).toBeUndefined();
+  expect(worker.carrying?.amount).toBe(2);
+  expect(state.players[1].gold).toBe(gold);
+});
+
+it('shortcuts only clear path segments, never blocked corners or pile discs', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64) };
+  const from = { x: 1.5, y: 1.5 }, to = { x: 4.5, y: 4.5 };
+  expect(solidSegmentClear(grid, from, to, 0.2, [])).toBe(true);
+  expect(solidSegmentClear(grid, { x: 1.5, y: 2.5 }, { x: 2, y: 2 }, 0.2, [])).toBe(true);
+  grid.blocked[1 * 8 + 2] = 1;
+  expect(solidSegmentClear(grid, from, to, 0.2, [])).toBe(false);
+  grid.blocked.fill(0);
+  expect(solidSegmentClear(grid, from, to, 0.2, [{ id: 1, x: 3, y: 3, radius: 0.5 }])).toBe(false);
+  grid.blocked[1 * 8 + 1] = 1;
+  expect(solidSegmentClear(grid, from, { x: 1.5, y: 2.5 }, 0.2, [])).toBe(true);
+  grid.blocked[2 * 8 + 1] = 1;
+  expect(solidSegmentClear(grid, from, { x: 1.5, y: 2.5 }, 0.2, [])).toBe(false);
+});
+
+it('a clear off-grid slot follows the straight legal route instead of tile centres', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64) };
+  const worker = { id: 1, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 1.2, y: 1.7 }, order: { kind: 'idle' } } as Entity;
+  const destination = { x: 5.6, y: 4.1 }, initial = { ...worker.position };
+  let travelled = 0;
+  for (let t = 0; t < 200; t++) {
+    const before = { ...worker.position };
+    moveSolidGatherer(grid, worker, destination, 0.8, { piles: [], units: [worker] });
+    travelled += distance(before, worker.position);
+    expect(distance(before, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
+  }
+  expect(worker.position).toEqual(destination);
+  expect(travelled).toBeCloseTo(distance(initial, destination), 9);
+});
+
+it('a grid pocket accumulates a bounded stall instead of forgetting failure each tick', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64).fill(1) };
+  grid.blocked[1 * 8 + 1] = 0;
+  grid.blocked[5 * 8 + 5] = 0;
+  const worker = { id: 1, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 1.5, y: 1.5 }, order: { kind: 'idle' } } as Entity;
+  for (let t = 0; t < 150; t++) {
+    const before = { ...worker.position };
+    moveSolidGatherer(grid, worker, { x: 5.5, y: 5.5 }, 0.8, { piles: [], units: [worker] });
+    expect(Math.floor(worker.position.x)).toBe(1);
+    expect(Math.floor(worker.position.y)).toBe(1);
+    expect(distance(before, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
+  }
+  expect(worker.stuckTicks).toBeGreaterThan(90);
+});
+
+it('actual final-approach movement cannot cross the two-blocker corner', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64) };
+  grid.blocked[1 * 8 + 2] = 1;
+  grid.blocked[2 * 8 + 1] = 1;
+  const worker = { id: 1, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 1.99, y: 1.99 }, order: { kind: 'idle' } } as Entity;
+  for (let t = 0; t < 160; t++) {
+    const before = { ...worker.position };
+    moveSolidGatherer(grid, worker, { x: 2.5, y: 2.5 }, 0.8, { piles: [], units: [worker] }, 1.2);
+    expect(before.x < 2 && before.y < 2 && worker.position.x >= 2 && worker.position.y >= 2).toBe(false);
+    expect(grid.blocked[Math.floor(worker.position.y) * 8 + Math.floor(worker.position.x)]).toBe(0);
+    expect(solidSegmentClear(grid, before, worker.position, worker.radius, [])).toBe(true);
+    expect(distance(before, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
+  }
+});
+
+it('pile-only cell indexes cannot alias an out-of-bounds movement cell', () => {
+  const grid = { width: 8, height: 8, blocked: new Uint8Array(64), solidOnly: new Set([7]) };
+  grid.blocked[7] = 1;
+  const worker = { id: 1, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 0.01, y: 1.5 }, order: { kind: 'idle' } } as Entity;
+  moveSolidGatherer(grid, worker, { x: -0.5, y: 1.5 }, 0.8, { piles: [], units: [worker] }, 1.2);
+  expect(worker.position.x).toBeGreaterThanOrEqual(0);
+});
+
+it('finished work and a partial-load return do not reserve stale work goals', () => {
+  const scene = miningScene('gold', { workers: 2, workerAt: i =>
+    i === 0 ? { x: 29.5, y: 66.5 } : { x: 34.5, y: 66.5 } });
+  const { state, workers, piles } = scene;
+  const other = workers[1]!, node = piles[0]!, grid = buildNavGrid(state), ctx = solidContext(state);
+  other.order = { kind: 'gather', targetId: node.id };
+  other.activity = 'gathering';
+  const baseline = solidWorkSlot(state, grid, workers[0]!, node, ctx);
+  expect(baseline.point).toBeDefined();
+  other.pathGoal = { ...baseline.point! };
+  expect(solidWorkSlot(state, grid, workers[0]!, node, ctx)).toEqual(baseline);
+  other.activity = 'carrying';
+  other.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 2 };
+  other.solidReturnTarget = node.id;
+  expect(solidWorkSlot(state, grid, workers[0]!, node, ctx)).toEqual(baseline);
+});
+
+it.each(['gold', 'stone', 'berries'] as const)('exact %s contact works immediately on a pile-only raster cell', kind => {
+  const scene = miningScene(kind, { workers: 1 });
+  const { state, workers, piles } = scene;
+  piles[0]!.position = { x: 34, y: 66 };
+  workers[0]!.position = { x: 33.3, y: 66 };
+  updateVisibility(state);
+  order(scene, piles[0]!);
+  const before = { ...workers[0]!.position };
+  stepGame(state);
+  expect(workers[0]!.position).toEqual(before);
+  expect(workers[0]!.activity).toBe('gathering');
+  expect(workers[0]!.gatherProgress).toBeGreaterThan(0);
+});
+
+it.each(['water', 'building-first', 'building-last', 'pile', 'worker'] as const)(
+  'pile-only clearance never removes a %s obstruction', blocker => {
+    const scene = miningScene('gold', { workers: 1 });
+    const { state, workers, piles } = scene;
+    const worker = workers[0]!, pile = piles[0]!;
+    pile.position = { x: 34, y: 66 };
+    worker.position = { x: 33.3, y: 66 };
+    if (blocker === 'water') state.terrain[66 * state.width + 33] = TERRAIN_WATER;
+    else if (blocker.startsWith('building')) {
+      const wall = { ...scene.camp, id: state.nextId++, kind: 'palisade-wall',
+        radius: 0.5, position: { ...worker.position } } as Entity;
+      if (blocker === 'building-first') state.entities.unshift(wall);
+      else state.entities.push(wall);
+    } else if (blocker === 'pile') {
+      state.entities.push({ ...pile, id: state.nextId++, position: { x: 33, y: 66 } });
+    } else {
+      state.entities.push({ ...worker, id: state.nextId++, position: { ...worker.position },
+        activity: 'gathering', order: { kind: 'gather', targetId: pile.id } });
+    }
+    updateVisibility(state);
+    order(scene, pile);
+    expect(solidWorkLegal(state, buildNavGrid(state), worker, pile, solidContext(state))).toBe(false);
+    stepGame(state);
+    expect(worker.gatherProgress ?? 0).toBe(0);
+  },
+);
+
+it('a stalled handoff discards the former route and does not bounce back to the sealed pile', () => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31, y: 66.5 }) });
+  const { state, workers, piles } = scene;
+  const worker = workers[0]!, target = piles[0]!;
+  for (let k = 0; k < 12; k++) {
+    const angle = k * Math.PI / 6;
+    state.entities.push({ ...target, id: state.nextId++, node: 'stone', resourceKind: 'stone',
+      position: { x: target.position.x + Math.cos(angle) * 1.15,
+        y: target.position.y + Math.sin(angle) * 1.15 } });
+  }
+  const next = { ...target, id: state.nextId++, position: { x: 31.5, y: 69.5 } };
+  state.entities.push(next);
+  updateVisibility(state);
+  order(scene, target);
+  worker.stuckTicks = 91;
+  worker.path = [{ x: 70, y: 70 }];
+  worker.pathGoal = { ...target.position };
+  stepGame(state);
+  expect(worker.order).toEqual({ kind: 'gather', targetId: next.id });
+  expect(worker.stuckTicks).toBe(0);
+  expect(worker.path).toBeUndefined();
+  expect(worker.pathGoal).toBeUndefined();
+  const beforeGold = state.players[1].gold;
+  for (let t = 0; t < 1000; t++) {
+    stepGame(state);
+    expect(worker.order).toEqual({ kind: 'gather', targetId: next.id });
+  }
+  expect(state.players[1].gold - beforeGold).toBeGreaterThanOrEqual(10);
+});
+
+it.each([0, 10])('trapped inside-pile recovery with %i gold yields to a queued command within a bounded window', load => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers, piles } = scene;
+  const worker = workers[0]!, pile = piles[0]!;
+  worker.position = { ...pile.position };
+  for (let y = 65; y <= 67; y++) for (let x = 32; x <= 34; x++) {
+    state.terrain[y * state.width + x] = TERRAIN_WATER;
+  }
+  updateVisibility(state);
+  order(scene, pile);
+  if (load) worker.carrying = { kind: 'gold', node: 'gold', amount: load };
+  const before = state.players[1].gold;
+  const queued = { x: pile.position.x + 0.1, y: pile.position.y + 0.1 };
+  orderQueueMove(scene, queued);
+  let handed = false;
+  for (let t = 0; t < 250; t++) {
+    stepGame(state);
+    if (worker.order.kind === 'move') {
+      expect(worker.order.target).toEqual(queued);
+      handed = true;
+      break;
+    }
+  }
+  expect(handed).toBe(true);
+  expect(worker.carrying?.amount ?? 0).toBe(load);
+  expect(state.players[1].gold).toBe(before);
+});
+
+it('finds an unsnapped pile boundary without extending the existing work reach', () => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers, piles } = scene;
+  piles[0]!.position = { x: 34, y: 66 };
+  updateVisibility(state);
+  const slot = solidWorkSlot(state, buildNavGrid(state), workers[0]!, piles[0]!, solidContext(state));
+  expect(slot.standing).toBe(true);
+  expect(slot.point).toBeDefined();
+  expect(distance(slot.point!, piles[0]!.position)).toBeLessThanOrEqual(1 + 1e-9);
+  order(scene, piles[0]!);
+  const beforeGold = state.players[1].gold;
+  for (let t = 0; t < 1600; t++) stepGame(state);
+  expect(state.players[1].gold - beforeGold).toBeGreaterThanOrEqual(10);
+});
+
+it.each(['manual', 'automatic'] as const)('a new %s return ignores an exhausted route, not the pile', mode => {
+  const scene = miningScene('gold', {
+    workers: 1, cluster: true, workerAt: () => ({ x: 34.01, y: 66.01 }),
+  });
+  const { state, workers: [worker], piles, camp } = scene;
+  const before = state.players[1].gold;
+  const amount = mode === 'manual' ? 2 : 10;
+  worker.carrying = { kind: 'gold', node: 'gold', amount };
+  worker.stuckTicks = 91;
+  worker.path = [];
+  worker.pathGoal = { x: 38, y: 66 };
+  order(scene, mode === 'manual' ? camp : piles[0]);
+  expect(worker.order.kind).toBe(mode === 'manual' ? 'drop' : 'gather');
+  for (let t = 0; t < 650 && worker.carrying; t++) {
+    const from = { ...worker.position };
+    stepGame(state);
+    expect(distance(from, worker.position)).toBeLessThanOrEqual(stepBudget(state, worker) + 1e-7);
+    for (const pile of piles) expect(distance(worker.position, pile.position)).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+  }
+  expect(state.players[1].gold - before).toBe(amount);
+  expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
+});
+
+it('a depleted bush remains the remembered family after its full load is banked', () => {
+  const scene = miningScene('berries', { workers: 1, workerAt: () => ({ x: 33.5, y: 67.21 }), amounts: [10] });
+  const { state, workers, piles } = scene;
+  const worker = workers[0]!, old = piles[0]!, beforeFood = state.players[1].food;
+  const next = { ...old, id: state.nextId++, amount: 10000, position: { x: 32.5, y: 68.5 } };
+  const rules = state.rules.buildings.farm;
+  const farm = { ...scene.camp, id: state.nextId++, kind: 'farm', hp: rules.hp, maxHp: rules.hp,
+    radius: rules.radius, position: { x: 30.5, y: 66.5 }, resourceKind: 'food', amount: 400 } as Entity;
+  state.entities.push(next, farm);
+  updateVisibility(state);
+  order(scene, old);
+  let banked = false, continued = false;
+  for (let t = 0; t < 1600; t++) {
+    stepGame(state);
+    if (state.players[1].food > beforeFood) banked = true;
+    expect(worker.order.kind === 'gather' && worker.order.targetId === farm.id).toBe(false);
+    if (banked && worker.order.kind === 'gather' && worker.order.targetId === next.id) continued = true;
+  }
+  expect(state.entities.some(e => e.id === old.id)).toBe(false);
+  expect(banked).toBe(true);
+  expect(continued).toBe(true);
+});
+
+it('recovery from a blocked tile never steps into another blocked tile', () => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 29.5, y: 65.5 }) });
+  const { state, workers, piles } = scene;
+  const initialGold = state.players[1].gold;
+  const tile = (x: number, y: number) => y * state.width + x;
+  const waterTiles = [[29, 65], [30, 65], [30, 64], [30, 66]];
+  for (const [x, y] of waterTiles) state.terrain[tile(x, y)] = TERRAIN_WATER;
+  updateVisibility(state);
+  order(scene, piles[0]!);
+  const startTile = { x: 29, y: 65 };
+  for (let t = 0; t < 2000; t++) {
+    const before = { ...workers[0]!.position };
+    stepGame(state);
+    expect(distance(before, workers[0]!.position)).toBeLessThanOrEqual(stepBudget(state, workers[0]!) + 1e-7);
+    const at = { x: Math.floor(workers[0]!.position.x), y: Math.floor(workers[0]!.position.y) };
+    const onWater = waterTiles.some(([x, y]) => x === at.x && y === at.y);
+    expect(onWater && (at.x !== startTile.x || at.y !== startTile.y)).toBe(false);
+  }
+  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+});
+
+it('a standable pose needs standable ground: no gathering from water', () => {
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 33.5, y: 67.21 }) });
+  const { state, workers, piles } = scene;
+  const initialGold = state.players[1].gold;
+  // The north contact slot's tile is water: disc-legal, ground-illegal.
+  state.terrain[67 * state.width + 33] = TERRAIN_WATER;
+  updateVisibility(state);
+  order(scene, piles[0]!);
+  let gatheringOnWater = 0;
+  for (let t = 0; t < 900; t++) {
+    stepGame(state);
+    const at = { x: Math.floor(workers[0]!.position.x), y: Math.floor(workers[0]!.position.y) };
+    if (workers[0]!.activity === 'gathering' && state.terrain[at.y * state.width + at.x] === TERRAIN_WATER) {
+      gatheringOnWater++;
+    }
+  }
+  expect(gatheringOnWater).toBe(0);
+  expect(state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+});
+
+it('slot planning ignores an unseen enemy standing on the nearest slot', () => {
+  const make = () => miningScene('gold', { workers: 1, workerAt: () => ({ x: 29.5, y: 66.5 }) });
+  const absent = make();
+  order(absent, absent.piles[0]!);
+  stepGame(absent.state);
+  const nearest = absent.workers[0]!.pathGoal!;
+  expect(nearest).toBeDefined();
+  for (const hidden of [true, false]) {
+    const scene = make();
+    const { state, workers, piles } = scene;
+    const enemy = { ...workers[0]!, id: state.nextId++, owner: 2,
+      position: { ...nearest }, order: { kind: 'idle' }, activity: 'idle' } as Entity;
+    state.entities.push(enemy);
+    updateVisibility(state);
+    // The planner runs before the next visibility refresh. The two controls
+    // differ only in knowledge of this unit, not in the chosen ring or IDs.
+    const tile = Math.floor(nearest.y) * state.width + Math.floor(nearest.x);
+    state.visibility[1].visible[tile] = hidden ? 0 : 1;
+    expect(isEntityVisible(state, 1, enemy)).toBe(!hidden);
+    order(scene, piles[0]!);
+    stepGame(state);
+    if (hidden) {
+      expect(workers[0]!.pathGoal).toEqual(nearest);
+      expect(workers[0]!.position).toEqual(absent.workers[0]!.position);
+    } else {
+      expect(distance(workers[0]!.pathGoal!, nearest)).toBeGreaterThan(0.35);
+    }
+  }
+});
+
+it('v17 keeps anchored control; v19 stands off', () => {
+  expect(createReplayGame({ version: 17, seed: 7, civilizations: { 1: 'open', 2: 'open' },
+    mode: 'random-map' }).solidResourceVersion).toBeUndefined();
+  const current = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 7,
+    civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
+  expect(current.solidResourceVersion).toBe(1);
+
+  const inside = (): Scene => {
+    const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 33.5, y: 66 }) });
+    scene.workers[0]!.position = { x: 33.5, y: 66 };   // 0.5 from the pile centre
+    order(scene, scene.piles[0]!);
+    return scene;
+  };
+  const legacy = inside();
+  delete legacy.state.solidResourceVersion;
+  for (let t = 0; t < 3; t++) stepGame(legacy.state);
+  expect(legacy.workers[0]!.activity).toBe('gathering');   // historical control works from inside the disc
+
+  const modern = inside();
+  const initialGold = modern.state.players[1].gold;
+  let worstWhileGathering = Infinity;
+  for (let t = 0; t < 900; t++) {
+    stepGame(modern.state);
+    if (modern.workers[0]!.activity === 'gathering') {
+      worstWhileGathering = Math.min(worstWhileGathering,
+        distance(modern.workers[0]!.position, modern.piles[0]!.position));
+    }
+  }
+  expect(worstWhileGathering).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+  expect(Number.isFinite(worstWhileGathering)).toBe(true);
+  expect(modern.state.players[1].gold - initialGold).toBeGreaterThanOrEqual(10);
+});
+
+it('a v19 mining match is deterministic through a JSON snapshot', () => {
+  const scene = miningScene('gold', { cluster: true, workers: 3 });
+  order(scene, scene.piles[0]!);
+  for (let t = 0; t < 500; t++) stepGame(scene.state);
+  const restored = JSON.parse(canonicalSnapshot(scene.state)) as GameState;
+  restored.rules = scene.state.rules;   // a snapshot names the rules by origin; restore the live table
+  expect(restored.solidResourceVersion).toBe(1);
+  for (let t = 0; t < 300; t++) {
+    stepGame(scene.state);
+    stepGame(restored);
+    if (t % 100 === 99) {
+      // Distinguish authoritative value drift from legacy JSON property-order
+      // drift without discarding either check.
+      expect(JSON.parse(canonicalSnapshot(restored))).toEqual(JSON.parse(canonicalSnapshot(scene.state)));
+      const liveJSON = canonicalSnapshot(scene.state), savedJSON = canonicalSnapshot(restored);
+      let at = 0;
+      while (at < liveJSON.length && liveJSON[at] === savedJSON[at]) at++;
+      expect(checksumState(restored), `tick ${scene.state.tick}, first JSON difference ${at}\n`
+        + `live: ${liveJSON.slice(Math.max(0, at - 100), at + 250)}\n`
+        + `saved: ${savedJSON.slice(Math.max(0, at - 100), at + 250)}`).toBe(checksumState(scene.state));
+    }
+  }
+  expect(checksumState(restored)).toBe(checksumState(scene.state));
+});
+
+it.each(['gold', 'stone', 'berries'] as const)(
+  '%s gathered at the adjacent-pile corner banks a real full load and resumes the same target',
+  kind => {
+    const scene = miningScene(kind, { cluster: true, workers: 1,
+      workerAt: () => ({ x: 34.01, y: 66.01 }) });
+    const { state, workers: [worker], piles, camp } = scene;
+    const target = piles[0]!, resource = kind === 'berries' ? 'food' : kind;
+    order(scene, target);
+    for (let t = 0; t < 800 && (worker.carrying?.amount ?? 0) < 10; t++) stepGame(state);
+    expect(worker.carrying?.amount).toBe(10);
+    expect(worker.position).toEqual({ x: 34.01, y: 66.01 });
+    const start = state.players[1][resource];
+    let resumed = false, peakStep = 0, minPile = Infinity, deliveries = 0;
+    for (let t = 0; t < 650 && !resumed; t++) {
+      const before = { ...worker.position }, load = worker.carrying?.amount;
+      stepGame(state);
+      peakStep = Math.max(peakStep, distance(before, worker.position));
+      minPile = Math.min(minPile, ...piles.map(pile => distance(worker.position, pile.position)));
+      expect(worker.order).toEqual({ kind: 'gather', targetId: target.id });
+      if (load && !worker.carrying) {
+        expect(load).toBe(10);
+        expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
+        deliveries++;
+      }
+      resumed = state.players[1][resource] - start === 10 && worker.activity === 'gathering';
+    }
+    expect(deliveries).toBe(1);
+    expect(state.players[1][resource] - start).toBe(10);
+    expect(resumed).toBe(true);
+    expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+    expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
+  },
+);
+
+it('every worker banks three real berry-cluster loads in 2600 ticks, including across JSON restore', () => {
+  const scene = miningScene('berries', { cluster: true });
+  const { state, workers, piles, camp } = scene;
+  const target = piles[0]!, start = state.players[1].food;
+  order(scene, target);
+  const banked = workers.map(() => 0);
+  let minPile = Infinity, minPair = Infinity, peakStep = 0, mostWorking = 0;
+  let restored: GameState | undefined;
+  for (let t = 0; t < 2600; t++) {
+    const before = workers.map(worker => ({ ...worker.position, load: worker.carrying?.amount }));
+    stepGame(state);
+    if (restored) stepGame(restored);
+    if (t === 799) {
+      restored = JSON.parse(canonicalSnapshot(state)) as GameState;
+      restored.rules = state.rules;
+    }
+    if (restored && t % 200 === 199) expect(checksumState(restored)).toBe(checksumState(state));
+    const working = workers.filter(worker => worker.activity === 'gathering');
+    mostWorking = Math.max(mostWorking, working.length);
+    for (const [i, worker] of workers.entries()) {
+      expect(worker.order).toEqual({ kind: 'gather', targetId: target.id });
+      if (before[i]!.load && !worker.carrying) {
+        expect(before[i]!.load).toBe(10);
+        expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
+        banked[i]!++;
+      }
+      peakStep = Math.max(peakStep, distance(before[i]!, worker.position));
+      minPile = Math.min(minPile, ...piles.map(pile => distance(worker.position, pile.position)));
+      for (const other of worker.activity === 'gathering' ? working : []) {
+        if (worker.id < other.id) minPair = Math.min(minPair, distance(worker.position, other.position));
+      }
+    }
+  }
+  expect(banked).toEqual([3, 3, 3, 3, 3, 3]);
+  expect(state.players[1].food - start).toBe(180);
+  expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+  expect(minPair).toBeGreaterThanOrEqual(CONTACT - 1e-7);
+  expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
+  expect(mostWorking).toBe(6);
+  expect(checksumState(restored!)).toBe(checksumState(state));
+});
+
+it('arrival retains a work-slot claim until work starts, including a boundary separation nudge', () => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers: [worker], piles: [pile] } = scene;
+  const grid = buildNavGrid(state), ctx = solidContext(state);
+  order(scene, pile);
+  const goal = { x: pile.position.x, y: pile.position.y + STAND_OFF + 0.3 };
+  worker.position = { x: goal.x, y: goal.y + 0.02 };
+  worker.activity = 'moving';
+  expect(moveSolidGatherer(grid, worker, goal, 0.8, ctx, 1.2)).toBe('arrived');
+  expect(worker.pathGoal).toEqual(goal);
+  worker.position.y += 0.001; // the post-movement separation phase can move the boundary pose
+  expect(solidWorkLegal(state, grid, worker, pile, ctx)).toBe(false);
+  expect(solidWorkSlot(state, grid, worker, pile, ctx).point).toEqual(goal);
+});
+
+it('a solid drop destination follows its clear near-side approach, not a tile-centre detour', () => {
+  const grid = { width: 12, height: 12, blocked: new Uint8Array(144) };
+  for (let y = 4; y < 6; y++) for (let x = 4; x < 6; x++) grid.blocked[y * 12 + x] = 1;
+  const worker = { id: 1, kind: 'villager', owner: 1, radius: 0.2,
+    position: { x: 1.5, y: 3.5 }, order: { kind: 'idle' } } as Entity;
+  const destination = { x: 5, y: 5 }, start = { ...worker.position };
+  const direction = { x: destination.x - start.x, y: destination.y - start.y };
+  const ticks = Math.ceil((distance(start, destination) - 1.5) / 0.04);
+  for (let t = 0; t < ticks; t++) {
+    const before = { ...worker.position };
+    moveSolidGatherer(grid, worker, destination, 0.8, { piles: [], units: [worker] }, 2.6);
+    expect(solidSegmentClear(grid, before, worker.position, worker.radius, [])).toBe(true);
+    expect(distance(before, worker.position)).toBeLessThanOrEqual(0.04 + 1e-9);
+    expect((worker.position.x - start.x) * direction.y
+      - (worker.position.y - start.y) * direction.x).toBeCloseTo(0, 9);
+  }
+  expect(distance(worker.position, destination)).toBeLessThanOrEqual(1.5);
+});
+
+it('an allied approach reserves its slot before the worker enters the local perimeter', () => {
+  const scene = miningScene('gold', { workers: 2 });
+  const { state, workers: [first, second], piles: [pile] } = scene;
+  order(scene, pile);
+  const grid = buildNavGrid(state), ctx = solidContext(state);
+  expect(distance(first.position, pile.position)).toBeGreaterThan(3.4);
+  const firstSlot = solidWorkSlot(state, grid, first, pile, ctx).point!;
+  first.pathGoal = { ...firstSlot };
+  first.activity = 'moving';
+  const secondSlot = solidWorkSlot(state, grid, second, pile, ctx).point!;
+  expect(firstSlot).toBeDefined();
+  expect(secondSlot).toBeDefined();
+  expect(distance(firstSlot, secondSlot)).toBeGreaterThanOrEqual(CONTACT + 1e-3);
+});
+
+it('a worker does not stop early in a near-side working pose while assigned another perimeter slot', () => {
+  const scene = miningScene('gold', { workers: 1 });
+  const { state, workers: [worker], piles: [pile] } = scene;
+  order(scene, pile);
+  worker.position = { x: pile.position.x, y: pile.position.y + 0.71 };
+  const grid = buildNavGrid(state), ctx = solidContext(state);
+  expect(solidWorkLegal(state, grid, worker, pile, ctx)).toBe(true);
+  worker.pathGoal = { x: pile.position.x, y: pile.position.y - 0.71 };
+  expect(solidWorkLegal(state, grid, worker, pile, ctx)).toBe(false);
+});
+
+it('banks loads cleanly at an unsnapped drop-off whose rasterized footprint spills into an extra tile (#413)', () => {
+  const scene = miningScene('berries', { workers: 1 });
+  const { state, workers: [worker], piles: [pile], camp: mill } = scene;
+  // Move the Mill to slightly unsnapped coordinates whose 2x2 footprint spills
+  // across tiles x = 35..37 (leaving empty ground at x = 35.4 inside tile 35).
+  mill.position = { x: 36.996, y: 66.32 };
+  worker.position = { x: 34.95, y: 66.32 };
+  worker.carrying = { kind: 'food', amount: 10, node: 'berries', task: 'forager' };
+  worker.order = { kind: 'gather', targetId: pile.id };
+  const startFood = state.players[1].food;
+  let minPile = Infinity;
+  for (let t = 0; t < 120; t++) {
+    stepGame(state);
+    minPile = Math.min(minPile, distance(worker.position, pile.position));
+    // Worker must stay outside the Mill's real physical box even while crossing spillover ground.
+    const inBox = worker.position.x > mill.position.x - 1 + 1e-6 && worker.position.x < mill.position.x + 1 - 1e-6
+      && worker.position.y > mill.position.y - 1 + 1e-6 && worker.position.y < mill.position.y + 1 - 1e-6;
+    expect(inBox).toBe(false);
+    if (state.players[1].food >= startFood + 10) break;
+  }
+  expect(state.players[1].food).toBe(startFood + 10);
+  expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+});

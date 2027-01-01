@@ -319,6 +319,40 @@ research/kill history without starting a new score-enabled match.
 The open fallback now retains the existing score-panel layout instead of hiding
 the entire panel; unavailable owned textures/icons remain empty as before.
 
+## Building prerequisites and Dark Age farm availability (#405; match format 19)
+
+**DAT-backed building chains:**
+`empires2_x2_p1.dat` `(make avail)` automatic technologies gate secondary
+construction behind completed (`initiate_tech`) primary buildings: Archery Range
+(`tech 147`) and Stable (`tech 25`) require Barracks (`tech 122`, via `667`);
+Market (`tech 148`) and Farm (`tech 216`) require Mill (`tech 110`) or Inca
+Settlement (`tech 1357`, via `666`); Siege Workshop (`tech 149`) requires
+Blacksmith (`tech 106`, via `668`). Both `tools/import_content.py`
+(`requiresBuildings`) and `DEFAULT_BUILDING_PREREQUISITES` (`src/sim/data.ts`,
+keeping frozen `FALLBACK_RULES` and pre-reimport manifest `rulesHash` digests
+byte-identical) enforce these chains in `applyCommand`, the villager build menu,
+and the Tech Tree dialog. As in DE's `initiate_tech` triggers, completing a
+prerequisite building unlocks its dependent tier permanently for that player
+(active `triggeredByBuildings` automatic bonus nodes remain researched if the
+building is later razed; Khmer `automatic-638` bypasses building gates when
+enabled).
+
+**Raze permanence depends on owned DAT trigger nodes.** The permanent unlock
+is carried by `civilizationBonuses.nodes[*].triggeredByBuildings` automatic
+records (Barracks `automatic-122`, Mill `automatic-110`, Settlement
+`automatic-1357`, Blacksmith `automatic-106`), which the owned import
+supplies. The open fallback rules carry no such nodes: there a razed
+prerequisite building re-locks its dependent tier until a replacement
+completes, because `unmetBuildingPrerequisites` falls back to counting living
+completed buildings. The fallback difference is recorded here rather than
+papered over.
+
+**Legacy compatibility:** `buildingPrereqVersion: 1` marks new format-19
+matches. Replays and saved states through format 18 omit the marker and retain
+their recorded prerequisite-free construction and checksums (including frozen
+`pre-farm-motion-v13.json` Dark Age farms); only new format-19 matches reject
+missing prerequisites.
+
 ## Research queues (#293)
 
 Owned `depot_813782/widgetui/commandpanel.json` supplies the `QueueButtons`
@@ -1521,7 +1555,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Trade gold | `bird.work_rate` × travel seconds, capped at `resource_capacity`, paid on return | **chosen** formula. Owned legacy AoK p47/PDF50 establishes greater profit for longer routes, foreign counterparties, no stockpile goods consumed and banking at one's own market/dock; it does not establish the implemented equation, cap, distance metric or modern payout/rounding exceptions. See `docs/manual-audit.md` | `game.ts` | #128 |
 | Trebuchet packed/unpacked pairing | named by hand (331 ↔ 42) | chosen; task 109 names no target unit | `data.ts` | — |
 | Trebuchet deployed acquisition and ordered approach | idle packed engines stay packed; deployed engines fire at visible buildings in bounds; packed explicit attacks approach then set up; distant explicit targets trigger repacking | **Owned legacy prose**: AoK p81/PDF84 explicitly describes packed right-click approach/unpack/attack. Numeric ranges/clocks **owned** DAT331/42, including Japanese modifiers. **Observed visually on reference build 185872:** no idle packed deployment, deployed automatic house fire, nearer villager ignored, no repack for99game seconds after destruction. [Captures](siege-targeting-calibration.md). General building-only filtering, inherited 10-tick cadence (task109 wait3 remains uncalibrated), circular range tolerances, no automatic pursuit, target-loss/setup completion, move cancellation and manual hold **inferred** beyond these fixtures. [Contract](trebuchet-automation.md) | `game.ts`, `types.ts`; `trebuchet.test.ts`, `tools/trebuchet_smoke.mts` | #131/#259 |
-| Farm re-sow from the mill/settlement | core `createGame`/`launchGame` off by default; fresh human launches enable it by default (`launchHumanGame`: solo P1, shared non-live P1/P2, shared restart); Mill/Settlement toggle remains opt-out | engine convenience; DAT gives the farm one build location. Core simulation stays off by default for replay/headless compatibility, while fresh human matches enable it as a Lab owner preference (#394); saved checkpoints, dev sessions and legacy matches are preserved untouched, and live-agent P2 stays unset | `game.ts`, `launch-game.ts`, `shared/server.ts`, `shared/match.ts`, `shared/client.ts`, `main.ts` | #321/#394 |
+| Farm re-sow from the mill/settlement | core `createGame`/`launchGame` off by default; fresh human launches enable it by default (`launchHumanGame`: solo P1, shared non-live P1/P2, shared restart); Mill/Settlement toggle remains opt-out; v19 (`controlFeelVersion: 1`) remembers a depleted plot on the banking farmer for up to 20 s of retry patience past corpse expiry | engine convenience; DAT gives the farm one build location. Core simulation stays off by default for replay/headless compatibility, while fresh human matches enable it as a Lab owner preference (#394); saved checkpoints, dev sessions and legacy matches are preserved untouched, and live-agent P2 stays unset. The 20 s fallow-plot retry ceiling (#410) is **chosen** so outer farms re-seed cleanly after long banking walks without idling permanently if another structure claims the ground | `game.ts`, `launch-game.ts`, `shared/server.ts`, `shared/match.ts`, `shared/client.ts`, `main.ts`, `cues.ts` | #321/#394/#410 |
 | Farm reservation and overflow | current gather order reserves a farm across owners during travel and banking; surplus direct orders choose a visible free owned farm within 3×LOS of the clicked farm, otherwise idle; one participating builder becomes its farmer | single-worker limit **owned** (farm help string 26149); reservation lifetime, cross-owner arbitration, overflow search and deterministic first-worker/lowest-id legacy conflict resolution **inferred**. Stop/death/retasking releases the reservation; queued orders re-evaluate on execution. Automatic continuation and mill-completion assignment retain their own-farm policy; foreign capture requires an explicit target | `game.ts` `farmWorker`, `farmAvailable`, `nearbyFreeFarm` | #82/#156 |
 | Abandoned enemy farms | villagers can gather completed, nonempty farms without an incumbent; transfer ownership on entering the existing gathering range; preserve crop, HP and maximum HP; credit worker's owner and reseed at that owner's expense | Permission and one-worker rule **owned** (26149); farmer 259 task 5 targets farm 50/class 49, but inspected fields do not define capture timing/arbitration. Capture by starting to gather is corroborated by the [community Farm reference](https://ageofempires.fandom.com/wiki/Farm_(Age_of_Empires_II)); exact contact timing, retained crop/HP and order-reservation policy are **inferred/chosen**, not native-runtime calibrated. No remote/hover ownership mutation; friendly incoming claimants prevent surplus workers attacking the still-foreign farm. Enemy occupied farms retain normal hostile targeting; fish-trap ownership policy unchanged | `game.ts`; `farm-claim.test.ts`, `farm_occupancy_smoke.mts` | #156 |
 | Gathering after camp construction | participating lumber-camp builders choose trees; mining-camp builders choose nearest gold/stone; mill builders choose berries/free owned farms; queued orders take precedence | target categories checked against owned `resources/_common/dat/dropsites.json` (562/584/68; farms `worker_num: 0`); narrower mill policy **human-specified** in #79, not the full food drop-off list. Worker-centred nearest selection, existing visible 3×LOS bound, elbow-room filter, id tie-break and priority over adjacent same-kind construction **inferred**; no full reachability guarantee | `game.ts` `workAfterBuilding` | #79 |
@@ -1609,7 +1643,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Remembered Gaia interaction | hover/picking/selection read last-seen positions and metadata instead of hidden live objects; a vanished remembered target falls back to moving to the clicked last-seen location | **chosen** integration with existing authoritative visibility/memory; prevents the old picker bypass for unseen Gaia from leaking through new cursor feedback. Stale-target movement is a project UX fallback, not a measured DE command-resolution rule | `view/selection.ts` `contextTargets`, `main.ts`, `game.ts` `applyCommand` | #51 |
 | Selecting units over farms | left-click selects the nearest eligible living unit when the distance picker would otherwise choose a farm; context orders/cursors retain the crop target | Ability to manually select the villager is **human-requested** (#289). Farm-only priority is a **chosen** picking policy consistent with the ground patch under unit art, not a recovered native hit-test algorithm. Retains the existing radius-adjusted distance and 0.9-tile tolerance, visibility/interpolation, and distance-based carcass/ordinary-building picking. Owned and fallback browser clicks cover the villager, exposed field, Shift selection and right-click gathering | `view/selection.ts` `pickTarget`, `main.ts`, `tools/farm_selection_smoke.mts` | #289 |
 | Sprite shadow profile/composition | imported Default `shadow_strength` (1.0), black `shadow_color`. Ground-casting sprite masks (buildings, trees, units, resources, ships, remembered fog snapshots, rally flags and scatter) accumulate transmission over ground before applying the owned clamp/double in sRGB | Profile and shader operation **owned**; working in sRGB **measured** on towers. Retaining source-over coverage accumulation and reusing Default for every biome are **inferred**. [Calibration and remaining overlap error](shadow-overlap-calibration.md#building-shadow-transfer-379). No separate TC, tree or unit multiplier | `building-shadows.ts`, `sprites.ts` `configureShadow`, `import_content.py` `shadow_profile` | #379, #395, #396, #149 |
-| World terrain hillshade | `+dx-dy` over shared corner heights, applied to base terrain and blend overlays; existing strength 0.035, base 0.82, normalized-altitude contribution 0.16 and clamp 0.68–1 retained | Direction **human/reference-informed** by the 2026-09-22 editor capture (index records orientation only; original bytes/height grid unavailable). Strength/altitude/clamp remain **chosen**, not DE shader equivalence. Owned `TerrainSolid_vs/ps` transform/sample the tile; `TerrainAttributes_ps` samples `g_LightmapTexture` into output zw, and `CombineTerrainSpriteSMP_ps` names base/ambient/diffuse lighting. Our vertex shade is not that lightmap/compositor. **Measured** normalized linear-sRGB 5×5 world crops at 2/3 native projection scale: imported right faces 0.946/0.948, left 0.809/0.809; before correction front faces were both ≈0.949. The unshaded identical-geometry/UV draw cancels texture variation; no absolute reference RGB calibration is claimed | `world.ts` `createGround`, `tools/world_relief_smoke.mts` | #160; full composite #149 |
+| World terrain hillshade | `+dx-dy` over shared corner heights (`hill-light.ts`), applied to base terrain, blend overlays and draped sloped farms; flat-ground lighting stays invariant while single-level slopes produce ~0.24 linear-sRGB face contrast | Direction **human/reference-informed** by the 2026-09-22 editor capture and #417 playtest calibration. Owned `TerrainSolid_vs/ps` transform/sample the tile; `TerrainAttributes_ps` samples `g_LightmapTexture` into output zw, and `CombineTerrainSpriteSMP_ps` names base/ambient/diffuse lighting. Our vertex shade is not that lightmap/compositor. **Measured** normalized linear-sRGB 5×5 world crops across WebGL2 and WebGPU: face-pair contrast 0.2373–0.2406 on both fallback and imported terrain with flat ground unchanged | `hill-light.ts`, `world.ts` `createGround`, `tools/world_relief_smoke.mts` | #160, #417; full composite #149 |
 | Selection outline width and colour, scene background | 2.5 px constant-width iso band (shared by square outlines and round rings, clamped on tiny rings below tip curvature radius), `0xf5f0dc`, `0x000000` (matching unexplored shroud) | chosen | `main.ts`, `world.ts` | #377, #403 |
 | Round selection ring radius | DAT `selection.outline` half-extents (fallback `entity.radius`, 0.05-tile guard, no 0.4 floor) projected at `0.75 * TILE_W` horizontal / `TILE_H / TILE_W` vertical | outline radii **owned** from DAT `outline_size_x/_y` (fallback `entity.radius`); `0.75 * TILE_W` projection scale, band width and colour remain **chosen** approximations, not measured DE pixel parity | `main.ts`, `world.ts` | #377 |
 | Damage soot curve | linear in hit points lost | chosen; the shader's curve is unread | `sprites.ts` | — |
@@ -2249,19 +2283,39 @@ Those choices are Lab approximations pending a matched native capture. In the
 seed 350 browser fixture the first load was still 10 food, but delivery moved
 from tick 492 to tick 532. See `tools/farm_motion_smoke.mts` for the measurement.
 
-## Shift-queued building placement (#290)
+## Shift-queued building placement (#290, #406)
 
-**Implemented:** the input layer in `src/main.ts` now checks `event.shiftKey` when a building foundation is placed (regular building at line 959, wall at line 1003). If Shift is held, `buildMode` remains active after `placeBuilding()` returns, allowing the player to click additional foundations without re-entering build mode. When Shift is released or the player exits build mode via Escape/right-click, the normal flow resumes.
+**Implemented:** a Shift-held placement sends `queue: true` on the `build`
+command (`src/main.ts` `placeBuilding(kind, targets, queue)`), so a busy
+builder falls in behind its current order instead of being pulled off it: the
+foundation becomes an entry in the villager's `orderQueue`, tagged
+`build: true`, and the idle builder in the same selection still starts the
+site at once. A wall drag queues every segment after the first behind it.
+A plain (unshifted) build remains a retask that replaces the whole plan,
+clearing the builder's queue, and a queued entry whose site was finished by
+another builder is skipped rather than re-read as a right-click onto the
+completed building (no garrisoning into a finished watch tower).
 
-**Simulation layer:** the 'build' command in `src/sim/game.ts` already queues multiple build commands to the same builders without issue; the test `src/sim/economy-construction.test.ts::queues multiple building commands to the same builders` verifies two consecutive `applyCommand({kind: 'build'})` calls with the same builder IDs both succeed and both foundations exist.
+**Simulation layer:** a queued plan now preempts the automatic worker
+continuations: nearby-node retargeting on depletion and on unreachable
+goals, farm reseeding, the fishing ship's return to a swept ground, the
+hunter's carcass pickup, and the farm/fish-trap farmer assignment on
+completion. Every one of these guards, the queued-build append and the
+plain-build queue clear live behind `state.orderQueueVersion: 1`
+(match format 19); a pre-v19 replay deletes the marker and keeps the exact
+base behaviour, which `src/sim/replay.test.ts` pins by replaying a
+queued-order + plain-build stream byte-identically to base `8434093` at
+formats 13, 17 and 18. Each guard has its own deterministic test
+(`game.test.ts`, `economy-hunting.test.ts`, `naval-units.test.ts`), and
+`economy-construction.test.ts` covers two Shift-placed houses and a
+Shift-queued gather completing in order.
 
 **Limits (not implemented):**
 - **Drag-place wall runs:** the reference allows dragging to place a whole wall in one gesture; we still place walls one segment at a time on individual clicks. The Shift-held mode queues them the same way separate clicks would.
 - **UI text cues:** the reference may highlight or annotate the build cursor differently under Shift; we have no such feedback.
 - **Foundation legality recheck on Shift-held:** if a Shift-queued placement fails (e.g., overlaps with another building placed in the meantime), we reject it and keep the mode active. The player sees the rejection once and may click again or release Shift.
-- **Drag-selection during Shift-placement:** the reference may allow multi-unit selection while in build mode; this is unchanged (single-unit selection only).
-
-The behavior is behaviorally equivalent to holding Shift and clicking multiple times in the reference, which is the minimal correct implementation without wall-drag or UI polish.
+- **Queue length cap:** the queue accepts as many Shift-queued entries as the player clicks; a long palisade drag queues one entry per segment, with no cap yet.
+- **Shift-placing behind a gathering villager waits for the node:** a queued foundation behind a working gatherer starts only when that work ends (or the node runs out), matching "fall in behind what it is doing"; the reference behaves the same way, but the delay can surprise (a house queued behind a 100-wood tree waits for the tree).
 
 ## Herdable collection cue fallback (`animal_found`) and villager work foley volume (#400)
 

@@ -129,6 +129,81 @@ it('allows host-global skills and MCP catalogues when seat permissions and polic
   await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
 });
 
+type ConfigDocs = Array<{ type: 'document'; path: string; info: Record<string, any> } | { type: 'directory'; path: string }>;
+
+/** OpenCode 2.0.x parses config without the `policies` field: the service
+ * strips it (and `experimental`) from every returned layer while keeping
+ * permissions, agents, share and websearch. */
+function stripPolicies(docs: ConfigDocs): ConfigDocs {
+  return docs.map(entry => {
+    if (entry.type !== 'document') return entry;
+    const info = { ...entry.info };
+    delete info.policies;
+    delete info.experimental;
+    return { ...entry, info };
+  });
+}
+
+it('accepts an OpenCode 2.0.x seat that enforces wildcard deny without a policies schema', async () => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.config.get.mockImplementation(async input => stripPolicies(await getConfig(input)));
+  f.sdk.skill.list.mockImplementation(async () => ({
+    location: { directory: f.directory },
+    data: [
+      { id: 'opencode', name: 'opencode', path: '/builtin/opencode.md', content: '# Built-in' },
+      { id: 'report', name: 'report', path: '/builtin/report.md', content: '# Built-in' },
+    ],
+  }));
+  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+  expect(f.sdk.session.create).toHaveBeenCalledOnce();
+  expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
+  expect(existsSync(f.directory)).toBe(false);
+});
+
+it('refuses an OpenCode 2.0.x seat when any MCP server is listed without an mcp.use policy', async () => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.config.get.mockImplementation(async input => stripPolicies(await getConfig(input)));
+  f.sdk.mcp.list.mockImplementation(async () => ({
+    location: { directory: f.directory },
+    data: [{ name: 'agentsview', status: { status: 'connected' } }],
+  }));
+  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  expect(f.sdk.session.create).not.toHaveBeenCalled();
+  expect(f.sdk.session.prompt).not.toHaveBeenCalled();
+  expect(existsSync(f.directory)).toBe(false);
+});
+
+it('refuses when a higher layer exposes a policies schema to an otherwise 2.0.x seat', async () => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.config.get.mockImplementation(async input => {
+    const docs = stripPolicies(await getConfig(input));
+    docs.push({ type: 'document', path: '/etc/opencode/enterprise.json',
+      info: { policies: [{ action: 'skill.use', resource: '*', effect: 'allow' }] } });
+    return docs;
+  });
+  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  expect(f.sdk.session.create).not.toHaveBeenCalled();
+  expect(existsSync(f.directory)).toBe(false);
+});
+
+it('refuses an OpenCode 2.2+ seat that omits the skill.use deny policy', async () => {
+  const f = fixture();
+  const getConfig = f.sdk.config.get.getMockImplementation()!;
+  f.sdk.config.get.mockImplementation(async input => {
+    const docs = await getConfig(input);
+    const seat = (docs[0] as { type: 'document'; info: Record<string, any> }).info;
+    seat.policies = seat.policies.filter((p: { action: string }) => p.action !== 'skill.use');
+    return docs;
+  });
+  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  expect(f.sdk.session.create).not.toHaveBeenCalled();
+  expect(f.sdk.session.prompt).not.toHaveBeenCalled();
+  expect(existsSync(f.directory)).toBe(false);
+});
+
 it.each([
   'missing-seat-doc',
   'missing-tool.use',

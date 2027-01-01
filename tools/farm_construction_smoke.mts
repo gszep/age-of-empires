@@ -17,6 +17,11 @@ const home = state.entities.find(e => e.kind === 'town-center' && e.owner === 1)
 const builder = state.entities.find(e => e.kind === 'villager' && e.owner === 1)!;
 const site = { x: home.position.x + 6.5, y: home.position.y + .5 };
 builder.position = { x: site.x - 2, y: site.y };
+const millRules = rules.buildings.mill;
+state.entities.push({
+  id: state.nextId++, kind: 'mill', owner: 1, position: { x: home.position.x - 4.5, y: home.position.y - 2.5 },
+  hp: millRules.hp, maxHp: millRules.hp, radius: millRules.radius, activity: 'idle', order: { kind: 'idle' },
+});
 updateVisibility(state);
 const { rules: ignored, ...saved } = state;
 const server = await startServer({ plugins: [{

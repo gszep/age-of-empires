@@ -271,6 +271,12 @@ export interface BuildingRules {
   abilityFlags?: number;
   conversionImmune?: boolean;
   requires?: string[];
+  /**
+   * Completed building prerequisites (CNF: every outer clause must have at
+   * least one alternative satisfied), extracted from DAT `EFFECT_ENABLE`
+   * automatic unlock technologies (#405).
+   */
+  requiresBuildings?: BuildingKind[][];
   datClass?: number;
   availabilityId?: number;
   /** Age-replacement stats under a stable building identity. */
@@ -790,6 +796,27 @@ for (const kind of ['fire-galley', 'fire-ship', 'fast-fire-ship'] as const) NAVA
 // not train time or animation duration. Legacy pinned task125 has work0:
 // this explicit compatibility default also supports older manifests.
 const TREBUCHET_PACKING_WORK = 50;
+
+/**
+ * DAT `EFFECT_ENABLE` building prerequisite chains (#405):
+ * - Archery Range (`tech 147`) and Stable (`tech 25`) require Barracks (`122`)
+ * - Market (`tech 148`) and Farm (`tech 216`) require Mill (`110`) or Inca
+ *   Settlement (`1357`)
+ * - Siege Workshop (`tech 149`) requires Blacksmith (`106`)
+ *
+ * Kept separate from `FALLBACK_RULES.buildings` and omitted on `BuildingRules`
+ * unless explicitly present in `ManifestEntity.requiresBuildings` so frozen
+ * `FALLBACK_RULES` and existing manifest `rulesHash` digests stay byte-identical.
+ * Legacy replays through match format 18 carry no `buildingPrereqVersion`
+ * marker and retain their recorded prerequisite-free construction.
+ */
+export const DEFAULT_BUILDING_PREREQUISITES: Readonly<Partial<Record<BuildingKind, readonly (readonly BuildingKind[])[]>>> = {
+  'archery-range': [['barracks']],
+  stable: [['barracks']],
+  market: [['mill', 'settlement']],
+  farm: [['mill', 'settlement']],
+  'siege-workshop': [['blacksmith']],
+};
 
 /**
  * Open fallback rules for users without the owned game. Values approximate the
@@ -1617,6 +1644,7 @@ interface ManifestEntity {
   foodAmount?: number;
   foodDecayPerSecond?: number;
   requires?: string[];
+  requiresBuildings?: BuildingKind[][];
   gather?: { resource: ResourceKind; ratePerSecond: number; capacity: number; classFactors?: Record<string, number>; trapFactor?: number; dropSites?: number[] };
   dropSites?: number[];
   class?: number;
@@ -1870,6 +1898,8 @@ export function rulesFromManifest(manifest: ContentManifest): GameRules {
       datId: e[key].id,
       conversionImmune: e[key].conversionImmune ?? fallback.conversionImmune,
       requires: e[key].requires ?? fallback.requires,
+      ...(e[key].requiresBuildings !== undefined ? { requiresBuildings: e[key].requiresBuildings }
+        : fallback.requiresBuildings !== undefined ? { requiresBuildings: fallback.requiresBuildings } : {}),
       workRate: e[key].workRate,
       availabilityId: e[key].availabilityId,
       ageStats: e[key].ageStats,

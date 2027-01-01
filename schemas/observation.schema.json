@@ -417,6 +417,7 @@
               "heal",
               "convert",
               "repair",
+              "drop",
               "garrison", "unload", "cross-wall", "relic", "auto-scout"
             ]
           },

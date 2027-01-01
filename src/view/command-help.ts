@@ -17,7 +17,8 @@ import {
   type UnitRules,
 } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
-import { civHas, shortfall } from '../sim/game';
+import { buildingRulesFor } from '../sim/rules';
+import { civHas, shortfall, unmetBuildingPrerequisites } from '../sim/game';
 import { researchCostFor, researchSecondsFor, technologyRequirementsMet } from '../sim/technologies';
 import type { BuildingKind, Entity, GameState, PlayerId, PlayerState, ResourceKind } from '../sim/types';
 import { costLabel, displayName } from './names';
@@ -453,6 +454,72 @@ export function describeTechnologyPrerequisites(
     metNames,
     remaining: unmetClauses,
   }, nameOfBuilding)}`];
+}
+
+export interface BuildCommandEvaluation {
+  enabled: boolean;
+  statusKind?: 'locked';
+  statusTone?: CommandStatusTone;
+  statusLines?: string[];
+}
+
+/**
+ * Format actionable unmet building-prerequisite lines for the villager build
+ * menu and refusal message (#405), including live construction progress when
+ * an owned prerequisite foundation is already going up.
+ */
+export function describeBuildingPrerequisites(
+  state: GameState,
+  owner: PlayerId,
+  kind: BuildingKind,
+  nameOfBuilding: (kind: BuildingKind) => string = k => displayName(k),
+): string[] {
+  const unmet = unmetBuildingPrerequisites(state, owner, kind);
+  if (!unmet.length) return [];
+  return unmet.map(clause => {
+    const label = joinList(clause.map(nameOfBuilding), 'or');
+    const foundations = state.entities.filter(
+      (e): e is Entity & { buildProgress: number } =>
+        !e.dead && e.owner === owner && clause.includes(e.kind as BuildingKind) && typeof e.buildProgress === 'number',
+    );
+    if (foundations.length) {
+      const best = Math.max(...foundations.map(f => f.buildProgress));
+      const pct = Math.max(0, Math.min(99, Math.floor(best * 100)));
+      return `Requires: ${label} (0/1 — under construction, ${pct}%)`;
+    }
+    return `Requires: ${label} (0/1)`;
+  });
+}
+
+/**
+ * Authoritative villager build-button state (#405):
+ * - Unlocked buildings remain clickable (`enabled: true`) even when resources
+ *   are short so pressing plays AoE2's `"not enough <resource>"` refusal (#70).
+ * - Buildings whose prerequisite building has not yet been completed render
+ *   locked (`enabled: false`, `statusKind: 'locked'`) with structured `#392`
+ *   in-game tooltip status lines (and zero native `title` attributes).
+ */
+export function evaluateBuildCommand(
+  state: GameState,
+  owner: PlayerId,
+  kind: BuildingKind,
+  nameOfBuilding: (kind: BuildingKind) => string = k => displayName(k),
+): BuildCommandEvaluation {
+  const prereqLines = describeBuildingPrerequisites(state, owner, kind, nameOfBuilding);
+  if (!prereqLines.length) {
+    return { enabled: true };
+  }
+  const building = buildingRulesFor(state, owner, kind);
+  const statusLines = [
+    ...prereqLines,
+    ...resourceShortfallLines(building.cost, state.players[owner]),
+  ];
+  return {
+    enabled: false,
+    statusKind: 'locked',
+    statusTone: 'locked',
+    statusLines,
+  };
 }
 
 /**

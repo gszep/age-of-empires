@@ -4,6 +4,7 @@ import { TILE_W, TILE_H, worldToIso, isoToWorld } from './iso';
 import { isOpenWater } from '../sim/mapgen';
 import { isUnit } from '../sim/data';
 import { maskU, nativeMaskLayout, type ContentAssets, type ImportedEntity, type ImportedTerrain } from './assets';
+import { directionalSlope, hillShade } from './hill-light';
 import { createFoam } from './foam';
 import { GROUND_FOG_ORDER } from './render-order';
 import { createWaterMaterial, surfaceOpacity, waterPresetFor } from './water';
@@ -166,14 +167,15 @@ export function createGround(state: ReadonlyGameState, assets?: ContentAssets): 
     const sample = (px: number, py: number) => cornerElevation(
       state, Math.max(0, Math.min(state.width, px)), Math.max(0, Math.min(state.height, py)),
     );
-    const level = sample(x, y);
-    // The editor reference lights screen-right-facing slopes (#160), as does
+    // #417 strengthens only the directional term: the flat/altitude base is
+    // exactly the old one, so flat lowland, farm crossings and the ground
+    // under open water keep the brightness #401 and the water tile path were
+    // calibrated against -- only a slope's facing moves a tile's shade. The
+    // editor reference lights screen-right-facing slopes (#160), as does
     // minimapReliefShade: with +x down-left / +y down-right, use +dx - dy.
-    // Strength and altitude tone remain approximations, not DE's lightmap.
-    const across = sample(x + 1, y) - sample(x - 1, y);
-    const down = sample(x, y - 1) - sample(x, y + 1);
-    const altitude = maxElevation ? level / maxElevation * 0.16 : 0.16;
-    return Math.max(0.68, Math.min(1, 0.82 + altitude + (across + down) * 0.035));
+    // Strength remains an approximation, not DE's lightmap.
+    const altitude = maxElevation ? sample(x, y) / maxElevation * 0.16 : 0.16;
+    return hillShade(altitude, directionalSlope(sample, x, y));
   };
   // The water surface is added over each water tile at the preset's weight
   // for the tile's class (shallow along the rim, normal in the open sea),
@@ -602,6 +604,9 @@ export function createTerrainPatch(
       // Position is patch-local (the mesh is placed at its north corner);
       // the texture coordinate is absolute, so neighbouring farms show
       // neighbouring ground rather than the same corner twice.
+      // Each vertex carries the absolute terrain corner's own height, so the
+      // patch bends across slopes and shares exact edges and diagonal with
+      // the ground underneath instead of floating on one centre lift.
       // Farm sheets are laid the way the reference lays them: ten tiles to the
       // span. Under the mirrored projection they had to be turned a quarter
       // turn to plough the way the reference ploughs; with the handedness
@@ -613,11 +618,24 @@ export function createTerrainPatch(
       const mask: [number, number][] = native
         ? [[0, 1], [1, 1], [1, 0], [0, 0]]
         : [[0.5, 1], [0, 0.5], [0.5, 0], [1, 0.5]];
+      const corner = (px: number, py: number) => {
+        const iso = worldToIso(px, py);
+        let lift = 0;
+        if (farm && state) {
+          const ax = at.x + px, ay = at.y + py;
+          // Exact absolute cornerElevation, matching createGround's vertex.
+          // Fractional placement previews follow the same interpolated surface.
+          lift = (Number.isInteger(ax) && Number.isInteger(ay)
+            ? cornerElevation(state, ax, ay)
+            : interpolatedElevationAt(state, ax, ay)) * ELEVATION_PIXELS;
+        }
+        return { p: { x: iso.x, y: iso.y + lift }, ...uv(px, py) };
+      };
       const corners = [
-        { p: worldToIso(x, y), ...uv(x, y) },
-        { p: worldToIso(x + 1, y), ...uv(x + 1, y) },
-        { p: worldToIso(x + 1, y + 1), ...uv(x + 1, y + 1) },
-        { p: worldToIso(x, y + 1), ...uv(x, y + 1) },
+        corner(x, y),
+        corner(x + 1, y),
+        corner(x + 1, y + 1),
+        corner(x, y + 1),
       ];
       for (const [a, b, c] of [[0, 1, 2], [0, 2, 3]] as const) {
         for (const index of [a, b, c]) {
@@ -740,25 +758,127 @@ export function createSelectionOutline(color: number): THREE.Mesh {
   }));
 }
 
-/** Reshape a pooled outline to `half` extents; a no-op while they hold. */
-export function updateSelectionOutline(mesh: THREE.Mesh, half: { x: number; y: number }): void {
-  const shape = `${half.x},${half.y}`;
-  if (mesh.userData.outlineShape === shape) return;
-  mesh.userData.outlineShape = shape;
-  const outer = [
-    worldToIso(-half.x, -half.y), worldToIso(half.x, -half.y),
-    worldToIso(half.x, half.y), worldToIso(-half.x, half.y),
+interface OutlineTerrainCache {
+  state: ReadonlyGameState;
+  elevation: ReadonlyGameState['elevation'];
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  samples: { x: number; y: number; height: number }[];
+}
+
+/** Split the perimeter at ground triangle boundaries (tile edges and N–S diagonals). */
+function outlineGroundSamples(
+  state: ReadonlyGameState, position: { x: number; y: number }, half: { x: number; y: number },
+): OutlineTerrainCache['samples'] {
+  const corners = [
+    { x: position.x - half.x, y: position.y - half.y },
+    { x: position.x + half.x, y: position.y - half.y },
+    { x: position.x + half.x, y: position.y + half.y },
+    { x: position.x - half.x, y: position.y + half.y },
   ];
-  const inner = insetConvex(outer, SELECTION_OUTLINE_WIDTH);
-  const positions = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  const samples: OutlineTerrainCache['samples'] = [];
+  for (let i = 0; i < corners.length; i++) {
+    const a = corners[i], b = corners[(i + 1) % corners.length];
+    const horizontal = a.y === b.y;
+    const start = horizontal ? a.x : a.y, end = horizontal ? b.x : b.y;
+    if (start === end) continue;
+    const fixed = horizontal ? a.y : a.x;
+    const lo = Math.min(start, end), hi = Math.max(start, end);
+    const cuts = new Set([start]);
+    // On grid-aligned farms the diagonal intersections coincide with tile edges.
+    for (const offset of [0, fixed - Math.floor(fixed)]) {
+      for (let k = Math.floor(lo - offset) + 1; k + offset < hi; k++) cuts.add(k + offset);
+    }
+    for (const value of [...cuts].sort((a, b) => start < end ? a - b : b - a)) {
+      const x = horizontal ? value : fixed, y = horizontal ? fixed : value;
+      samples.push({ x, y, height: interpolatedElevationAt(state, x, y) });
+    }
+  }
+  // A zero-area outline must remain finite, like the ordinary outline.
+  if (!samples.length) samples.push({ ...position, height: interpolatedElevationAt(state, position.x, position.y) });
+  return samples;
+}
+
+/** A draped perimeter can be concave: choose inward normals by winding, not by origin. */
+function insetGroundOutline(points: { x: number; y: number }[], width: number) {
+  const area = points.reduce((sum, a, i) => {
+    const b = points[(i + 1) % points.length];
+    return sum + a.x * b.y - b.x * a.y;
+  }, 0);
+  const sign = area < 0 ? -1 : 1;
+  const edges = points.map((a, i) => {
+    const b = points[(i + 1) % points.length];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const scale = sign * width / (Math.hypot(dx, dy) || 1);
+    return { x: a.x - dy * scale, y: a.y + dx * scale, dx, dy };
+  });
+  return edges.map((out, i) => {
+    const into = edges[(i + edges.length - 1) % edges.length];
+    const det = into.dx * out.dy - into.dy * out.dx;
+    // Collinear tile-edge breaks (or a collapsed corner) need no intersection.
+    if (Math.abs(det) < 1e-6) return { x: out.x, y: out.y };
+    const t = ((out.x - into.x) * out.dy - (out.y - into.y) * out.dx) / det;
+    return { x: into.x + t * into.dx, y: into.y + t * into.dy };
+  });
+}
+
+/**
+ * Reshape a pooled outline. Terrain mode owns both its ground projection and
+ * unlifted origin; ordinary callers retain the legacy flat geometry/anchor.
+ * Cache the perimeter, not just its size: pools can switch farms/maps each frame.
+ */
+export function updateSelectionOutline(
+  mesh: THREE.Mesh, half: { x: number; y: number },
+  terrain?: { state: ReadonlyGameState; position: { x: number; y: number } },
+): void {
+  const shape = `${half.x},${half.y}`;
+  const cached = mesh.userData.outlineTerrain as OutlineTerrainCache | undefined;
+  let outer: { x: number; y: number }[];
+  if (terrain) {
+    const { state, position } = terrain;
+    const origin = worldToIso(position.x, position.y);
+    mesh.position.set(origin.x, origin.y, 0);
+    if (mesh.userData.outlineShape === shape && cached?.state === state
+      && cached.elevation === state.elevation && cached.width === state.width && cached.height === state.height
+      && cached.x === position.x && cached.y === position.y
+      && cached.samples.every(p => interpolatedElevationAt(state, p.x, p.y) === p.height)) return;
+    const samples = outlineGroundSamples(state, position, half);
+    mesh.userData.outlineTerrain = {
+      state, elevation: state.elevation, width: state.width, height: state.height,
+      x: position.x, y: position.y, samples,
+    } satisfies OutlineTerrainCache;
+    outer = samples.map(p => {
+      const iso = worldToIso(p.x - position.x, p.y - position.y);
+      return { x: iso.x, y: iso.y + p.height * ELEVATION_PIXELS };
+    });
+  } else {
+    if (mesh.userData.outlineShape === shape && !cached) return;
+    delete mesh.userData.outlineTerrain;
+    outer = [
+      worldToIso(-half.x, -half.y), worldToIso(half.x, -half.y),
+      worldToIso(half.x, half.y), worldToIso(-half.x, half.y),
+    ];
+  }
+  mesh.userData.outlineShape = shape;
+  const inner = terrain ? insetGroundOutline(outer, SELECTION_OUTLINE_WIDTH) : insetConvex(outer, SELECTION_OUTLINE_WIDTH);
+  let positions = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  if (positions.count !== outer.length * 6) {
+    // Release the old GPU buffer when changing topology, never on a cache hit.
+    mesh.geometry.dispose();
+    positions = new THREE.BufferAttribute(new Float32Array(outer.length * 6 * 3), 3);
+    mesh.geometry.setAttribute('position', positions);
+  }
   let vertex = 0;
   const put = (point: { x: number; y: number }) => positions.setXYZ(vertex++, point.x, point.y, 0);
-  for (let corner = 0; corner < 4; corner++) {
-    const next = (corner + 1) % 4;
+  for (let corner = 0; corner < outer.length; corner++) {
+    const next = (corner + 1) % outer.length;
     put(outer[corner]); put(outer[next]); put(inner[next]);
     put(outer[corner]); put(inner[next]); put(inner[corner]);
   }
   positions.needsUpdate = true;
+  mesh.geometry.computeBoundingSphere();
 }
 
 export function createSelectionRing(color: number): THREE.Mesh {

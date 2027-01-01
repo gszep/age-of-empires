@@ -96,7 +96,7 @@ describe('AI farm reservations (#326)', () => {
   it('builds and works another farm when food is needed and no free food source exists', () => {
     const { state, workers, farm, put } = fixture();
     const idleBefore = workers.filter(e => e.order.kind === 'idle').length;
-    for (const [kind, dx] of [['barracks', 15], ['archery-range', 20], ['blacksmith', 25]] as const) put(kind, dx, 15);
+    for (const [kind, dx] of [['mill', 10], ['barracks', 15], ['archery-range', 20], ['blacksmith', 25]] as const) put(kind, dx, 15);
     state.players[1].age = 1;
     state.players[1].wood = 60;
     const commands = decision(state);

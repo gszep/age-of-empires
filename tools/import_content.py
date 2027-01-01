@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -2145,6 +2146,128 @@ def civilization_bonuses(dat, civ_index, entities, technologies, attribute_ids, 
     return {"treeEffectId": civ.tech_tree_id, "teamEffectId": civ.team_bonus_id, "nodes": nodes}
 
 
+def building_prerequisites(
+    dat: DatFile,
+    civ_index: int,
+    entities: dict[str, Any],
+    unavailable_buildings: set[int] | None = None,
+) -> dict[str, list[list[str]]]:
+    """Completed-building prerequisite clauses from DAT `EFFECT_ENABLE` techs (#405).
+
+    `CivTechTrees/*.json` carries empty `"Prerequisite IDs"` on standard
+    `Building` nodes because UI link arrows use `linkType: "BuildingTech"` while
+    actual construction unlocking lives in automatic `(make avail)` technologies
+    gated by shadow `unit.building.tech_id` triggers (`122` Barracks, `110` Mill,
+    `1357` Settlement, `106` Blacksmith). Farm (`tech 216`) is included with
+    Market under the same `tech 666` Mill-or-Settlement gate; legacy replays
+    through match format 18 keep the recorded prerequisite-free construction.
+    """
+    civ = dat.civs[civ_index]
+    tree = dat.effects[civ.tech_tree_id].effect_commands
+    disabled = {int(c.d) for c in tree if c.type == 102}
+    disabled_units = {int(c.a) for c in tree if c.type == EFFECT_ENABLE and c.b == 0}
+    if unavailable_buildings:
+        disabled_units |= set(unavailable_buildings)
+
+    buildings = {
+        e["id"]: key
+        for key, e in entities.items()
+        if e.get("category") == "building" and "skinOf" not in e
+    }
+    triggers: dict[int, list[str]] = {}
+    for uid, key in buildings.items():
+        unit = civ.units[uid]
+        if unit and unit.building and unit.building.tech_id >= 0:
+            triggers.setdefault(int(unit.building.tech_id), []).append(key)
+        if unit and unit.building:
+            for annex in unit.building.annexes:
+                child = civ.units[annex.unit_id] if annex.unit_id > 0 else None
+                if child and child.building and child.building.tech_id >= 0:
+                    owners = triggers.setdefault(int(child.building.tech_id), [])
+                    if key not in owners:
+                        owners.append(key)
+
+    def normalize_cnf(clauses: list[frozenset[str]]) -> list[frozenset[str]]:
+        unique = sorted(set(clauses), key=lambda c: (len(c), sorted(c)))
+        out: list[frozenset[str]] = []
+        for clause in unique:
+            if not any(existing <= clause for existing in out):
+                out.append(clause)
+        return out
+
+    def conjoin(a: list[frozenset[str]], b: list[frozenset[str]]) -> list[frozenset[str]]:
+        return normalize_cnf([*a, *b])
+
+    def disjoin(a: list[frozenset[str]], b: list[frozenset[str]]) -> list[frozenset[str]]:
+        if not a or not b:
+            return []
+        return normalize_cnf([ca | cb for ca in a for cb in b])
+
+    def solve_tech(tid: int, seen: frozenset[int] = frozenset()) -> list[frozenset[str]] | None:
+        if tid in seen or tid < 0 or tid >= len(dat.techs):
+            return None
+        tech = dat.techs[tid]
+        if tid in disabled or tech.civ not in (-1, civ_index):
+            return None
+        if tid in AGE_TECHS:
+            return []
+        if tid in triggers:
+            avail = [
+                k for k in triggers[tid]
+                if (entities[k].get("availabilityId") or entities[k]["id"]) not in disabled_units
+            ]
+            return [frozenset(avail)] if avail else None
+        is_paid = any(loc.location_id >= 0 or loc.research_time > 0 for loc in tech.research_locations)
+        if is_paid:
+            return None
+        reqs = [int(r) for r in tech.required_techs if r >= 0]
+        need = int(tech.required_tech_count)
+        if need <= 0:
+            return [] if not reqs else None
+        next_seen = seen | {tid}
+        sub_results = [r for r in (solve_tech(sub, next_seen) for sub in reqs) if r is not None]
+        if len(sub_results) < need:
+            return None
+        combined: list[frozenset[str]] | None = None
+        for combo in itertools.combinations(sub_results, need):
+            conj: list[frozenset[str]] = []
+            for item in combo:
+                conj = conjoin(conj, item)
+            combined = conj if combined is None else disjoin(combined, conj)
+            if combined == []:
+                return []
+        return combined
+
+    result: dict[str, list[list[str]]] = {}
+    for key, e in sorted(entities.items()):
+        if e.get("category") != "building" or "skinOf" in e:
+            continue
+        check_uid = e.get("availabilityId") or e["id"]
+        if check_uid in disabled_units:
+            continue
+        unit = civ.units[check_uid]
+        if unit is None or unit.enabled:
+            continue
+        enable_tids = [
+            tid for tid, tech in enumerate(dat.techs)
+            if tech.effect_id is not None and 0 <= tech.effect_id < len(dat.effects)
+            and any(
+                c.type == EFFECT_ENABLE and int(c.a) == check_uid and int(c.b) == 1
+                for c in dat.effects[tech.effect_id].effect_commands
+            )
+        ]
+        if not enable_tids:
+            continue
+        combined: list[frozenset[str]] | None = None
+        for tid in enable_tids:
+            solved = solve_tech(tid)
+            if solved is not None:
+                combined = solved if combined is None else disjoin(combined, solved)
+        if combined:
+            result[key] = [sorted(clause) for clause in combined]
+    return result
+
+
 def technologies_from_tree(
     dat: DatFile,
     dat_path: Path,
@@ -2748,6 +2871,9 @@ def extract(
     )
     bonuses = civilization_bonuses(dat, spec["civIndex"], entities, technologies, attribute_ids,
                                    scripted_effects=scripted_spawns)
+    unavailable_buildings = set(civilization["unavailable"]["buildings"])
+    for key, clauses in building_prerequisites(dat, spec["civIndex"], entities, unavailable_buildings).items():
+        entities[key]["requiresBuildings"] = clauses
     blockers = focused_import_blockers(civilization['key'], bonuses)
     if blockers and not _inventory_only:
         raise ValueError('; '.join(blockers))

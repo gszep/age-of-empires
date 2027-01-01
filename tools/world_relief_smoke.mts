@@ -1,4 +1,6 @@
-/** #160: full-world rendered hill faces, not minimap palette classification. */
+/** #160: full-world rendered hill faces, not minimap palette classification.
+ * #417 raised the directional-contrast criterion; the model itself lives in
+ * src/view/hill-light.ts, wired through world.ts createGround. */
 import assert from 'node:assert/strict';
 import { startServer, launchBrowser } from './smoke-harness.mjs';
 
@@ -24,14 +26,18 @@ try {
   for (const [mode, measured] of Object.entries(result.results) as [string, any][]) {
     assert(measured.unchangedGeometry, `${mode}: no projection/UV change`);
     const f = measured.faces;
-    // The reference supplies orientation, not these exact RGB values. A paired
-    // crop cancels both the altitude factor and texture detail. A >8% normalized
-    // difference is comfortably below the existing 14% directional separation.
-    assert(f.lowerRight.factor - f.lowerLeft.factor > 0.08, `${mode}: front right must be lighter than front left`);
-    assert(f.upperRight.factor - f.upperLeft.factor > 0.08, `${mode}: back right must be lighter than back left`);
+    // The reference supplies orientation, not these exact RGB values. A
+    // paired crop at equal altitude cancels both the altitude factor and
+    // texture detail. #417 keeps the old base and strengthens only the
+    // signed term (±0.07 → ±0.12 per level-tile of facing), raising the bar
+    // from >0.08 to >0.18: the old term measured right−left ≈0.138
+    // (imported) / 0.140 (fallback) on this cone and fails here; the
+    // strengthened term measures ≈0.24.
+    assert(f.lowerRight.factor - f.lowerLeft.factor > 0.18, `${mode}: front right must be clearly lighter than front left`);
+    assert(f.upperRight.factor - f.upperLeft.factor > 0.18, `${mode}: back right must be clearly lighter than back left`);
     assert(Math.abs(f.upperRight.factor - f.lowerRight.factor) < 0.035, `${mode}: right faces agree`);
     assert(Math.abs(f.upperLeft.factor - f.lowerLeft.factor) < 0.035, `${mode}: left faces agree`);
   }
   assert.deepEqual(errors, []);
-  console.log('WORLD RELIEF SMOKE GREEN: both screen-right faces brighter than screen-left; imported/fallback pixels; state and geometry unchanged');
+  console.log('WORLD RELIEF SMOKE GREEN: both screen-right faces brighter than screen-left by >0.18 normalized (#417 strength); imported/fallback pixels; state and geometry unchanged');
 } finally { await browser.close(); await server.close(); }

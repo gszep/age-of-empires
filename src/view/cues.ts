@@ -141,6 +141,7 @@ export function pollCues(
   const farmCapacity = canReseed ? carryCapacityFor(state as GameState, player, 'farmer') : 0;
   const spentFarms = new Set<number>();
   const pendingReseedTargets = new Set<number>();
+  const pendingReseedGrounds = new Set<string>();
   const ground = (at: { x: number; y: number }): string => `${at.x},${at.y}`;
   const hitAt = new Map<number, number>();
   let attacked: 'under_attack' | 'under_attack_town' | undefined;
@@ -169,6 +170,11 @@ export function pollCues(
         if (carried === 0 || carried >= farmCapacity) {
           pendingReseedTargets.add(entity.order.targetId);
         }
+        // v19 (#410): outer farms remember their fallow plot on the returning
+        // farmer past corpse expiry, so hold the alert while that memory lives.
+        if (entity.fallowFarm) {
+          pendingReseedGrounds.add(ground(entity.fallowFarm));
+        }
       }
     }
     if (entity.kind !== 'farm') continue;
@@ -188,7 +194,8 @@ export function pollCues(
   for (const [id, entry] of fallow) {
     // Something took the ground: sown again, and no news.
     if (standing.has(ground(entry))) fallow.delete(id);
-    else if (spentFarms.has(id) && pendingReseedTargets.has(id)) entry.since = seconds;
+    else if ((spentFarms.has(id) && pendingReseedTargets.has(id))
+      || pendingReseedGrounds.has(ground(entry))) entry.since = seconds;
     else if (seconds - entry.since >= RESEED_GRACE) {
       cues.push('farm_depleted');
       fallow.delete(id);

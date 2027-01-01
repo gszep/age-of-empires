@@ -36,6 +36,12 @@ export function createReplayGame(record: Pick<MatchRecord, 'version' | 'seed' | 
     delete state.boardingSeparationVersion;
     delete state.meleeSpacingVersion;
   }
+  if (record.version < 19) {
+    delete state.orderQueueVersion;
+    delete state.buildingPrereqVersion;
+    delete state.controlFeelVersion;
+    delete state.solidResourceVersion;
+  }
   assertSeatInvariant(state, true);
   for (const entry of record.commands ?? []) {
     const command = entry?.command;

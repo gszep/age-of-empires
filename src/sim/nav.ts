@@ -8,7 +8,7 @@
  * reproduce AoE tile/clearance behavior deterministically, so the smallest
  * grid search is implemented instead (see docs/library-strategy.md).
  */
-import { groundAllows, isBuilding, LAND_RESTRICTION, TICK_SECONDS, type GameRules } from './data';
+import { groundAllows, isBuilding, LAND_RESTRICTION, NODE_OF_RESOURCE, TICK_SECONDS, type GameRules } from './data';
 import { rulesForPlayer } from './civilizations';
 import { sameSide } from './army-teams';
 import { unitRulesForEntity } from './rules';
@@ -72,10 +72,56 @@ export function setSeparationObserver(observer: SeparationObserver | undefined):
 /** Euclidean distance between two points, in tiles. */
 export const distance = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y);
 
+/** A living gold, stone or berries pile (#413): its disc is solid ground to a
+ * v19 villager, which stands off from it while approaching, working and
+ * banking. Position and radius only, never mutable state. */
+export interface SolidPile {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+const NO_SOLID_PILES: SolidPile[] = [];
+const solidPileCache = new WeakMap<GameState, { tick: number; piles: SolidPile[] }>();
+
+/** Every live solid pile, collected once per tick: one pass over the entity
+ * list shared by all gatherers and the steering clamp, never a per-unit board
+ * scan. Games without the v19 marker answer an empty list and keep the v17
+ * anchored-gatherer rules (#413). */
+export function solidPilesFor(state: GameState): SolidPile[] {
+  if (!state.solidResourceVersion) return NO_SOLID_PILES;
+  const cached = solidPileCache.get(state);
+  if (cached && cached.tick === state.tick) return cached.piles;
+  const piles: SolidPile[] = [];
+  for (const entity of state.entities) {
+    if (entity.dead || entity.kind !== 'resource' || (entity.amount ?? 0) <= 0) continue;
+    const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
+    if (node !== 'gold' && node !== 'stone' && node !== 'berries') continue;
+    piles.push({ id: entity.id, x: entity.position.x, y: entity.position.y, radius: entity.radius });
+  }
+  const entry = { tick: state.tick, piles };
+  solidPileCache.set(state, entry);
+  return entry.piles;
+}
+
+/** Exact disc contact is legal; tolerate only numerical roundoff. */
+export const violatesSolidPile = (piles: SolidPile[], x: number, y: number, radius: number): boolean => {
+  for (const pile of piles) {
+    const dx = x - pile.x, dy = y - pile.y;
+    const need = pile.radius + radius - 1e-9;
+    if (dx * dx + dy * dy < need * need) return true;
+  }
+  return false;
+};
+
 export const halfExtent = (entity: Entity): { x: number; y: number } =>
   entity.footprint ?? { x: entity.radius, y: entity.radius };
 
 export interface NavGrid {
+  /** Cells blocked solely by solid-resource rasterization, not terrain or
+   * another obstruction. Continuous resource motion checks their full discs. */
+  solidOnly?: Set<number>;
   width: number;
   height: number;
   /** 1 where something stands, 0 where a unit may walk. */
@@ -173,6 +219,7 @@ export function entityGrid(
     width: state.width,
     height: state.height,
     blocked: base ? new Uint8Array(base) : new Uint8Array(state.width * state.height),
+    ...(state.solidResourceVersion ? { solidOnly: new Set<number>() } : {}),
   };
   for (const entity of state.entities) {
     if (entity.dead || entity.id === ignoreEntityId) continue;
@@ -189,6 +236,9 @@ export function entityGrid(
       continue;
     }
     const half = halfExtent(entity);
+    const node = entity.node ?? NODE_OF_RESOURCE[entity.resourceKind ?? 'wood'];
+    const solid = entity.kind === 'resource' && (entity.amount ?? 0) > 0
+      && (node === 'gold' || node === 'stone' || node === 'berries');
     const minX = Math.max(0, Math.floor(entity.position.x - half.x + 1e-6));
     const maxX = Math.min(grid.width - 1, Math.ceil(entity.position.x + half.x - 1e-6) - 1);
     const minY = Math.max(0, Math.floor(entity.position.y - half.y + 1e-6));
@@ -197,7 +247,12 @@ export function entityGrid(
       for (let x = minX; x <= maxX; x++) {
         const along = half.x > half.y ? x + 0.5 - entity.position.x : y + 0.5 - entity.position.y;
         if (open && Math.abs(along) < building.gateOpening!) continue;
-        grid.blocked[index(grid, x, y)] = 1;
+        const at = index(grid, x, y);
+        if (grid.solidOnly) {
+          if (!solid) grid.solidOnly.delete(at);
+          else if (!grid.blocked[at] || grid.solidOnly.has(at)) grid.solidOnly.add(at);
+        }
+        grid.blocked[at] = 1;
       }
     }
   }
@@ -206,6 +261,11 @@ export function entityGrid(
 
 export const isBlocked = (grid: NavGrid, x: number, y: number): boolean =>
   x < 0 || y < 0 || x >= grid.width || y >= grid.height || grid.blocked[index(grid, x, y)] === 1;
+
+/** For full-disc resource movement only; ordinary grid routing is unchanged. */
+export const isSolidCellBlocked = (grid: NavGrid, x: number, y: number): boolean =>
+  x < 0 || y < 0 || x >= grid.width || y >= grid.height
+  || (grid.blocked[index(grid, x, y)] === 1 && !grid.solidOnly?.has(index(grid, x, y)));
 
 /** Nearest free tile to a target, by ring search with deterministic ordering. */
 export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: number } | undefined {
@@ -485,6 +545,19 @@ type StepStart = Point & { activity?: Entity['activity'] };
 function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: StepStart[]): void {
   const holdGround = state.movingSeparationVersion === 2;
   const meleeSpacing = !!state.meleeSpacingVersion;
+  // v19 solid piles, once per tick: a steer that would land a solid gatherer
+  // inside a stand-off disc is refused below (#413); older games have none,
+  // and no other unit's steering is touched.
+  const solidPiles = solidPilesFor(state);
+  const solidGatherer = (unit: Entity): boolean => {
+    if (unit.kind !== 'villager') return false;
+    const order = unit.order;
+    if (order.kind === 'gather') {
+      for (const pile of solidPiles) if (pile.id === order.targetId) return true;
+    }
+    const load = unit.carrying?.node;
+    return load === 'gold' || load === 'stone' || load === 'berries';
+  };
   const walkers: {
     unit: Entity; from: StepStart; settling: boolean; working: boolean; anchored: boolean;
     resting: boolean; traveling: boolean; engaged: boolean; evasive: boolean;
@@ -576,6 +649,8 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
       const ox = px - from.x, oy = py - from.y;
       const length = Math.hypot(ox, oy);
       if (length > step) { px = from.x + ox * step / length; py = from.y + oy * step / length; }
+      // This v18 sidestep commits before ordinary steering's pile guard.
+      if (solidGatherer(unit) && violatesSolidPile(solidPiles, px, py, unit.radius)) continue;
       const tx = Math.floor(px), ty = Math.floor(py);
       if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
         && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty)) continue;
@@ -608,6 +683,10 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     }
     const scale = settling ? Math.min(1, step / length) : Math.max(step * .95, Math.min(step, length)) / length;
     const px = from.x + vx * scale, py = from.y + vy * scale;
+    // Never steer a solid gatherer into a pile's stand-off: its own steps
+    // keep the stand-off, and a push must not undo them (#413). Ordinary
+    // units and combat traffic are not touched by this.
+    if (solidGatherer(unit) && violatesSolidPile(solidPiles, px, py, unit.radius)) continue;
     // A spawn can be outside a footprint yet inside its rasterized tile.
     // As in moveDirect, allow motion within that tile, not into a new one.
     const tx = Math.floor(px), ty = Math.floor(py);

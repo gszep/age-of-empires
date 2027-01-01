@@ -1,5 +1,5 @@
 import {
-  BUILDING_RESTRICTION, GARRISON_CATEGORY, FALLBACK_RULES, LAND_RESTRICTION, TICK_SECONDS, TICKS_PER_SECOND,
+  BUILDING_RESTRICTION, DEFAULT_BUILDING_PREREQUISITES, GARRISON_CATEGORY, FALLBACK_RULES, LAND_RESTRICTION, TICK_SECONDS, TICKS_PER_SECOND,
   OPEN_WATER_TERRAINS, groundAllows, isAnimal, isBuilding, isUnit, restrictionOf, rowAdmitsWater,
   terrainAllows, NODE_OF_RESOURCE, isFishKind,
 } from './data';
@@ -11,9 +11,14 @@ import { isWallLineKind } from './buildings';
 import { updateGates } from './gates';
 import { elevationAt, elevationAllowsPlacement, elevationDamageMultiplier, levelStartingFootprint } from './elevation';
 import {
-  buildNavGrid, distance, entityGrid, findPath, halfExtent, isBlocked, separateUnits, terrainLayer, tileOf, type NavGrid,
+  buildNavGrid, distance, entityGrid, findPath, halfExtent, isBlocked, separateUnits, terrainLayer, tileOf,
+  violatesSolidPile, type NavGrid,
   hasSeparationObserver, motionObserverBoundaryActive, notifyMotionObserver, withMotionObserverErrors,
 } from './nav';
+import {
+  clearSolidPath, isSolidNodeKind, moveSolidGatherer, solidContext, solidDropApproach, solidNodeOf, solidWorkLegal,
+  solidWorkSlot, type SolidContext, type SolidDropApproach,
+} from './resource-edge';
 import { random01, seedFrom } from './random';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, combine, hitPointsAfterEffect, inheritConvertedUnit, playerAttributeFor, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity, withRulesCache } from './rules';
 import { validPopulationLimit } from './population';
@@ -231,6 +236,12 @@ export function createGame(
     movingSeparationVersion: 2,
     boardingSeparationVersion: 1,
     meleeSpacingVersion: 1,
+    orderQueueVersion: 1,
+    buildingPrereqVersion: 1,
+    controlFeelVersion: 1,
+    // v19: villagers stand off from every solid gold/stone/berries pile while
+    // approaching, working and banking (#413).
+    solidResourceVersion: 1,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }
       : map === 'islands' && generation >= 2 ? { mapgenVersion: 2 as const }
@@ -457,15 +468,27 @@ export function farmFoodAmountFor(state: GameState, owner: Entity['owner']): num
 }
 
 /**
+ * How long a farmer keeps working at a remembered fallow re-sow it cannot yet
+ * complete -- walking back to the plot and standing over it while the wood is
+ * short, or pacing at ground it can no longer reach -- before it hands the
+ * plot back to the player and goes back to the ordinary search (#410). Twenty
+ * seconds of ticks, counted per failed attempt; the normal sowing never
+ * counts, because it succeeds on the first try, and a passing unit can
+ * neither trigger nor prolong the wait (`placementLegal` ignores units).
+ */
+const FALLOW_RESEED_PATIENCE_TICKS = 20 * TICKS_PER_SECOND;
+
+/**
  * Sow a fallow farm again where it stood. Returns the new foundation, or
  * nothing when the player has not asked for it, cannot pay, or the ground is
  * no longer free -- each of which leaves the villager to the ordinary rule for
- * what to work next.
+ * what to work next. Only the plot's position matters: the caller may name a
+ * remembered plot (#410) as well as the spent farm's own corpse.
  */
-function reseedFarm(state: GameState, builder: Entity, fallow: Entity): Entity | undefined {
+function reseedFarm(state: GameState, builder: Entity, plot: Point): Entity | undefined {
   const owner = builder.owner;
   if (owner === 0 || !state.players[owner as PlayerId].autoReseedFarms) return undefined;
-  const at = { ...fallow.position };
+  const at = { ...plot };
   if (!placementLegal(state, 'farm', at, 'x', owner).ok) return undefined;
   if (!spend(state, owner as PlayerId, 'farm').ok) return undefined;
   const rules = buildingRulesFor(state, owner, 'farm');
@@ -703,10 +726,33 @@ function isHuntable(state: GameState, entity: Entity): boolean {
     && rulesForPlayer(state, entity.owner).units[entity.kind].herdRange === undefined;
 }
 
+/** Whether this carrier's held load is one this completed building banks. The
+ * acceptance is the same list `nearestDropSite` reads: the carrying task's own
+ * drop sites, so a wood load is refused at a mill exactly as the automatic
+ * banking walk would be (#414). */
+function acceptsCarriedResource(state: GameState, carrier: Entity, building: Entity): boolean {
+  const carrying = carrier.carrying;
+  if (!carrying?.amount || carrier.dead || building.dead) return false;
+  if (!isBuilding(building.kind) || building.kind === 'farm'
+    || building.buildProgress !== undefined || building.owner !== carrier.owner) return false;
+  if (carrier.kind === 'villager') {
+    const task = carrying.task ?? (isFishKind(carrying.node) ? 'fisher' : GATHER_TASK[carrying.kind]);
+    return (rulesForPlayer(state, carrier.owner).villagerGather[task].dropSites ?? [])
+      .includes(building.kind);
+  }
+  if (carrier.kind === 'fishing-ship') {
+    return (unitRulesForEntity(state, carrier).dropSites ?? []).includes(building.kind);
+  }
+  return false;
+}
+
 /** Pure right-click classification, shared by execution and cursor feedback.
  * In particular, checking a hover must not reserve farms or reset work progress.
  */
-export function resolveUnitOrder(state: GameState, entity: Entity, target: Point, targetEntity?: Entity): Order {
+export function resolveUnitOrder(state: GameState, entity: Entity, target: Point, targetEntity?: Entity, boardRam = false): Order {
+  // A boarding request is never a generic click, even if the target changed.
+  if (boardRam) return targetEntity && canGarrison(state, entity, targetEntity, true)
+    ? { kind: 'garrison', targetId: targetEntity.id, boardRam: true } : { kind: 'idle' };
   const relic = relicOrder(state, entity, targetEntity);
   if (relic) return relic;
   const unitRules = isUnit(entity.kind) ? unitRulesForEntity(state, entity) : undefined;
@@ -752,6 +798,13 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
     return { kind: 'build', targetId: targetEntity.id };
   } else if (targetEntity && isRepairable(state, entity, targetEntity)) {
     return { kind: 'repair', targetId: targetEntity.id };
+  } else if (state.controlFeelVersion && targetEntity
+    && acceptsCarriedResource(state, entity, targetEntity)) {
+    // Manual force-drop (#414): walk to the drop-off, bank the load, and take
+    // the interrupted gather back up. An empty villager never lands here, so
+    // garrisoning by right-click and the Garrison button are untouched.
+    const resume = entity.order.kind === 'gather' ? entity.order.targetId : undefined;
+    return { kind: 'drop', targetId: targetEntity.id, ...(resume !== undefined ? { resumeId: resume } : {}) };
   } else if (targetEntity && canGarrison(state, entity, targetEntity)) {
     return { kind: 'garrison', targetId: targetEntity.id };
   } else if (targetEntity && hostileTarget(state, entity.owner, targetEntity.owner) && armed) {
@@ -760,12 +813,24 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
   return { kind: 'move', target: { ...target } };
 }
 
-function assignOrder(state: GameState, entity: Entity, target: Point, targetEntity?: Entity): void {
+function assignOrder(state: GameState, entity: Entity, target: Point, targetEntity?: Entity, boardRam = false): void {
+  if (state.solidResourceVersion) {
+    delete entity.lastSolidNode;
+    delete entity.solidReturnTarget;
+  }
   entity.autoUnpackSuppressed = undefined;
   entity.attackApproachTarget = undefined;
   entity.attackVolley = undefined;
   entity.attackWeapon = undefined;
-  const order = resolveUnitOrder(state, entity, target, targetEntity);
+  // A new task is no longer the old plot's farmer (#410).
+  entity.fallowFarm = undefined;
+  entity.fallowRetryTicks = undefined;
+  const order = resolveUnitOrder(state, entity, target, targetEntity, boardRam);
+  // A newly activated gather/drop gets its own route and stall budget.
+  // Don't reset either while an existing return is in progress.
+  if (state.solidResourceVersion && entity.kind === 'villager'
+    && (order.kind === 'gather' || order.kind === 'drop')
+    && (isSolidNodeKind(entity.carrying?.node) || solidNodeOf(targetEntity))) clearSolidPath(entity);
   entity.fishingPosition = undefined;
   if (order.kind === 'idle') { becomeIdle(entity); return; }
   if (order.kind === 'trade') entity.carrying = undefined;
@@ -813,14 +878,18 @@ export function trainableUnitsAt(state: GameState, player: PlayerId, building: B
 
 /** Read-only dispatch shared by actual right-clicks and their hover cursor. */
 export function planContextCommand(
-  state: GameState, player: PlayerId, selection: Entity[], target: Point, targetEntity?: Entity, queue = false,
+  state: GameState, player: PlayerId, selection: Entity[], target: Point, targetEntity?: Entity, queue = false, boardRam = false,
 ): Command | undefined {
   if (!hasSeat(state.players, player)) return undefined;
   const own = selection.filter(e => !e.dead && e.owner === player);
-  const units = own.filter(e => isUnit(e.kind));
+  const units = own.filter(e => boardRam ? canRamBoardUnit(state, e) : isUnit(e.kind));
+  // Do not let a forced click reach a building's rally/target branch. Leave
+  // capacity to execution: a full ram must refuse, not turn into a move.
+  if (boardRam && (!units.length || targetEntity?.owner !== player || !isRamCarrier(state, targetEntity))) return undefined;
   if (units.length) return { kind: 'order', player, entityIds: units.map(e => e.id), target,
     targetId: targetEntity && targetEntity.id !== units[0].id ? targetEntity.id : undefined,
-    ...(queue ? { queue: true } : {}) };
+    ...(queue ? { queue: true } : {}),
+    ...(boardRam ? { boardRam: true } : {}) };
   const hostile = targetEntity !== undefined && hostileTarget(state, player, targetEntity.owner);
   const towers = own.filter(e => canShoot(state, e)
     && (hostile || trainableUnitsAt(state, player, e.kind as BuildingKind).length === 0));
@@ -834,6 +903,88 @@ export function planContextCommand(
     ...(targetEntity ? { targetId: targetEntity.id } : {}),
   };
   return undefined;
+}
+
+function appendOrder(entity: Entity, command: Extract<Command, { kind: 'order' }>): void {
+  entity.orderQueue = [...(entity.orderQueue ?? []), {
+    target: { ...command.target }, targetId: command.targetId,
+    ...(command.boardRam ? { boardRam: true } : {}),
+  }];
+}
+
+/**
+ * Resolve the CNF building-prerequisite clauses for `kind` under `rules`
+ * (`[['barracks']]`, `[['mill', 'settlement']]`, etc.).
+ */
+export function buildingPrerequisiteClauses(
+  rules: DeepReadonly<Pick<GameRules, 'buildings'>>,
+  kind: BuildingKind,
+): readonly (readonly BuildingKind[])[] {
+  return rules.buildings[kind]?.requiresBuildings ?? DEFAULT_BUILDING_PREREQUISITES[kind] ?? [];
+}
+
+/**
+ * Unmet building-prerequisite clauses for `owner` attempting to construct
+ * `kind` (#405). Each returned inner array lists the civilization-available
+ * completed buildings that satisfy that unmet clause (e.g. `['mill']` for
+ * Britons, `['settlement']` for Incas).
+ *
+ * Matching AoE2:DE's `initiate_tech` unlock technologies (`122` Barracks,
+ * `110` Mill, `1357` Settlement, `106` Blacksmith), a clause is satisfied when
+ * `owner` either currently owns a living completed building in the clause OR
+ * has already activated its `triggeredByBuildings` automatic node (so losing
+ * a completed prerequisite building later does not re-lock the tier).
+ * Unfinished foundations (`buildProgress !== undefined`) do not satisfy it.
+ */
+export function unmetBuildingPrerequisites(
+  state: GameState,
+  owner: PlayerId,
+  kind: BuildingKind,
+): BuildingKind[][] {
+  // Legacy replays/snapshots through format 18 recorded prerequisite-free
+  // construction; keep their simulation and checksums unchanged (#405).
+  if (state.buildingPrereqVersion !== 1) return [];
+  const rules = rulesForPlayer(state, owner);
+  const clauses = buildingPrerequisiteClauses(rules, kind);
+  if (!clauses.length) return [];
+  const player = state.players[owner];
+  const nodes = rules.civilizationBonuses?.nodes;
+  // Khmer (`automatic-638`) bypasses building-unlock requirements in the DAT.
+  const khmerBypass = nodes?.['638'];
+  if (khmerBypass && !khmerBypass.disabled && player.researched.includes(khmerBypass.key)) {
+    return [];
+  }
+  const researched = new Set(player.researched);
+  const triggeredBuildings = new Set<string>();
+  if (nodes) {
+    for (const node of Object.values(nodes)) {
+      if (!node || node.disabled || !node.triggeredByBuildings?.length) continue;
+      if (researched.has(node.key)) {
+        for (const triggered of node.triggeredByBuildings) triggeredBuildings.add(triggered);
+      }
+    }
+  }
+  const unmet: BuildingKind[][] = [];
+  for (const clause of clauses) {
+    const satisfied = clause.some(req =>
+      triggeredBuildings.has(req)
+      || state.entities.some(e => !e.dead && e.owner === owner && e.kind === req && e.buildProgress === undefined));
+    if (satisfied) continue;
+    const available = clause.filter(req => {
+      const target = rules.buildings[req];
+      return Boolean(target?.buildable) && civHas(state, owner, 'buildings', target.availabilityId ?? target.datId);
+    });
+    unmet.push(available.length ? available : [...clause]);
+  }
+  return unmet;
+}
+
+export function buildingPrerequisitesMet(
+  state: GameState,
+  owner: PlayerId,
+  kind: BuildingKind,
+): boolean {
+  return unmetBuildingPrerequisites(state, owner, kind).length === 0;
 }
 
 export function applyCommand(state: GameState, command: Command): CommandResult {
@@ -905,6 +1056,30 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   }
 
   if (command.kind === 'order' || command.kind === 'stop') {
+    if (command.kind === 'order' && command.boardRam) {
+      if (!(Number.isFinite(command.target?.x) && Number.isFinite(command.target?.y))) return rejected('target is not a point');
+      const ram = command.targetId === undefined ? undefined
+        : state.entities.find(e => e.id === command.targetId && !e.dead);
+      // Guard ownership and ram capability before giving any more specific refusal.
+      if (!ram || ram.owner !== command.player || !isRamCarrier(state, ram)) return rejected('target is not an owned ram');
+      const eligible = state.entities.filter(e => e.owner === command.player && command.entityIds.includes(e.id)
+        && canRamBoardUnit(state, e));
+      if (!eligible.length) return rejected('no selected unit can board a ram');
+      if (!canGarrison(state, eligible[0], ram, true)) return rejected('ram is full');
+      for (const entity of eligible) {
+        if (command.queue && (entity.orderQueue?.length || (entity.order.kind !== 'idle' && entity.order.kind !== 'auto-scout'))) {
+          // The idle tick between waypoints is still busy. Append only; the
+          // active order keeps its swing and any town-bell return.
+          appendOrder(entity, command);
+        } else {
+          if (entity.bellReturn) entity.bellReturn = undefined;
+          entity.attackWindup = undefined;
+          entity.orderQueue = undefined;
+          assignOrder(state, entity, command.target, ram, true);
+        }
+      }
+      return { ok: true };
+    }
     // A carcass is a thing orders may name: the gatherer loop has always been
     // able to work one, so refusing it here was the only reason a villager
     // could not be sent to a kill it had not made itself.
@@ -952,6 +1127,12 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
       const defensive = canShoot(state, entity);
       if (!isUnit(entity.kind) && !defensive) continue;
       matched++;
+      // A subsequent Shift waypoint must not erase pending boarding during
+      // handoff either. Wholly unmarked historical routes retain their rules.
+      if (command.kind === 'order' && command.queue && entity.orderQueue?.some(next => next.boardRam)) {
+        appendOrder(entity, command);
+        continue;
+      }
       // A new player order supersedes a bell's remembered work assignment.
       if (entity.bellReturn) entity.bellReturn = undefined;
       // Retasking aborts a swing in progress -- the reference's own rule, and
@@ -964,19 +1145,28 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
         entity.attackApproachTarget = undefined;
         entity.attackVolley = undefined;
         entity.attackWeapon = undefined;
+        // Stopping releases the fallow plot too: the player said what this
+        // worker is for now (#410).
+        entity.fallowFarm = undefined;
+        entity.fallowRetryTicks = undefined;
         entity.order = { kind: 'idle' };
         entity.activity = 'idle';
         entity.orderQueue = undefined;
         entity.fishingPosition = undefined;
         if (wasAutoScout) clearPath(entity);
+      } else if (defensive && state.controlFeelVersion) {
+        // v19 (#419): a defensive building takes an aimed target at once, shift
+        // or not -- a tower cannot run a queued waypoint, so parking the click
+        // in a queue it will never execute swallowed the order instead.
+        entity.orderQueue = undefined;
+        entity.order = targetEntity && hostileTarget(state, entity.owner, targetEntity.owner)
+          ? { kind: 'attack', targetId: targetEntity.id }
+          : { kind: 'idle' };
       } else if (command.queue && entity.order.kind !== 'idle' && entity.order.kind !== 'auto-scout') {
         // Shift-click: fall in behind what it is doing. Only a unit already
         // busy has anything to queue behind -- an idle one takes the order
         // now, which is what a player expects of the first click of a route.
-        entity.orderQueue = [
-          ...(entity.orderQueue ?? []),
-          { target: { ...command.target }, targetId: command.targetId },
-        ];
+        appendOrder(entity, command);
       } else if (defensive) {
         // A tower cannot be sent anywhere, so only a hostile target means
         // anything to it: pointing at the ground releases it back to
@@ -1291,6 +1481,10 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
   if ((rules.age ?? 0) > state.players[command.player].age) {
     return rejected(`${command.building} needs a later age`);
   }
+  const missingPrereqs = unmetBuildingPrerequisites(state, command.player, command.building);
+  if (missingPrereqs.length) {
+    return rejected(`${command.building} needs ${missingPrereqs[0].join(' or ')} first`);
+  }
   if (buildingLimitReached(state, command.player, command.building)) {
     return rejected(`${command.building} limit reached for this age`);
   }
@@ -1312,9 +1506,24 @@ export function applyCommand(state: GameState, command: Command): CommandResult 
     ...(rules.footprint ? { footprint } : {}),
   });
   site.maxHp = rules.hp;
+  // Queuing only appends to the plan: the builder keeps its current order,
+  // swing and bell assignment untouched (#406). A plain build is a retask
+  // that replaces the whole plan, like every other unshifted order. Both
+  // behaviours are new under `orderQueueVersion`: pre-v19 recordings cannot
+  // carry a queued build at all, and their plain builds left a pending queue
+  // standing until the site was finished.
+  const queued = command.queue === true && state.orderQueueVersion !== undefined;
   for (const builder of builders) {
-    builder.order = { kind: 'build', targetId: site.id };
-    builder.activity = 'moving';
+    if (queued && builder.order.kind !== 'idle') {
+      builder.orderQueue = [
+        ...(builder.orderQueue ?? []),
+        { target: { ...site.position }, targetId: site.id, build: true },
+      ];
+    } else {
+      if (state.orderQueueVersion !== undefined) builder.orderQueue = undefined;
+      builder.order = { kind: 'build', targetId: site.id };
+      builder.activity = 'moving';
+    }
   }
   return { ok: true };
 }
@@ -1795,6 +2004,14 @@ function becomeIdle(entity: Entity): void {
   entity.pathGoal = undefined;
 }
 
+/** True when an explicit Shift-queued plan is waiting behind the entity's
+ * current order and the preemption it licenses is active for this match
+ * (#406). Pre-v19 recordings never carry the marker, so every automatic
+ * continuation below stands exactly as it did. */
+function queuedPlanWaiting(state: GameState, entity: Entity): boolean {
+  return state.orderQueueVersion !== undefined && !!entity.orderQueue?.length;
+}
+
 /** AoE2 damage: bonus per shared armor class, then a minimum of 1. */
 export function computeDamage(attacks: AttackValue[], armors: AttackValue[]): number {
   let total = 0;
@@ -1901,6 +2118,98 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
     entity.id, entity.owner);
 }
 
+/** #413: the solid gatherer's clearance-checked steps report to the same
+ * locomotion audit contract as the shared walker: one notification per
+ * committed movement tick — recovery out of a pile included — with the
+ * actual budget. No new observer API. */
+function moveSolidTracked(
+  state: GameState, grid: NavGrid, entity: Entity, destination: Point, speed: number, ctx: SolidContext,
+  directRange = 0, drop?: SolidDropApproach,
+): 'arrived' | 'moved' | 'held' {
+  if (!locomotionObserver) return moveSolidGatherer(grid, entity, destination, speed, ctx, directRange, drop);
+  const from = { ...entity.position };
+  const result = moveSolidGatherer(grid, entity, destination, speed, ctx, directRange, drop);
+  notifyMotionObserver(locomotionObserver, state, { entityId: entity.id, from,
+    to: { ...entity.position }, budget: speed * TICK_SECONDS, activity: entity.activity });
+  return result;
+}
+
+/** #413: what a solid gatherer works next — the same node family only, so a
+ * forager continues on bushes and never onto a farm or a fish that the broad
+ * resource search would take. Visible, live, within the same bounded
+ * continuation range, and able to stand around it. */
+function nextSolidNode(
+  state: GameState, grid: NavGrid, entity: Entity,
+  family: 'gold' | 'stone' | 'berries', excludeId: number,
+): Entity | undefined {
+  const range = autoContinueRange(state, entity);
+  const owner = entity.owner as PlayerId;
+  let best: Entity | undefined;
+  let bestKey = Infinity;
+  for (const candidate of state.entities) {
+    if (candidate.id === excludeId || candidate.dead || candidate.kind !== 'resource') continue;
+    if ((candidate.amount ?? 0) <= 0 || solidNodeOf(candidate) !== family) continue;
+    if (!isGatherable(state, candidate, entity)) continue;
+    const d = distance(entity.position, candidate.position);
+    if (d > range) continue;
+    if (!isEntityVisible(state, owner, candidate)) continue;
+    if (!hasElbowRoom(grid, candidate)) continue;
+    if (!solidWorkSlot(state, grid, entity, candidate, solidContext(state)).standing) continue;
+    if (d < bestKey - 1e-9 || (Math.abs(d - bestKey) <= 1e-9 && best && candidate.id < best.id)) {
+      best = candidate;
+      bestKey = d;
+    }
+  }
+  return best;
+}
+
+/** #413: a blocked solid target parks the worker honestly without erasing
+ * what the player queued behind it; the next click takes over next tick. */
+function parkSolidGatherer(entity: Entity): void {
+  entity.order = { kind: 'idle' };
+  entity.activity = 'idle';
+  clearSolidPath(entity);
+  delete entity.solidReturnTarget;
+}
+
+/** Full, partial and explicitly requested returns obey the same movement
+ * budget. A trapped carrier keeps its load and releases any queued click. */
+function returnSolidLoad(state: GameState, grid: NavGrid, entity: Entity, drop: Entity, speed: number): void {
+  if ((entity.stuckTicks ?? 0) > 90) {
+    parkSolidGatherer(entity);
+    return;
+  }
+  moveSolidTracked(
+    state, grid, entity, drop.position, speed, solidContext(state), interactionRange(drop),
+    solidDropApproach(state, entity, drop),
+  );
+}
+
+/** A failed solid-resource task completes before a queued click. Without a
+ * queue, deliver any partial load before parking rather than stranding it. */
+function finishSolidGatherer(state: GameState, grid: NavGrid, entity: Entity, speed: number): void {
+  const carrying = entity.carrying;
+  if (!entity.orderQueue?.length && carrying && carrying.amount > 0) {
+    const drop = nearestDropSite(state, entity);
+    if (drop && !inRange(entity, drop, 0.3)) {
+      if (entity.order.kind === 'gather' && entity.solidReturnTarget !== entity.order.targetId) {
+        // A failed approach isn't a failed return. Start the new route once,
+        // retaining its own stall limit if the drop site is also unreachable.
+        clearSolidPath(entity);
+        entity.solidReturnTarget = entity.order.targetId;
+      }
+      entity.activity = 'carrying';
+      returnSolidLoad(state, grid, entity, drop, speed);
+      return;
+    }
+    if (drop && inRange(entity, drop, 0.3)) {
+      state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+      delete entity.carrying;
+    }
+  }
+  parkSolidGatherer(entity);
+}
+
 function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   if (entity.order.kind !== 'gather') return;
   const assignedId = entity.order.targetId;
@@ -1929,15 +2238,34 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   const speed = unitRulesForEntity(state, entity).speed;
   const capacity = holdOf(state, entity, assigned);
   const carrying = entity.carrying;
+  // v19: a villager mining or foraging gold, stone or berries keeps every
+  // pile's stand-off while it approaches, works and banks (#413). Other
+  // gatherers, and every older game, keep the shared walker.
+  const solidMotion = !!(state.solidResourceVersion && entity.kind === 'villager'
+    && (solidNodeOf(assigned) || (!assigned && entity.lastSolidNode) || (carrying && (carrying.node === 'gold'
+      || carrying.node === 'stone' || carrying.node === 'berries'))));
+  if (solidMotion && entity.solidReturnTarget === assignedId) {
+    finishSolidGatherer(state, grid, entity, speed);
+    return;
+  }
 
   if (carrying && carrying.amount >= capacity) {
     const drop = nearestDropSite(state, entity);
     if (!drop) { becomeIdle(entity); return; }
+    // The walk home from an outer farm outlasts the spent farm's own corpse
+    // window (#410): remember the fallow plot now, so the farmer that banked
+    // the load can still sow it again when it gets back.
+    if (state.controlFeelVersion && assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0
+      && state.players[entity.owner as PlayerId].autoReseedFarms) {
+      entity.fallowFarm = { ...assigned.position };
+    }
     entity.activity = 'carrying';
     if (inRange(entity, drop, 0.3)) {
       state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
-      entity.carrying = undefined;
-      clearPath(entity);
+      if (solidMotion) { delete entity.carrying; clearSolidPath(entity); }
+      else { entity.carrying = undefined; clearPath(entity); }
+    } else if (solidMotion) {
+      returnSolidLoad(state, grid, entity, drop, speed);
     } else {
       moveAlong(state, grid, entity, drop.position, speed, interactionRange(drop));
     }
@@ -1946,11 +2274,16 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
 
   let node = assigned && (assigned.amount ?? 0) > 0 && (!assigned.dead || isCarcass(assigned)) ? assigned : undefined;
   if (!node) {
+    if (solidMotion && entity.orderQueue?.length) {
+      parkSolidGatherer(entity);
+      return;
+    }
     // A full hold took the ship to a dock while its fish was swept away. Its
     // order still means this fishing ground, not whatever the dock can see.
     // Remember our own working position, never hidden fish: once back, the
     // ordinary bounded visible-target search below chooses what is left.
-    if (entity.kind === 'fishing-ship' && !carrying?.amount && entity.fishingPosition) {
+    // An explicit Shift-queued plan preempts the return trip (#406).
+    if (entity.kind === 'fishing-ship' && !carrying?.amount && !queuedPlanWaiting(state, entity) && entity.fishingPosition) {
       const at = entity.fishingPosition;
       if (distance(entity.position, at) > 0.12) {
         entity.activity = 'moving';
@@ -1963,57 +2296,164 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
       entity.fishingPosition = undefined;
       clearPath(entity);
     }
-    // A farm that has gone fallow is sown again where it stood, by the
-    // villager who emptied it, if its owner has asked for that and can pay
-    // the wood. AoE2's own words for a farm are that it "must be rebuilt";
-    // what the option removes is the clicking, not the cost (issue #24).
-    const fallow = assigned?.kind === 'farm' ? assigned : undefined;
-    if (fallow) {
-      const sown = reseedFarm(state, entity, fallow);
-      if (sown) {
-        entity.order = { kind: 'build', targetId: sown.id };
-        entity.activity = 'moving';
-        return;
+    // An explicit Shift-queued plan preempts automatic farm reseeding and
+    // automatic nearby-node continuation once any remaining load is banked (#406, #414).
+    const queuedPlan = queuedPlanWaiting(state, entity);
+    if (queuedPlan) {
+      entity.fallowFarm = undefined;
+      entity.fallowRetryTicks = undefined;
+    } else {
+      // A farm that has gone fallow is sown again where it stood, by the
+      // villager who emptied it, if its owner has asked for that and can pay
+      // the wood. AoE2's own words for a farm are that it "must be rebuilt";
+      // what the option removes is the clicking, not the cost (issue #24).
+      // Formats up to 18 keep that exact in-place corpse rule.
+      if (!state.controlFeelVersion) {
+        const fallow = assigned?.kind === 'farm' ? assigned : undefined;
+        if (fallow) {
+          const sown = reseedFarm(state, entity, fallow.position);
+          if (sown) {
+            entity.order = { kind: 'build', targetId: sown.id };
+            entity.activity = 'moving';
+            return;
+          }
+        }
+      } else {
+        // v19 (#410): the plot is remembered on the worker as well, so the
+        // farmer still sows it after a banking walk longer than the corpse
+        // window. The attempt re-runs while the memory lives: `placementLegal`
+        // ignores units (the reference nudges them off foundations), so a
+        // passer-by cannot block it, and a wait for wood ends the moment the
+        // tree falls. When something else really does stand on the plot, the
+        // bounded patience below hands the worker back to the ordinary search
+        // instead of idling on an impossible foundation forever.
+        const spentFarm = assigned?.kind === 'farm' && (assigned.amount ?? 0) <= 0 ? assigned : undefined;
+        if (spentFarm) {
+          if (state.players[entity.owner as PlayerId].autoReseedFarms) {
+            entity.fallowFarm = { ...spentFarm.position };
+          }
+        } else if (assigned && entity.fallowFarm) {
+          entity.fallowFarm = undefined;
+          entity.fallowRetryTicks = undefined;
+        }
+        const fallowAt = spentFarm ? { ...spentFarm.position }
+          : !assigned && entity.fallowFarm ? entity.fallowFarm : undefined;
+        if (fallowAt) {
+          if (!state.players[entity.owner as PlayerId].autoReseedFarms) {
+            entity.fallowFarm = undefined;
+            entity.fallowRetryTicks = undefined;
+          } else if (!placementLegal(state, 'farm', fallowAt, 'x', entity.owner).ok) {
+            entity.fallowFarm = undefined;
+            entity.fallowRetryTicks = undefined;
+          } else {
+            const sown = reseedFarm(state, entity, fallowAt);
+            if (sown) {
+              entity.fallowFarm = undefined;
+              entity.fallowRetryTicks = undefined;
+              entity.order = { kind: 'build', targetId: sown.id };
+              entity.activity = 'moving';
+              return;
+            }
+            entity.fallowRetryTicks = (entity.fallowRetryTicks ?? 0) + 1;
+            if ((entity.fallowRetryTicks ?? 0) < FALLOW_RESEED_PATIENCE_TICKS) {
+              if (distance(entity.position, fallowAt) > 0.6) {
+                entity.activity = 'moving';
+                moveAlong(state, grid, entity, fallowAt, speed, 0.6);
+              } else {
+                entity.activity = 'idle';
+              }
+              return;
+            }
+            entity.fallowFarm = undefined;
+            entity.fallowRetryTicks = undefined;
+          }
+        }
       }
+      // What it was working, so it can look for another of the same first --
+      // and what that thing yielded, because a villager that has just emptied
+      // its hands at the mill is carrying nothing to ask for.
+      const previous = assigned;
+      const was = previous?.kind ?? entity.lastWorked;
+      const wanted = carrying?.kind ?? previous?.resourceKind ?? entity.lastResource;
+      // #413: a spent solid pile continues on the same node family, so a
+      // forager steps to the next bush rather than onto anything else that
+      // happens to yield food.
+      const solidFamily = state.solidResourceVersion && entity.kind === 'villager'
+        ? solidNodeOf(previous) ?? (previous === undefined && entity.lastWorked === 'resource'
+          ? entity.lastSolidNode ?? (carrying && isSolidNodeKind(carrying.node) ? carrying.node : undefined) : undefined)
+        : undefined;
+      node = solidFamily
+        ? nextSolidNode(state, grid, entity, solidFamily, previous?.id ?? 0)
+        : wanted ? nextToWork(state, grid, entity, wanted, was) : undefined;
+      if (node && solidFamily) clearSolidPath(entity);
     }
-    // What it was working, so it can look for another of the same first --
-    // and what that thing yielded, because a villager that has just emptied
-    // its hands at the mill is carrying nothing to ask for. Reading the want
-    // off the load alone sent it idle the moment its bush ran out while it
-    // was away banking, with the rest of the cluster a tile in front of it
-    // (issue #19). Reading it off the spent node only works while that node
-    // is still there, and it is swept up three seconds after it empties --
-    // less than the walk to the drop site, so a lumberjack banked its load
-    // and went idle at the camp with a wood all around it (issue #32). Both
-    // memories therefore outlive the node itself.
-    const previous = assigned;
-    const was = previous?.kind ?? entity.lastWorked;
-    const wanted = carrying?.kind ?? previous?.resourceKind ?? entity.lastResource;
-    node = wanted ? nextToWork(state, grid, entity, wanted, was) : undefined;
-    if (node) entity.order = { kind: 'gather', targetId: node.id };
-    else if (carrying && carrying.amount > 0) {
-      // Nothing left to gather: bank what is carried, then idle.
+    if (node) {
+      entity.order = { kind: 'gather', targetId: node.id };
+    } else if (carrying && carrying.amount > 0) {
+      // Nothing left to gather: bank what is carried, then idle -- unless a
+      // remembered fallow plot is still this worker's to re-sow (#410), in
+      // which case the next tick takes the re-seed attempt up from here.
       const drop = nearestDropSite(state, entity);
       if (drop && inRange(entity, drop, 0.3)) {
         state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
-        entity.carrying = undefined;
+        if (solidMotion) delete entity.carrying;
+        else entity.carrying = undefined;
+        if (state.controlFeelVersion && entity.fallowFarm && !queuedPlanWaiting(state, entity)) return;
         becomeIdle(entity);
       } else if (drop) {
         entity.activity = 'carrying';
-        moveAlong(state, grid, entity, drop.position, speed, interactionRange(drop));
+        if (solidMotion) returnSolidLoad(state, grid, entity, drop, speed);
+        else moveAlong(state, grid, entity, drop.position, speed, interactionRange(drop));
       } else becomeIdle(entity);
       return;
     } else { becomeIdle(entity); return; }
   }
 
-  if (!inRange(entity, node, 0.3)) {
+  const solidNode = state.solidResourceVersion && entity.kind === 'villager'
+    ? solidNodeOf(node) : undefined;
+  if (solidNode) {
+    // A legal working pose is a standable perimeter position, not the pile's
+    // centre: on standable ground, outside every disc, within the reach v17
+    // always allowed, and clear of visible co-workers already gathering (#413).
+    const ctx = solidContext(state);
+    if (!solidWorkLegal(state, grid, entity, node, ctx)) {
+      entity.activity = carrying && carrying.amount > 0 ? 'carrying' : 'moving';
+      if (violatesSolidPile(ctx.piles, entity.position.x, entity.position.y, entity.radius)) {
+        // A save can load a worker inside a disc: recover outward over legal
+        // steps before any work, never a teleport.
+        if ((entity.stuckTicks ?? 0) > 90) {
+          finishSolidGatherer(state, grid, entity, speed);
+          return;
+        }
+        moveSolidTracked(state, grid, entity, node.position, speed, ctx);
+        return;
+      }
+      const slot = solidWorkSlot(state, grid, entity, node, ctx);
+      if (!slot.standing || (entity.stuckTicks ?? 0) > 90) {
+        // Nowhere to stand around this node at all: a blocked approach. Hand
+        // over to the nearest visible pile of the same family, or park the
+        // worker honestly — never remote work, never a different resource.
+        const reach = !entity.orderQueue?.length && nextSolidNode(state, grid, entity, solidNode, node.id);
+        if (reach) {
+          clearSolidPath(entity);
+          entity.order = { kind: 'gather', targetId: reach.id };
+        }
+        else finishSolidGatherer(state, grid, entity, speed);
+      } else if (slot.point) moveSolidTracked(state, grid, entity, slot.point, speed, ctx, 1.2);
+      else entity.stuckTicks = (entity.stuckTicks ?? 0) + 1; // perimeter busy: wait
+      return;
+    }
+  } else if (!inRange(entity, node, 0.3)) {
     entity.activity = carrying && carrying.amount > 0 ? 'carrying' : 'moving';
     // Walked as far as the ground allows and still out of reach: the tree is
     // inside a wood, or the node is behind a wall. Take the nearest thing it
     // can actually stand next to instead of shuffling at the edge forever, and
-    // stop if there is nothing.
+    // stop if there is nothing. A Shift-queued plan behind this order keeps
+    // the worker on its own plan instead of retargeting (#406).
     if (moveAlong(state, grid, entity, node.position, speed, interactionRange(node))) {
-      const reachable = nextToWork(state, grid, entity, node.resourceKind!, node.kind);
+      const reachable = queuedPlanWaiting(state, entity)
+        ? undefined
+        : nextToWork(state, grid, entity, node.resourceKind!, node.kind);
       if (reachable && reachable.id !== node.id) {
         entity.order = { kind: 'gather', targetId: reachable.id };
       } else {
@@ -2023,7 +2463,9 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     return;
   }
 
-  clearPath(entity);
+  if (solidNode) clearSolidPath(entity);
+  else clearPath(entity);
+  if (solidNode) entity.lastSolidNode = solidNode;
 
   // Claim only when work starts, never on hover or a remote/queued order.
   // Keep the original crop and HP; the new owner's upgrades apply on reseed.
@@ -2240,6 +2682,65 @@ function updateBuilder(state: GameState, grid: NavGrid, entity: Entity, builderC
   builderCounts.set(site.id, (builderCounts.get(site.id) ?? 0) + 1);
 }
 
+/** Manual force-drop (#414): reach the clicked drop-off, bank the whole load
+ * there, and take the interrupted gather back up -- the same continuation the
+ * ordinary banking walk already hands a worker, so a spent node behind the
+ * search goes wherever the worker's own rules say. */
+function updateDropper(state: GameState, grid: NavGrid, entity: Entity): void {
+  if (entity.order.kind !== 'drop') return;
+  const site = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
+  if (!site || !acceptsCarriedResource(state, entity, site)) {
+    resumeAfterDrop(state, grid, entity);
+    return;
+  }
+  const carrying = entity.carrying;
+  const solid = state.solidResourceVersion && entity.kind === 'villager' && isSolidNodeKind(carrying?.node);
+  if (!inRange(entity, site, 0.3)) {
+    entity.activity = 'carrying';
+    const speed = unitRulesForEntity(state, entity).speed;
+    if (solid) returnSolidLoad(state, grid, entity, site, speed);
+    else moveAlong(state, grid, entity, site.position, speed, interactionRange(site));
+    return;
+  }
+  if (solid) clearSolidPath(entity);
+  else clearPath(entity);
+  if (carrying) {
+    state.players[entity.owner as PlayerId][carrying.kind] += carrying.amount;
+    if (solid) delete entity.carrying;
+    else entity.carrying = undefined;
+  }
+  resumeAfterDrop(state, grid, entity);
+}
+
+/** What a force-dropping carrier does with its hands now they are empty: the
+ * gather it left, or the nearest thing of that resource, or idle. */
+function resumeAfterDrop(state: GameState, grid: NavGrid, entity: Entity): void {
+  // An explicitly queued click outranks the automatic continuation (#414):
+  // hand the carrier to the queue instead of resuming the old gather.
+  if (state.controlFeelVersion && entity.orderQueue?.length) {
+    becomeIdle(entity);
+    return;
+  }
+  const resumeId = entity.order.kind === 'drop' ? (entity.order as { resumeId?: number }).resumeId : undefined;
+  const resume = resumeId === undefined ? undefined
+    : state.entities.find(e => e.id === resumeId && (!e.dead || isCarcass(e)));
+  if (resume && isGatherable(state, resume, entity)) {
+    entity.order = { kind: 'gather', targetId: resume.id };
+    entity.activity = 'moving';
+    entity.gatherProgress = 0;
+    return;
+  }
+  const wanted = entity.lastResource;
+  const next = wanted ? nextToWork(state, grid, entity, wanted, entity.lastWorked) : undefined;
+  if (next) {
+    entity.order = { kind: 'gather', targetId: next.id };
+    entity.activity = 'moving';
+    entity.gatherProgress = 0;
+    return;
+  }
+  becomeIdle(entity);
+}
+
 /** A transition always goes to the other pose; repeated requests preserve its
  * clock. Reversing to the current pose cancels it at the command boundary. */
 function startPacking(entity: Entity, seconds: number): void {
@@ -2391,9 +2892,10 @@ function updateAttacker(
       hp: 1, maxHp: 1, activity: 'idle', order: { kind: 'idle' } }
     : state.entities.find(e => !e.dead && e.id === targetId);
   if (!target || sameSide(state, target.owner, entity.owner) || target.hp <= 0) {
-    // A hunter carries home what it just killed rather than standing over it.
+    // A hunter carries home what it just killed rather than standing over it,
+    // unless a Shift-queued order is already waiting behind the kill (#406).
     const carcass = state.entities.find(e => e.id === targetId);
-    if (entity.kind === 'villager' && carcass && isGatherable(state, carcass, entity)) {
+    if (!queuedPlanWaiting(state, entity) && entity.kind === 'villager' && carcass && isGatherable(state, carcass, entity)) {
       entity.order = { kind: 'gather', targetId };
       entity.activity = 'moving';
       return;
@@ -2770,18 +3272,38 @@ function updateWallUnloader(state: GameState, grid: NavGrid, carrier: Entity): v
   if (teleports) for (const event of teleports) notifyMotionObserver(unitTeleportObserver!, state, event);
 }
 
+/** A landed ram carrier: the DAT gives infantry capacity to rams and to the
+ * Siege Tower, which carries a passenger type mask. The ram family (Battering,
+ * Capped and imported Siege Rams) has the capacity with no mask. */
+export function isRamCarrier(state: GameState, carrier: Entity): boolean {
+  if (!isUnit(carrier.kind) || carrier.dead) return false;
+  const rules = unitRulesForEntity(state, carrier);
+  return (rules.infantryCapacity ?? 0) > 0 && rules.datClass === 13 && rules.passengerTypes === undefined;
+}
+
+/** Foot units admitted by the explicit ram-boarding intent: villagers (4),
+ * infantry (6), foot gunners (44) and foot archers (0). */
+export function canRamBoardUnit(state: GameState, unit: Entity): boolean {
+  if (!isUnit(unit.kind) || unit.dead) return false;
+  const category = unitRulesForEntity(state, unit).datClass;
+  return category === 0 || category === 4 || category === 6 || category === 44;
+}
+
 /**
  * Whether this unit may shelter in that building (issue #75): its own side's,
  * finished, with a garrison the DAT gives a capacity and a type mask that
- * names the unit's category, and room left.
+ * names the unit's category, and room left. `boardRam` is the explicit ram
+ * intent, which is not a global admission and leaves legacy outcomes untouched.
  */
-export function canGarrison(state: GameState, unit: Entity, building: Entity): boolean {
+export function canGarrison(state: GameState, unit: Entity, building: Entity, boardRam = false): boolean {
   if (!isUnit(unit.kind) || unit.dead || building.dead || unit.id === building.id) return false;
   if (building.owner !== unit.owner || building.buildProgress !== undefined) return false;
+  if (boardRam && (!isRamCarrier(state, building) || !canRamBoardUnit(state, unit))) return false;
   if (isUnit(building.kind)) {
     const carrier = unitRulesForEntity(state, building);
     if (carrier.infantryCapacity) {
       const category = unitRulesForEntity(state, unit).datClass;
+      if (boardRam) return (building.garrison?.length ?? 0) < carrier.infantryCapacity;
       // Ram-family admission is separate from the building/Siege Tower mask.
       // Native 185872 admits class-44 foot gunners for Turks and Teutons (#302).
       const admitted = carrier.passengerTypes === undefined ? category === 4 || category === 6 || category === 44
@@ -2864,8 +3386,9 @@ function volleyFires(state: GameState, building: Entity): boolean {
 function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void {
   if (entity.order.kind !== 'garrison') return;
   const rules = unitRulesForEntity(state, entity);
-  const building = state.entities.find(e => !e.dead && e.id === (entity.order as { targetId: number }).targetId);
-  if (!building || !canGarrison(state, entity, building)) { becomeIdle(entity); return; }
+  const { targetId, boardRam } = entity.order;
+  const building = state.entities.find(e => !e.dead && e.id === targetId);
+  if (!building || !canGarrison(state, entity, building, boardRam)) { becomeIdle(entity); return; }
   if (!inRange(entity, building, 0.4)) {
     entity.activity = 'moving';
     moveAlong(state, grid, entity, building.position, rules.speed, interactionRange(building));
@@ -3586,12 +4109,33 @@ function updateUnit(
   // onto a tree that has since been felled becomes a walk to where it stood
   // instead of an order to gather nothing.
   if (entity.order.kind === 'idle' && entity.orderQueue?.length) {
-    const [next, ...rest] = entity.orderQueue;
-    entity.orderQueue = rest.length ? rest : undefined;
-    const target = next.targetId === undefined
-      ? undefined
-      : state.entities.find(e => e.id === next.targetId && (!e.dead || isCarcass(e)));
-    assignOrder(state, entity, next.target, target);
+    // A queued build entry means "raise that foundation" (#406): a site that
+    // another builder finished, or that is gone, is not an order to garrison
+    // inside it or walk to where it stood. Drop stale build entries and fall
+    // through to whatever is queued behind them.
+    if (state.orderQueueVersion !== undefined) {
+      while (entity.orderQueue?.length && entity.orderQueue[0].build) {
+        const head = entity.orderQueue[0];
+        const site = head.targetId === undefined ? undefined
+          : state.entities.find(e => e.id === head.targetId && !e.dead);
+        if (site && site.buildProgress !== undefined) break;
+        entity.orderQueue = entity.orderQueue.slice(1);
+      }
+    }
+    if (entity.orderQueue?.length) {
+      const [next, ...rest] = entity.orderQueue;
+      entity.orderQueue = rest.length ? rest : undefined;
+      const target = next.targetId === undefined
+        ? undefined
+        : state.entities.find(e => e.id === next.targetId && (!e.dead || isCarcass(e)));
+      if (next.boardRam && (!target || !canGarrison(state, entity, target, true))) {
+        // Never walk to a lost/full carrier or auto-acquire an enemy on the
+        // tick between this refusal and the next queued waypoint.
+        entity.activity = 'idle';
+        return;
+      }
+      assignOrder(state, entity, next.target, target, next.boardRam);
+    }
   }
   switch (entity.order.kind) {
     case 'relic': {
@@ -3631,6 +4175,7 @@ function updateUnit(
     case 'gather': return updateGatherer(state, grid, entity);
     case 'trade': return updateTrader(state, grid, entity);
     case 'build': return updateBuilder(state, grid, entity, builderCounts);
+    case 'drop': return updateDropper(state, grid, entity);
     case 'attack':
     case 'attack-ground': return updateAttacker(state, grid, entity, getUnits);
     case 'heal': return updateHealer(state, grid, entity, healedTargets);
@@ -4222,10 +4767,12 @@ function stepGameBody(state: GameState): void {
         site.resourceKind = 'food';
         site.amount = farmAmount;
         // Only one builder becomes its farmer (owned string 26149). Others
-        // retain build orders for the adjacent-site continuation below.
+        // retain build orders for the adjacent-site continuation below. A
+        // builder with a Shift-queued plan waiting is not farmed out either:
+        // the plan takes the worker back (#406).
         for (const builder of state.entities) {
           if (!builder.dead && builder.kind === 'villager' && builder.owner === site.owner
-            && builder.activity === 'building'
+            && builder.activity === 'building' && !queuedPlanWaiting(state, builder)
             && builder.order.kind === 'build' && builder.order.targetId === site.id
             && farmAvailable(state, site, builder)) {
             builder.order = { kind: 'gather', targetId: site.id };
@@ -4236,8 +4783,11 @@ function stepGameBody(state: GameState): void {
       if (site.kind === 'fish-trap') {
         site.resourceKind = 'food';
         site.amount = siteRules.fishTrapAmount;
+        // The completing ship becomes the trap's fisher unless a Shift-queued
+        // plan is waiting behind the build (#406).
         for (const builder of state.entities) {
           if (!builder.dead && builder.kind === 'fishing-ship' && builder.owner === site.owner
+            && !queuedPlanWaiting(state, builder)
             && builder.order.kind === 'build' && builder.order.targetId === site.id && farmAvailable(state, site, builder)) {
             builder.order = { kind: 'gather', targetId: site.id };
             builder.activity = 'moving';
@@ -4273,14 +4823,22 @@ function stepGameBody(state: GameState): void {
       // A deposit clears the load. A carrier still holding it may be
       // blocked en route to the drop site, even within reach of the node.
       if (unit.activity === 'carrying' && unit.carrying) continue;
+      const target = state.entities.find(e => e.id === order.targetId);
+      // A v19 solid pose is a standable perimeter position, not mere reach
+      // (#413); everything else keeps the v17 pose rule.
+      const solidNode = order.kind === 'gather' && state.solidResourceVersion
+        && unit.kind === 'villager' ? solidNodeOf(target) : undefined;
       if (from.activity === 'gathering' && unit.activity === 'carrying') {
         // The last load can outlive its node. Finishing it on the spot
         // still belongs to the work just performed.
-        unit.activity = 'gathering';
+        if (!target || !solidNode || solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))) {
+          unit.activity = 'gathering';
+        }
         continue;
       }
-      const target = state.entities.find(e => e.id === order.targetId);
-      if (target && inRange(unit, target, order.kind === 'build' ? .4 : .3)) {
+      if (target && (solidNode
+        ? solidWorkLegal(state, gridFor(unit), unit, target, solidContext(state))
+        : inRange(unit, target, order.kind === 'build' ? .4 : .3))) {
         unit.activity = order.kind === 'build' ? 'building' : 'gathering';
       }
     }

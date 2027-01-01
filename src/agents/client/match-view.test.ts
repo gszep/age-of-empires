@@ -109,6 +109,36 @@ it('refuses a snapshot whose initial checksum does not verify, and applies nothi
   expect(view.gameState).toBeUndefined();
 });
 
+it('verifies format-18 and format-17 starts by peeling one marker per step (#405)', () => {
+  // A genuine Batch 12 format-18 start still carries the v18 boarding and
+  // melee-spacing markers but predates the v19 building-prerequisite marker.
+  // Deleting all three together could never rebuild its checksum, so each
+  // format's marker must peel in its own step, newest first.
+  const v18 = createGame(seed);
+  delete v18.orderQueueVersion;
+  delete v18.buildingPrereqVersion;
+  delete v18.controlFeelVersion;
+  delete v18.solidResourceVersion;
+  const v17 = createGame(seed);
+  delete v17.boardingSeparationVersion;
+  delete v17.meleeSpacingVersion;
+  delete v17.orderQueueVersion;
+  delete v17.buildingPrereqVersion;
+  delete v17.controlFeelVersion;
+  delete v17.solidResourceVersion;
+  for (const [label, state] of [['v18', v18], ['v17', v17]] as const) {
+    const view = new MatchView();
+    const snapshot = fakeSnapshot();
+    snapshot.start.initialChecksum = checksumState(state);
+    view.apply({ type: 'snapshot', snapshot });
+    expect(view.summary().viewError, label).toBeUndefined();
+    expect(view.summary().verified, label).toBe(true);
+    expect(view.gameState, label).toBeDefined();
+    view.apply({ type: 'command', tick: 0, command: { kind: 'stop', player: 2, entityIds: [entityId[2]] } });
+    expect(view.summary().players[2].commands, label).toBe(1);
+  }
+});
+
 it('rebuilds a live match from a start snapshot plus deltas with verified checksums', async () => {
   const host = hostWith(mixedReply);
   const stream = collector();

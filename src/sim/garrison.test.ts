@@ -94,14 +94,21 @@ describe('garrison', () => {
     }
   });
 
-  it('takes a villager in on a right-click, banks its load, and lets it out again', () => {
+  it('takes a villager in on right-click (empty) or town bell (banking its load), and lets it out again', () => {
     const state = createGame(95);
     const tc = townCenter(state);
     const [villager] = villagers(state);
+    // In v19 (#414), a loaded villager right-clicking a drop site force-drops
+    // rather than sheltering; an empty villager still garrisons by right-click.
     villager.carrying = { kind: 'food', amount: 7 };
+    expect(order(state, [villager], tc).ok).toBe(true);
+    expect(villager.order).toEqual({ kind: 'drop', targetId: tc.id });
+    // Sheltering via Town Bell takes the loaded villager inside and banks its
+    // carried food on entry (isolate one villager so the count stays exact).
+    state.entities = state.entities.filter(e => e.owner !== 1 || e.kind !== 'villager' || e.id === villager.id);
     const food = state.players[1].food;
     const before = state.players[1].population;
-    expect(order(state, [villager], tc).ok).toBe(true);
+    expect(applyCommand(state, { kind: 'town-bell', player: 1, buildingId: tc.id, enabled: true }).ok).toBe(true);
     expect(villager.order).toEqual({ kind: 'garrison', targetId: tc.id });
     run(state, 15 * TICKS_PER_SECOND);
     // Inside: out of the entity list, still counted, load banked.
@@ -122,6 +129,10 @@ describe('garrison', () => {
     expect(Math.hypot(out.position.x - tc.position.x, out.position.y - tc.position.y)).toBeGreaterThan(tc.radius);
     expect(tc.garrison).toBeUndefined();
     expect(applyCommand(state, { kind: 'ungarrison', player: 1, buildingId: tc.id }).ok).toBe(false);
+    // Now empty, a plain right-click on the Town Center garrisons directly.
+    expect(out.carrying).toBeUndefined();
+    expect(order(state, [out], tc).ok).toBe(true);
+    expect(out.order).toEqual({ kind: 'garrison', targetId: tc.id });
   });
 
   it('turns away cavalry at the town center, anybody at a barracks, and the sixteenth', () => {

@@ -1,8 +1,9 @@
 import { isAnimal, isUnit, isFishKind } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
-import { isRepairable, planContextCommand, resolveUnitOrder } from '../sim/game';
+import { canGarrison, resolveUnitOrder } from '../sim/game';
 import type { Entity, GameState, PlayerId, Point, ReadonlyGameState, DeepReadonly } from '../sim/types';
 import type { UiAssets } from './assets';
+import { planPointerOrders } from './move-feedback';
 
 export type ContextCursor = 'default' | 'attack' | 'hunt' | 'chop' | 'mine_gold' | 'mine_stone'
   | 'gather' | 'gather_meat' | 'fish' | 'build' | 'repair' | 'heal' | 'convert'
@@ -14,7 +15,7 @@ export type ContextCursor = 'default' | 'attack' | 'hunt' | 'chop' | 'mine_gold'
  */
 export function contextCursor(
   state: ReadonlyGameState, player: PlayerId, selection: readonly DeepReadonly<Entity>[], point: Point,
-  target?: DeepReadonly<Entity>, mode: { build?: boolean; repair?: boolean; unload?: boolean; rally?: boolean; replay?: boolean } = {},
+  target?: DeepReadonly<Entity>, mode: { build?: boolean; repair?: boolean; unload?: boolean; rally?: boolean; replay?: boolean; boardRam?: boolean } = {},
 ): ContextCursor {
   if (mode.replay) return 'default';
   if (mode.build) return 'build';
@@ -22,14 +23,18 @@ export function contextCursor(
   if (mode.rally) return 'flag';
   // The sim classification helpers below are pure; the view only reads them.
   const game = state as GameState, selected = selection as Entity[], entity = target as Entity | undefined;
-  if (mode.repair) return entity && selected.some(e => isRepairable(game, e, entity)) ? 'repair' : 'not-allowed';
-  const command = planContextCommand(game, player, selected, point, entity);
-  if (!command) return 'default';
-  if (command.kind === 'rally') return 'default';
+  const commands = planPointerOrders(game, player, selected, point, entity, mode);
+  if (!commands.length) return mode.repair || mode.boardRam ? 'not-allowed' : 'default';
+  const [command] = commands;
   if (command.kind !== 'order') return 'default';
   const first = selected.find(e => command.entityIds.includes(e.id));
   if (!first) return 'default';
   const targetEntity = command.targetId === entity?.id ? entity : undefined;
+  if (command.boardRam) {
+    if (targetEntity && canGarrison(game, first, targetEntity, true)) return 'garrison';
+    // A full ram can still be repaired by the other cohort.
+    return commands.length > 1 ? 'repair' : 'not-allowed';
+  }
   if (!isUnit(first.kind)) return targetEntity ? 'attack' : 'default';
   const order = resolveUnitOrder(game, first, point, targetEntity);
   switch (order.kind) {
@@ -39,6 +44,7 @@ export function contextCursor(
     case 'heal': return 'heal';
     case 'convert': return 'convert';
     case 'trade': return 'action';
+    case 'drop': return 'action';
     case 'relic': return targetEntity?.kind === 'monastery' ? 'garrison' : 'action';
     case 'cross-wall': return 'unboard';
     case 'garrison': return targetEntity && isUnit(targetEntity.kind)

@@ -362,6 +362,7 @@ describe(`civilisation bonus outcomes (${extracted ? 'owned decoder' : 'source-c
     expect(state.players[2].food).toBe(before.food);
     expect(state.players[2].wood).toBe(before.wood);
     const worker = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+    spawn(state, 'mill', 2, 72, 50);
     const target = { x: 80.5, y: 60.5 };
     worker.position = { x: 78.5, y: 60.5 };
     expect(applyCommand(state, { kind: 'build', player: 2, building: 'farm', builderIds: [worker.id], target }).ok).toBe(true);

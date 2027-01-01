@@ -20,7 +20,7 @@ function fixture() {
   return { rules, state, worker, target };
 }
 
-it.each([12, 13, 14, 15, 16, 17, 18] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
+it.each([12, 13, 14, 15, 16, 17, 18, 19] as const)('v%s replays a recorded Settlement reseed with version-correct acceptance and checksums', async version => {
   const { rules, worker, target } = fixture();
   // A v12 launch config starts current rules; only recorded v12 playback is legacy.
   const { record } = await runMatch({ version: 12, seed: 321, maxTimeSeconds: 20 }, {

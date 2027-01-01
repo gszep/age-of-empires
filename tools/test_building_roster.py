@@ -96,6 +96,35 @@ class BuildingRosterTest(unittest.TestCase):
             self.assertTrue(nodes['775']['disabled'])
             self.assertEqual(nodes['63'].get('disabled', False), key == 'franks')
 
+    def test_building_prerequisites_follow_dat_enabling_techs(self):
+        for key in ("britons", "franks"):
+            entities = self.profiles[key]["entities"]
+            self.assertEqual(entities["archery-range"]["requiresBuildings"], [["barracks"]])
+            self.assertEqual(entities["stable"]["requiresBuildings"], [["barracks"]])
+            self.assertEqual(entities["market"]["requiresBuildings"], [["mill"]])
+            self.assertEqual(entities["farm"]["requiresBuildings"], [["mill"]])
+            self.assertEqual(entities["siege-workshop"]["requiresBuildings"], [["blacksmith"]])
+            for unlocked in ("barracks", "house", "mill", "lumber-camp", "mining-camp", "dock",
+                             "blacksmith", "watch-tower", "monastery", "university", "castle",
+                             "town-center"):
+                self.assertNotIn("requiresBuildings", entities[unlocked], unlocked)
+
+        from import_content import building_prerequisites
+        # Incas (DAT civ 21): Mill (68) & Stable (101) disabled; Settlement (2556 -> 1357) unlocks Market & Farm.
+        self.assertEqual(building_prerequisites(
+            self.dat, 21, self.profiles["britons"]["entities"], {68, 562, 584, 101},
+        ), {
+            "archery-range": [["barracks"]],
+            "farm": [["settlement"]],
+            "market": [["settlement"]],
+            "siege-workshop": [["blacksmith"]],
+        })
+
+        # Khmer (DAT civ 28): tech 638 is active, bypassing building prerequisites.
+        self.assertEqual(building_prerequisites(
+            self.dat, 28, self.profiles["britons"]["entities"], {2556},
+        ), {})
+
 
 if __name__ == '__main__':
     unittest.main()

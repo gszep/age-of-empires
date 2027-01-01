@@ -1,10 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES } from './data';
 import { checksumState } from './checksum';
-import { applyCommand, createGame, farmFoodAmountFor, rulesForPlayer, stepGame } from './game';
+import { applyCommand, createGame, farmFoodAmountFor, placementLegal, rulesForPlayer, stepGame } from './game';
 import type { Entity, GameState } from './types';
 import { importedRules, run, villagerOf, freeSpot } from './test-helpers/economy';
 import { trySoloLaunch } from '../launch-game';
+
+/** A completed Mill (or Inca Settlement) satisfies the farm prerequisite (#405). */
+function ensureMill(state: GameState, owner: 1 | 2 = 1): Entity {
+  const existing = state.entities.find(e => !e.dead && e.owner === owner
+    && (e.kind === 'mill' || e.kind === 'settlement') && e.buildProgress === undefined);
+  if (existing) return existing;
+  const rules = rulesForPlayer(state, owner).buildings.mill;
+  const villager = state.entities.find(e => !e.dead && e.owner === owner && e.kind === 'villager')!;
+  const position = freeSpot(state, 'mill', villager.position);
+  const entity: Entity = {
+    id: state.nextId++, kind: 'mill', owner, position, hp: rules.hp, maxHp: rules.hp,
+    radius: rules.radius, activity: 'idle', order: { kind: 'idle' },
+  };
+  state.entities.push(entity);
+  return entity;
+}
 
 
 describe('the mill technologies', () => {
@@ -49,6 +65,7 @@ describe('the mill technologies', () => {
   it.skipIf(!importedRules)('sows a richer farm once the mill has paid for it', () => {
     const state = createGame(89, importedRules);
     const villager = villagerOf(state);
+    ensureMill(state);
     state.players[1].wood = 500;
     state.players[1].researched.push('horse-collar');
     expect(applyCommand(state, {
@@ -93,6 +110,7 @@ describe('sowing a fallow farm again', () => {
   /** A finished farm with one unit of food left, and its villager on it. */
   const nearlySpentFarm = (state: GameState): { farm: Entity; villager: Entity } => {
     const villager = villagerOf(state);
+    ensureMill(state);
     state.players[1].wood = 1000;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm',
@@ -255,6 +273,7 @@ describe('farms', () => {
   it('become a food source when finished and vanish once worked out', () => {
     const state = createGame();
     const villager = villagerOf(state);
+    ensureMill(state);
     state.players[1].wood = 500;
     expect(applyCommand(state, {
       kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: freeSpot(state, 'farm', villager.position),
@@ -280,6 +299,7 @@ describe('farms', () => {
   it('distinguishes harvest depletion (hp > 0, amount 0) from delete/combat destruction and unblocks replacement', () => {
     const state = createGame(393);
     const villager = villagerOf(state);
+    ensureMill(state);
     state.players[1].wood = 500;
     const spot = freeSpot(state, 'farm', villager.position);
     expect(applyCommand(state, {
@@ -324,6 +344,7 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
   };
 
   const buildCompleteFarm = (state: GameState, villager: Entity, around = villager.position): Entity => {
+    ensureMill(state);
     const woodBefore = state.players[1].wood;
     const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
     if (state.players[1].wood < price) state.players[1].wood = price;
@@ -476,5 +497,280 @@ describe('fresh solo human match default auto-reseeding (#394)', () => {
     expect(sown).toHaveLength(1);
     expect(state.players[1].wood).toBe(price * 3);
     expect(v1.order).toEqual({ kind: 'build', targetId: sown[0].id });
+  });
+});
+
+describe('the plot a farmer walked home from (#410)', () => {
+  // The spent farm entity is swept about three seconds after it empties. An
+  // outer-ring farm's banking walk is longer than that, so the corpse is gone
+  // by the time the farmer has banked its last load: the reseed used to read
+  // only that corpse and silently never happened. v19 remembers the fallow
+  // plot on the farmer itself. Every scene here keeps a completed mill, the
+  // reseed machinery's own building, so a mill-side change cannot silently
+  // retune these outcomes (#405).
+  const capacityOf = (state: GameState) =>
+    rulesForPlayer(state, 1).villagerGather.farmer.capacity;
+
+  /** A completed mill at least eight tiles from `awayFrom`, so the farming
+   * scenes below keep their banking-walk lengths while a real drop site
+   * exists for the mill's own reseed option. */
+  const completedMill = (state: GameState, awayFrom: { x: number; y: number }): Entity => {
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const rules = state.rules.buildings.mill;
+    for (let radius = 2; radius <= 14; radius += 0.5) {
+      for (let step = 0; step < 16; step++) {
+        const angle = step * Math.PI / 8;
+        const spot = { x: tc.position.x + Math.cos(angle) * radius, y: tc.position.y + Math.sin(angle) * radius };
+        if (!placementLegal(state, 'mill', spot).ok) continue;
+        if (Math.hypot(spot.x - awayFrom.x, spot.y - awayFrom.y) < 8) continue;
+        const mill: Entity = { id: state.nextId++, kind: 'mill', owner: 1, position: spot,
+          hp: rules.hp, maxHp: rules.hp, radius: rules.radius, activity: 'idle', order: { kind: 'idle' } };
+        state.entities.push(mill);
+        return mill;
+      }
+    }
+    throw new Error('no completed-mill spot away from the plot');
+  };
+
+  /** A completed farm at `where`, its farmer on it, one unit of food left and
+   * a nearly full hold, so the last gather fills the carry and empties the
+   * farm in the same tick. */
+  const stagedFarm = (state: GameState, where: { x: number; y: number }): { farm: Entity; villager: Entity } => {
+    const villager = villagerOf(state);
+    state.players[1].wood = 1000;
+    state.players[1].autoReseedFarms = true;
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds: [villager.id], building: 'farm', target: where,
+    })).toEqual({ ok: true });
+    const farm = state.entities.find(e => e.kind === 'farm' && e.owner === 1 && !e.dead
+      && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01)!;
+    for (let i = 0; i < 6000 && farm.buildProgress !== undefined; i++) stepGame(state);
+    expect(farm.buildProgress).toBeUndefined();
+    farm.amount = 1;
+    villager.carrying = { kind: 'food', amount: capacityOf(state) - 1, task: 'farmer' };
+    applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id], target: farm.position, targetId: farm.id,
+    });
+    return { farm, villager };
+  };
+
+  /** An Arabia spot eleven-plus tiles out: the walk home is about ten times
+   * the corpse window, so the sweep always wins the race this issue lost. */
+  const outerSpot = (state: GameState): { x: number; y: number } => {
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    for (let step = 0; step < 64; step++) {
+      const angle = Math.PI / 4 + step * Math.PI / 32;
+      const at = { x: tc.position.x + Math.cos(angle) * 11.5, y: tc.position.y + Math.sin(angle) * 11.5 };
+      if (placementLegal(state, 'farm', at).ok) return at;
+    }
+    throw new Error('no outer farm spot');
+  };
+
+  const sownAt = (state: GameState, where: { x: number; y: number }) =>
+    state.entities.find(e => e.kind === 'farm' && e.owner === 1 && !e.dead
+      && Math.hypot(e.position.x - where.x, e.position.y - where.y) < 0.01);
+
+  it('re-sows the plot after banking, though the corpse was swept long before (#410)', () => {
+    const state = createGame(410);
+    const where = outerSpot(state);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    const wood = state.players[1].wood;
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    expect(villager.carrying).toEqual({ kind: 'food', amount: capacityOf(state), task: 'farmer' });
+    // The banking walk outlasts the corpse window: the plot's entity is gone
+    // while the farmer is still walking, which is exactly what used to lose
+    // the reseed.
+    run(state, 3 * 20 + 10);
+    expect(state.entities.some(e => e.id === farm.id)).toBe(false);
+    expect(villager.order.kind).toBe('gather');
+
+    let sown: Entity | undefined;
+    for (let i = 0; i < 3000 && !(sown = sownAt(state, where)); i++) stepGame(state);
+    expect(sown, 'the fallow plot is sown again from the remembered position').toBeDefined();
+    expect(state.players[1].wood).toBe(wood - price);
+    expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
+
+    for (let i = 0; i < 6000 && sown!.buildProgress !== undefined; i++) stepGame(state);
+    expect(sown!.buildProgress).toBeUndefined();
+    expect(villager.order).toEqual({ kind: 'gather', targetId: sown!.id });
+  });
+
+  it('a villager standing on the plot does not block the reseed', () => {
+    const state = createGame(411);
+    const where = outerSpot(state);
+    completedMill(state, where);
+    const bystander = state.entities.filter(e => e.owner === 1 && e.kind === 'villager')[1]
+      ?? state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+    const { farm, villager } = stagedFarm(state, where);
+    bystander.position = { ...where };
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    run(state, 3 * 20 + 10);
+    expect(state.entities.some(e => e.id === farm.id)).toBe(false);
+    let sown: Entity | undefined;
+    for (let i = 0; i < 3000 && !(sown = sownAt(state, where)); i++) stepGame(state);
+    expect(sown, 'placement ignores units, so the passer-by never blocks it').toBeDefined();
+    expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
+  });
+
+  it('a retask during the banking walk releases the plot to the player', () => {
+    const state = createGame(412);
+    const where = outerSpot(state);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    applyCommand(state, { kind: 'order', player: 1, entityIds: [villager.id], target: { x: 5, y: 5 } });
+    run(state, 3 * 20 + 10);
+    expect(state.entities.some(e => e.id === farm.id)).toBe(false);
+    run(state, 400);
+    expect(sownAt(state, where)).toBeUndefined();
+    expect(villager.order.kind).toBe('move');
+  });
+
+  it('waits at the fallow plot for wood, sowing the moment it can pay', () => {
+    const state = createGame(413);
+    const where = outerSpot(state);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    const wood = state.players[1].wood;
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    state.players[1].wood = price - 1;
+    run(state, 3 * 20 + 10);
+    expect(state.entities.some(e => e.id === farm.id)).toBe(false);
+    // The farmer walks back to its fallow field and waits there, as the
+    // reference's does; when the wood arrives the plot is sown and paid once.
+    state.players[1].wood = wood;
+    let sown: Entity | undefined;
+    for (let i = 0; i < 3000 && !(sown = sownAt(state, where)); i++) stepGame(state);
+    expect(sown, 'the wait for wood ends in the reseed').toBeDefined();
+    expect(state.players[1].wood).toBe(wood - price);
+    expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
+  });
+
+  it('cannot pay yet: it stands over the plot a bounded time, then lets it go', () => {
+    const state = createGame(414);
+    // No resources anywhere: the ordinary search has nothing to offer, so the
+    // bounded wait is the whole story.
+    state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
+    const villager = villagerOf(state);
+    state.players[1].autoReseedFarms = true;
+    state.players[1].wood = 0;
+    villager.position = { x: 30.5, y: 30.5 };
+    villager.order = { kind: 'gather', targetId: 987654 };
+    villager.fallowFarm = { x: 30.5, y: 30.5 };
+    completedMill(state, { x: 30.5, y: 30.5 });
+    run(state, 10);
+    expect(villager.order.kind).toBe('gather');
+    expect(villager.activity).toBe('idle');
+    // Past the twenty-second patience the worker lets the plot go.
+    run(state, 20 * 20 + 10);
+    expect(villager.order.kind).toBe('idle');
+    expect(villager.fallowFarm).toBeUndefined();
+    expect(villager.fallowRetryTicks).toBeUndefined();
+  });
+
+  it('releases a plot something else was raised on, at once and without paying', () => {
+    const state = createGame(416);
+    state.entities = state.entities.filter(e => e.kind === 'town-center' || e.kind === 'villager');
+    const villager = villagerOf(state);
+    state.players[1].autoReseedFarms = true;
+    state.players[1].wood = 500;
+    villager.position = { x: 30.5, y: 30.5 };
+    villager.order = { kind: 'gather', targetId: 987655 };
+    villager.fallowFarm = { x: 30.5, y: 30.5 };
+    // A house occupies the plot: placement can never be legal again.
+    const houseRules = state.rules.buildings.house;
+    state.entities.push({ id: state.nextId++, kind: 'house', owner: 1, position: { x: 30.5, y: 30.5 },
+      hp: houseRules.hp, maxHp: houseRules.hp, radius: houseRules.radius, activity: 'idle', order: { kind: 'idle' } });
+    completedMill(state, { x: 30.5, y: 30.5 });
+    const wood = state.players[1].wood;
+    run(state, 10);
+    expect(villager.order.kind).toBe('idle');
+    expect(villager.fallowFarm).toBeUndefined();
+    expect(sownAt(state, { x: 30.5, y: 30.5 })).toBeUndefined();
+    expect(state.players[1].wood).toBe(wood);
+  });
+
+  it('formats up to 18 keep the in-place corpse reseed of a near farm', () => {
+    const state = createGame(417);
+    // A recording from before the bump carries no control-feel marker: the
+    // spent farm's own corpse stays the only reseed address, and a near
+    // farm's banking walk is inside its window, so the plot is sown in place
+    // exactly as format 18 played it.
+    delete (state as { controlFeelVersion?: 1 }).controlFeelVersion;
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const where = freeSpot(state, 'farm', tc.position);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    const wood = state.players[1].wood;
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    let sown: Entity | undefined;
+    for (let i = 0; i < 600 && !(sown = sownAt(state, where)); i++) stepGame(state);
+    expect(sown, 'the corpse window outlasts the near banking walk').toBeDefined();
+    expect(state.players[1].wood).toBe(wood - price);
+    expect(villager.order).toEqual({ kind: 'build', targetId: sown!.id });
+    for (let i = 0; i < 6000 && sown!.buildProgress !== undefined; i++) stepGame(state);
+    expect(sown!.buildProgress).toBeUndefined();
+    expect(villager.order).toEqual({ kind: 'gather', targetId: sown!.id });
+  });
+
+  it('switching auto-reseed off releases a remembered plot and its wait (#410)', () => {
+    const state = createGame(415);
+    const where = outerSpot(state);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    const wood = state.players[1].wood;
+    const price = rulesForPlayer(state, 1).buildings.farm.cost.wood;
+    state.players[1].wood = price - 1;
+    run(state, 3 * 20 + 10);
+    expect(state.entities.some(e => e.id === farm.id)).toBe(false);
+    // Unpayable wood has the farmer committed to the plot -- walking home
+    // towards its banking trip's reseed and then back out to wait for wood.
+    expect(villager.fallowFarm).toBeDefined();
+    // The player switches auto-reseeding off: the memory and its retry wait
+    // end, and the worker goes back to the ordinary search instead of
+    // stalking an un-reseeded plot.
+    state.players[1].autoReseedFarms = false;
+    for (let i = 0; i < 3000 && villager.fallowFarm !== undefined; i++) stepGame(state);
+    expect(villager.fallowFarm).toBeUndefined();
+    expect(villager.fallowRetryTicks).toBeUndefined();
+    // Wood arriving changes nothing now: the plot was released.
+    state.players[1].wood = wood;
+    run(state, 200);
+    expect(sownAt(state, where)).toBeUndefined();
+    expect(villager.order.kind).not.toBe('build');
+  });
+
+  it('a shift-queued move outranks the fallow reseed and the next-node search (#414)', () => {
+    const state = createGame(418);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const where = freeSpot(state, 'farm', tc.position);
+    completedMill(state, where);
+    const { farm, villager } = stagedFarm(state, where);
+    // Queue the move behind the gather while the plot still has food.
+    const waypoint = { x: tc.position.x + 4, y: tc.position.y };
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [villager.id], target: waypoint, queue: true,
+    })).toEqual({ ok: true });
+    expect(villager.orderQueue).toEqual([{ target: waypoint }]);
+    for (let i = 0; i < 200 && !farm.dead; i++) stepGame(state);
+    expect(farm.dead).toBe(true);
+    // The spent plot is neither re-sown nor traded for another node: the
+    // worker banks what it holds and then runs the queued move.
+    for (let i = 0; i < 600 && villager.order.kind !== 'move'; i++) stepGame(state);
+    expect(villager.order).toEqual({ kind: 'move', target: waypoint });
+    expect(villager.orderQueue).toBeUndefined();
+    run(state, 120);
+    expect(sownAt(state, where)).toBeUndefined();
   });
 });

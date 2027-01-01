@@ -68,8 +68,12 @@ export type Order =
   | { kind: 'convert'; targetId: number }
   /** A villager mending its own side's building or siege engine. */
   | { kind: 'repair'; targetId: number }
-  /** A unit walking into its own side's building to shelter there. */
-  | { kind: 'garrison'; targetId: number }
+  /** Manual force-drop (#414): bank the load at this drop-off, then take up
+   * the gather this carrier left off, if it had one. */
+  | { kind: 'drop'; targetId: number; resumeId?: number }
+  /** A unit walking into its own side's building to shelter there; `boardRam`
+   * marks the explicit modern ram-boarding intent (additive, optional). */
+  | { kind: 'garrison'; targetId: number; boardRam?: true }
   | { kind: 'cross-wall'; targetId: number }
   | { kind: 'unload'; target: Point }
   /** Continuous deterministic exploration using only player-known fog. */
@@ -142,9 +146,21 @@ export interface Entity {
    * kept it (issue #32).
    */
   lastResource?: ResourceKind;
+  /** v19 solid-resource continuation survives depletion and the banking trip. */
+  lastSolidNode?: 'gold' | 'stone' | 'berries';
+  /** Failed solid target whose partial load is being delivered before idle. */
+  solidReturnTarget?: number;
   /** Last working position at sea. A fish can disappear during a dock trip;
    * return here before looking for a visible replacement (#87). */
   fishingPosition?: Point;
+  /** Where the spent farm this gatherer emptied stood (#410). The corpse is
+   * swept three seconds after it empties, less than the walk home from an
+   * outer farm, so the fallow plot outlives the entity that named it until
+   * this worker re-sows it, finds other work or is told to do something else. */
+  fallowFarm?: Point;
+  /** Ticks this gatherer has already stood waiting for its fallow re-sow to
+   * become possible (wood in hand, ground free), so the wait is bounded. */
+  fallowRetryTicks?: number;
   /**
    * Clicks waiting behind the current order, in the order they were given.
    *
@@ -153,8 +169,12 @@ export interface Entity {
    * been felled, eaten or finished by the time the unit reaches it. Deciding
    * at the moment the unit takes the order is both simpler and more correct.
    * Thrown away by `stop`, and by any order that is not itself queued.
+   *
+   * `build: true` marks a Shift-placed foundation (#406): the entry means
+   * "raise that site", never a plain right-click onto the building, so a
+   * site another builder already finished is skipped, not garrisoned.
    */
-  orderQueue?: { target: Point; targetId?: number }[];
+  orderQueue?: { target: Point; targetId?: number; build?: true; boardRam?: true }[];
   /** Buildings. */
   /** Half-extents in tiles when the footprint is not the square `radius` says:
    * a gate is two tiles by one, and which way round is its orientation. */
@@ -344,6 +364,27 @@ export interface GameState {
   /** New matches keep allied melee attackers spaced around a shared target.
    * Absent in pre-v18 recordings/snapshots, which keep the earlier stacking. */
   meleeSpacingVersion?: 1;
+  /** New matches let an explicit Shift-queued plan preempt the automatic
+   * worker continuations (nearby-node retargeting, farm reseeding, fishing
+   * return, hunter carcass pickup, farm/fish-trap farmer assignment), and
+   * clear the builder's queue on a plain build. Absent in pre-v19
+   * recordings/snapshots, which keep every automatic continuation (#406). */
+  orderQueueVersion?: 1;
+  /** New matches enforce completed building prerequisites; absent in pre-v19
+   * replays/snapshots so recorded prerequisite-free construction stays valid. */
+  buildingPrereqVersion?: 1;
+  /** New matches resolve right-click control the playtest way (v19): a
+   * carrying villager drops its load at a clicked drop-off and takes its
+   * gather back up, a defensive building takes a shift-clicked target at once
+   * instead of parking it in a queue it cannot run, and a farmer remembers a
+   * spent farm's plot until it has banked and re-sown it (#410, #414, #419).
+   * Absent in pre-v19 recordings/snapshots, which keep the older resolution. */
+  controlFeelVersion?: 1;
+  /** New matches stand miners and foragers off from every solid
+   * gold/stone/berries pile while approaching, working and banking, with
+   * standable perimeter poses; absent in pre-v19 recordings/snapshots keeps
+   * the v17 anchored-gatherer rules (#413). */
+  solidResourceVersion?: 1;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
    * 4: detailed Black Forest.
    * Absent retains the legacy map, including Black Forest48987 land parameters. */
@@ -425,11 +466,17 @@ export type Command =
       /** Fall in behind what the unit is already doing instead of replacing
        * it: the reference's shift-click, which is how a player lays a route
        * or a sequence of jobs without waiting for each to finish. */
-      queue?: boolean }
+      queue?: boolean;
+      /** Explicit ram-boarding intent: sole path that admits class-0 foot archers
+       * to rams and forces boarding over repair on damaged rams. */
+      boardRam?: true }
   | { kind: 'train'; player: PlayerId; buildingId: number; unit: UnitKind }
   | { kind: 'build'; player: PlayerId; builderIds: number[]; building: BuildingKind; target: Point;
       /** Which way a building longer than it is wide lies. Defaults to `x`. */
-      orientation?: 'x' | 'y' }
+      orientation?: 'x' | 'y';
+      /** Fall in behind what busy builders are already doing instead of
+       * pulling them off an unfinished foundation or gather task (#406). */
+      queue?: boolean }
   | { kind: 'rally'; player: PlayerId; buildingId: number; target: Point; targetId?: number }
   | { kind: 'stop'; player: PlayerId; entityIds: number[] }
   /** Start Auto Scout on owned scout-line units; cancelled immediately by stop or any manual order. */

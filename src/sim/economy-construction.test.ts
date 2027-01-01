@@ -71,40 +71,81 @@ describe('construction', () => {
     expect(state.players[1].populationCap).toBe(capBefore + state.rules.buildings.house.popSupport);
   });
 
-  it('queues multiple building commands to the same builders, as when Shift-placing', () => {
-    // Issue #290: Shift-click building placement should queue multiple foundations
-    // from the same builder(s). This test validates the simulation layer properly
-    // handles multiple consecutive build commands with the same builders.
+  it('queues multiple building commands to the same builders, completing separated foundations in order and then taking a Shift-queued gather (#290, #406)', () => {
     const state = createGame(92);
-    clearArea(state, { x: 16, y: 9 }, 2);
-    clearArea(state, { x: 26, y: 9 }, 2);
+    clearArea(state, { x: 16, y: 9 }, 3);
+    clearArea(state, { x: 26, y: 9 }, 3);
+    clearArea(state, { x: 30, y: 9 }, 2);
     const villagers = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
     for (const v of villagers) v.position = { x: 15, y: 9 };
-    
-    // Place two houses: one at (16, 9) and another at (26, 9)
-    const res1 = applyCommand(state, {
-      kind: 'build', player: 1, builderIds: villagers.map(v => v.id), building: 'house', target: { x: 16, y: 9 },
-    });
-    const res2 = applyCommand(state, {
-      kind: 'build', player: 1, builderIds: villagers.map(v => v.id), building: 'house', target: { x: 26, y: 9 },
-    });
-    
-    expect(res1).toEqual({ ok: true });
-    expect(res2).toEqual({ ok: true });
+    const builderIds = villagers.map(v => v.id);
 
-    const houses = () => state.entities.filter(e => e.kind === 'house' && e.owner === 1 && !e.dead);
-    expect(houses()).toHaveLength(2);
-    
-    // Both should be under construction
-    expect(houses()[0].buildProgress).toBeDefined();
-    expect(houses()[1].buildProgress).toBeDefined();
-    
-    // Run for a while; with multiple villagers both should make good progress.
-    // The point of this test is just that both commands succeed and both buildings exist.
-    run(state, 1000);
-    
-    // Both should still be under construction after 1000 ticks (houses take ~500 ticks each with multiple builders)
-    expect(houses().every(h => !h.dead)).toBe(true);
+    const tree: Entity = {
+      id: state.nextId++,
+      kind: 'resource',
+      owner: 0,
+      position: { x: 30, y: 9 },
+      radius: 0.4,
+      hp: 1,
+      maxHp: 1,
+      resourceKind: 'wood',
+      amount: 100,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities.push(tree);
+
+    // Shift-place two separated houses, then Shift+right-click the tree behind them.
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds, building: 'house', target: { x: 16, y: 9 }, queue: true,
+    })).toEqual({ ok: true });
+    expect(applyCommand(state, {
+      kind: 'build', player: 1, builderIds, building: 'house', target: { x: 26, y: 9 }, queue: true,
+    })).toEqual({ ok: true });
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: builderIds, target: tree.position, targetId: tree.id, queue: true,
+    })).toEqual({ ok: true });
+
+    const firstHouse = state.entities.find(e => e.kind === 'house' && e.owner === 1 && e.position.x === 16)!;
+    const secondHouse = state.entities.find(e => e.kind === 'house' && e.owner === 1 && e.position.x === 26)!;
+    expect(firstHouse.buildProgress).toBe(0);
+    expect(secondHouse.buildProgress).toBe(0);
+
+    // Builders work the first house immediately and keep the second house + tree in their queue.
+    for (const v of villagers) {
+      expect(v.order).toEqual({ kind: 'build', targetId: firstHouse.id });
+      expect(v.orderQueue).toEqual([
+        { target: { x: 26, y: 9 }, targetId: secondHouse.id, build: true },
+        { target: tree.position, targetId: tree.id },
+      ]);
+    }
+
+    // Run until the first house finishes: the second separated house must still be untouched at that tick.
+    let safety = 0;
+    while (firstHouse.buildProgress !== undefined && safety < 2000) {
+      stepGame(state);
+      safety++;
+    }
+    expect(firstHouse.buildProgress).toBeUndefined();
+    expect(firstHouse.hp).toBe(firstHouse.maxHp);
+    expect(secondHouse.buildProgress).toBe(0);
+
+    // Continue running until the second house finishes completely too.
+    while (secondHouse.buildProgress !== undefined && safety < 4000) {
+      stepGame(state);
+      safety++;
+    }
+    expect(secondHouse.buildProgress).toBeUndefined();
+    expect(secondHouse.hp).toBe(secondHouse.maxHp);
+
+    // After finishing the second house, builders dequeue and chop the Shift-queued tree.
+    while (tree.amount === 100 && safety < 5000) {
+      stepGame(state);
+      safety++;
+    }
+    expect(tree.amount!).toBeLessThan(100);
+    expect(villagers.every(v => v.orderQueue === undefined)).toBe(true);
+    expect(villagers.some(v => v.order.kind === 'gather' && v.order.targetId === tree.id)).toBe(true);
   });
 });
 

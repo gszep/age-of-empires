@@ -83,6 +83,9 @@
         },
         "queue": {
           "type": "boolean"
+        },
+        "boardRam": {
+          "const": true
         }
       },
       "required": [
@@ -242,6 +245,9 @@
             "x",
             "y"
           ]
+        },
+        "queue": {
+          "type": "boolean"
         }
       },
       "required": [

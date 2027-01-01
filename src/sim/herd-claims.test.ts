@@ -119,7 +119,9 @@ function outcomes(rules: GameRules) {
         const expected = !defended && distance <= rules.units.sheep.herdRange! && tick >= 5 ? 1 : 2;
         expect(current.sheep.owner, `tick ${tick}, defended=${defended}`).toBe(expected);
         expect(legacy.sheep.owner).toBe(expected);
-        const { herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current.state));
+        const { herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, orderQueueVersion, buildingPrereqVersion, controlFeelVersion, solidResourceVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current.state));
+        expect(controlFeelVersion).toBe(1);
+        expect(solidResourceVersion).toBe(1);
         expect(herdClaimVersion).toBe(1);
         expect(settlementReseedVersion).toBe(1);
         expect(farmMotionVersion).toBe(1);
@@ -127,6 +129,8 @@ function outcomes(rules: GameRules) {
         expect(movingSeparationVersion).toBe(2);
         expect(boardingSeparationVersion).toBe(1);
         expect(meleeSpacingVersion).toBe(1);
+        expect(orderQueueVersion).toBe(1);
+        expect(buildingPrereqVersion).toBe(1);
         expect(dynamic).toEqual(JSON.parse(canonicalSnapshot(legacy.state)));
       }
     }
@@ -183,6 +187,20 @@ describe('herd claim source and replay gates', () => {
     const restored: GameState = JSON.parse(JSON.stringify(state));
     expect(restored.herdClaimVersion).toBe(1);
     delete restored.herdClaimVersion;
+    expect(checksumState(restored)).not.toBe(checksumState(state));
+    expect(synchronizationHash(restored)).not.toBe(synchronizationHash(state));
+  });
+
+  it('omits the orderQueue marker through format 18 and retains it from format 19 (#406)', () => {
+    for (let version = 1; version < 19; version++) {
+      expect(createReplayGame({ version: version as MatchConfig['version'], seed: 330, civilizations: openSides }))
+        .not.toHaveProperty('orderQueueVersion');
+    }
+    const state = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 330, civilizations: openSides });
+    expect(state.orderQueueVersion).toBe(1);
+    const restored: GameState = JSON.parse(JSON.stringify(state));
+    expect(restored.orderQueueVersion).toBe(1);
+    delete restored.orderQueueVersion;
     expect(checksumState(restored)).not.toBe(checksumState(state));
     expect(synchronizationHash(restored)).not.toBe(synchronizationHash(state));
   });

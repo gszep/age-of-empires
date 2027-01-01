@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createGame } from '../sim/game';
 import { observe } from '../sim/observe';
 import { PROTOCOL_VERSION } from './types';
+import { validateCommand, validateCommandForState } from './validate';
 
 // The public contract is what every strategy -- subprocess, WebSocket, MCP,
 // the live model -- parses. Its version is bumped by hand, so this pins the
@@ -67,5 +68,15 @@ describe('the observation contract', () => {
     const observation = observe(state, 1);
     const seen = new Set(observation.entities.flatMap(e => Object.keys(e)));
     for (const key of ['id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'activity']) expect(seen.has(key), key).toBe(true);
+  });
+
+  it('validates optional queue flag on build commands alongside legacy build commands (#406)', () => {
+    const state = createGame(7);
+    const base = { kind: 'build', player: 1, builderIds: [2], building: 'house', target: { x: 10, y: 10 } };
+    expect(validateCommand(base)).toBe(true);
+    expect(validateCommand({ ...base, queue: true })).toBe(true);
+    expect(validateCommand({ ...base, queue: false })).toBe(true);
+    expect(validateCommand({ ...base, queue: 'yes' })).toBe(false);
+    expect(validateCommandForState(state, { ...base, queue: true })).toBe(true);
   });
 });

@@ -115,6 +115,8 @@ describe.each(modes)('%s specialists', (_mode, rules) => {
   it.each([false, true])('keeps defended detonation in blast reach and preserves the legacy motion policy (legacy=%s)', legacy => {
     const { state, put } = fixture(rules);
     if (legacy) {
+      delete state.controlFeelVersion;
+      delete state.solidResourceVersion;
       delete state.attackMotionVersion;
       delete state.movingSeparationVersion;
       delete state.boardingSeparationVersion;

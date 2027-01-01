@@ -297,4 +297,50 @@ describe('herding and hunting', () => {
     for (let i = 0; i < 4000 && state.players[1].food === banked; i++) stepGame(state);
     expect(state.players[1].food).toBeGreaterThan(banked);
   });
+
+  it('keeps a Shift-queued order waiting behind the kill instead of picking up the carcass (#406)', () => {
+    const exercise = (legacy: boolean) => {
+      const state = createGame(37);
+      if (legacy) delete state.orderQueueVersion;
+      const deer = animalOf(state, 'deer');
+      deer.position = { x: 60, y: 60 };
+      const hunter = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+      hunter.position = { x: 60.8, y: 60 };
+      expect(applyCommand(state, {
+        kind: 'order', player: 1, entityIds: [hunter.id], target: deer.position, targetId: deer.id,
+      })).toEqual({ ok: true });
+      expect(hunter.order.kind).toBe('attack');
+      const waypoint = { x: 56, y: 64 };
+      expect(applyCommand(state, {
+        kind: 'order', player: 1, entityIds: [hunter.id], target: waypoint, queue: true,
+      })).toEqual({ ok: true });
+      // Finish the kill on the first swing rather than staging a chase.
+      deer.hp = 1;
+      // A dead animal's food also spoils by itself, so watch the order the
+      // hunter actually takes rather than the amount left on the carcass.
+      let pickedUpCarcass = false;
+      for (let i = 0; i < 3000; i++) {
+        if (hunter.order.kind === 'gather' && hunter.order.targetId === deer.id) pickedUpCarcass = true;
+        if (hunter.order.kind === 'idle' && hunter.orderQueue === undefined) break;
+        stepGame(state);
+      }
+      return { state, hunter, deer, waypoint, pickedUpCarcass };
+    };
+
+    // Current rules: the queued plan preempts the automatic carcass pickup, so
+    // the hunter never turns back for the kill and ends at the waypoint.
+    const current = exercise(false);
+    expect(current.deer.dead).toBe(true);
+    expect(current.pickedUpCarcass).toBe(false);
+    expect(current.hunter.carrying).toBeUndefined();
+    expect(current.hunter.orderQueue).toBeUndefined();
+    expect(Math.hypot(current.hunter.position.x - current.waypoint.x, current.hunter.position.y - current.waypoint.y)).toBeLessThan(0.2);
+
+    // Legacy rules: the hunter carries home what it just killed, and the
+    // queued waypoint stays stuck behind that work.
+    const legacy = exercise(true);
+    expect(legacy.deer.dead).toBe(true);
+    expect(legacy.pickedUpCarcass).toBe(true);
+    expect(Math.hypot(legacy.hunter.position.x - legacy.waypoint.x, legacy.hunter.position.y - legacy.waypoint.y)).toBeGreaterThan(1);
+  });
 });

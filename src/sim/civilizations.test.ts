@@ -67,6 +67,18 @@ function build(state: GameState, owner: PlayerId, kind: BuildingKind): Entity {
   return state.entities.at(-1)!;
 }
 
+/** A completed Mill beside the build sites, so farms obey the real format-19
+ * prerequisite (#405) instead of a rule override. */
+function completeMill(state: GameState, owner: PlayerId): Entity {
+  const rules = rulesForPlayer(state, owner).buildings.mill;
+  const target = { x: owner === 1 ? 35.5 : 75.5, y: 50.5 };
+  expect(placementLegal(state, 'mill', target, 'x', owner).ok).toBe(true);
+  const mill: Entity = { id: state.nextId++, kind: 'mill', owner, position: target,
+    hp: rules.hp, maxHp: rules.hp, radius: rules.radius, activity: 'idle', order: { kind: 'idle' } };
+  state.entities.push(mill);
+  return mill;
+}
+
 describe('per-player civilisation rules', () => {
   it('creates each side with its own resources, unit stats and population, keeping Gaia on root rules', () => {
     const state = arena();
@@ -161,6 +173,7 @@ describe('per-player civilisation rules', () => {
     expect(houses.every(e => e.buildProgress === undefined)).toBe(true);
     expect(houses[1]).toMatchObject({ hp: 800, maxHp: 800, radius: 0.5 });
     expect(state.players[2].populationCap).toBe(10 + state.rules.buildings['town-center'].popSupport + 12);
+    for (const owner of [1, 2] as const) completeMill(state, owner);
     for (const owner of [1, 2] as const) {
       const farm = build(state, owner, 'farm');
       for (let tick = 0; tick < 200 && farm.buildProgress !== undefined; tick++) stepGame(state);

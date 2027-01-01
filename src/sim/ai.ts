@@ -92,6 +92,16 @@ const FARM_SPOTS: { x: number; y: number }[] = [
 ];
 
 /**
+ * Where a farm venue goes when no forage node ever drew a camp (#405): farms
+ * stay locked until a Mill (or Inca Settlement) completes, so a foodless map
+ * still needs one beside home. Kept clear of the house, barracks and farm
+ * rings so it consumes no planned spot.
+ */
+const VENUE_SPOTS: { x: number; y: number }[] = [
+  { x: 0, y: 8 }, { x: -3, y: -8 }, { x: 6, y: -8 }, { x: -9, y: -6 }, { x: 9, y: 6 },
+];
+
+/**
  * Drop sites, and which resource each one banks. On a full-size map the
  * nearest trees are twenty tiles out, and a villager that walks that twice for
  * ten wood is not an economy — it is a queue. AoE2's answer is a camp by the
@@ -609,7 +619,7 @@ export function exampleAiCommands(
   // twenty tiles from the nearest forest on a full-size map. (`woodIsHandy`
   // asks about a drop site near *known* wood, not the town center: a player
   // whose camp served a different wood once never built a barracks at all.)
-  if (!range && barracks && idleBuilder && observation.age >= 1 && observation.wood >= 175) {
+  if (!range && barracks && barracks.buildProgress === undefined && idleBuilder && observation.age >= 1 && observation.wood >= 175) {
     const spot = clearSpot(RANGE_SPOTS, 'archery-range') ?? clearSpot(BARRACKS_SPOTS, 'archery-range')
       ?? clearSpot(HOUSE_SPOTS, 'archery-range');
     if (spot) build('archery-range', spot);
@@ -665,13 +675,27 @@ export function exampleAiCommands(
   // sixty at a time and never fields a soldier at all -- measured: the first
   // militia arrived after twenty-five minutes and the strategy could no
   // longer beat an opponent who did nothing. One farm before the barracks, so
-  // a starving opening is not fatal; the rest afterwards.
-  const mayFarm = barracks !== undefined || farms.length < 1;
+  // a starving opening is not fatal; the rest afterwards. Farms also require
+  // a completed Mill or Inca Settlement (#405).
+  const farmVenue = mine.find(e => e.kind === foodCamp && e.buildProgress === undefined);
+  const venueUnderway = mine.some(e => e.kind === foodCamp && e.buildProgress !== undefined);
+  const mayFarm = farmVenue !== undefined && (barracks !== undefined || farms.length < 1);
   if ((!foodNearby || (observation.age >= 1 && foodShort)) && mayFarm && idleBuilder
       && !farmsUnderway && farms.length < FARM_SPOTS.length
       && observation.wood >= 60 + forageReserve + (farms.length ? Math.max(militaryWoodReserve, dockReserve) : 0)) {
     const spot = clearSpot(FARM_SPOTS, 'farm');
     if (spot) build('farm', spot);
+  } else if (foodShort && (!foodNearby || observation.age >= 1) && farmVenue === undefined
+      && !venueUnderway && !foragePlan && idleBuilder && (barracks !== undefined || farms.length < 1)
+      && observation.wood >= foodCampCost + forageReserve) {
+    // A map whose food never drew a camp has nothing to unlock farms, and
+    // measured, those seats boomed visibly slower once the starting food
+    // ran out. Under real food pressure, build the Mill or Inca Settlement
+    // beside home first (#405); the farm itself follows once it completes.
+    // A comfortable stockpile still buys nothing, so a shore-fish economy
+    // keeps its #147 contract of not paying for a land mill.
+    const spot = clearSpot(VENUE_SPOTS, foodCamp);
+    if (spot) build(foodCamp, spot);
   }
 
   // Farms go fallow, and the option that re-sows them is off until somebody

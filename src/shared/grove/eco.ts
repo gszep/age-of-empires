@@ -41,6 +41,8 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const workers = own.filter(e => e.kind === 'villager').sort((a, b) => a.id - b.id);
   const home = own.find(e => e.kind === 'town-center' && e.buildProgress === undefined);
   if (!home) return commands.slice();
+  const marketPrereq: BuildingKind = o.civilization === 'incas' ? 'settlement' : 'mill';
+  const farmUnlocked = () => own.some(e => e.kind === marketPrereq && e.buildProgress === undefined);
   const army = own.filter(e => isUnit(e.kind) && !e.livestock
     && !['villager', 'scout-cavalry', 'sheep', 'deer', 'boar', 'king', 'trade-cart',
       'fishing-ship', 'trade-cog', 'transport-ship', 'monk'].includes(e.kind)).length;
@@ -118,7 +120,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const ready = (kind: BuildingKind) => own.find(e => e.kind === kind && e.buildProgress === undefined);
   // Paid foundations already own their wood. A castle or two distinct Castle
   // buildings can supply the imported gate; never manufacture that research.
-  const castleKinds: BuildingKind[] = ['monastery', 'siege-workshop', 'university'];
+  // Siege Workshop requires a completed Blacksmith (#405).
+  const castleKinds: BuildingKind[] = ready('blacksmith')
+    ? ['monastery', 'siege-workshop', 'university']
+    : ['monastery', 'university'];
   const castleSites = castleKinds.filter(kind => own.some(e => e.kind === kind));
   const nextCastle = o.age === 2 && !o.researched.includes('automatic-661')
     && !own.some(e => e.kind === 'castle') && castleSites.length < 2
@@ -126,11 +131,19 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const castleWood = nextCastle ? FALLBACK_RULES.buildings[nextCastle].cost.wood : 0;
   const farms = own.filter(e => e.kind === 'farm');
   const producerKinds = ['barracks', 'archery-range', 'blacksmith', 'market'];
+  const nextSecondary: BuildingKind | undefined = p.investSmith
+    ? (!own.some(e => e.kind === 'blacksmith') ? 'blacksmith' : undefined)
+    : !own.some(e => e.kind === marketPrereq)
+      ? marketPrereq
+      : ready(marketPrereq) && !own.some(e => e.kind === 'market')
+        ? 'market'
+        : undefined;
   const nextProducer = !own.some(e => e.kind === 'barracks') ? 'barracks'
     : o.age >= 1 && ready('barracks') && !own.some(e => e.kind === 'archery-range') ? 'archery-range'
-      : o.age >= 1 && ready('archery-range') && !own.some(e => e.kind === (p.investSmith ? 'blacksmith' : 'market'))
-        ? p.investSmith ? 'blacksmith' : 'market' : undefined;
-  const producerWood = farms.length >= 3 && nextProducer ? FALLBACK_RULES.buildings[nextProducer].cost.wood : 0;
+      : o.age >= 1 && ready('archery-range') ? nextSecondary : undefined;
+  const producerWood = farms.length >= 3 && nextProducer
+    ? (nextProducer === 'settlement' ? 125 : FALLBACK_RULES.buildings[nextProducer].cost.wood)
+    : 0;
   const buildingReserve = Math.max(castleWood, producerWood);
   const currentResource = (e: ObservedEntity): ResourceKind | undefined =>
     known.get(e.gatherTargetId ?? -1)?.resource ?? e.carrying?.kind;
@@ -205,6 +218,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     ['house', 'lumber-camp', 'mill', 'mining-camp'].includes(c.building);
   const acceptBuild = (c: typeof builds[number]) => {
     if (built || (c.building === 'blacksmith' && !p.investSmith)) return;
+    if (c.building === 'farm' && !farmUnlocked()) return;
     if (own.some(e => e.kind === c.building && e.buildProgress !== undefined)) return;
     const price = FALLBACK_RULES.buildings[c.building]?.cost;
     // Apply the reserve to baseline farm proposals too, not only new farms.
@@ -245,18 +259,28 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   if (!built) builds.filter(c => producerKinds.includes(c.building)).forEach(acceptBuild);
   if (nextCastle && (farms.length >= 3 || foodSupply >= 450))
     place(nextCastle, FALLBACK_RULES.buildings[nextCastle].cost);
-  if (needFarm && bank.wood >= 60 + woodInfrastructure && (farms.length < 3 || ready('barracks'))
+  // Farms require a completed Mill (or Inca Settlement) (#405).
+  if (!built && needFarm && !own.some(e => e.kind === marketPrereq)) {
+    place(marketPrereq, cost(0, marketPrereq === 'settlement' ? 125 : FALLBACK_RULES.buildings.mill.cost.wood));
+  }
+  if (needFarm && farmUnlocked() && bank.wood >= 60 + woodInfrastructure && (farms.length < 3 || ready('barracks'))
     && (farms.length < 6 || ready('archery-range') || o.age === 0))
     if (farms.length < 3 || bank.wood >= 60 + buildingReserve) place('farm', cost(0, 60));
   if (!built) builds.filter(c => !critical(c)).forEach(acceptBuild);
   for (const c of out) if (c.kind === 'build') c.builderIds.forEach(id => protectedWorkers.add(id));
-  // investSmith=false must not make the Castle prerequisite impossible.
-  if (!built && o.age === 1 && ready('archery-range') && !p.investSmith
-    && !own.some(e => e.kind === 'market')) place('market', cost(0, 175));
+  // investSmith=false must not make the Castle prerequisite impossible; Market
+  // requires a completed Mill (or Inca Settlement) first (#405).
+  if (!built && o.age === 1 && ready('archery-range') && !p.investSmith && !own.some(e => e.kind === 'market')) {
+    if (!own.some(e => e.kind === marketPrereq)) {
+      place(marketPrereq, cost(0, marketPrereq === 'settlement' ? 125 : FALLBACK_RULES.buildings.mill.cost.wood));
+    } else if (ready(marketPrereq)) {
+      place('market', cost(0, 175));
+    }
+  }
   if (!built && nextCastle) place(nextCastle, FALLBACK_RULES.buildings[nextCastle].cost);
   const infrastructureReserve = !ready('barracks') && farms.length >= 3 ? 175 :
     o.age >= 1 && !ready('archery-range') && farms.length >= 6 ? 175 : 0;
-  if (!built && needFarm && bank.wood >= 60 + Math.max(infrastructureReserve, woodInfrastructure,
+  if (!built && needFarm && farmUnlocked() && bank.wood >= 60 + Math.max(infrastructureReserve, woodInfrastructure,
     farms.length >= 3 ? buildingReserve : 0))
     place('farm', cost(0, 60));
   // Recover any orphaned foundation using an ordinary right-click.

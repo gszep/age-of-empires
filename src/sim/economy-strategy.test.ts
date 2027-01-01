@@ -12,6 +12,18 @@ describe('trade', () => {
     for (const player of [1, 2] as const) {
       state.players[player].wood = 1000;
       state.players[player].gold = 1000;
+      // Market requires a completed Mill (#405).
+      state.entities.push({
+        id: state.nextId++,
+        kind: 'mill',
+        owner: player,
+        position: { x: player === 1 ? 3 : state.width - 3, y: 3 },
+        hp: state.rules.buildings.mill.hp,
+        maxHp: state.rules.buildings.mill.hp,
+        radius: state.rules.buildings.mill.radius,
+        activity: 'idle',
+        order: { kind: 'idle' },
+      });
       const builders = state.entities
         .filter(e => e.owner === player && e.kind === 'villager')
         .map(e => e.id);

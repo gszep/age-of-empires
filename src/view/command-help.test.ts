@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activateAutomaticTechnologies, applyCommand, createGame } from '../sim/game';
 import { FALLBACK_RULES, rulesFromManifest, type ContentManifest, type Cost, type GameRules } from '../sim/data';
@@ -9,7 +10,9 @@ import {
   buildingHelpStats,
   clampTooltipPosition,
   costEntriesFor,
+  describeBuildingPrerequisites,
   describeTechnologyPrerequisites,
+  evaluateBuildCommand,
   evaluateResearchCommand,
   formatCommandAriaLabel,
   matchEnabledCommandHotkey,
@@ -905,5 +908,147 @@ describe('in-game CommandTooltip DOM behavior and safety (#392)', () => {
     // Pointer leave on the button hides tooltip cleanly.
     ageBtn.dispatchEvent(new Event('pointerleave'));
     expect(tooltipEl.hidden).toBe(true);
+  });
+
+  it('locks dependent villager build buttons with in-game prerequisite tooltip, zero native title, and intact rulesHash (#405)', () => {
+    const state = createGame(405, importedStyleRules());
+    state.players[1].age = 2;
+    state.players[1].wood = 100; // 75 wood short of 175-wood Archery Range / Stable / Market
+
+    // Archery Range is locked before Barracks; Barracks itself stays enabled even when wood is short (#70).
+    expect(evaluateBuildCommand(state, 1, 'barracks')).toEqual({ enabled: true });
+    const lockedRange = evaluateBuildCommand(state, 1, 'archery-range');
+    expect(lockedRange).toEqual({
+      enabled: false,
+      statusKind: 'locked',
+      statusTone: 'locked',
+      statusLines: [
+        'Requires: Barracks (0/1)',
+        'Need 75 more wood (100/175)',
+      ],
+    });
+    expect(describeBuildingPrerequisites(state, 1, 'stable')).toEqual(['Requires: Barracks (0/1)']);
+    expect(describeBuildingPrerequisites(state, 1, 'market')).toEqual(['Requires: Mill (0/1)']);
+    expect(describeBuildingPrerequisites(state, 1, 'farm')).toEqual(['Requires: Mill (0/1)']);
+    expect(describeBuildingPrerequisites(state, 1, 'siege-workshop')).toEqual(['Requires: Blacksmith (0/1)']);
+
+    // Under-construction Barracks reports live percentage in tooltip status line and stays locked.
+    const foundation = addCompletedBuilding(state, 1, 'barracks', 22, 22);
+    foundation.buildProgress = 0.45;
+    expect(describeBuildingPrerequisites(state, 1, 'archery-range')).toEqual([
+      'Requires: Barracks (0/1 — under construction, 45%)',
+    ]);
+
+    // Mount real Hud command grid & CommandTooltip: verify locked button has disabled=true, zero native title,
+    // hotkey refusal, and live in-game tooltip update upon Barracks completion.
+    const { panel, grid, tooltipEl, tooltip } = mountTooltip({ withIcons: false });
+    const fakeHud = Object.create(Hud.prototype) as Record<string, unknown>;
+    Object.assign(fakeHud, {
+      ui: undefined,
+      commandGrid: grid,
+      commandTooltip: tooltip,
+      buttons: new Map<string, HTMLButtonElement>(),
+      lastCommandSignature: '',
+      lastCommandLayout: '',
+      lastSelectionIdentity: '',
+      lastQueueSignature: '',
+      root: panel,
+      selectionPanel: new DomNode('div'),
+    });
+
+    const buildButtonFor = (kind: BuildingKind, hotkey: string): CommandButton => {
+      const building = buildingRulesFor(state, 1, kind);
+      const evaluation = evaluateBuildCommand(state, 1, kind);
+      return {
+        id: `build-${kind}`,
+        label: `Build ${kind} (${building.cost.wood} wood)`,
+        slot: building.buildButton,
+        hotkey,
+        enabled: evaluation.enabled,
+        statusKind: evaluation.statusKind,
+        tooltip: {
+          title: `Build ${kind}`,
+          costs: costEntriesFor(building.cost, state.players[1]),
+          statusTone: evaluation.statusTone,
+          statusLines: evaluation.statusLines,
+          stats: buildingHelpStats(building),
+          hotkey,
+        },
+      };
+    };
+
+    const lockedButtons = [buildButtonFor('barracks', 'b'), buildButtonFor('archery-range', 'a')];
+    (fakeHud as unknown as Hud).setCommands(lockedButtons);
+    const rangeBtn = [...grid.querySelectorAll('.command-button')].find(el => el.dataset.command === 'build-archery-range')!;
+    expect(rangeBtn.disabled).toBe(true);
+    expect(rangeBtn.dataset.status).toBe('locked');
+    expect(rangeBtn.getAttribute('title')).toBeNull();
+    expect(matchEnabledCommandHotkey(lockedButtons, {
+      key: 'a', code: 'KeyA', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
+    })).toBeUndefined();
+
+    rangeBtn.dispatchEvent(new Event('pointerenter'));
+    expect(tooltipEl.hidden).toBe(false);
+    expect(tooltipEl.querySelector('.command-tooltip-status')!.textContent)
+      .toContain('Requires: Barracks (0/1 — under construction, 45%)');
+
+    // Completing Barracks unlocks Archery Range immediately in place (even with 100/175 wood, per #70).
+    foundation.buildProgress = undefined;
+    const unlockedButtons = [buildButtonFor('barracks', 'b'), buildButtonFor('archery-range', 'a')];
+    (fakeHud as unknown as Hud).setCommands(unlockedButtons);
+    expect(rangeBtn.disabled).toBe(false);
+    expect(rangeBtn.dataset.status).toBeUndefined();
+    expect(rangeBtn.getAttribute('title')).toBeNull();
+    expect(tooltipEl.querySelector('.command-tooltip-status')).toBeNull();
+    expect(matchEnabledCommandHotkey(unlockedButtons, {
+      key: 'a', code: 'KeyA', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
+    })?.id).toBe('build-archery-range');
+
+    // Inca Market names Settlement (not Mill).
+    const incaState = createGame(405, importedStyleRules({ incaStyle: true }));
+    incaState.players[1].age = 1;
+    expect(describeBuildingPrerequisites(incaState, 1, 'market')).toEqual(['Requires: Settlement (0/1)']);
+
+    // If local imported manifest is present, rulesFromManifest preserves zero extra keys when requiresBuildings is absent
+    // and enforces prerequisites across both Britons and Incas.
+    const manifestPath = 'public/imported/aoe2/manifest.json';
+    if (existsSync(manifestPath)) {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ContentManifest;
+      const imported = rulesFromManifest(manifest);
+      expect(Object.hasOwn(imported.buildings['archery-range'], 'requiresBuildings')).toBe(false);
+      const liveMatch = createGame(405, imported, { 1: 'britons', 2: 'incas' });
+      liveMatch.players[1].age = 2;
+      liveMatch.players[2].age = 2;
+      expect(describeBuildingPrerequisites(liveMatch, 1, 'archery-range')).toEqual(['Requires: Barracks (0/1)']);
+      expect(describeBuildingPrerequisites(liveMatch, 1, 'market')).toEqual(['Requires: Mill (0/1)']);
+      expect(describeBuildingPrerequisites(liveMatch, 1, 'farm')).toEqual(['Requires: Mill (0/1)']);
+      expect(describeBuildingPrerequisites(liveMatch, 2, 'market')).toEqual(['Requires: Settlement (0/1)']);
+      expect(describeBuildingPrerequisites(liveMatch, 2, 'farm')).toEqual(['Requires: Settlement (0/1)']);
+      expect(describeBuildingPrerequisites(liveMatch, 2, 'siege-workshop')).toEqual(['Requires: Blacksmith (0/1)']);
+    }
+  });
+
+  it('wires villager build buttons and the runUiCommand refusal through the #405 evaluators in src/main.ts', () => {
+    // `src/main.ts` is a browser entry whose import boots the whole view, so
+    // its wiring is asserted against its source, as the shadow pass does.
+    // Both call sites must go through the same tested evaluators rather than
+    // a hand-built copy of their output.
+    const mainSource = readFileSync(join(import.meta.dirname, '../main.ts'), 'utf8');
+    // currentCommands(): every build button's enabled/status state comes from
+    // evaluateBuildCommand, never a hardcoded `enabled: true`.
+    expect(mainSource).toContain('const evaluation = evaluateBuildCommand(game, localPlayer, kind, displayName);');
+    expect(mainSource).toContain('enabled: evaluation.enabled,');
+    expect(mainSource).toContain('statusKind: evaluation.statusKind,');
+    expect(mainSource).toContain('statusTone: evaluation.statusTone,');
+    expect(mainSource).toContain('statusLines: evaluation.statusLines,');
+    // The old shape put a hardcoded `enabled: true` right after the build
+    // button's slot; the fish-trap's own `enabled: true` is a dock command
+    // with no building prerequisite and stays as it was.
+    expect(mainSource).not.toMatch(/slot:\s*building\.buildButton,\s*\n\s*enabled:\s*true,/);
+    // runUiCommand(): a locked build command is refused with the same
+    // prerequisite line the tooltip shows, before any placement begins.
+    expect(mainSource)
+      .toContain('const missingPrereqs = describeBuildingPrerequisites(game, localPlayer, kind, displayName);');
+    expect(mainSource).toContain('if (missingPrereqs.length) { reject(missingPrereqs[0]); return; }');
   });
 });

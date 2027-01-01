@@ -193,6 +193,8 @@ describe('research queueing (#293)', () => {
     useLegacyPacking(legacyState);
     useLegacySiphons(legacyState);
     useLegacyTrebuchetTargeting(legacyState);
+    delete legacyState.controlFeelVersion;
+    delete legacyState.solidResourceVersion;
     delete legacyState.herdClaimVersion;
     delete legacyState.settlementReseedVersion;
     delete legacyState.farmMotionVersion;
@@ -200,7 +202,9 @@ describe('research queueing (#293)', () => {
     delete legacyState.movingSeparationVersion;
     delete legacyState.boardingSeparationVersion;
     delete legacyState.meleeSpacingVersion;
+    delete legacyState.buildingPrereqVersion;
     delete legacyState.researchQueueVersion;
+    delete legacyState.orderQueueVersion;
     // Original semantics: the first research is paid; busy second command is rejected.
     expect(applyCommand(legacyState, record.commands[0].command).ok).toBe(true);
     expect(applyCommand(legacyState, record.commands[1].command).ok).toBe(false);

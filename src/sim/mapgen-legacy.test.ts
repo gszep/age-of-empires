@@ -28,6 +28,8 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
     useLegacyPacking(state);
     useLegacySiphons(state);
     useLegacyTrebuchetTargeting(state);
+    delete state.controlFeelVersion;
+    delete state.solidResourceVersion;
     delete state.herdClaimVersion;
     delete state.settlementReseedVersion;
     delete state.farmMotionVersion;
@@ -35,6 +37,8 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
     delete state.movingSeparationVersion;
     delete state.boardingSeparationVersion;
     delete state.meleeSpacingVersion;
+    delete state.orderQueueVersion;
+    delete state.buildingPrereqVersion;
     expect(state).not.toHaveProperty('mapgenVersion');
     expect(state).not.toHaveProperty('packingVersion');
     expect(state).not.toHaveProperty('siphonsVersion');
@@ -44,10 +48,12 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
     expect(checksumState(state), `seed ${seed}`).toBe(initial);
     const restored = JSON.parse(JSON.stringify(state));
     const expectSameDynamicState = () => {
-      const { packingVersion, siphonsVersion, trebuchetTargetingVersion, herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current));
+      const { packingVersion, siphonsVersion, trebuchetTargetingVersion, herdClaimVersion, settlementReseedVersion, farmMotionVersion, attackMotionVersion, movingSeparationVersion, boardingSeparationVersion, meleeSpacingVersion, orderQueueVersion, buildingPrereqVersion, controlFeelVersion, solidResourceVersion, ...dynamic } = JSON.parse(canonicalSnapshot(current));
       expect(packingVersion).toBe(1);
       expect(siphonsVersion).toBe(1);
       expect(trebuchetTargetingVersion).toBe(1);
+      expect(controlFeelVersion).toBe(1);
+      expect(solidResourceVersion).toBe(1);
       expect(herdClaimVersion).toBe(1);
       expect(settlementReseedVersion).toBe(1);
       expect(farmMotionVersion).toBe(1);
@@ -55,6 +61,8 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
       expect(movingSeparationVersion).toBe(2);
       expect(boardingSeparationVersion).toBe(1);
       expect(meleeSpacingVersion).toBe(1);
+      expect(orderQueueVersion).toBe(1);
+      expect(buildingPrereqVersion).toBe(1);
       expect(dynamic).toEqual(JSON.parse(canonicalSnapshot(state)));
     };
     expectSameDynamicState();

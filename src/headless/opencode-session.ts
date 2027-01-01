@@ -39,7 +39,7 @@ function isExternalSkillPath(skillPath: string, directory: string): boolean {
   return rel !== '' && (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel));
 }
 
-function verifyEffectiveConfig(configs: ReadonlyArray<ConfigEntry>, directory: string, agent: string): void {
+function verifyEffectiveConfig(configs: ReadonlyArray<ConfigEntry>, directory: string, agent: string): boolean {
   if (!Array.isArray(configs)) refuse();
   const seatPath = resolve(directory, 'opencode.json');
   const seatIndex = configs.findIndex(entry => entry?.type === 'document' && Boolean(entry.path) && resolve(entry.path!) === seatPath);
@@ -75,11 +75,25 @@ function verifyEffectiveConfig(configs: ReadonlyArray<ConfigEntry>, directory: s
     return last >= 0 && !allPolicies.slice(last).some(rule =>
       (rule?.action === action || rule?.action === '*') && rule?.effect !== 'deny');
   };
-  for (const action of requiredPolicyActions) {
-    if (!policyDenied(action)) refuse();
+  // OpenCode 2.0.x parses config without the `policies` field at all: the
+  // service strips it (and `experimental`) from every returned layer, so an
+  // empty policy list alone cannot distinguish an absent schema from a
+  // censored one. There, the wildcard-deny permissions on the seat, the agent
+  // and the effective agent above, plus `websearch: false`, `share:
+  // 'disabled'` and the seat-local skill/MCP checks, carry the invariant; any
+  // visible policy layer re-enables the strict schema. Fail closed: when the
+  // caller reports catalogues, zero listed MCP servers are additionally
+  // required because `mcp.use` cannot be re-asserted.
+  const policiesEnforced = allPolicies.length > 0
+    || seat.policies !== undefined || seat.experimental?.policies !== undefined;
+  if (policiesEnforced) {
+    for (const action of requiredPolicyActions) {
+      if (!policyDenied(action)) refuse();
+    }
+    // OpenCode >=2.5 includes websearch.use in policies; 2.2.x enforces websearch: false above.
+    if (allPolicies.some(rule => rule?.action === 'websearch.use') && !policyDenied('websearch.use')) refuse();
   }
-  // OpenCode >=2.5 includes websearch.use in policies; 2.2.x enforces websearch: false above.
-  if (allPolicies.some(rule => rule?.action === 'websearch.use') && !policyDenied('websearch.use')) refuse();
+  return policiesEnforced;
 }
 
 /** Retry the read-only capability snapshot as a unit, never session creation
@@ -95,17 +109,22 @@ async function verifyCapabilities(service: Service, directory: string, agent: st
     // Check each result before the next read: an outage cannot mask a refusal.
     bounded.throwIfAborted();
     const configs = await service.config.get({ location }, { signal: bounded });
-    verifyEffectiveConfig(configs, directory, agent);
+    const policiesEnforced = verifyEffectiveConfig(configs, directory, agent);
     bounded.throwIfAborted();
     // Host-global MCP/skill catalogues may remain visible on hosts with user
     // skills (~/.agents/skills, ~/.claude/skills, ~/.config/opencode/skills)
     // or global MCP configs, provided effective agent permissions and location
     // policies strictly deny *, tool.use, mcp.use, skill.use and websearch,
-    // and zero seat-local skills or MCP servers exist in `directory`.
+    // and zero seat-local skills or MCP servers exist in `directory`. When the
+    // service cannot parse policies (OpenCode 2.0.x), the wildcard-deny
+    // permissions carry that invariant instead and skills stay permitted, but
+    // no MCP server may be listed at all: `mcp.use` cannot be re-asserted
+    // against one, so fail closed on any catalogue entry.
     const mcp = await service.mcp.list({ location }, { signal: bounded });
     if (mcp.location.directory !== directory || !Array.isArray(mcp.data)
       || mcp.data.some(server => !server || typeof server.name !== 'string' || !server.name
         || typeof server.status?.status !== 'string')) refuse();
+    if (!policiesEnforced && mcp.data.length) refuse();
     bounded.throwIfAborted();
     const skills = await service.skill.list({ location }, { signal: bounded });
     if (skills.location.directory !== directory || !Array.isArray(skills.data)

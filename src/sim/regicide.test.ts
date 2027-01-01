@@ -245,6 +245,8 @@ describe('King survival and temporary Treason', () => {
     useLegacyPacking(legacyState);
     useLegacySiphons(legacyState);
     useLegacyTrebuchetTargeting(legacyState);
+    delete legacyState.controlFeelVersion;
+    delete legacyState.solidResourceVersion;
     delete legacyState.herdClaimVersion;
     delete legacyState.settlementReseedVersion;
     delete legacyState.farmMotionVersion;
@@ -252,7 +254,9 @@ describe('King survival and temporary Treason', () => {
     delete legacyState.movingSeparationVersion;
     delete legacyState.boardingSeparationVersion;
     delete legacyState.meleeSpacingVersion;
+    delete legacyState.buildingPrereqVersion;
     delete legacyState.researchQueueVersion;
+    delete legacyState.orderQueueVersion;
     legacy.checksums = record.checksums.map(({ tick }) => {
       while (legacyState.tick < tick) stepGame(legacyState);
       return { tick, hash: checksumState(legacyState) };

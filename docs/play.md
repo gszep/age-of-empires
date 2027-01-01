@@ -40,7 +40,7 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   away.
 - Left-click selects; drag-select chooses multiple units; shift-click adds to
   the selection and double-click takes every unit of that kind on screen.
-- Right-click ground/resources/enemies issues context-sensitive move, gather, or attack orders; right-click with a production building selected sets its rally point.
+- Right-click ground/resources/enemies issues context-sensitive move, gather, or attack orders; right-click a matching drop-off building (Town Center, Mill, Lumber Camp, Mining Camp, Dock) with carrying villagers to manually drop off their carried resources and resume gathering; right-click with a production building selected sets its rally point.
 - Selecting a production building keeps the ordinary cursor. **Set Gather Point
   (T)** explicitly arms the flag cursor for a left-click destination; Escape or
   right-click cancels that mode. The right-click rally shortcut still works
@@ -54,6 +54,17 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   than replacing it, so you can lay a route or a run of jobs in one go. What is
   queued is the click, not the order it became: a waypoint onto a tree somebody
   fells meanwhile becomes a walk to where it stood.
+- **Shift + left-click** while a foundation is armed Shift-places it: busy
+  builders hold the site in their queue and raise it once they finish what
+  they are doing, while an idle one starts it at once, and the build menu
+  stays armed for the next foundation. A plain left-click retasks every
+  selected builder immediately and returns the build page to root; a wall
+  drag queues every segment behind the first. A queued site that another
+  builder finished in the meantime is skipped, never garrisoned into.
+- **Right-click** while a foundation is armed cancels the placement and
+  resets the build page to root; with **Shift** held it also queues the
+  context order behind the builders' current work, like a Shift+right-click
+  on the map would.
 - Select a watch tower and right-click an enemy to make it concentrate fire there; right-click bare ground to release it back to choosing its own targets.
 - Select a town center and use **Ring Town Bell (B)** to shelter the nearest available
   villagers up to its free capacity. Use the same button again to send those
@@ -87,7 +98,7 @@ The desktop/laptop layout is canonical. Landscape Chrome on mobile scales the sa
   / `A S D F G` / `Z X C V B`, shown on the button: `Q` and `W` open a
   villager's economic and military build pages, `G` is stop, `Esc` is back —
   the reference's own grid layout.
-- `Esc` cancels placement or opens the menu; `F3` pauses; `F10` toggles the menu.
+- `Esc` or a right-click cancels placement, or `Esc` opens the menu; `F3` pauses; `F10` toggles the menu.
 - The **settings gear** or **F10 → Options** opens persistent game speed,
   hotkey profile, interface colour palette, music and sound volume controls.
   **Apply/OK** saves locally; **Cancel** discards unapplied edits. Owned hotkeys

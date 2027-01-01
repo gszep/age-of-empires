@@ -385,6 +385,11 @@ describe('converted unit inheritance (#178)', () => {
     convert(state, monk, worker);
     research(state, 1, 'after');
     expect(worker).toMatchObject({ hp: 90, maxHp: 90 });
+    const millRules = rulesForPlayer(state, 1).buildings.mill;
+    state.entities.push({
+      id: state.nextId++, kind: 'mill', owner: 1, position: { x: 58.5, y: 42 },
+      hp: millRules.hp, maxHp: millRules.hp, radius: millRules.radius, activity: 'idle', order: { kind: 'idle' },
+    });
     const target = { x: 64.5, y: 50.5 };
     command(state, { kind: 'build', player: 1, builderIds: [worker.id], building: 'farm', target });
     const farm = state.entities.find(e => e.kind === 'farm')!;

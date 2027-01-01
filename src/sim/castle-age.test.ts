@@ -107,6 +107,9 @@ describe('the Castle Age', () => {
     if (!early.ok) expect(early.reason).toContain('later age');
 
     state.players[1].age = 2;
+    // A completed Blacksmith satisfies the Siege Workshop prerequisite (#405);
+    // Monastery and Castle have no building chains.
+    place(state, 'blacksmith');
     for (const building of ['monastery', 'siege-workshop', 'castle'] as const) {
       expect(applyCommand(state, {
         kind: 'build', player: 1, builderIds: builders, building,

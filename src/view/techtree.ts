@@ -1,6 +1,6 @@
 import type { GameState, PlayerId, BuildingKind, UnitKind } from '../sim/types';
 import { rulesForPlayer } from '../sim/civilizations';
-import { civHas, trainableUnitsAt } from '../sim/game';
+import { buildingPrerequisitesMet, civHas, trainableUnitsAt } from '../sim/game';
 import { technologyRequirementsMet } from '../sim/technologies';
 import type { UiAssets } from './assets';
 import { buildMenu } from './build-menu';
@@ -32,7 +32,8 @@ export function techTreeModel(tree: TechTreeData, state: GameState, owner: Playe
   const techs = Object.entries(rules.technologies);
   const buildings = Object.entries(rules.buildings), units = Object.entries(rules.units);
   const buildable = new Set([...buildMenu(rules, player.age, 'economic', player.researched),
-    ...buildMenu(rules, player.age, 'military', player.researched)]);
+    ...buildMenu(rules, player.age, 'military', player.researched)]
+    .filter(kind => buildingPrerequisitesMet(state, owner, kind)));
   const trainable = new Map(buildings.map(([key, rule]) => [rule.datId,
     new Set(trainableUnitsAt(state, owner, key as BuildingKind))]));
   const ready = (key: string) => {

@@ -211,9 +211,17 @@ export class MatchView {
       snapshot.start.mapgenVersion ?? 3,
     );
     let initial = checksumState(state);
+    // v18 starts predate all v19 markers (#405, #406, #410/#414/#419, #413).
+    // Peel the entire v19 group in one step before the v18 markers below.
+    if (initial !== snapshot.start.initialChecksum) {
+      delete state.orderQueueVersion;
+      delete state.buildingPrereqVersion;
+      delete state.controlFeelVersion;
+      delete state.solidResourceVersion;
+      initial = checksumState(state);
+    }
     // v17 used settling and anchoring without v18 boarding or melee-spacing
-    // markers. Starts carry a checksum, not a match format, so try that exact
-    // recipe before older ones.
+    // markers.
     if (initial !== snapshot.start.initialChecksum) {
       delete state.boardingSeparationVersion;
       delete state.meleeSpacingVersion;

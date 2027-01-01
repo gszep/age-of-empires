@@ -169,6 +169,11 @@ export function createArmyGame(
     movingSeparationVersion: mapName ? 2 : 1,
     boardingSeparationVersion: 1,
     meleeSpacingVersion: 1,
+    orderQueueVersion: 1,
+    buildingPrereqVersion: 1,
+    controlFeelVersion: 1,
+    // v19: mining and foraging villagers keep the solid stand-off (#413).
+    solidResourceVersion: 1,
     gridSpawnVersion: 1,
     ...(populationLimit !== undefined ? { populationLimit } : {}),
     // The validated roster's seat and team split, as neutral data.

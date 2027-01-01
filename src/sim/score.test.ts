@@ -68,6 +68,8 @@ describe('manual-derived public score (#139)', () => {
     useLegacyPacking(s);
     useLegacySiphons(s);
     useLegacyTrebuchetTargeting(s);
+    delete s.controlFeelVersion;
+    delete s.solidResourceVersion;
     delete s.herdClaimVersion;
     delete s.settlementReseedVersion;
     delete s.farmMotionVersion;
@@ -75,6 +77,8 @@ describe('manual-derived public score (#139)', () => {
     delete s.movingSeparationVersion;
     delete s.boardingSeparationVersion;
     delete s.meleeSpacingVersion;
+    delete s.orderQueueVersion;
+    delete s.buildingPrereqVersion;
     const commands: Command[] = [
       { kind: 'train', player: 1, buildingId: tc(s).id, unit: 'villager' },
       { kind: 'research', player: 1, buildingId: tc(s).id, tech: 'loom' },

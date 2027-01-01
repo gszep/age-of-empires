@@ -17,6 +17,7 @@ import type { Activity, Entity, GameState, Point } from './types';
 afterEach(() => { setLocomotionObserver(undefined); setSeparationObserver(undefined); setUnitTeleportObserver(undefined); });
 const distance = (a: Readonly<Point>, b: Readonly<Point>) => Math.hypot(a.x - b.x, a.y - b.y);
 function selectSeparation(state: GameState, version: number) {
+  if (version < 19) delete state.controlFeelVersion;
   if (version === 15) delete state.movingSeparationVersion;
   else if (version === 16) state.movingSeparationVersion = 1;
   if (version < 18) {
@@ -300,6 +301,8 @@ describe('exact motion audit', () => {
 
   it('does not report refused nudges and reports clamped displacement rather than requested push', () => {
     const { state, units } = scene();
+    delete state.controlFeelVersion;
+    delete state.solidResourceVersion;
     delete state.movingSeparationVersion; // v15 clamps at .2, v16 allows movement in the current tile
     delete state.boardingSeparationVersion;
     delete state.meleeSpacingVersion;
@@ -339,6 +342,8 @@ describe('exact motion audit', () => {
 
   it.each([false, true])('chase distinguishes v15 stationary attacks from legacy gliding (legacy=%s)', legacy => {
     const { state, unit, scout } = scene();
+    delete state.controlFeelVersion;
+    delete state.solidResourceVersion;
     delete state.movingSeparationVersion;
     delete state.boardingSeparationVersion;
     delete state.meleeSpacingVersion;

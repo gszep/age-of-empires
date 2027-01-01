@@ -500,16 +500,29 @@ describe('private live lobby host', () => {
     const everything = (view: Of<'view'>, seat: number) =>
       view.view.entities.filter(entity => entity.owner === seat).map(entity => entity.id);
 
-    // Conquest through the public command surface: seat 1 deletes all it owns
-    // (reading the latest view so any herdables claimed during startup are included).
+    // Conquest through the public command surface: seat 1 deletes all it owns.
+    // Re-issue only if a nearby herdable flips ownership in the ticks between
+    // the view snapshot and the WebSocket command arriving at 10x speed.
     // Its ally still stands, so the match is not over yet.
-    h.send({ type: 'command', command: { kind: 'delete', player: 1, entityIds: everything(h.last('view')!, 1) } });
-    await h.until(() => h.last('view')!.view.entities.every(entity => entity.owner !== 1));
+    const deleteAllOwned = async (client: Client, seat: number) => {
+      let sent = '';
+      await client.until(() => {
+        const ids = everything(client.last('view')!, seat);
+        if (!ids.length) return true;
+        const key = ids.join(',');
+        if (key !== sent) {
+          sent = key;
+          client.send({ type: 'command', command: { kind: 'delete', player: seat, entityIds: ids } });
+        }
+        return false;
+      });
+    };
+    await deleteAllOwned(h, 1);
     expect(host.status()).toMatchObject({ ended: false, running: true });
     expect(h.all('ended')).toEqual([]);
 
     // Seat 2 follows: team 1 is gone and the result arrives in both browsers.
-    g.client.send({ type: 'command', command: { kind: 'delete', player: 2, entityIds: everything(g.client.last('view')!, 2) } });
+    await deleteAllOwned(g.client, 2);
     const end = await h.until(() => h.last('ended'));
     await g.client.until(() => g.client.last('ended'));
     expect(end.result).toEqual({ outcome: 'team-victory', team: 2, seats: [3, 4, 5] });
