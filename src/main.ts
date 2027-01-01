@@ -22,7 +22,7 @@ import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, Un
 import { hasSeat, hostileTarget, visibilityFor, playerFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
-import { contextTargets, marqueeSelectEntities, pickTarget, rallyFlagPosition, spriteHitBoxes, type ClickTarget } from './view/selection';
+import { contextTargets, marqueeBoxStyle, marqueeSelectInScreenRect, pickTarget, rallyFlagPosition, spriteHitBoxes, type ClickTarget } from './view/selection';
 import { RallyOverlay, buildTownBellButton, buildUngarrisonTooltip } from './view/rally-overlay';
 import {
   doubleClickSelectIds,
@@ -132,6 +132,7 @@ import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFo
 import { createBattlefieldScene, createGround, createFog, createFootprint, updateFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
 import { evaluatePlacementGhost, evaluateWallDragPreview } from './view/build-ghost';
 import { createScatter, fillScatter } from './view/scatter';
+import { createStaticResources, STATIC_RESOURCE_MIN_COUNT } from './view/static-resources';
 import { buildingShadowPass } from './view/building-shadows';
 import { createCueWatcher, createWorldAlertWatcher, defeatedSeats, formatWorldAlert, matchOutcome, pollCues, pollWorldAlerts } from './view/cues';
 import { MatchEventFeedTracker } from './view/event-feed';
@@ -538,6 +539,10 @@ scene.add(ground);
 let scatter = createScatter(game, assets);
 buildingShadows?.includeScatter(scatter);
 scene.add(scatter);
+// Phase 2A GPU-instanced standing static Gaia resources (trees, gold, stone, berries).
+let staticResources = createStaticResources(game, assets, { minCount: STATIC_RESOURCE_MIN_COUNT });
+buildingShadows?.includeScatter(staticResources.group);
+scene.add(staticResources.group);
 let fog = view.createFog(game, localPlayer);
 scene.add(fog.mesh);
 
@@ -1286,6 +1291,15 @@ if (shared) {
 // dynamically so none of it reaches a production bundle.
 async function installDevelopmentDebug(): Promise<void> {
   const { installDebug } = await import('./dev-debug');
+  const debugViews = new Proxy(views, {
+    get(target, prop) {
+      if (prop === 'get') {
+        return (key: string) => target.get(key) ?? staticResources.debugView(key);
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
   installDebug({
     game: () => game,
     connection: () => ({ player: localPlayer, connected: shared?.connected ?? false, paused,
@@ -1313,7 +1327,7 @@ async function installDevelopmentDebug(): Promise<void> {
       : undefined,
     scene,
     camera,
-    views,
+    views: debugViews,
     // A getter: asset hot replacement reassigns `assets` (see import.meta.hot below).
     get assets() { return assets; },
   });
@@ -1771,7 +1785,8 @@ function pickEntity(point: Point, intent: 'selection' | 'context' = 'context'): 
     iso: elevatedWorldToIso(game, point.x, point.y),
     bounds: ({ entity, remembered }: ClickTarget) => {
       const entityView = views.get(remembered ? `m${entity.id}` : `e${entity.id}`);
-      return entityView ? spriteHitBoxes(entityView) : undefined;
+      if (entityView) return spriteHitBoxes(entityView);
+      return staticResources.hitBoxesFor(entity.id, assets, remembered);
     },
   };
   return pickTarget(contextTargets(game, localPlayer, revealMap), point, intent,
@@ -2032,13 +2047,16 @@ addEventListener('pointermove', event => {
     pointerWorld = screenToWorld(event.clientX, event.clientY);
   }
   if (!dragStart) return;
-  const x = Math.min(dragStart.x, event.clientX);
-  const y = Math.min(dragStart.y, event.clientY);
   selectionBox.style.display = 'block';
-  selectionBox.style.left = `${x}px`;
-  selectionBox.style.top = `${y}px`;
-  selectionBox.style.width = `${Math.abs(event.clientX - dragStart.x)}px`;
-  selectionBox.style.height = `${Math.abs(event.clientY - dragStart.y)}px`;
+  const canvasRect = renderer.domElement.getBoundingClientRect();
+  const offsetParentRect = selectionBox.offsetParent instanceof Element
+    ? selectionBox.offsetParent.getBoundingClientRect()
+    : { left: 0, top: 0 };
+  const box = marqueeBoxStyle(dragStart, { x: event.clientX, y: event.clientY }, canvasRect, offsetParentRect);
+  selectionBox.style.left = `${box.left}px`;
+  selectionBox.style.top = `${box.top}px`;
+  selectionBox.style.width = `${box.width}px`;
+  selectionBox.style.height = `${box.height}px`;
 });
 addEventListener('pointerup', event => {
   if (event.button === 0 && wallStart && buildMode) {
@@ -2060,20 +2078,22 @@ addEventListener('pointerup', event => {
   selectionBox.style.display = 'none';
   const wasDrag = Math.abs(event.clientX - dragStart.x) + Math.abs(event.clientY - dragStart.y) > 8;
   if (wasDrag) {
-    const a = screenToWorld(dragStart.x, dragStart.y);
-    const b = screenToWorld(event.clientX, event.clientY);
-    const c = screenToWorld(dragStart.x, event.clientY);
-    const d = screenToWorld(event.clientX, dragStart.y);
-    const minX = Math.min(a.x, b.x, c.x, d.x);
-    const maxX = Math.max(a.x, b.x, c.x, d.x);
-    const minY = Math.min(a.y, b.y, c.y, d.y);
-    const maxY = Math.max(a.y, b.y, c.y, d.y);
-    const ids = marqueeSelectEntities(
+    const canvasRect = renderer.domElement.getBoundingClientRect();
+    const ids = marqueeSelectInScreenRect(
+      game,
       game.entities,
       localPlayer,
-      e => {
-        const at = renderPosition(e);
-        return at.x >= minX && at.x <= maxX && at.y >= minY && at.y <= maxY;
+      dragStart,
+      { x: event.clientX, y: event.clientY },
+      {
+        cameraCenter,
+        zoom,
+        canvasRect,
+        livePosition: e => renderPosition(e),
+        spriteBoxes: e => {
+          const entityView = views.get(liveKeyFor(e.id));
+          return entityView ? spriteHitBoxes(entityView) : undefined;
+        },
       },
       {
         altKey: event.altKey,
@@ -3343,6 +3363,7 @@ function invalidateFrameCaches(): void {
   lastVisResTick = -1;
   lastVisResGame = undefined;
   lastVisMemoryRef = undefined;
+  staticResources.invalidate();
 }
 
 function syncScene(time: number): void {
@@ -3416,6 +3437,7 @@ function syncScene(time: number): void {
     const resRefs = spatial.resRefs;
     for (let i = 0, len = resRefs.length; i < len; i++) {
       const entity = resRefs[i];
+      if (staticResources.handlesLive(game, entity)) continue;
       if (revealMap || tileSeenFast(entity.position.x, entity.position.y)) {
         cachedVisibleResources.push(entity);
       }
@@ -3437,6 +3459,7 @@ function syncScene(time: number): void {
         if (!Object.hasOwn(memory, memKey)) continue;
         const remembered = memory[memKey as unknown as number];
         if (!remembered || tileSeenFast(remembered.x, remembered.y)) continue;
+        if (staticResources.handlesRemembered(game, remembered)) continue;
         cachedFogMemory.push(remembered);
       }
       const memLen = cachedFogMemory.length;
@@ -3687,9 +3710,16 @@ function syncScene(time: number): void {
     }
   }
 
+  // GPU-instanced static resources (standing trees, gold, stone, berries):
+  // batch AABBs already include full sprite height, elevation, and shadow extent.
+  const staticResourceBounds = computeViewportIsoBounds(
+    cameraCenter, zoom, viewportWidth, viewportHeight, { x: 32, top: 32, bottom: 32 },
+  );
+  staticResources.sync(game, assets, localPlayer, revealMap, staticResourceBounds);
+
   // Contours for units something else is drawing in front of, once every
   // piece this frame has been placed.
-  view.updateOcclusion(views, game, visibleLiveEntities, nonResRefs);
+  view.updateOcclusion(views, game, visibleLiveEntities, nonResRefs, staticResources.visitWoodOccluders);
   if (scatterPendingTextures || lastScatterGame !== game || lastScatterTick !== game.tick
     || lastScatterPlayer !== localPlayer || lastScatterReveal !== revealMap
     || lastScatterFallowCount !== activeFallow.length) {
@@ -4138,6 +4168,11 @@ function rebuildPresentation(): void {
   scatter = createScatter(game, assets);
   buildingShadows?.includeScatter(scatter);
   scene.add(scatter);
+  scene.remove(staticResources.group);
+  staticResources.dispose();
+  staticResources = createStaticResources(game, assets, { minCount: STATIC_RESOURCE_MIN_COUNT });
+  buildingShadows?.includeScatter(staticResources.group);
+  scene.add(staticResources.group);
 
   scene.remove(fog.mesh);
   disposeObject(fog.mesh);

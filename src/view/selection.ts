@@ -11,6 +11,7 @@ import { sameSide, visibilityFor } from '../sim/army-teams';
 import type { DeepReadonly, Entity, PlayerId, Point, ReadonlyGameState, UnitKind } from '../sim/types';
 import { isoDepth } from './iso';
 import type { EntityView } from './sprites';
+import { elevatedWorldToIso } from './world';
 
 export type ClickTarget = { entity: DeepReadonly<Entity>; remembered: boolean };
 
@@ -64,23 +65,20 @@ function bc1PixelOpaque(data: Uint8Array, width: number, height: number, px: num
   return code !== 3;
 }
 
-/** Test whether a scene/iso point hits an opaque texel of a sprite mesh. */
-export function meshOpaqueAt(mesh: THREE.Mesh, isoX: number, isoY: number): boolean {
-  const mw = mesh.scale.x, mh = mesh.scale.y;
-  if (mw <= 0 || mh <= 0) return false;
-  const fx = (isoX - (mesh.position.x - mw / 2)) / mw;
-  const fyTop = ((mesh.position.y + mh / 2) - isoY) / mh;
+/** Test whether a scene/iso point hits an opaque texel of a textured sprite quad. */
+export function textureOpaqueAt(
+  texture: THREE.Texture | null | undefined,
+  left: number, right: number, top: number, bottom: number,
+  centerX: number, centerY: number, width: number, height: number,
+  isoX: number, isoY: number,
+): boolean {
+  if (width <= 0 || height <= 0) return false;
+  const fx = (isoX - (centerX - width / 2)) / width;
+  const fyTop = ((centerY + height / 2) - isoY) / height;
   if (fx < 0 || fx > 1 || fyTop < 0 || fyTop > 1) return false;
-  const texture = (mesh.material as { map?: THREE.Texture | null } | undefined)?.map;
   if (!texture) return true;
-  const uv = mesh.geometry?.getAttribute?.('uv') as THREE.BufferAttribute | undefined;
-  let u = fx, v = 1 - fyTop;
-  if (uv && uv.count >= 3) {
-    const left = uv.getX(0), right = uv.getX(1);
-    const top = uv.getY(0), bottom = uv.getY(2);
-    u = left + fx * (right - left);
-    v = top + fyTop * (bottom - top);
-  }
+  const u = left + fx * (right - left);
+  const v = top + fyTop * (bottom - top);
   const vSample = texture.flipY ? 1 - v : v * texture.repeat.y + texture.offset.y;
   const compressed = texture as THREE.CompressedTexture;
   if (compressed.isCompressedTexture) {
@@ -104,20 +102,33 @@ export function meshOpaqueAt(mesh: THREE.Mesh, isoX: number, isoY: number): bool
     return true;
   }
   const image = texture.image as CanvasImageSource & { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number; complete?: boolean } | undefined;
-  const width = image?.naturalWidth ?? image?.width ?? 0;
-  const height = image?.naturalHeight ?? image?.height ?? 0;
-  if (!image || width <= 0 || height <= 0 || image.complete === false) return true;
+  const texWidth = image?.naturalWidth ?? image?.width ?? 0;
+  const texHeight = image?.naturalHeight ?? image?.height ?? 0;
+  if (!image || texWidth <= 0 || texHeight <= 0 || image.complete === false) return true;
   const ctx = getAlphaProbeContext();
   if (!ctx) return true;
   try {
-    const px = Math.max(0, Math.min(width - 1, Math.floor(u * width)));
-    const py = Math.max(0, Math.min(height - 1, Math.floor(vSample * height)));
+    const px = Math.max(0, Math.min(texWidth - 1, Math.floor(u * texWidth)));
+    const py = Math.max(0, Math.min(texHeight - 1, Math.floor(vSample * texHeight)));
     ctx.clearRect(0, 0, 1, 1);
     ctx.drawImage(image, px, py, 1, 1, 0, 0, 1, 1);
     return ctx.getImageData(0, 0, 1, 1).data[3] > 0;
   } catch {
     return true;
   }
+}
+
+/** Test whether a scene/iso point hits an opaque texel of a sprite mesh. */
+export function meshOpaqueAt(mesh: THREE.Mesh, isoX: number, isoY: number): boolean {
+  const mw = mesh.scale.x, mh = mesh.scale.y;
+  if (mw <= 0 || mh <= 0) return false;
+  const texture = (mesh.material as { map?: THREE.Texture | null } | undefined)?.map;
+  const uv = mesh.geometry?.getAttribute?.('uv') as THREE.BufferAttribute | undefined;
+  const left = uv && uv.count >= 3 ? uv.getX(0) : 0;
+  const right = uv && uv.count >= 3 ? uv.getX(1) : 1;
+  const top = uv && uv.count >= 3 ? uv.getY(0) : 1;
+  const bottom = uv && uv.count >= 3 ? uv.getY(2) : 0;
+  return textureOpaqueAt(texture, left, right, top, bottom, mesh.position.x, mesh.position.y, mw, mh, isoX, isoY);
 }
 
 /** Painted hit boxes for a rendered entity view (body, annexes, leap — never shadows or ground farm patches). */
@@ -367,4 +378,166 @@ export function marqueeSelectEntities(
     return existing !== undefined && !existing.dead && existing.owner === player && isUnit(existing.kind);
   });
   return [...new Set([...existingUnits, ...pickedIds])];
+}
+
+export interface ScreenRect {
+  /** Canvas-local CSS-pixel left edge (clientX - canvasRect.left). */
+  left: number;
+  /** Canvas-local CSS-pixel right edge. */
+  right: number;
+  /** Canvas-local CSS-pixel top edge (clientY - canvasRect.top). */
+  top: number;
+  /** Canvas-local CSS-pixel bottom edge. */
+  bottom: number;
+}
+
+export interface IsoRect {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface CanvasOriginRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Normalize two pointer client coordinates into a canvas-local screen rectangle. */
+export function marqueeScreenRect(
+  start: Point,
+  end: Point,
+  canvasRect: Pick<CanvasOriginRect, 'left' | 'top'> = { left: 0, top: 0 },
+): ScreenRect {
+  const x0 = start.x - canvasRect.left;
+  const x1 = end.x - canvasRect.left;
+  const y0 = start.y - canvasRect.top;
+  const y1 = end.y - canvasRect.top;
+  return {
+    left: Math.min(x0, x1),
+    right: Math.max(x0, x1),
+    top: Math.min(y0, y1),
+    bottom: Math.max(y0, y1),
+  };
+}
+
+/** Exact CSS layout for `#selection-box` aligned with `canvasRect` and its offset parent. */
+export function marqueeBoxStyle(
+  start: Point,
+  end: Point,
+  canvasRect: Pick<CanvasOriginRect, 'left' | 'top'>,
+  offsetParentRect: Pick<CanvasOriginRect, 'left' | 'top'> = { left: 0, top: 0 },
+): { left: number; top: number; width: number; height: number; screenRect: ScreenRect } {
+  const screenRect = marqueeScreenRect(start, end, canvasRect);
+  return {
+    left: canvasRect.left - offsetParentRect.left + screenRect.left,
+    top: canvasRect.top - offsetParentRect.top + screenRect.top,
+    width: screenRect.right - screenRect.left,
+    height: screenRect.bottom - screenRect.top,
+    screenRect,
+  };
+}
+
+/** Convert a canvas-local screen rectangle into exact Three.js scene/iso pixel bounds (y up). */
+export function screenRectToIsoRect(
+  rect: ScreenRect,
+  cameraCenter: Point,
+  zoom: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): IsoRect {
+  const safeZoom = zoom > 0 ? zoom : 1;
+  const halfW = canvasWidth / 2;
+  const halfH = canvasHeight / 2;
+  return {
+    minX: (rect.left - halfW) / safeZoom + cameraCenter.x,
+    maxX: (rect.right - halfW) / safeZoom + cameraCenter.x,
+    minY: -((rect.bottom - halfH) / safeZoom) + cameraCenter.y,
+    maxY: -((rect.top - halfH) / safeZoom) + cameraCenter.y,
+  };
+}
+
+/** Project a Three.js scene/iso point into canvas-local CSS pixels (y down). */
+export function isoPointToScreen(
+  iso: Point,
+  cameraCenter: Point,
+  zoom: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): Point {
+  return {
+    x: (iso.x - cameraCenter.x) * zoom + canvasWidth / 2,
+    y: -(iso.y - cameraCenter.y) * zoom + canvasHeight / 2,
+  };
+}
+
+/**
+ * Exact screen-space marquee containment test in scene/iso pixel space (#434):
+ * matches if the entity's elevated ground anchor OR any of its visible painted
+ * sprite hit boxes overlaps the dragged rectangle. Never inflates the screen
+ * rectangle into a 45-degree world-axis diamond.
+ */
+export function entityInIsoMarquee(
+  iso: Point,
+  isoRect: IsoRect,
+  boxes?: readonly SpriteHitBox[],
+): boolean {
+  if (iso.x >= isoRect.minX && iso.x <= isoRect.maxX
+    && iso.y >= isoRect.minY && iso.y <= isoRect.maxY) {
+    return true;
+  }
+  if (!boxes?.length) return false;
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    if (box.width <= 0 || box.height <= 0) continue;
+    const halfW = box.width / 2;
+    const halfH = box.height / 2;
+    if (box.x + halfW >= isoRect.minX && box.x - halfW <= isoRect.maxX
+      && box.y + halfH >= isoRect.minY && box.y - halfH <= isoRect.maxY) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ScreenMarqueeContext {
+  cameraCenter: Point;
+  zoom: number;
+  canvasRect: CanvasOriginRect;
+  livePosition?: (entity: Entity) => Point;
+  spriteBoxes?: (entity: Entity) => readonly SpriteHitBox[] | undefined;
+}
+
+/** Project candidate units directly into elevated scene/iso space and apply AoE2 marquee rules (#434). */
+export function marqueeSelectInScreenRect(
+  state: ReadonlyGameState,
+  entities: readonly Entity[],
+  player: PlayerId,
+  start: Point,
+  end: Point,
+  context: ScreenMarqueeContext,
+  options: MarqueeSelectOptions = {},
+): number[] {
+  const screenRect = marqueeScreenRect(start, end, context.canvasRect);
+  const isoRect = screenRectToIsoRect(
+    screenRect,
+    context.cameraCenter,
+    context.zoom,
+    context.canvasRect.width,
+    context.canvasRect.height,
+  );
+  const livePosition = context.livePosition ?? ((e: Entity) => e.position);
+  const spriteBoxes = context.spriteBoxes;
+  return marqueeSelectEntities(
+    entities,
+    player,
+    entity => {
+      const at = livePosition(entity);
+      const iso = elevatedWorldToIso(state, at.x, at.y);
+      return entityInIsoMarquee(iso, isoRect, spriteBoxes?.(entity));
+    },
+    options,
+  );
 }
