@@ -388,7 +388,11 @@ let revealMap = shared?.spectator ? resolveSpectatorPerspective(spectatorPerspec
  */
 const ACTION_ICON = {
   attackGround: 60, autoScout: 75,
-  cancel: 0, ungarrison: 2, stop: 3, pack: 12, unpack: 13, buildEconomic: 30, buildMilitary: 31, repair: 33,
+  cancel: 0, ungarrison: 2, stop: 3, patrol: 6, patrolActive: 55,
+  stanceAggressive: 9, stanceDefensive: 10, stanceStandGround: 11, stanceNoAttack: 50,
+  stanceStandGroundActive: 51, stanceDefensiveActive: 52, stanceAggressiveActive: 53, stanceNoAttackActive: 54,
+  pack: 12, unpack: 13, buildEconomic: 30, buildMilitary: 31, repair: 33,
+  attackMove: 41, unlockGate: 47, lockGate: 48, delete: 59, garrison: 69,
   reseedOn: 70, reseedOff: 71,
 } as const;
 
@@ -1228,6 +1232,7 @@ if (shared) {
     visibilityFor(state, localPlayer);
     game = state;
     resetFeedbackEffects(); // Includes same-map recovery/resync.
+    invalidateFrameCaches();
     rules = state.rules;
     if (shared.setup) {
       const different = !setupKnown || activeSetup.map !== shared.setup.map || activeSetup.seed !== shared.setup.seed
@@ -2579,9 +2584,13 @@ function currentCommands(): CommandButton[] {
   if (stopOrScout) buttons.push(stopOrScout);
   const militarySelected = !(buildPage && selection.some(e => e.kind === 'villager'))
     && selection.some(e => canAttackMove(game, e));
-  const patrolBtn = patrolButton(militarySelected);
+  const patrolBtn = patrolButton(militarySelected, {
+    icon: hud.actionIcon(attackMoveMode === 'patrol' ? ACTION_ICON.patrolActive : ACTION_ICON.patrol),
+  });
   if (patrolBtn) buttons.push(patrolBtn);
-  const attackMoveBtn = attackMoveButton(militarySelected);
+  const attackMoveBtn = attackMoveButton(militarySelected, {
+    icon: hud.actionIcon(ACTION_ICON.attackMove),
+  });
   if (attackMoveBtn) buttons.push(attackMoveBtn);
   if (selection.some(e => isUnit(e.kind) && !!((unitRulesForEntity(game, e).abilityFlags ?? 0) & 8))) {
     const title = messages.attackGround ?? 'Attack Ground';
@@ -2594,7 +2603,9 @@ function currentCommands(): CommandButton[] {
   // Armed Garrison action for foot units that can board a friendly ram; the
   // villager build pages keep their own cells while one is open.
   const garrison = ramGarrisonButton(!(buildPage && selection.some(e => e.kind === 'villager'))
-    && selection.some(e => canRamBoardUnit(game, e)));
+    && selection.some(e => canRamBoardUnit(game, e)), {
+    icon: hud.actionIcon(ACTION_ICON.garrison),
+  });
   if (garrison) buttons.push(garrison);
   if (selection.some(e => e.kind === 'fishing-ship') && player.age >= (rules.buildings['fish-trap'].age ?? 0)) {
     const trap = buildingRulesFor(game, localPlayer, 'fish-trap');
@@ -2687,7 +2698,10 @@ function currentCommands(): CommandButton[] {
   });
   if (gateToggle) {
     buttons.push({
-      ...gateLockButton(gateToggle, { slot: GRID_SLOT.gateLock }),
+      ...gateLockButton(gateToggle, {
+        slot: GRID_SLOT.gateLock,
+        icon: hud.actionIcon(gateToggle.locked ? ACTION_ICON.lockGate : ACTION_ICON.unlockGate),
+      }),
       tooltip: gateLockTooltip(gateToggle),
     });
   }
@@ -2803,23 +2817,30 @@ function currentCommands(): CommandButton[] {
       toggleIcon: hud.actionIcon(on ? ACTION_ICON.reseedOn : ACTION_ICON.reseedOff),
     }));
   }
-  // Military stance buttons (slots 11..14) with active-highlight & tooltips.
+  // Military stance buttons (slots 11..14) with real DE active-green & inactive icons (#425).
   if (!buildPage) {
     const stanceIcons: Record<MilitaryStance, number> = {
-      aggressive: 69,
-      defensive: 70,
-      'stand-ground': 71,
-      'no-attack': 72,
+      aggressive: ACTION_ICON.stanceAggressive,
+      defensive: ACTION_ICON.stanceDefensive,
+      'stand-ground': ACTION_ICON.stanceStandGround,
+      'no-attack': ACTION_ICON.stanceNoAttack,
+    };
+    const stanceActiveIcons: Record<MilitaryStance, number> = {
+      aggressive: ACTION_ICON.stanceAggressiveActive,
+      defensive: ACTION_ICON.stanceDefensiveActive,
+      'stand-ground': ACTION_ICON.stanceStandGroundActive,
+      'no-attack': ACTION_ICON.stanceNoAttackActive,
     };
     buttons.push(...stanceCommandButtons(selection, {
       overrides: unitStanceState,
       enabled: !replay,
-      iconFor: stance => hud.actionIcon(stanceIcons[stance]),
+      iconFor: (stance, active) => hud.actionIcon(active ? stanceActiveIcons[stance] : stanceIcons[stance]),
     }));
   }
   if (!replay && !buildPage && selection.length) {
     const deleteBtn = buildDeleteCommandButton(selection, localPlayer, {
       armed: safeDeleteGuard.isArmedFor(selection, localPlayer, performance.now()),
+      icon: hud.actionIcon(ACTION_ICON.delete),
       nameOf: displayName,
     });
     if (deleteBtn) buttons.push(deleteBtn);
@@ -3171,39 +3192,83 @@ function entityVisible(entity: Entity): boolean {
 // Fractional game seconds for presentation only. Authoritative swing and
 // effect clocks remain on `time`; shared interpolation also runs between ticks.
 let motionTime = 0;
+let lastEffectTick = -1;
+let lastEffectGame: GameState | undefined;
+let lastEffectReveal = false;
+let lastEffectPlayer: PlayerId | undefined;
+let lastEffectEntitiesLen = -1;
+let lastFogTick = -1;
+let lastFogGame: GameState | undefined;
+let lastFogPlayer: PlayerId | undefined;
+let lastFogReveal = false;
+let lastScatterTick = -1;
+let lastScatterGame: GameState | undefined;
+let lastScatterPlayer: PlayerId | undefined;
+let lastScatterReveal = false;
+let lastScatterFallowCount = -1;
+let scatterPendingTextures = true;
+
+function invalidateFrameCaches(): void {
+  lastEffectTick = -1;
+  lastEffectGame = undefined;
+  lastFogTick = -1;
+  lastFogGame = undefined;
+  lastScatterTick = -1;
+  lastScatterGame = undefined;
+  scatterPendingTextures = true;
+}
+
 function syncScene(time: number): void {
   musicPlayer.update(preferences.music > 0 && !paused && !matchOver(game) && !document.hidden);
 
-  // Detect effect triggers from snapshot diff
-  const { effects, snapshot } = detectEffectTriggers(
-    game, effectSnapshot,
-    (e: Entity) => ({
-      imported: importedEntityFor(assets, e),
-      visible: entityVisible(e),
-    })
-  );
-  effectSnapshot = snapshot;
+  const localVis = visibilityFor(game, localPlayer);
+  const visTiles = localVis.visible;
+  const mapW = game.width;
+  const mapH = game.height;
+  const tileSeenFast = (x: number, y: number): boolean => {
+    const tx = Math.floor(x), ty = Math.floor(y);
+    return tx >= 0 && ty >= 0 && tx < mapW && ty < mapH && visTiles[ty * mapW + tx] === 1;
+  };
+  const entityVisibleFast = (entity: Entity): boolean =>
+    revealMap || entity.owner === localPlayer || tileSeenFast(entity.position.x, entity.position.y);
 
-  // Process effect requests
-  for (const req of effects) {
-    if (req.type === 'spawn') {
-      effectPlayer.spawn(req.name, req.position, time, performance.now() / 1000, { entityId: req.entityId });
-    } else if (req.type === 'start') {
-      effectPlayer.start(req.entityId, req.name, req.position, time, performance.now() / 1000);
-    } else if (req.type === 'stop') {
-      effectPlayer.stop(req.entityId, time, performance.now() / 1000);
+  // Detect effect triggers only when simulation state, viewer, or reveal changes (#423).
+  if (!effectSnapshot || lastEffectGame !== game || lastEffectTick !== game.tick
+    || lastEffectReveal !== revealMap || lastEffectPlayer !== localPlayer
+    || lastEffectEntitiesLen !== game.entities.length) {
+    lastEffectGame = game;
+    lastEffectTick = game.tick;
+    lastEffectReveal = revealMap;
+    lastEffectPlayer = localPlayer;
+    lastEffectEntitiesLen = game.entities.length;
+    const { effects, snapshot } = detectEffectTriggers(
+      game, effectSnapshot,
+      (e: Entity) => ({
+        imported: importedEntityFor(assets, e),
+        visible: entityVisibleFast(e),
+      })
+    );
+    effectSnapshot = snapshot;
+
+    // Process effect requests
+    for (const req of effects) {
+      if (req.type === 'spawn') {
+        effectPlayer.spawn(req.name, req.position, time, performance.now() / 1000, { entityId: req.entityId });
+      } else if (req.type === 'start') {
+        effectPlayer.start(req.entityId, req.name, req.position, time, performance.now() / 1000);
+      } else if (req.type === 'stop') {
+        effectPlayer.stop(req.entityId, time, performance.now() / 1000);
+      }
     }
   }
 
   const wanted = new Set<string>();
   const soundPoses = new Map<number, SoundPose>();
-  for (const entity of game.entities) {
-    if (!entityVisible(entity)) continue;
+  const entities = game.entities;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const entity = entities[i];
+    if (!entityVisibleFast(entity)) continue;
     if (isDepletedFarm(entity)) continue;
-    if (!revealMap && entity.owner === 0 && !isTileVisible(game, localPlayer, entity.position.x, entity.position.y)) {
-      // Gaia in unseen tiles is handled through memory below.
-      continue;
-    }
     const key = `e${entity.id}`;
     wanted.add(key);
     let entityView = views.get(key);
@@ -3240,27 +3305,32 @@ function syncScene(time: number): void {
   // Remembered entities render as whole, dimmed static snapshots. Ground fog
   // sits beneath bodies, so it cannot cut through their crowns and roofs.
   // A revealed board draws the real entities, so the snapshots stand down.
-  for (const remembered of revealMap ? [] : Object.values(visibilityFor(game, localPlayer).memory)) {
-    if (isTileVisible(game, localPlayer, remembered.x, remembered.y)) continue;
-    const key = `m${remembered.id}`;
-    wanted.add(key);
-    let entityView = views.get(key);
-    if (!entityView) {
-      const fake: Entity = {
-        id: remembered.id, kind: remembered.kind, owner: remembered.owner,
-        position: { x: remembered.x, y: remembered.y },
-        hp: remembered.hp, maxHp: remembered.maxHp, radius: 0.5,
-        activity: 'idle', order: { kind: 'idle' },
-        resourceKind: remembered.resource, node: remembered.node, amount: remembered.amount,
-      };
-      entityView = view.createEntityView(assets, fake);
-      view.updateEntityView(entityView, assets, game, fake, 0, !!remembered.hasGarrison);
-      buildingShadows?.include(entityView);
-      view.dimFogSnapshot(entityView);
-      views.set(key, entityView);
-      scene.add(entityView.group);
+  if (!revealMap) {
+    const memory = localVis.memory;
+    for (const memKey in memory) {
+      if (!Object.hasOwn(memory, memKey)) continue;
+      const remembered = memory[memKey as unknown as number];
+      if (!remembered || tileSeenFast(remembered.x, remembered.y)) continue;
+      const key = `m${remembered.id}`;
+      wanted.add(key);
+      let entityView = views.get(key);
+      if (!entityView) {
+        const fake: Entity = {
+          id: remembered.id, kind: remembered.kind, owner: remembered.owner,
+          position: { x: remembered.x, y: remembered.y },
+          hp: remembered.hp, maxHp: remembered.maxHp, radius: 0.5,
+          activity: 'idle', order: { kind: 'idle' },
+          resourceKind: remembered.resource, node: remembered.node, amount: remembered.amount,
+        };
+        entityView = view.createEntityView(assets, fake);
+        view.updateEntityView(entityView, assets, game, fake, 0, !!remembered.hasGarrison);
+        buildingShadows?.include(entityView);
+        view.dimFogSnapshot(entityView);
+        views.set(key, entityView);
+        scene.add(entityView.group);
+      }
+      view.refreshEntityTextures(entityView, assets);
     }
-    view.refreshEntityTextures(entityView, assets);
   }
   // Gather-point flags: AoE2 shows one where a selected building sends what it
   // trains, and only while that building is selected.
@@ -3405,7 +3475,16 @@ function syncScene(time: number): void {
   // Contours for units something else is drawing in front of, once every
   // piece this frame has been placed.
   view.updateOcclusion(views, game);
-  fillScatter(scatter, assets, game, localPlayer, revealMap, activeFallow);
+  if (scatterPendingTextures || lastScatterGame !== game || lastScatterTick !== game.tick
+    || lastScatterPlayer !== localPlayer || lastScatterReveal !== revealMap
+    || lastScatterFallowCount !== activeFallow.length) {
+    lastScatterGame = game;
+    lastScatterTick = game.tick;
+    lastScatterPlayer = localPlayer;
+    lastScatterReveal = revealMap;
+    lastScatterFallowCount = activeFallow.length;
+    scatterPendingTextures = fillScatter(scatter, assets, game, localPlayer, revealMap, activeFallow);
+  }
 
   // Selection markers from reusable pools: rings under units, footprint
   // outlines on the ground under buildings and resources (`selectionMarker`).
@@ -3706,8 +3785,18 @@ renderer.setAnimationLoop(now => {
 
   // A selection outlives its entity's death only while there is still food on
   // it: the carcass a player clicked stays selected until it is eaten or rots.
-  selectedIds = selectedIds.filter(id =>
-    game.entities.some(e => e.id === id && (!e.dead || isCarcass(e))));
+  if (selectedIds.length > 0) {
+    const wantedSel = new Set(selectedIds);
+    const liveSel = new Set<number>();
+    const entities = game.entities;
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const e = entities[i];
+      if (wantedSel.has(e.id) && (!e.dead || isCarcass(e))) liveSel.add(e.id);
+    }
+    if (liveSel.size !== selectedIds.length) {
+      selectedIds = selectedIds.filter(id => liveSel.has(id));
+    }
+  }
   buildMenuState.onSelectionPruned(ownSelected().some(e => e.kind === 'villager'));
   // Solo's accumulator is the fractional tick, including while single-stepping
   // a paused replay/probe. Shared playback owns its own tick interpolation.
@@ -3717,7 +3806,16 @@ renderer.setAnimationLoop(now => {
   effectPlayer.update(gameTimeSeconds(game), now / 1000, effectSnapshot?.visibleIds,
     point => interpolatedElevationAt(game, point.x, point.y) * ELEVATION_PIXELS);
   fog.mesh.visible = !revealMap;
-  if (!revealMap) fog.update(game);
+  if (!revealMap && (lastFogGame !== game || lastFogTick !== game.tick
+    || lastFogPlayer !== localPlayer || lastFogReveal !== revealMap)) {
+    lastFogGame = game;
+    lastFogTick = game.tick;
+    lastFogPlayer = localPlayer;
+    lastFogReveal = revealMap;
+    fog.update(game);
+  } else if (revealMap) {
+    lastFogReveal = true;
+  }
 
   camera.position.set(cameraCenter.x, cameraCenter.y, 10);
   camera.zoom = zoom;
@@ -3817,6 +3915,7 @@ function rebuildPresentation(): void {
   fog = view.createFog(game, localPlayer);
   scene.add(fog.mesh);
   fog.update(game);
+  invalidateFrameCaches();
 
   for (const entityView of views.values()) retireEntityView(entityView);
   views.clear();

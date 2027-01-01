@@ -1,7 +1,7 @@
 import { TICK_SECONDS, isAnimal, isUnit } from './data';
 import { getSpatialEntities } from './visibility';
 import type { Entity, GameState, PlayerId, TeamVictory } from './types';
-import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, populationLimitFor } from './rules';
+import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, populationLimitFor, withRulesCache } from './rules';
 import { wonderCountdowns } from './wonder';
 import { researchCostFor, technologyRequirementsMet } from './technologies';
 import { COMMODITIES, marketQuote, tributeFee } from './market';
@@ -139,6 +139,10 @@ export interface SimulationObservation extends PlayerObservation {
 
 /** Canonical player-filtered observation; the only sanctioned agent input. */
 export function observe(state: GameState, player: PlayerId): SimulationObservation {
+  return withRulesCache(() => observeBody(state, player));
+}
+
+function observeBody(state: GameState, player: PlayerId): SimulationObservation {
   const self = seatValue(state.players, player);
   const visibility = seatValue(state.visibility, player);
   const occupied = self.id === player;

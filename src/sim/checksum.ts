@@ -84,6 +84,85 @@ interface NodeSlot {
 
 const stateSlotCaches = new WeakMap<object, (NodeSlot | undefined)[]>();
 
+const REMEMBERED_KEYS = new Set([
+  'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp',
+  'resource', 'node', 'amount', 'buildProgress', 'lastSeenAt', 'hasGarrison',
+]);
+
+interface RememberedSlot {
+  readonly id: unknown;
+  readonly lastSeenAt: number;
+  readonly amount: unknown;
+  readonly hp: unknown;
+  readonly maxHp: unknown;
+  readonly x: unknown;
+  readonly y: unknown;
+  readonly owner: unknown;
+  readonly kind: unknown;
+  readonly resource: unknown;
+  readonly node: unknown;
+  readonly buildProgress: unknown;
+  readonly hasGarrison: unknown;
+  readonly keyCount: number;
+  readonly raw: Uint8Array;
+  readonly sorted: Uint8Array;
+}
+const rememberedSlotCache = new WeakMap<object, RememberedSlot>();
+
+function hashRememberedValue(hash: number, item: unknown, sortedKeys: boolean): number {
+  if (isPlainObject(item)) {
+    const cached = rememberedSlotCache.get(item);
+    const keys = Object.keys(item);
+    if (cached && cached.keyCount === keys.length
+      && cached.id === item.id
+      && cached.lastSeenAt === item.lastSeenAt && cached.amount === item.amount
+      && cached.hp === item.hp && cached.maxHp === item.maxHp
+      && cached.x === item.x && cached.y === item.y
+      && cached.owner === item.owner && cached.kind === item.kind
+      && cached.resource === item.resource && cached.node === item.node
+      && cached.buildProgress === item.buildProgress && cached.hasGarrison === item.hasGarrison) {
+      let onlyKnown = true;
+      for (let i = 0; i < keys.length; i++) {
+        if (!REMEMBERED_KEYS.has(keys[i])) { onlyKnown = false; break; }
+      }
+      if (onlyKnown) return hashBytes(hash, sortedKeys ? cached.sorted : cached.raw);
+    }
+    const rawStr = JSON.stringify(item);
+    const sortedStr = sortedKeys ? JSON.stringify(orderedSnapshotValue(item)) : rawStr;
+    let onlyKnown = typeof item.lastSeenAt === 'number';
+    if (onlyKnown) {
+      for (let i = 0; i < keys.length; i++) {
+        if (!REMEMBERED_KEYS.has(keys[i])) { onlyKnown = false; break; }
+      }
+    }
+    if (onlyKnown && rawStr && sortedStr && isAscii(rawStr) && isAscii(sortedStr)) {
+      const slot: RememberedSlot = {
+        id: item.id,
+        lastSeenAt: item.lastSeenAt as number,
+        amount: item.amount,
+        hp: item.hp,
+        maxHp: item.maxHp,
+        x: item.x,
+        y: item.y,
+        owner: item.owner,
+        kind: item.kind,
+        resource: item.resource,
+        node: item.node,
+        buildProgress: item.buildProgress,
+        hasGarrison: item.hasGarrison,
+        keyCount: keys.length,
+        raw: asciiEncoder.encode(rawStr),
+        sorted: sortedKeys ? asciiEncoder.encode(sortedStr) : asciiEncoder.encode(JSON.stringify(orderedSnapshotValue(item))),
+      };
+      rememberedSlotCache.set(item, slot);
+      return hashBytes(hash, sortedKeys ? slot.sorted : slot.raw);
+    }
+    return hashString(hash, (sortedKeys ? sortedStr : rawStr) ?? 'null');
+  }
+  const s = JSON.stringify(sortedKeys ? orderedSnapshotValue(item) : item) ?? 'null';
+  return hashString(hash, s);
+}
+
 function validNodeSlot(e: Entity, slot: NodeSlot): boolean {
   if (e.amount !== slot.amount || e.hp !== slot.hp) return false;
   if ((e as { dead?: unknown }).dead !== undefined) return false;
@@ -310,6 +389,50 @@ export function hashCanonicalState(state: GameState, sortedKeys: boolean): strin
             firstPv = false;
             hash = hashString(hash, pk === 'explored' ? '"explored":' : '"visible":');
             hash = hashBitArray(hash, pval, sortedKeys);
+          } else if (pk === 'memory' && isPlainObject(pval)) {
+            if (!firstPv) hash = Math.imul(hash ^ 44, FNV_PRIME);
+            firstPv = false;
+            hash = hashString(hash, '"memory":{');
+            // Match `JSON.stringify(orderedSnapshotValue(pval))`: JS OwnPropertyKeys
+            // always enumerates canonical array-index keys numerically first, then
+            // non-index string keys (sorted lexicographically when `sortedKeys`).
+            const rawKeys = Object.keys(pval);
+            let memKeys = rawKeys;
+            if (sortedKeys) {
+              let hasNonIndex = false;
+              for (let i = 0; i < rawKeys.length; i++) {
+                const k = rawKeys[i];
+                const n = Number(k);
+                if (!(Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === k)) {
+                  hasNonIndex = true;
+                  break;
+                }
+              }
+              if (hasNonIndex) {
+                const idx: string[] = [];
+                const str: string[] = [];
+                for (let i = 0; i < rawKeys.length; i++) {
+                  const k = rawKeys[i];
+                  const n = Number(k);
+                  if (Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === k) idx.push(k);
+                  else str.push(k);
+                }
+                str.sort();
+                memKeys = idx.concat(str);
+              }
+            }
+            let firstMem = true;
+            for (let mi = 0; mi < memKeys.length; mi++) {
+              const mk = memKeys[mi];
+              const mval = pval[mk];
+              if (mval === undefined) continue;
+              if (!firstMem) hash = Math.imul(hash ^ 44, FNV_PRIME);
+              firstMem = false;
+              hash = hashString(hash, JSON.stringify(mk));
+              hash = Math.imul(hash ^ 58, FNV_PRIME); // ':'
+              hash = hashRememberedValue(hash, mval, sortedKeys);
+            }
+            hash = Math.imul(hash ^ 125, FNV_PRIME); // '}'
           } else {
             const sub = JSON.stringify({ [pk]: sortedKeys ? orderedSnapshotValue(pval) : pval });
             if (sub === '{}') continue;

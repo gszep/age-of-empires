@@ -274,6 +274,10 @@ export function pickAutoScoutTarget(
   while (head < tail) {
     const current = queue[head++];
     const d = dist[current];
+    // Lower bound on any future tile's score is `d - 2.5 - 2.0` (dot <= 1,
+    // unexploredNeighbors <= 8, otherPenalty >= 0). Stop expanding once no
+    // deeper frontier can ever improve `bestScore` (exact equivalence, #423).
+    if (bestIdx !== -1 && d > bestScore + 4.5 + 1e-6) break;
     const x = current % w;
     const y = (current - x) / w;
     let unexploredNeighbors = 0;

@@ -49,13 +49,26 @@ describe('AoE2:DE military stance active highlight & tooltips', () => {
     expect(stanceCommandButtons([{ id: 3, kind: 'villager' }])).toEqual([]);
 
     const overrides = new Map<number, MilitaryStance>([[10, 'defensive']]);
-    const buttons = stanceCommandButtons([{ id: 10, kind: 'archer' }], { overrides });
+    const iconCalls: Array<[MilitaryStance, boolean]> = [];
+    const buttons = stanceCommandButtons([{ id: 10, kind: 'archer' }], {
+      overrides,
+      iconFor: (stance, active) => {
+        iconCalls.push([stance, active]);
+        return active ? `active-${stance}` : `idle-${stance}`;
+      },
+    });
     expect(buttons).toHaveLength(4);
-    expect(buttons.map(b => [b.id, b.slot, b.active])).toEqual([
-      ['stance-aggressive', 11, false],
-      ['stance-defensive', 12, true],
-      ['stance-stand-ground', 13, false],
-      ['stance-no-attack', 14, false],
+    expect(buttons.map(b => [b.id, b.slot, b.active, b.icon])).toEqual([
+      ['stance-aggressive', 11, false, 'idle-aggressive'],
+      ['stance-defensive', 12, true, 'active-defensive'],
+      ['stance-stand-ground', 13, false, 'idle-stand-ground'],
+      ['stance-no-attack', 14, false, 'idle-no-attack'],
+    ]);
+    expect(iconCalls).toEqual([
+      ['aggressive', false],
+      ['defensive', true],
+      ['stand-ground', false],
+      ['no-attack', false],
     ]);
 
     // Verify all 4 stance tooltips explain each behavior clearly.

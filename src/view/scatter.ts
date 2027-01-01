@@ -204,23 +204,30 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
     const iso = worldToIso(x, y);
     iso.y += interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS;
     mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y - h / 2 + frame.cy / scale, 0);
+    // Scatter sprites never move; freeze local matrices so Three.js skips
+    // 11,000+ per-frame matrix recomputations on large maps (#423).
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
     // Among the entity bodies, at its own depth, so a villager walks in
     // front of a bush and behind the next one.
     mesh.renderOrder = shadow ? groundLayerOrder(500, isoDepth(x, y)) : spriteLayerOrder(isoDepth(x, y));
     mesh.name = `scatter-${key}${shadow ? '-shadow' : ''}`;
     group.add(mesh);
   }
+  group.updateMatrix();
+  group.matrixAutoUpdate = false;
   return group;
 }
 
 /** Whole scenery sprites obey their anchor tile's visibility, just like
- * resource entities. Ground fog no longer doubles as a screen-space cutout. */
+ * resource entities. Ground fog no longer doubles as a screen-space cutout.
+ * Returns true while any explored scatter sprite still awaits a texture page. */
 export function fillScatter(
   group: THREE.Group, assets: ContentAssets | undefined, state: ReadonlyGameState,
   player: PlayerId = 1, reveal = false,
   extraCovered?: readonly { x: number; y: number; radius: number }[],
-): void {
-  if (!assets) return;
+): boolean {
+  if (!assets) return false;
   const visibility = visibilityFor(state, player);
   // Cover plants under known foundations/farms without leaking unseen enemy
   // construction or demolition through a change in remembered decoration.
@@ -230,25 +237,33 @@ export function fillScatter(
       for (let tx = Math.max(0, Math.floor(x - rx)); tx < Math.min(state.width, Math.ceil(x + rx)); tx++) covered.add(ty * state.width + tx);
     }
   };
-  for (const entity of state.entities) {
+  for (let i = 0, len = state.entities.length; i < len; i++) {
+    const entity = state.entities[i];
     if (!isBuilding(entity.kind) || entity.dead) continue;
     const { x, y } = entity.position;
     if (!reveal && entity.owner !== player && !visibility.visible[Math.floor(y) * state.width + Math.floor(x)]) continue;
     cover(x, y, entity.footprint?.x ?? entity.radius, entity.footprint?.y ?? entity.radius);
   }
-  if (!reveal) for (const remembered of Object.values(visibility.memory)) {
-    if (!isBuilding(remembered.kind) || visibility.visible[Math.floor(remembered.y) * state.width + Math.floor(remembered.x)]) continue;
-    const radius = rulesForPlayer(state, remembered.owner).buildings[remembered.kind].radius;
-    cover(remembered.x, remembered.y, radius, radius);
+  if (!reveal) {
+    const memory = visibility.memory;
+    for (const key in memory) {
+      if (!Object.hasOwn(memory, key)) continue;
+      const remembered = memory[key];
+      if (!remembered || !isBuilding(remembered.kind) || visibility.visible[Math.floor(remembered.y) * state.width + Math.floor(remembered.x)]) continue;
+      const radius = rulesForPlayer(state, remembered.owner).buildings[remembered.kind].radius;
+      cover(remembered.x, remembered.y, radius, radius);
+    }
   }
   for (const plot of extraCovered ?? []) cover(plot.x, plot.y, plot.radius, plot.radius);
-  for (const child of group.children) {
+  let pendingTextures = false;
+  for (let i = 0, len = group.children.length; i < len; i++) {
+    const child = group.children[i];
     const tile = child.userData.tile as number;
     if (!reveal && !visibility.explored[tile]) { child.visible = false; continue; }
     if (child.userData.terrainId !== undefined && (covered.has(tile)
       || child.userData.terrainId !== state.terrain[tile])) { child.visible = false; continue; }
     const texture = spriteTexture(assets, child.userData.page as string);
-    if (!texture) { child.visible = false; continue; }
+    if (!texture) { child.visible = false; pendingTextures = true; continue; }
     const material = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
     if (material.map !== texture) { material.map = texture; material.needsUpdate = true; }
     if (child.userData.shadow) {
@@ -259,4 +274,5 @@ export function fillScatter(
     } else material.color.setScalar(reveal || visibility.visible[tile] ? 1 : 1 - FOG_EXPLORED);
     child.visible = true;
   }
+  return pendingTextures;
 }

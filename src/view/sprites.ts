@@ -951,6 +951,26 @@ function layerFrameIndex(animation: AnimationInfo, atlas: Atlas, facing: number,
     + (dead ? Math.min(phase, animation.frames - 1) : phase % Math.max(1, animation.frames));
 }
 
+/** Deterministic 2D spatial integer hash for scenery/tree variation frames (#424).
+ * Linear `entity.id % frames` produces diagonal stripes across row-ordered forests;
+ * mixing tile coordinates, entity id, and match seed breaks periodic patterns while
+ * staying 100% deterministic across saves and replays. */
+export function sceneryVariantIndex(
+  entityId: number, x: number, y: number, matchSeed: number, framesInFile: number,
+): number {
+  const count = Math.max(1, Math.floor(framesInFile));
+  let h = Math.imul(Math.floor(x) | 0, 0x27d4eb2d)
+    ^ Math.imul(Math.floor(y) | 0, 0x165667b1)
+    ^ Math.imul(entityId | 0, 0x9e3779b1)
+    ^ Math.imul(matchSeed | 0, 0x85ebca6b);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return (h >>> 0) % count;
+}
+
 /**
  * The gather-point flag. Like an arrow it is not simulation state, so it draws
  * from the order it marks rather than through the entity path — but it is the
@@ -1832,8 +1852,9 @@ export function updateEntityView(
     // each school started at its own frame so the sea does not swim in step.
     frameIndex = (entity.id + Math.floor(elapsed / animation.frameSeconds)) % Math.max(1, animation.frames);
   } else if (entity.kind === 'resource' || isVariantArt(entity, animation)) {
-    // Angle count encodes art variations for scenery; pick one by id.
-    frameIndex = entity.id % atlas.framesInFile;
+    // Angle count encodes art variations for scenery; hash spatial position + id
+    // + match seed so row-ordered forests never form diagonal colour stripes (#424).
+    frameIndex = sceneryVariantIndex(entity.id, position.x, position.y, salt, atlas.framesInFile);
   } else {
     const framesPerDirection = animation.frames;
     const directionsInFile = Math.max(1, Math.floor(atlas.framesInFile / framesPerDirection));

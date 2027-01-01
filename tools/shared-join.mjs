@@ -9,7 +9,7 @@ import { connect as tlsConnect } from 'node:tls';
 const host = new URL(process.env.MATCH_HOST ?? 'https://ysgramor.tail6e864b.ts.net:5173');
 const root = resolve(process.env.MATCH_ASSETS ?? 'public');
 const port = Number(process.env.PORT ?? 5174);
-const types = { '.png': 'image/png', '.json': 'application/json', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.ttf': 'font/ttf', '.woff2': 'font/woff2' };
+const types = { '.png': 'image/png', '.json': 'application/json', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ttf': 'font/ttf', '.woff2': 'font/woff2' };
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/__match/config') {

@@ -119,12 +119,19 @@ describe('effect-triggers', () => {
     expect(poll(game).effects).toEqual([]);
   });
 
-  it('never mutates the simulation; copies positions and visits each entity only once', () => {
+  it('never mutates the simulation; copies positions and visits each non-resource entity only once', () => {
     const { game, unit } = fixture();
+    // Add Gaia resource nodes: detectEffectTriggers must skip them (#423).
+    game.entities.push({
+      id: game.nextId++, kind: 'resource', owner: 0, position: { x: 10, y: 10 },
+      hp: 100, maxHp: 100, radius: 0.45, activity: 'idle', order: { kind: 'idle' },
+      resourceKind: 'wood', node: 'tree', amount: 100,
+    });
     const before = synchronizationHash(game);
     const get = vi.fn(data());
     const { snapshot } = detectEffectTriggers(game, undefined, get);
-    expect(get).toHaveBeenCalledTimes(game.entities.length);
+    const nonGaiaResources = game.entities.filter(e => !(e.owner === 0 && e.kind === 'resource'));
+    expect(get).toHaveBeenCalledTimes(nonGaiaResources.length);
     expect(synchronizationHash(game)).toBe(before);
     const position = { ...unit.position };
     unit.position.x++;

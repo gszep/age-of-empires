@@ -208,7 +208,7 @@ export function buildDeleteCommandButton(
 
   return {
     id: 'delete',
-    slot: options.slot ?? 14,
+    slot: options.slot ?? 15,
     hotkey: 'delete',
     enabled: true,
     active: armed,

@@ -6,7 +6,7 @@ import { rampLut, type ContentAssets } from './assets';
 import { worldToIso } from './iso';
 import { SpriteResidency } from './sprite-residency';
 import {
-  PLAYER_COLORS, createEntityView, playerColorHex, updateEntityView, refreshEntityTextures, dimFogSnapshot,
+  PLAYER_COLORS, createEntityView, playerColorHex, sceneryVariantIndex, updateEntityView, refreshEntityTextures, dimFogSnapshot,
   updateOcclusion, type EntityView,
 } from './sprites';
 import { fakeAssets, annexedAssets } from './test-helpers/sprite-assets';
@@ -393,5 +393,35 @@ describe('player colour through the imported ramp', () => {
     expect(view.color.mapNode).toBeUndefined();
     const material = view.color.mesh.material as THREE.MeshBasicMaterial;
     expect(material.color.getHex()).toBe(PLAYER_COLORS[1]);
+  });
+
+  it('breaks diagonal forest tree colour striping with a deterministic spatial hash (#424)', () => {
+    const frames = 21;
+    const width = 20;
+    const grid: number[][] = [];
+    let id = 100;
+    for (let y = 0; y < 20; y++) {
+      const row: number[] = [];
+      for (let x = 0; x < width; x++) {
+        const idx = sceneryVariantIndex(id++, x + 0.5, y + 0.5, 42, frames);
+        expect(idx).toBeGreaterThanOrEqual(0);
+        expect(idx).toBeLessThan(frames);
+        // Deterministic across repeated queries for the same tree.
+        expect(sceneryVariantIndex(id - 1, x + 0.5, y + 0.5, 42, frames)).toBe(idx);
+        row.push(idx);
+      }
+      grid.push(row);
+    }
+    // Linear `id % 21` on a 20-wide row matches grid[y][x] === grid[y+1][x+1] on 100% of pairs;
+    // the spatial hash must keep diagonal collisions near random chance (~1/21 = 4.8%).
+    let diagMatches = 0;
+    let totalPairs = 0;
+    for (let y = 0; y < 19; y++) {
+      for (let x = 0; x < width - 1; x++) {
+        totalPairs++;
+        if (grid[y][x] === grid[y + 1][x + 1]) diagMatches++;
+      }
+    }
+    expect(diagMatches / totalPairs).toBeLessThan(0.15);
   });
 });

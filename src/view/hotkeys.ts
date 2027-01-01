@@ -2,10 +2,15 @@ import type { ImportedHotkey, HotkeyProfile } from './assets';
 
 const KEY_NAMES: Record<string, string> = { OEM_PERIOD: '.', OEM_COMMA: ',', SPACE: ' ', ESCAPE: 'Escape', RETURN: 'Enter',
   OEM_MINUS: '-', OEM_PLUS: '=', DELETE: 'Delete' };
+const KEY_LABELS: Record<string, string> = { delete: 'DEL', escape: 'ESC', ' ': 'SPACE' };
 export const browserKey = (key: string): string => KEY_NAMES[key] ?? key;
-export const hotkeyLabel = (binding: ImportedHotkey): string => [
-  binding.control && 'Ctrl', binding.alt && 'Alt', binding.shift && 'Shift', browserKey(binding.key).toUpperCase(),
-].filter(Boolean).join('+');
+export const hotkeyLabel = (binding: ImportedHotkey): string => {
+  const resolved = browserKey(binding.key);
+  const display = KEY_LABELS[resolved.toLowerCase()] ?? resolved.toUpperCase();
+  return [
+    binding.control && 'Ctrl', binding.alt && 'Alt', binding.shift && 'Shift', display,
+  ].filter(Boolean).join('+');
+};
 
 export function matchesHotkey(
   event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,

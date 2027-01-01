@@ -20,7 +20,7 @@ import {
   distance, findPath, findPathWithinRange, halfExtent, isSolidCellBlocked as isBlocked, solidPileById, solidPilesFor,
   someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile, type NavGrid, type SolidPile,
 } from './nav';
-import { isEntityVisible, isTileVisible } from './visibility';
+import { getSpatialEntities, isEntityVisible, isTileVisible } from './visibility';
 import type { Entity, GameState, PlayerId, Point } from './types';
 
 export type SolidNodeKind = 'gold' | 'stone' | 'berries' | 'tree';
@@ -416,16 +416,19 @@ export function solidDropApproach(state: GameState, entity: Entity, drop: Entity
     }
   }
   if (cells.size > 0) {
-    for (const other of state.entities) {
-      if (other.dead || other.id === drop.id) continue;
-      if (!isBuilding(other.kind) && other.kind !== 'resource') continue;
+    // Check only non-resource entities (~200) plus resources bucketed into this
+    // drop site's tile bounding box, rather than scanning thousands of trees (#423).
+    const spatial = getSpatialEntities(state);
+    const eraseObstacle = (other: Entity) => {
+      if (other.dead || other.id === drop.id) return;
+      if (!isBuilding(other.kind) && other.kind !== 'resource') return;
       const building = other.convertedBuildingRules
         ?? rulesForPlayer(state, other.owner).buildings[other.kind as keyof typeof state.rules.buildings];
-      if (building?.passable) continue;
+      if (building?.passable) return;
       const open = other.buildProgress === undefined && building?.passableForOwner && other.gateState === 'open';
-      if (open && building.gateOpening === undefined) continue;
+      if (open && building.gateOpening === undefined) return;
       const otherNode = other.node ?? NODE_OF_RESOURCE[other.resourceKind ?? 'wood'];
-      if (other.kind === 'resource' && (other.amount ?? 0) > 0 && isSolidNodeKind(otherNode, state.solidResourceVersion)) continue;
+      if (other.kind === 'resource' && (other.amount ?? 0) > 0 && isSolidNodeKind(otherNode, state.solidResourceVersion)) return;
       const oh = halfExtent(other);
       const ox0 = Math.max(tileMinX, Math.floor(other.position.x - oh.x + 1e-6));
       const ox1 = Math.min(tileMaxX, Math.ceil(other.position.x + oh.x - 1e-6) - 1);
@@ -438,7 +441,25 @@ export function solidDropApproach(state: GameState, entity: Entity, drop: Entity
           cells.delete(y * state.width + x);
         }
       }
-      if (cells.size === 0) break;
+    };
+    const nonRes = spatial.nonResRefs;
+    for (let i = 0, len = nonRes.length; i < len && cells.size > 0; i++) {
+      eraseObstacle(nonRes[i]);
+    }
+    if (cells.size > 0) {
+      const scanMinX = Math.max(0, tileMinX - 2);
+      const scanMaxX = Math.min(state.width - 1, tileMaxX + 2);
+      const scanMinY = Math.max(0, tileMinY - 2);
+      const scanMaxY = Math.min(state.height - 1, tileMaxY + 2);
+      const { tileHead, resNext, resRefs } = spatial;
+      for (let y = scanMinY; y <= scanMaxY && cells.size > 0; y++) {
+        const row = y * state.width;
+        for (let x = scanMinX; x <= scanMaxX && cells.size > 0; x++) {
+          for (let k = tileHead[row + x]; k !== -1 && cells.size > 0; k = resNext[k]) {
+            eraseObstacle(resRefs[k]);
+          }
+        }
+      }
     }
   }
   const result = cells.size > 0 ? { minX, maxX, minY, maxY, cells } : undefined;

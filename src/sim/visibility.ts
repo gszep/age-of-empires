@@ -4,7 +4,7 @@
  * entities. Observations and the viewer read only this state.
  */
 import { isBuilding, isUnit, lingersInFog } from './data';
-import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity } from './rules';
+import { buildingRulesForEntity, playerAttributeFor, unitRulesForEntity, withRulesCache } from './rules';
 import { rulesForPlayer } from './civilizations';
 import { hasGarrisonFlag } from './garrison';
 import { armySeat, isOccupied, occupiedSeats, sameSide, seatRecords, seatValue, visibilityFor } from './army-teams';
@@ -208,6 +208,10 @@ export function getSpatialEntities(
 let stampedVisTiles = new Int32Array(4096);
 
 export function updateVisibility(state: GameState): void {
+  withRulesCache(() => updateVisibilityBody(state));
+}
+
+function updateVisibilityBody(state: GameState): void {
   // Only stale memories need a living-entity lookup. Most updates merely
   // refresh visible objects, so defer indexing the whole map until needed.
   // Keep both the index and refresh marks local to this invocation: commands
@@ -225,11 +229,16 @@ export function updateVisibility(state: GameState): void {
   const resNext = spatial.resNext;
   const resRefs = spatial.resRefs;
   // Collect living non-Gaia sight sources from the ~80 non-resources instead
-  // of scanning tens of thousands of Gaia trees.
+  // of scanning tens of thousands of Gaia trees, and compute each entity's
+  // line of sight once instead of per seat (#423).
   const sightSources: Entity[] = [];
+  const sightLos: number[] = [];
   for (let i = 0, len = nonResRefs.length; i < len; i++) {
     const entity = nonResRefs[i];
-    if (!entity.dead && entity.owner !== 0) sightSources.push(entity);
+    if (!entity.dead && entity.owner !== 0) {
+      sightSources.push(entity);
+      sightLos.push(lineOfSightOf(state, entity));
+    }
   }
   // Share the sight granted by Spies too, not the research journal. Team
   // numbers are bounded 1..5, so no per-player sets or nested research scans.
@@ -242,6 +251,9 @@ export function updateVisibility(state: GameState): void {
       spyingTeams |= 1 << (armySeat(state, player)?.team ?? player);
     }
   }
+  // Allied seats share identical visible tiles, so rasterize LOS discs once
+  // per team group and replay the stamped tile list onto teammates (#423).
+  const teamStamped = new Map<number, Int32Array>();
   for (const player of players) {
     const visibility = seatValue(state.visibility, player);
     const vis = visibility.visible;
@@ -250,50 +262,65 @@ export function updateVisibility(state: GameState): void {
     const refreshed = new Set<number>();
     vis.fill(0);
     let stampedCount = 0;
-    const spies = spyingTeams & (1 << (armySeat(state, player)?.team ?? player));
-    for (let i = 0, n = sightSources.length; i < n; i++) {
-      const entity = sightSources[i];
-      const friendly = sameSide(state, player, entity.owner);
-      const spying = spies && !friendly;
-      // Allies share vision in an army match (#374): an ally's line of
-      // sight reveals and explores tiles for this player exactly as an
-      // owned unit's does.
-      if (!friendly && !spying) continue;
-      const cx = entity.position.x;
-      const cy = entity.position.y;
-      if (spying) {
-        const sx = Math.floor(cx), sy = Math.floor(cy);
-        const at = sy * width + sx;
-        if (vis[at] !== 1) {
-          vis[at] = 1;
-          if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
-            stampedVisTiles[stampedCount++] = at;
-          }
-        }
-        exp[at] = 1;
+    const teamKey = armySeat(state, player)?.team ?? player;
+    const spies = spyingTeams & (1 << teamKey);
+    const cachedGroup = state.armies ? teamStamped.get(teamKey) : undefined;
+    if (cachedGroup) {
+      stampedCount = cachedGroup.length;
+      for (let t = 0; t < stampedCount; t++) {
+        const idx = cachedGroup[t];
+        vis[idx] = 1;
+        exp[idx] = 1;
+        stampedVisTiles[t] = idx;
       }
-      const los = lineOfSightOf(state, entity);
-      if (los <= 0) continue;
-      const losSquared = los * los;
-      const minX = Math.max(0, Math.floor(cx - los));
-      const maxX = Math.min(width - 1, Math.ceil(cx + los));
-      const minY = Math.max(0, Math.floor(cy - los));
-      const maxY = Math.min(height - 1, Math.ceil(cy + los));
-      for (let y = minY; y <= maxY; y++) {
-        const dy = y + 0.5 - cy;
-        const dy2 = dy * dy;
-        if (dy2 > losSquared) continue;
-        const row = y * width;
-        for (let x = minX; x <= maxX; x++) {
-          const dx = x + 0.5 - cx;
-          if (dx * dx + dy2 > losSquared) continue;
-          const idx = row + x;
-          if (vis[idx] !== 1) {
-            vis[idx] = 1;
-            stampedVisTiles[stampedCount++] = idx;
+    } else {
+      for (let i = 0, n = sightSources.length; i < n; i++) {
+        const entity = sightSources[i];
+        const friendly = sameSide(state, player, entity.owner);
+        const spying = spies && !friendly;
+        // Allies share vision in an army match (#374): an ally's line of
+        // sight reveals and explores tiles for this player exactly as an
+        // owned unit's does.
+        if (!friendly && !spying) continue;
+        const cx = entity.position.x;
+        const cy = entity.position.y;
+        if (spying) {
+          const sx = Math.floor(cx), sy = Math.floor(cy);
+          const at = sy * width + sx;
+          if (vis[at] !== 1) {
+            vis[at] = 1;
+            if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+              stampedVisTiles[stampedCount++] = at;
+            }
           }
-          exp[idx] = 1;
+          exp[at] = 1;
         }
+        const los = sightLos[i];
+        if (los <= 0) continue;
+        const losSquared = los * los;
+        const minX = Math.max(0, Math.floor(cx - los));
+        const maxX = Math.min(width - 1, Math.ceil(cx + los));
+        const minY = Math.max(0, Math.floor(cy - los));
+        const maxY = Math.min(height - 1, Math.ceil(cy + los));
+        for (let y = minY; y <= maxY; y++) {
+          const dy = y + 0.5 - cy;
+          const dy2 = dy * dy;
+          if (dy2 > losSquared) continue;
+          const row = y * width;
+          for (let x = minX; x <= maxX; x++) {
+            const dx = x + 0.5 - cx;
+            if (dx * dx + dy2 > losSquared) continue;
+            const idx = row + x;
+            if (vis[idx] !== 1) {
+              vis[idx] = 1;
+              stampedVisTiles[stampedCount++] = idx;
+            }
+            exp[idx] = 1;
+          }
+        }
+      }
+      if (state.armies) {
+        teamStamped.set(teamKey, stampedVisTiles.slice(0, stampedCount));
       }
     }
 

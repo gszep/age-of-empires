@@ -267,6 +267,7 @@ describe('SafeDeleteGuard for completed Town Center, Castle, and Wonder', () => 
     const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
 
     const unarmed = buildDeleteCommandButton([tc], 1, { armed: false })!;
+    expect(unarmed.slot).toBe(15);
     expect(unarmed.hotkey).toBe('delete');
     expect(unarmed.active).toBe(false);
     expect(unarmed.guardBadge).toBeUndefined();

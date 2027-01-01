@@ -130,7 +130,7 @@ export function stanceCommandButtons(
   entities: readonly StanceEntityLike[],
   options?: {
     overrides?: ReadonlyMap<number, MilitaryStance>;
-    iconFor?: (stance: MilitaryStance) => string | undefined;
+    iconFor?: (stance: MilitaryStance, active: boolean) => string | undefined;
     enabled?: boolean;
   },
 ): CommandButton[] {
@@ -138,14 +138,17 @@ export function stanceCommandButtons(
   if (!hasMilitary) return [];
   const active = activeStanceForSelection(entities, options?.overrides);
   const enabled = options?.enabled ?? true;
-  return MILITARY_STANCES.map(desc => ({
-    id: desc.id,
-    label: desc.label,
-    help: desc.description,
-    tooltip: desc.tooltip,
-    slot: desc.slot,
-    enabled,
-    active: desc.stance === active,
-    icon: options?.iconFor?.(desc.stance),
-  }));
+  return MILITARY_STANCES.map(desc => {
+    const isActive = desc.stance === active;
+    return {
+      id: desc.id,
+      label: desc.label,
+      help: desc.description,
+      tooltip: desc.tooltip,
+      slot: desc.slot,
+      enabled,
+      active: isActive,
+      icon: options?.iconFor?.(desc.stance, isActive),
+    };
+  });
 }

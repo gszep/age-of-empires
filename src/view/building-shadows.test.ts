@@ -10,7 +10,7 @@ import { GROUND_FOG_ORDER } from './render-order';
 import { createScatter, fillScatter } from './scatter';
 import {
   createEntityView, createFlagView, dimFogSnapshot, refreshEntityTextures,
-  updateEntityView, updateFlagView,
+  sceneryVariantIndex, updateEntityView, updateFlagView,
 } from './sprites';
 import { addTextures, annexedAssets, atlas, fakeAssets } from './test-helpers/sprite-assets';
 import { createFog, createGround } from './world';
@@ -155,7 +155,11 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     state.nextId = 42 * 100 + 16;
     const tree16 = addNode(state, 'tree', { x: 42.5, y: 40.5 });
 
-    for (const [tree, expectedFrame] of [[tree0, 0], [tree16, 16]] as const) {
+    const frame0 = sceneryVariantIndex(tree0.id, tree0.position.x, tree0.position.y, state.matchSeed ?? 0, 42);
+    const frame16 = sceneryVariantIndex(tree16.id, tree16.position.x, tree16.position.y, state.matchSeed ?? 0, 42);
+    expect(frame0).not.toBe(frame16);
+
+    for (const [tree, expectedFrame] of [[tree0, frame0], [tree16, frame16]] as const) {
       const view = createEntityView(assets, tree);
       updateEntityView(view, assets, state, tree, 0);
       shadows.include(view);

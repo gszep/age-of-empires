@@ -198,19 +198,46 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
     return cached;
   }
   let candidates: Entity[];
+  let candidatesUnchanged = false;
   if (cached && cached.version === version && cached.entitiesRef === entities && cached.entitiesLen === entities.length) {
     candidates = cached.candidates;
+    candidatesUnchanged = true;
   } else if (cached && cached.version === version && cached.entitiesRef === entities && cached.entitiesLen < entities.length) {
     candidates = cached.candidates;
+    const prevLen = candidates.length;
     for (let i = cached.entitiesLen, len = entities.length; i < len; i++) {
       const entity = entities[i];
       if (entity.kind === 'resource' && isSolidCandidateResource(entity, version)) candidates.push(entity);
     }
+    candidatesUnchanged = candidates.length === prevLen;
   } else {
     candidates = [];
     for (let i = 0, len = entities.length; i < len; i++) {
       const entity = entities[i];
       if (entity.kind === 'resource' && isSolidCandidateResource(entity, version)) candidates.push(entity);
+    }
+  }
+  // Fast path (#423): if no candidate died, depleted, spawned, or moved since
+  // the last tick, keep the exact same `piles` array reference so `indexForPiles`
+  // hits its WeakMap in O(1) instead of rebuilding a 392x392 grid every tick.
+  if (cached && candidatesUnchanged) {
+    const prevPiles = cached.piles;
+    let pIdx = 0;
+    let same = true;
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const entity = candidates[i];
+      if (entity.dead || (entity.amount ?? 0) <= 0) continue;
+      if (pIdx >= prevPiles.length) { same = false; break; }
+      const p = prevPiles[pIdx++];
+      if (p.id !== entity.id || p.x !== entity.position.x || p.y !== entity.position.y || p.radius !== entity.radius) {
+        same = false;
+        break;
+      }
+    }
+    if (same && pIdx === prevPiles.length) {
+      cached.tick = state.tick;
+      cached.entitiesLen = entities.length;
+      return cached;
     }
   }
   const piles: SolidPile[] = [];

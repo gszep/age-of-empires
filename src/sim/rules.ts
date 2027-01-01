@@ -37,11 +37,18 @@ interface CachedPlayerAttrEntry {
   value: number | undefined;
 }
 
-/** Rules cache state: active only during stepGame execution. Cleared after each step. */
+/** Rules cache state: active only during withRulesCache execution. Cleared on exit. */
 let cacheDepth = 0;
+let cacheEpoch = 1;
 const unitCacheByOwner: (Map<string, CachedUnitRulesEntry> | undefined)[] = [];
 const buildingCacheByOwner: (Map<string, CachedBuildingRulesEntry> | undefined)[] = [];
 const attrCacheByOwner: (Map<string, CachedPlayerAttrEntry> | undefined)[] = [];
+
+/** Active scoped cache epoch (`0` outside `withRulesCache`), shared by derived
+ * caches such as `researchedAttribute` so mutations outside a step never read stale rules. */
+export function activeRulesCacheEpoch(): number {
+  return cacheDepth > 0 ? cacheEpoch : 0;
+}
 
 /** Wraps function execution with an active rules cache for the duration. Nesting-safe. */
 export function withRulesCache<T>(fn: () => T): T {
@@ -51,6 +58,7 @@ export function withRulesCache<T>(fn: () => T): T {
   } finally {
     cacheDepth--;
     if (cacheDepth === 0) {
+      cacheEpoch++;
       for (let i = 0; i < unitCacheByOwner.length; i++) unitCacheByOwner[i]?.clear();
       for (let i = 0; i < buildingCacheByOwner.length; i++) buildingCacheByOwner[i]?.clear();
       for (let i = 0; i < attrCacheByOwner.length; i++) attrCacheByOwner[i]?.clear();
@@ -195,16 +203,15 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
   const source = rulesForPlayer(state, owner);
   const base = source.units[kind];
   if (owner === 0) return base;
-  const researched = playerFor(state, owner as PlayerId).researched;
+  const player = playerFor(state, owner as PlayerId);
+  const researched = player.researched;
   if (!researched.length) return base;
 
   const lastTech = researched[researched.length - 1] ?? '';
-  // Check cache if active (per-owner Map keyed by unit kind, zero string allocation).
   if (cacheDepth > 0) {
-    const age = playerFor(state, owner as PlayerId).age;
     const slot = unitCacheByOwner[owner];
     const entry = slot?.get(kind);
-    if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
+    if (entry && entry.age === player.age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
       return entry.rules;
     }
   }
@@ -274,14 +281,11 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
   if (rules.heal && healRate !== undefined && healRate > 0) rules = { ...rules,
     heal: { ...rules.heal, hitPointsPerSecond: rules.heal.hitPointsPerSecond * healRate } };
 
-  // Store in cache if active.
   if (cacheDepth > 0) {
-    const age = playerFor(state, owner as PlayerId).age;
     let slot = unitCacheByOwner[owner];
     if (!slot) { slot = new Map(); unitCacheByOwner[owner] = slot; }
-    slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
+    slot.set(kind, { age: player.age, len: researched.length, last: lastTech, researched, source, rules });
   }
-
   return rules;
 }
 
@@ -414,22 +418,33 @@ export function buildingRulesFor(
 ): BuildingRules {
   const source = rulesForPlayer(state, owner);
   const original = source.buildings[kind];
-  const age = owner === 0 ? 0 : playerFor(state, owner as PlayerId).age;
-  const variant = ['imperial', 'castle', 'feudal'].find((name, index) =>
-    age >= 3 - index && original.ageStats?.[name]);
-  const base = variant ? { ...original, ...original.ageStats![variant], datId: original.datId } : original;
-  if (owner === 0) return base;
-  const researched = playerFor(state, owner as PlayerId).researched;
-  if (!researched.length) return base;
-
-  const lastTech = researched[researched.length - 1] ?? '';
-  // Check cache if active (per-owner Map keyed by building kind, zero string allocation).
+  if (owner === 0) return original;
+  const player = playerFor(state, owner as PlayerId);
+  const age = player.age;
+  const researched = player.researched;
+  const lastTech = researched.length ? researched[researched.length - 1] : '';
+  // Check cache BEFORE allocating ageStats variant clones (#423).
   if (cacheDepth > 0) {
     const slot = buildingCacheByOwner[owner];
     const entry = slot?.get(kind);
     if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
       return entry.rules;
     }
+  }
+  const ageStats = original.ageStats;
+  const variant = ageStats
+    ? (age >= 3 && ageStats.imperial ? 'imperial'
+      : age >= 2 && ageStats.castle ? 'castle'
+        : age >= 1 && ageStats.feudal ? 'feudal' : undefined)
+    : undefined;
+  const base = variant ? { ...original, ...ageStats![variant], datId: original.datId } : original;
+  if (!researched.length) {
+    if (cacheDepth > 0) {
+      let slot = buildingCacheByOwner[owner];
+      if (!slot) { slot = new Map(); buildingCacheByOwner[owner] = slot; }
+      slot.set(kind, { age, len: 0, last: '', researched, source, rules: base });
+    }
+    return base;
   }
 
   let rules = base;
@@ -470,13 +485,11 @@ export function buildingRulesFor(
       projectileArt: projectile.key, projectileSpeed: projectile.speed } };
   }
 
-  // Store in cache if active.
   if (cacheDepth > 0) {
     let slot = buildingCacheByOwner[owner];
     if (!slot) { slot = new Map(); buildingCacheByOwner[owner] = slot; }
     slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
   }
-
   return rules;
 }
 

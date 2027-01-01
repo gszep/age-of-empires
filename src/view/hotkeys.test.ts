@@ -24,5 +24,8 @@ describe('owned hotkey profiles', () => {
     expect(matchesHotkey(event('c', { shiftKey: true }), { key: 'C' }, true)).toBe(true);
     expect(matchesHotkey(event('.', { ctrlKey: true, shiftKey: true }), { key: 'OEM_PERIOD', control: true, shift: true })).toBe(true);
     expect(hotkeyLabel({ key: 'OEM_PERIOD', control: true })).toBe('Ctrl+.');
+    expect(hotkeyLabel({ key: 'DELETE' })).toBe('DEL');
+    expect(hotkeyLabel({ key: 'delete' })).toBe('DEL');
+    expect(matchesHotkey(event('Delete'), { key: 'delete' })).toBe(true);
   });
 });

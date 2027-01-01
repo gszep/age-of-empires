@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -185,14 +186,46 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
           if (reason) send(socket, { type: 'error', reason: `Live player ${seat}: ${reason}` });
         }
       };
+      let lastSavedTick = -1;
+      let lastSavedGeneration = -1;
+      let lastSavedPaused: boolean | undefined;
+      let lastSavedSpeed: number | undefined;
+      let asyncSaveInFlight = false;
+      const checkpointPayload = () => {
+        const { rules: _rules, ...state } = match.state;
+        return JSON.stringify({ version: SHARED_CHECKPOINT_VERSION, rulesHash, state, settings: match.settings, humanTwo: match.humanTwo, setup: match.setup });
+      };
+      const markSaved = () => {
+        lastSavedTick = match.state.tick;
+        lastSavedGeneration = match.settings.generation;
+        lastSavedPaused = match.settings.paused;
+        lastSavedSpeed = match.settings.speed;
+      };
+      const checkpointDirty = () =>
+        match.state.tick !== lastSavedTick
+        || match.settings.generation !== lastSavedGeneration
+        || match.settings.paused !== lastSavedPaused
+        || match.settings.speed !== lastSavedSpeed;
       const save = () => {
         // Merely starting the service must not prevent the first host browser
         // from handing over its current game (or its requested map and seed).
         if (pristine) return;
         mkdirSync(resolve(root, '.local'), { recursive: true });
-        const { rules: _rules, ...state } = match.state;
-        writeFileSync(checkpoint + '.tmp', JSON.stringify({ version: SHARED_CHECKPOINT_VERSION, rulesHash, state, settings: match.settings, humanTwo: match.humanTwo, setup: match.setup }));
+        writeFileSync(checkpoint + '.tmp', checkpointPayload());
         renameSync(checkpoint + '.tmp', checkpoint);
+        markSaved();
+      };
+      const savePeriodic = () => {
+        if (pristine || asyncSaveInFlight || !checkpointDirty()) return;
+        asyncSaveInFlight = true;
+        const payload = checkpointPayload();
+        markSaved();
+        const tmp = `${checkpoint}.async.tmp`;
+        void mkdir(resolve(root, '.local'), { recursive: true })
+          .then(() => writeFile(tmp, payload))
+          .then(() => rename(tmp, checkpoint))
+          .catch(() => { lastSavedTick = -1; })
+          .finally(() => { asyncSaveInFlight = false; });
       };
       const seatStatusFor = (seat: 1 | 2): SharedLiveSeatStatus | undefined => {
         const info = seatOptions[seat]?.seat;
@@ -537,7 +570,10 @@ export function sharedMatchPlugin(root: string, checkpointPath = resolve(root, '
         }
         updateLiveActivity();
       }, 16);
-      const saver = setInterval(save, 5000);
+      // Periodic autosave runs every 15 s asynchronously and skips unchanged
+      // paused states so large 5-seat checkpoints never stall the tick loop (#423).
+      // Lifecycle transitions (join, close, restart, shutdown) still save synchronously.
+      const saver = setInterval(savePeriodic, 15_000);
       cleanup = () => {
         clearInterval(timer);
         clearInterval(saver);
