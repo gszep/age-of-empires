@@ -36,7 +36,7 @@
 //   DAT class  7 forage bush- Constants.xs cForageBushClass  = 907
 //   DAT class  8 stone mine - Constants.xs cStoneMineClass   = 908
 //   DAT class 15 tree       - Constants.xs cTreeClass        = 915
-//   DAT class 48 ore mine   - Constants.xs cOreMineClass     = 948
+//   DAT class 32 gold mine  - Constants.xs cGoldMine         = 932
 //   DAT class 58 livestock  - Constants.xs cLivestockClass  = 958
 // The Town Center is object id 109 ('RTWC', DAT class 3). Every
 // straggler tree variant Arabia's biomes can spawn (1051 Dragon Tree,
@@ -156,7 +156,7 @@ extern const int OEL349A_TC_OBJECT_ID = 109;
 extern const int OEL349A_BUILDING_CLASS = 903;
 extern const int OEL349A_TREE_CLASS = 915;
 extern const int OEL349A_FORAGE_CLASS = 907;
-extern const int OEL349A_GOLD_CLASS = 948;
+extern const int OEL349A_GOLD_CLASS = 932;
 extern const int OEL349A_STONE_CLASS = 908;
 extern const int OEL349A_LIVESTOCK_CLASS = 958;
 extern const int OEL349A_LAST_SEQ = 9;

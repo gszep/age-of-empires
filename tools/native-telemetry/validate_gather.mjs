@@ -27,9 +27,10 @@
 //
 // The target object id table is read from the owned pinned DAT (see the
 // run record in .local and the .xs header): gold mine 66 "GOLDM", stone
-// mine 102 "STONM", forage bush 302 "BUSH" (plus 1053/1054/2733), the
-// classic random map tree families 284 "TREETD" and 399..410
-// "TREEA".."TREEL". An unlisted target object id is reported as
+// mine 102 "STONM", forage bush 59 "FORAG" (plus 1059 "FORAGM" / 2599 /
+// 2650), and the classic random map tree families (284 "TREETD", 302
+// "BUSH", 349..351 "FOAK"/"FPIN"/"FPAL", 399..411 "TREEA".."FORTR",
+// 1053/1054/1248/2733). An unlisted target object id is reported as
 // 'unknown' and listed in the summary - never silently re-attributed.
 
 import { lstatSync, readFileSync } from 'node:fs';
@@ -49,8 +50,12 @@ export const STORAGE_IDS = { food: 0, wood: 1, stone: 2, gold: 3, berries: 16 };
 export const NODE_OBJECT_IDS = {
   gold: [66],
   stone: [102],
-  berries: [302, 1053, 1054, 2733],
-  wood: [284, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410],
+  berries: [59, 1059, 2599, 2650],
+  wood: [
+    284, 302, 349, 350, 351,
+    399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411,
+    1053, 1054, 1248, 2733,
+  ],
 };
 const OBJECT_ID_TO_ACTIVITY = new Map(
   Object.entries(NODE_OBJECT_IDS).flatMap(([activity, ids]) => ids.map((id) => [id, activity])),

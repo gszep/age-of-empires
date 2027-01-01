@@ -262,7 +262,7 @@ function arabia(o, opts = {}) {
   for (const id of [301, 302, 303, 304, 305, 306]) {
     o.units.set(id, { exists: true, owner: 0, objectId: 59, pos: { x: 72, y: 60 } }); // 12.0 x6
   }
-  o.classArrays.set('0:948', [401, 402, 403, 404, 405, 406, 407]);
+  o.classArrays.set('0:932', [401, 402, 403, 404, 405, 406, 407]);
   for (const id of [401, 402, 403, 404, 405, 406, 407]) {
     o.units.set(id, { exists: true, owner: 0, objectId: 352, pos: { x: 74, y: 60 } }); // 14.0 x7
   }
@@ -310,7 +310,7 @@ function invariants(name, o) {
     check(allowedIds.has(id), `${name}: unit queries restricted to class-enumerated ids (saw ${id})`);
   }
   for (const q of o.playerQueries) {
-    const gaiaClass = q[0] === 0 && [915, 907, 948, 908, 958].includes(q[1]);
+    const gaiaClass = q[0] === 0 && [915, 907, 932, 908, 958].includes(q[1]);
     const p1Class = q[0] === 1 && [903, 958].includes(q[1]);
     check(gaiaClass || p1Class, `${name}: queries restricted to Gaia resource/livestock classes and P1 building/livestock (saw ${q})`);
   }

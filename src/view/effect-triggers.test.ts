@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { detectEffectTriggers, type ViewSnapshot } from './effect-triggers';
+import { createEffectTriggerCache, detectEffectTriggers, type ViewSnapshot } from './effect-triggers';
 import { applyCommand, createGame, stepGame } from '../sim/game';
 import { synchronizationHash } from '../shared/checksum';
 import type { Entity, GameState } from '../sim/types';
@@ -136,5 +136,45 @@ describe('effect-triggers', () => {
     const position = { ...unit.position };
     unit.position.x++;
     expect(snapshot.entities.get(unit.id)?.position).toEqual(position);
+  });
+
+  it('EffectTriggerCache emits paused same-tick research start and cancel once, skipping unchanged frames (#426)', () => {
+    const { game, building } = fixture();
+    playerFor(game, 1).gold = 100;
+    const cache = createEffectTriggerCache();
+    const get = vi.fn(data());
+
+    // Warm snapshot at tick 0; unchanged paused frame does not re-scan.
+    expect(cache.poll(game, 1, false, get)).toEqual([]);
+    const warmCalls = get.mock.calls.length;
+    expect(warmCalls).toBeGreaterThan(0);
+    expect(cache.poll(game, 1, false, get)).toEqual([]);
+    expect(get).toHaveBeenCalledTimes(warmCalls);
+
+    // Start Loom while paused (tick and entity count unchanged).
+    expect(applyCommand(game, { kind: 'research', player: 1, buildingId: building.id, tech: 'loom' }).ok).toBe(true);
+    cache.invalidate();
+    expect(cache.poll(game, 1, false, get).map(e => [e.type, e.name])).toEqual([['start', 'glow']]);
+    const afterStartCalls = get.mock.calls.length;
+    expect(cache.poll(game, 1, false, get)).toEqual([]);
+    expect(get).toHaveBeenCalledTimes(afterStartCalls);
+
+    // Advance one tick, warm, then cancel Loom while paused (same tick, same entity count).
+    stepGame(game);
+    expect(cache.poll(game, 1, false, get)).toEqual([]);
+    expect(applyCommand(game, { kind: 'cancel-research', player: 1, buildingId: building.id }).ok).toBe(true);
+    cache.invalidate();
+    expect(cache.poll(game, 1, false, get).map(e => [e.type, e.name])).toEqual([['stop', 'glow']]);
+    const afterCancelCalls = get.mock.calls.length;
+    expect(cache.poll(game, 1, false, get)).toEqual([]);
+    expect(get).toHaveBeenCalledTimes(afterCancelCalls);
+
+    // Reveal-toggle and reset still trigger fresh scans without losing invariants.
+    cache.poll(game, 1, true, get);
+    expect(get.mock.calls.length).toBeGreaterThan(afterCancelCalls);
+    cache.reset();
+    expect(cache.snapshot).toBeUndefined();
+    expect(cache.poll(game, 1, true, get)).toEqual([]);
+    expect(cache.snapshot).toBeDefined();
   });
 });

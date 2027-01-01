@@ -121,7 +121,7 @@
 // Function provenance: the functions below are official AoE2:DE XS as
 // documented on the Forgotten Empires XS scripting page
 // (xsGetPlayerUnitIds, xsDoesUnitExist, xsGetUnitOwner, xsGetUnitPosition,
-// xsGetUnitObjectId, xsGetUnitTargetId, xsGetUnitAttributeHeld,
+// xsGetUnitObjectId, xsGetUnitTargetUnitId, xsGetUnitAttributeHeld,
 // xsPlayerAttribute, xsGetGameTime, xsCreateFile, xsWriteInt, xsWriteFloat,
 // xsCloseFile, xsChatData), plus the same engine surface's array/vector/
 // context functions (xsArrayGetSize, xsArrayGetInt, xsVectorGetX,
@@ -352,7 +352,7 @@ bool OEL349GWriteRow(int pinnedId = -1) {
       heldStone = xsGetUnitAttributeHeld(pinnedId, cAttributeStone);
       heldGold = xsGetUnitAttributeHeld(pinnedId, cAttributeGold);
       heldBerries = xsGetUnitAttributeHeld(pinnedId, OEL349G_BERRY_STORAGE);
-      int target = xsGetUnitTargetId(pinnedId);
+      int target = xsGetUnitTargetUnitId(pinnedId);
       if (target >= 0) {
         bool targetExists = xsDoesUnitExist(target);
         if (targetExists) {

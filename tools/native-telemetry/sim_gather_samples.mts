@@ -165,7 +165,7 @@ export function buildOelGatherSamples(options: OelGatherOptions = {}): OelGather
     }
     let target: OelGatherTarget | null = null;
     const order = villager.order;
-    if (order && order.kind === 'gather') {
+    if (order && order.kind === 'gather' && villager.activity !== 'carrying') {
       const node = entityById(state, order.targetId);
       if (node && node.kind === 'resource') {
         target = { id: node.id, node: node.node ?? 'unknown', x: node.position.x, y: node.position.y };

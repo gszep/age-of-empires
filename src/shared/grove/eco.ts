@@ -79,10 +79,11 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const safe = (e: ObservedEntity) => (e.order === 'idle' || e.order === 'gather')
     && e.buildTargetId === undefined && e.activity !== 'attacking';
   const protectedWorkers = new Set(workers.filter(e => !safe(e)).map(e => e.id));
-  // Bounce detection (#420): a wood target that differs from the node this
-  // worker was last proposed, without the worker having stopped gathering
-  // wood, is the engine's automatic continuation/bounce. Every order this
-  // stage emits refreshes the record below, so the change was not ours.
+  // Bounce detection (#420, #422): a wood target that differs from the node
+  // this worker was last proposed, or a worker that parked back to idle while
+  // the proposed tree still holds wood, is the engine's standing-space bounce.
+  // Every order this stage emits refreshes the record below, so the change was
+  // not ours.
   if (wood) for (const w of workers) {
     const proposed = wood.proposed.get(w.id);
     if (proposed === undefined) continue;
@@ -92,6 +93,12 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
         wood.bounced.add(`${w.id}:${proposed}`);
         wood.proposed.delete(w.id);
       }
+    } else if (w.order === 'idle') {
+      const proposedNode = known.get(proposed);
+      if (proposedNode?.resource === 'wood' && (proposedNode.amount ?? 0) > 0) {
+        wood.bounced.add(`${w.id}:${proposed}`);
+      }
+      wood.proposed.delete(w.id);
     } else if (w.order !== 'gather') wood.proposed.delete(w.id);
   }
   // Preserve all tactical/scout/herding orders, and protect both existing and
@@ -419,6 +426,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     for (const r of ranked) {
       if (w.order !== 'idle' && !(relocateWood && r === 'wood') && (r === current || counts[r] >= desired[r])) continue;
       target = sources.filter(e => e.resource === r && (e.kind !== 'farm' || !occupiedFarms.has(e.id))
+        && (r !== 'wood' || !wood?.bounced.has(`${w.id}:${e.id}`))
         && (!(relocateWood && r === 'wood') || (served(e) && relocatable(w, currentNode, e))))
         .sort((a, b) => Number(!served(a)) - Number(!served(b))
           || (distance(w, a) + 2 * bankDistance(a)) - (distance(w, b) + 2 * bankDistance(b))

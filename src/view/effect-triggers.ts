@@ -82,3 +82,55 @@ export function detectEffectTriggers(
   // visibleIds, including their one-shots (no stop fade leaking through fog).
   return { effects, snapshot };
 }
+
+export interface EffectTriggerCache {
+  readonly snapshot: ViewSnapshot | undefined;
+  /** Mark accepted in-place local changes dirty while preserving `snapshot` for diffing (#426). */
+  invalidate(): void;
+  /** Discard the snapshot completely (match reset, load, or replay restart). */
+  reset(): void;
+  /** Run `detectEffectTriggers` only when state, viewer, reveal, or dirty changed (#423, #426). */
+  poll(
+    game: GameState,
+    player: PlayerId,
+    revealMap: boolean,
+    getEntityData: (e: Entity) => { imported?: ImportedEntity; visible: boolean },
+  ): EffectRequest[];
+}
+
+export function createEffectTriggerCache(): EffectTriggerCache {
+  let snapshot: ViewSnapshot | undefined;
+  let dirty = true;
+  let lastGame: GameState | undefined;
+  let lastTick = -1;
+  let lastReveal = false;
+  let lastPlayer: PlayerId | undefined;
+  let lastEntitiesLen = -1;
+  return {
+    get snapshot() { return snapshot; },
+    invalidate() { dirty = true; },
+    reset() {
+      snapshot = undefined;
+      dirty = true;
+      lastGame = undefined;
+      lastTick = -1;
+      lastEntitiesLen = -1;
+    },
+    poll(game, player, revealMap, getEntityData) {
+      if (!dirty && snapshot && lastGame === game && lastTick === game.tick
+        && lastReveal === revealMap && lastPlayer === player
+        && lastEntitiesLen === game.entities.length) {
+        return [];
+      }
+      dirty = false;
+      lastGame = game;
+      lastTick = game.tick;
+      lastReveal = revealMap;
+      lastPlayer = player;
+      lastEntitiesLen = game.entities.length;
+      const result = detectEffectTriggers(game, snapshot, getEntityData);
+      snapshot = result.snapshot;
+      return result.effects;
+    },
+  };
+}

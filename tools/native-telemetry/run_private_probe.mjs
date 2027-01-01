@@ -389,10 +389,13 @@ async function ensureDir(io, dir, createdDirs) {
   }
 }
 
-// Bounded walk for <stem>.xsdat under the profile and games roots. Skips
-// mod folders so a subscribed mod cannot shadow the probe's own output.
+// Bounded walk for <stem>.xsdat or <stem>Host.xsdat under the profile and games
+// roots. Real AoE2:DE names the output file after the RMS host script when a
+// probe is loaded via #includeXS (`OEL349ArabiaProbeHost.xsdat`), whereas
+// scenario-attached runs use `<stem>.xsdat`. Skips mod folders so a subscribed
+// mod cannot shadow the probe's own output.
 async function findXsdat(io, roots, stem) {
-  const wanted = `${stem}.xsdat`;
+  const wanted = new Set([`${stem}.xsdat`, `${stem}Host.xsdat`]);
   const matches = [];
   const walk = async (dir, depth) => {
     if (depth > XSDAT_WALK_DEPTH) return;
@@ -403,7 +406,7 @@ async function findXsdat(io, roots, stem) {
       const p = join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(p, depth + 1);
-      } else if (entry.isFile() && entry.name === wanted) {
+      } else if (entry.isFile() && wanted.has(entry.name)) {
         try {
           const info = await io.fs.stat(p);
           matches.push({ path: p, bytes: info.size, mtimeMs: info.mtimeMs ?? 0 });

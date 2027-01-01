@@ -24,7 +24,7 @@ afterEach(() => {
 const NODES = [
   { id: 500, objectId: 66, x: 9.0, y: 11.5 },
   { id: 501, objectId: 102, x: 19.0, y: 11.5 },
-  { id: 502, objectId: 302, x: 29.0, y: 11.5 },
+  { id: 502, objectId: 59, x: 29.0, y: 11.5 },
   { id: 503, objectId: 399, x: 39.0, y: 11.5 },
 ] as const;
 const ACTIVITY_NODE = ['gold', 'stone', 'berries', 'wood'] as const;

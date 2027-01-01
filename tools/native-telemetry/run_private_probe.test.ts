@@ -522,15 +522,17 @@ describe('run_private_probe invariant 3: running-game and request refusals', () 
     expect(receipt.outcome).toBe('refused:process-check-failed');
   });
 
-  it('refuses a stale <stem>.xsdat so the append-only probe stream stays clean', async () => {
-    const io = makeIo();
-    io.__test.memFs.seedFile(join(PROFILE_ROOT, 'OEL272Combat.xsdat'), 'old partial telemetry');
-    const { receipt, exitCode } = await run(configFor('OEL272Combat', { mode: 'execute' }), io);
-    expect(exitCode).toBe(1);
-    expect(receipt.outcome).toBe('refused:stale-xsdat');
-    expect(receipt.safety.staleXsdat.foundPath).toBe(join(PROFILE_ROOT, 'OEL272Combat.xsdat'));
-    expect(receipt.staged).toEqual([]);
-    expect(io.__test.launches).toEqual([]);
+  it('refuses a stale <stem>.xsdat or <stem>Host.xsdat so the append-only probe stream stays clean', async () => {
+    for (const fileName of ['OEL272Combat.xsdat', 'profile/OEL272CombatHost.xsdat']) {
+      const io = makeIo();
+      io.__test.memFs.seedFile(join(PROFILE_ROOT, fileName), 'old partial telemetry');
+      const { receipt, exitCode } = await run(configFor('OEL272Combat', { mode: 'execute' }), io);
+      expect(exitCode).toBe(1);
+      expect(receipt.outcome).toBe('refused:stale-xsdat');
+      expect(receipt.safety.staleXsdat.foundPath).toBe(join(PROFILE_ROOT, fileName));
+      expect(receipt.staged).toEqual([]);
+      expect(io.__test.launches).toEqual([]);
+    }
   });
 
   it('refuses a missing probe spec or missing install executable in execute mode', async () => {
@@ -723,6 +725,34 @@ describe('run_private_probe invariant 2: execute stages, then always cleans up',
     expect(receipt.cleanup.ok).toBe(true);
     expect(receipt.cleanup.removed).toHaveLength(2);
     expect(receipt.plan.launch.mode).toBe('wait-for-human');
+  });
+
+  it('discovers and archives real-engine profile/<stem>Host.xsdat output', async () => {
+    let seeded = false;
+    const io = makeIo({
+      procs: (nowMs) => {
+        if (nowMs >= T0 + 12000) {
+          if (!seeded) {
+            seeded = true;
+            io.__test.memFs.seedFile(join(PROFILE_ROOT, 'profile/OEL272CombatHost.xsdat'), XSDAT);
+          }
+          return [];
+        }
+        return nowMs >= T0 + 4000 ? [GAME_PROC] : [];
+      },
+    });
+    const { receipt, exitCode } = await run(configFor('OEL272Combat', { mode: 'execute' }), io);
+    expect(exitCode).toBe(0);
+    expect(receipt.outcome).toBe('completed');
+    expect(receipt.xsdat).toMatchObject({
+      checked: true,
+      found: true,
+      path: join(PROFILE_ROOT, 'profile/OEL272CombatHost.xsdat'),
+      bytes: XSDAT.length,
+      sha256: sha256(XSDAT),
+    });
+    expect(receipt.xsdat.archivedPath).toBe(join(receipt.receiptDir, 'OEL272Combat.xsdat'));
+    expect(receipt.cleanup.ok).toBe(true);
   });
 
   it('fails closed when the game exits without producing an xsdat', async () => {

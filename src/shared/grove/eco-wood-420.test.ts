@@ -259,6 +259,46 @@ it('a tree the engine moved a worker off is never re-proposed to that worker', (
   expect(ordersFor(third, lumberjack.id)).toEqual([]);
 });
 
+it('an idle villager that parks off a crowded tree is sent to an alternate tree instead of looping (#422)', () => {
+  const state = board({ x: 33, y: 47 });
+  const crowded = tree(state, { x: 30, y: 44 });         // closest tree to TC
+  const alternate = tree(state, { x: 28, y: 42 });       // standable alternate tree in patch
+  const lumberjack = worker(state, { x: 31.5, y: 46 });  // idle
+  state.entities.push(crowded, alternate, lumberjack);
+  playerFor(state, 2).wood = 50; // below building prices
+  const wood = createWoodRelocations();
+
+  // First decision: idle villager is proposed the closest tree.
+  const first = economy(input(state), params, [], wood);
+  expect(ordersFor(first, lumberjack.id)[0]?.targetId).toBe(crowded.id);
+  expect(wood.proposed.get(lumberjack.id)).toBe(crowded.id);
+
+  // The villager tries to reach the crowded tree, parks, and bounces back to
+  // idle while the tree still holds wood (#422).
+  lumberjack.order = { kind: 'idle' };
+  lumberjack.activity = 'idle';
+
+  // Control: without the bounce ledger, the idle villager is re-sent to the
+  // same crowded tree every decision.
+  const control = economy(input(state), params, []);
+  expect(ordersFor(control, lumberjack.id)[0]?.targetId).toBe(crowded.id);
+
+  // With the bounce ledger, the parked tree is remembered and the villager is
+  // assigned the alternate standable tree instead.
+  const second = economy(input(state), params, [], wood);
+  expect(wood.bounced.has(`${lumberjack.id}:${crowded.id}`)).toBe(true);
+  expect(ordersFor(second, lumberjack.id)[0]?.targetId).toBe(alternate.id);
+  expect(wood.proposed.get(lumberjack.id)).toBe(alternate.id);
+
+  // If a proposed tree actually depletes (no wood left), returning to idle is
+  // normal depletion, not a standing-space bounce.
+  alternate.amount = 0;
+  lumberjack.order = { kind: 'idle' };
+  lumberjack.activity = 'idle';
+  economy(input(state), params, [], wood);
+  expect(wood.bounced.has(`${lumberjack.id}:${alternate.id}`)).toBe(false);
+});
+
 it('deliberate surplus retasking to a different resource is untouched', () => {
   const state = board({ x: 33, y: 47 });
   const food = berries(state, { x: 30, y: 45 });

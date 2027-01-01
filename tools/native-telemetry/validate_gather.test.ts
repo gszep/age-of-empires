@@ -44,13 +44,13 @@ type GatherHeader = { magic: number; seq: number; stamp: number; bankedFood: num
 type Mutate = (seq: number, rows: [GatherRow, GatherRow, GatherRow, GatherRow, GatherRow, GatherRow, GatherRow, GatherRow], header: GatherHeader) => void;
 
 // The gaia nodes the synthetic canary works: object ids read from the
-// owned DAT (gold 66 "GOLDM", stone 102 "STONM", bush 302 "BUSH", oak
+// owned DAT (gold 66 "GOLDM", stone 102 "STONM", forage 59 "FORAG", oak
 // 399 "TREEA"). Two villagers stand 0.75 tiles off their node on
 // alternating axes, so each pair's spacing is hypot(0.75, 0.75).
 const NODES = [
   { id: 500, objectId: 66, x: 9.0, y: 11.5 },
   { id: 501, objectId: 102, x: 19.0, y: 11.5 },
-  { id: 502, objectId: 302, x: 29.0, y: 11.5 },
+  { id: 502, objectId: 59, x: 29.0, y: 11.5 },
   { id: 503, objectId: 399, x: 39.0, y: 11.5 },
 ] as const;
 

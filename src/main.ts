@@ -151,7 +151,7 @@ import {
 } from './view/multi-produce';
 import { createArmedIntentController, handleBuildModeRightClick, minimapOrderTarget } from './view/map-input';
 import { cameraBoundsForMap, clampCameraCenter, dragPanCamera, stepKeyboardPan, zoomCameraAtCursor } from './view/camera-controls';
-import { detectEffectTriggers, type ViewSnapshot } from './view/effect-triggers';
+import { createEffectTriggerCache } from './view/effect-triggers';
 import { loadPreferences, normalizePreferences, savePreferences, type Preferences } from './view/preferences';
 import { clampSpeedIndex, parseSpeedDelta, stepGameSpeed } from './view/speed-controls';
 import { hotkeyLabel, matchesHotkey } from './view/hotkeys';
@@ -320,8 +320,9 @@ const applyCommand: typeof applyLocalCommand = (state, command) => {
     const notice = formatTributeNotice(localTribute, localPlayer, seatNames(scoreRows()));
     if (notice) hud.showMessage(notice);
   }
-  if (result.ok && !shared && !replay) {
-    recordedCommands.push({ tick: state.tick, command });
+  if (result.ok && !shared) {
+    effectCache.invalidate();
+    if (!replay) recordedCommands.push({ tick: state.tick, command });
   }
   cursorStamp = ''; // commands may change hover meaning even while paused
   return result;
@@ -528,9 +529,9 @@ let statusBarViewer: PlayerId | undefined;
 scene.add(statusBarOverlay.group);
 const rallyOverlay = new RallyOverlay();
 scene.add(rallyOverlay.group);
-let effectSnapshot: ViewSnapshot | undefined;
+const effectCache = createEffectTriggerCache();
 function resetFeedbackEffects(): void {
-  effectSnapshot = undefined;
+  effectCache.reset();
   effectPlayer.reset(game.seed);
   rallyOverlay.clear();
 }
@@ -3192,11 +3193,6 @@ function entityVisible(entity: Entity): boolean {
 // Fractional game seconds for presentation only. Authoritative swing and
 // effect clocks remain on `time`; shared interpolation also runs between ticks.
 let motionTime = 0;
-let lastEffectTick = -1;
-let lastEffectGame: GameState | undefined;
-let lastEffectReveal = false;
-let lastEffectPlayer: PlayerId | undefined;
-let lastEffectEntitiesLen = -1;
 let lastFogTick = -1;
 let lastFogGame: GameState | undefined;
 let lastFogPlayer: PlayerId | undefined;
@@ -3209,8 +3205,7 @@ let lastScatterFallowCount = -1;
 let scatterPendingTextures = true;
 
 function invalidateFrameCaches(): void {
-  lastEffectTick = -1;
-  lastEffectGame = undefined;
+  effectCache.invalidate();
   lastFogTick = -1;
   lastFogGame = undefined;
   lastScatterTick = -1;
@@ -3232,33 +3227,21 @@ function syncScene(time: number): void {
   const entityVisibleFast = (entity: Entity): boolean =>
     revealMap || entity.owner === localPlayer || tileSeenFast(entity.position.x, entity.position.y);
 
-  // Detect effect triggers only when simulation state, viewer, or reveal changes (#423).
-  if (!effectSnapshot || lastEffectGame !== game || lastEffectTick !== game.tick
-    || lastEffectReveal !== revealMap || lastEffectPlayer !== localPlayer
-    || lastEffectEntitiesLen !== game.entities.length) {
-    lastEffectGame = game;
-    lastEffectTick = game.tick;
-    lastEffectReveal = revealMap;
-    lastEffectPlayer = localPlayer;
-    lastEffectEntitiesLen = game.entities.length;
-    const { effects, snapshot } = detectEffectTriggers(
-      game, effectSnapshot,
-      (e: Entity) => ({
-        imported: importedEntityFor(assets, e),
-        visible: entityVisibleFast(e),
-      })
-    );
-    effectSnapshot = snapshot;
-
-    // Process effect requests
-    for (const req of effects) {
-      if (req.type === 'spawn') {
-        effectPlayer.spawn(req.name, req.position, time, performance.now() / 1000, { entityId: req.entityId });
-      } else if (req.type === 'start') {
-        effectPlayer.start(req.entityId, req.name, req.position, time, performance.now() / 1000);
-      } else if (req.type === 'stop') {
-        effectPlayer.stop(req.entityId, time, performance.now() / 1000);
-      }
+  // Detect effect triggers only when simulation state, viewer, reveal, or local commands change (#423, #426).
+  const effects = effectCache.poll(
+    game, localPlayer, revealMap,
+    (e: Entity) => ({
+      imported: importedEntityFor(assets, e),
+      visible: entityVisibleFast(e),
+    })
+  );
+  for (const req of effects) {
+    if (req.type === 'spawn') {
+      effectPlayer.spawn(req.name, req.position, time, performance.now() / 1000, { entityId: req.entityId });
+    } else if (req.type === 'start') {
+      effectPlayer.start(req.entityId, req.name, req.position, time, performance.now() / 1000);
+    } else if (req.type === 'stop') {
+      effectPlayer.stop(req.entityId, time, performance.now() / 1000);
     }
   }
 
@@ -3803,7 +3786,7 @@ renderer.setAnimationLoop(now => {
   if (!shared) motionTime = gameTimeSeconds(game) + accumulator;
   else motionTime = sharedMotionTime(motionTime, game.tick, paused || matchOver(game) ? 0 : elapsed * gameSpeed());
   syncScene(gameTimeSeconds(game));
-  effectPlayer.update(gameTimeSeconds(game), now / 1000, effectSnapshot?.visibleIds,
+  effectPlayer.update(gameTimeSeconds(game), now / 1000, effectCache.snapshot?.visibleIds,
     point => interpolatedElevationAt(game, point.x, point.y) * ELEVATION_PIXELS);
   fog.mesh.visible = !revealMap;
   if (!revealMap && (lastFogGame !== game || lastFogTick !== game.tick

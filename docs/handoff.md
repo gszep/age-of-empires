@@ -8,17 +8,21 @@ reviews. Do not append old test counts here as if they describe the latest tree.
 
 ### Integrated main and served versions
 
-- `main` carries the full Path 1 sprint through Batch 18 (format 20, protocol
+- `main` carries the full Path 1 sprint through Batch 21 (format 20, protocol
   12): 40 pure-view AoE2:DE UX improvements, zero-seam terrain/shoreline blend
   windows (`#113`/`#284`/`#320`), hand-authored historical co-op campaigns
   (Hastings 1066 2v1, Windsor 1216 2v2, Grand Siege of Windsor 2v3), household
   LAN co-op lobby with out-of-band All/Team chat (`#318`) and isometric/board
   allied flares (`#316`), Example AI `#124` finishing repertoire & passing
   `AI_PROGRESS_ACCEPTANCE=1`, `#413` 6-co-miner unstack, `#382` sparse seat
-  accessors, native `.aoe2scenario` reader (`#309`), `#420` Grove wood-retask
-  fix, and the `#354`/`#378` safe-point compression round (`verify:owned`
-  reduced `1413.9s -> 1138.1s`, `-19.5%`; `test_import_aoe2.py` split into five
-  focused test modules).
+  accessors, native `.aoe2scenario` reader (`#309`), `#420`/`#422` Grove wood
+  bounce fixes, `#423` 392×392 5-seat performance & client-frame caching
+  (`stepGame` `24.3 -> 10.6 ms`, `updateVisibility` `13.3 -> 2.7 ms`), `#424`
+  2D spatial hash tree variants, `#425` authentic DE military action/stance
+  icons, `#426` paused-solo effect-cache invalidation, and hands-free private
+  single-player Steam AoE2:DE XS telemetry (`x11_menu_driver.mjs`) validated
+  across all three probes (`OEL349ArabiaProbe`, `OEL272Combat`,
+  `OEL349GatherProbe`) plus real-DE vs OEL gather comparison.
 - **Household endpoints**:
   - Ysgramor `:5173` (`open-empires-shared.service`) serves the latest
     `play-20270101-*` pinned release with byte-identical backup verification of
@@ -128,10 +132,18 @@ committing hours.
 - **Live human verification:** `#375` (shared multiplayer right-click delay —
   fixed in `66d3fd2`, kept open awaiting live confirmation in a reloaded tab).
 - **Native Steam AoE2:DE private single-player telemetry captures** (`#349`,
-  `#272`, `#322`): strictly private single-player overlay only; unattended
-  launch cleanly aborted on Steam's `SynchronizingCloud "syncfailed"` dialog
-  with fail-closed overlay cleanup (`cleanup.ok: true`). Requires one human
-  click on Steam Cloud Sync before automated single-player capture runs.
+  `#272`, `#322`): hands-free X11 driver (`tools/native-telemetry/x11_menu_driver.mjs`)
+  delegating staging and fail-closed cleanup (`cleanup.ok: true`) to
+  `run_private_probe.mjs --execute` completed all three real-engine captures on
+  build `101.103.57257.0 #188329` with zero install-tree writes:
+  - `OEL349ArabiaProbe` (`840 B`, 10/10 ticks IN BOUNDS: 5 stragglers, 4 sheep
+    at `6.52t`, 6 berries at `10.79t`, 7 gold at `11.34t`, 6 stone at `16.33t`,
+    woodline `11.51t`);
+  - `OEL272Combat` (`9,680 B`, 121/121 frames, 2 Militia `obj=74` at `HP=40`);
+  - `OEL349GatherProbe` (`91,948 B`, 181/181 frames, `unknown=0`, all 4
+    activities compared via `compare_gather.mjs`: rates and capacities within
+    tolerance, real DE `clearanceMin 0.70–0.76t` vs OEL `1.00t` and `min
+    pairwise spacing 0.282t` vs OEL `0.090t`).
 - **Ysgramor owned-blend sync:** run or sync `#113` zero-seam blend imports
   (`npm run import:aoe2`) onto Ysgramor during a planned maintenance window to
   replace the classic fallback blend sheets live on Ysgramor.

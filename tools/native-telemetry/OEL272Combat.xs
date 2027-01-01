@@ -42,7 +42,7 @@
 //     int   magic        = 272001
 //     int   seq          (0..120)
 //     int   gameTimeSec  (xsGetGameTime() observed at write time)
-//     float p1Kills      (xsPlayerAttribute(1, cAttributeUnitsKilled))
+//     float p1Kills      (xsPlayerAttribute(1, cAttributeKills))
 //   Two rows, each:
 //     int   pinnedId
 //     int   status       (1 = exists & P1, 0 = missing, 2 = not P1)
@@ -51,7 +51,7 @@
 //     int   slotRole     (1 = infantry class 906, 2 = warship class 922; -1 otherwise)
 //     float posX         (-1.0 otherwise)
 //     float posY         (-1.0 otherwise)
-//     float attrHeld     (xsGetUnitAttributeHeld(id, cAttributeHitPoints); -1.0 otherwise)
+//     float attrHeld     (xsGetUnitHitpoints(id); -1.0 otherwise)
 //
 // Attaching (single player only): place OEL272Combat.xs in
 // resources/_common/xs next to Constants.xs and load via
@@ -183,7 +183,7 @@ bool OEL272WriteRow(int pinnedId = -1, int role = -1) {
       vector pos = xsGetUnitPosition(pinnedId);
       posX = xsVectorGetX(pos);
       posY = xsVectorGetY(pos);
-      attrHeld = xsGetUnitAttributeHeld(pinnedId, cAttributeHitPoints);
+      attrHeld = xsGetUnitHitpoints(pinnedId);
     } else {
       status = 2;
     }
@@ -230,7 +230,7 @@ bool OEL272WriteSample(int seq = 0) {
     ok = xsWriteInt(stampSec);
   }
   if (ok == true) {
-    ok = xsWriteFloat(xsPlayerAttribute(OEL272_PLAYER, cAttributeUnitsKilled));
+    ok = xsWriteFloat(xsPlayerAttribute(OEL272_PLAYER, cAttributeKills));
   }
   if (ok == true) {
     ok = OEL272WriteRow(oel272Pin0, oel272Role0);

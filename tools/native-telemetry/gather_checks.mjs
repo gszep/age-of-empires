@@ -29,7 +29,7 @@
 //
 // What this does NOT do: it makes NO claim about the real game engine,
 // native function availability, byte order, file naming, buffering,
-// xsGetUnitTargetId's no-target value, or whether berry foraging is
+// xsGetUnitTargetUnitId's no-target value, or whether berry foraging is
 // really held in storage 16 on the wire. Mock writes are typed records,
 // not bytes; those remain live-game canary items. xs-check separately
 // validates real XS syntax and typing. No dependencies; node builtins only.
@@ -117,7 +117,7 @@ const ALLOWED = new Set([
   'xsChatData', 'xsGetGameTime', 'xsSetContextPlayer',
   'xsPlayerAttribute', 'xsGetPlayerUnitIds', 'xsArrayGetSize', 'xsArrayGetInt',
   'xsDoesUnitExist', 'xsGetUnitOwner', 'xsGetUnitObjectId', 'xsGetUnitPosition',
-  'xsGetUnitAttributeHeld', 'xsGetUnitTargetId', 'xsVectorGetX', 'xsVectorGetY',
+  'xsGetUnitAttributeHeld', 'xsGetUnitTargetUnitId', 'xsVectorGetX', 'xsVectorGetY',
   'xsCreateFile', 'xsWriteInt', 'xsWriteFloat', 'xsCloseFile',
 ]);
 for (const name of referenced) {
@@ -212,7 +212,7 @@ function makeMock() {
     xsGetUnitObjectId: (id) => dispatchDetails(id).objectId,
     xsGetUnitPosition: (id) => dispatchDetails(id).pos,
     xsGetUnitAttributeHeld: (id, attr) => villagerDetails(id).held[attr] ?? 0,
-    xsGetUnitTargetId: (id) => villagerDetails(id).target,
+    xsGetUnitTargetUnitId: (id) => villagerDetails(id).target,
     xsVectorGetX: (v) => v.x,
     xsVectorGetY: (v) => v.y,
     xsPlayerAttribute: (playerId, resourceId) => { o.playerAttr.push([playerId, resourceId]); return o.stocks[resourceId]; },
@@ -250,7 +250,7 @@ function loadProbe(mocks) {
 
 // P1 gather world: 10..17 are the first eight villagers the class query
 // reports (the pinned set); 18, 19 are extra P1 villagers; 50..53 are gaia
-// resource nodes (gold 66, stone 102, bush 302, tree 399); 60 is a P1
+// resource nodes (gold 66, stone 102, forage 59, tree 399); 60 is a P1
 // building (a mill, a legal but non-gaia gather destination); 99 is a live
 // foreign (player 2) villager. Default pairing: two villagers per node.
 function gatherWorld(o, opts = {}) {
@@ -269,7 +269,7 @@ function gatherWorld(o, opts = {}) {
   o.units.set(19, { exists: true, owner: 1, objectId: 83, pos: { x: 51.0, y: 10.0 }, held: heldOf({}), target: -1 });
   o.units.set(50, { exists: true, owner: 0, objectId: 66, pos: { x: 9.0, y: 11.5 } });
   o.units.set(51, { exists: true, owner: 0, objectId: 102, pos: { x: 19.0, y: 11.5 } });
-  o.units.set(52, { exists: true, owner: 0, objectId: 302, pos: { x: 29.0, y: 11.5 } });
+  o.units.set(52, { exists: true, owner: 0, objectId: 59, pos: { x: 29.0, y: 11.5 } });
   o.units.set(53, { exists: true, owner: 0, objectId: 399, pos: { x: 39.0, y: 11.5 } });
   o.units.set(60, { exists: true, owner: 1, objectId: 68, pos: { x: 60.0, y: 60.0 } });
   o.units.set(99, { exists: true, owner: 2, objectId: 83, pos: { x: 70.0, y: 70.0 } });
@@ -399,7 +399,7 @@ scenario('clean full run (181 frames, markers, per-second actual stamps, per-sto
   checkEq(f0.rows[2].heldGold, 0.0, 'clean: stone miner carries no gold');
   checkEq(f0.rows[4].heldBerries, 2.25, 'clean: berries held stays in storage slot 16');
   checkEq(f0.rows[4].heldFood, 0.0, 'clean: berry forager carries nothing in the banked-food slot');
-  checkEq(f0.rows[4].targetObjectId, 302, 'clean: berry forager targets the forage bush object');
+  checkEq(f0.rows[4].targetObjectId, 59, 'clean: berry forager targets the forage bush object');
   checkEq(f0.rows[6].heldWood, 10.0, 'clean: lumberjack carry');
   checkEq(f0.rows[1].objectId, 212, 'clean: female villager object id preserved');
   checkEq(o.chat.filter((c) => c === CHAT.STARTUP).length, 1, 'startup line once');
