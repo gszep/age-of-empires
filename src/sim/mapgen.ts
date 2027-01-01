@@ -377,6 +377,12 @@ export interface MapDescriptor {
     shore: { tiles?: number; spacing: number; passes?: number };
     deep: { kind: NodeKind; desertKind?: NodeKind; tiles: number; spacing: number; zoneDistance: number }[];
   };
+  /** Multi-seat co-op fish spec for baked water boards (e.g. Windsor Thames)
+   * without altering frozen two-player `generateMap` hashes (#432). */
+  armyFish?: {
+    shore: { tiles?: number; spacing: number; passes?: number };
+    deep: { kind: NodeKind; desertKind?: NodeKind; tiles: number; spacing: number; zoneDistance: number }[];
+  };
   /** The connection between the two clearings, cut through the wood. */
   road?: { width: number };
   playerForest?: ForestSpec;
@@ -593,13 +599,20 @@ export const MAPS: Record<string, MapDescriptor> = {
     baked: senlac,
     opening: ARABIA.opening,
   },
-  // Windsor Castle, the Long Walk and the Thames corridor in a 168-tile
-  // diamond whose south corner is the Copper Horse. Water is still classified
-  // as grass; this first pass exists to validate the real-world footprint.
+  // Windsor Castle, the Long Walk and the Thames river corridor on the 392x392
+  // surveyed board. Two-player `generateMap` stays frozen; multi-seat co-op
+  // boards (`generateArmyMap`) spawn deterministic Thames shore & deep fish (#432).
   windsor: {
     base: 'grass',
     baked: windsor as MapDescriptor['baked'],
     bakedTreeStride: 4,
+    armyFish: {
+      shore: { tiles: 64, spacing: 16 },
+      deep: [
+        { kind: 'fish-salmon', tiles: 2, spacing: 14, zoneDistance: 2 },
+        { kind: 'fish', tiles: 3, spacing: 14, zoneDistance: 2 },
+      ],
+    },
     opening: ARABIA.opening,
   },
 };
@@ -1885,6 +1898,59 @@ export function generateMap(
 }
 
 /**
+ * Shortest-path forest route tiles between `from` and `to` using source
+ * connection costs (base forest 6, variant A 8, variant B 6, spawn 1).
+ * Pure function of `terrain`: consumes zero RNG and mutates nothing.
+ */
+function findForestRouteTiles(
+  width: number, height: number, terrain: readonly number[], from: number, to: number,
+): number[] {
+  const area = terrain.length;
+  const distance = new Float64Array(area).fill(Infinity);
+  const parent = new Int32Array(area).fill(-1);
+  const queue = new Frontier();
+  distance[from] = 0;
+  queue.push(from % width, Math.floor(from / width), 0);
+  // Both bounded starts are inside this connected rectangle. Every interior
+  // tile has finite cost (including forest), so the goal is always reached.
+  while (queue.size) {
+    const p = queue.pop()!, tile = p.y * width + p.x;
+    if (p.cost !== distance[tile]) continue;
+    if (tile === to) break;
+    for (const [dx, dy] of STEPS) {
+      const x = p.x + dx, y = p.y + dy;
+      if (x < 1 || x >= width - 1 || y < 2 || y >= height - 2) continue;
+      const next = y * width + x;
+      const cost = p.cost + ([10, 19, 89].includes(terrain[next]) ? terrain[next] === 19 ? 8 : 6 : 1);
+      if (cost >= distance[next]) continue;
+      distance[next] = cost; parent[next] = tile; queue.push(x, y, cost);
+    }
+  }
+  const route: number[] = [];
+  for (let tile = to; tile !== -1; tile = parent[tile]) route.push(tile);
+  return route;
+}
+
+/** Stamp a 3-wide road brush along `route` onto `terrain`, `forest`, and `reserved`. */
+function stampForestRoute(
+  width: number, height: number, terrain: number[], forest: Uint8Array, reserved: Uint8Array,
+  route: readonly number[], reflect?: (tile: number) => number,
+): void {
+  for (const tile of route) {
+    const x = tile % width, y = Math.floor(tile / width);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+      const at = ny * width + nx;
+      for (const i of reflect ? [at, reflect(at)] : [at]) {
+        if (forest[i] || [10, 19, 89].includes(terrain[i])) terrain[i] = 5;
+        forest[i] = 0; reserved[i] = 1;
+      }
+    }
+  }
+}
+
+/**
  * The cheapest forest route between two start tiles, cleared three wide so
  * no Town Center sits trapped behind the wood. Source connection costs: base
  * forest 6, variant A 8, variant B 6, spawn 1. The two-player board passes
@@ -1897,39 +1963,8 @@ function carveForestRoute(
   ctx: MapgenContext, terrain: number[], forest: Uint8Array, reserved: Uint8Array,
   from: number, to: number, reflect?: (tile: number) => number,
 ): void {
-  const area = terrain.length;
-  const distance = new Float64Array(area).fill(Infinity);
-  const parent = new Int32Array(area).fill(-1);
-  const queue = new Frontier();
-  distance[from] = 0;
-  queue.push(from % ctx.width, Math.floor(from / ctx.width), 0);
-  // Both bounded starts are inside this connected rectangle. Every interior
-  // tile has finite cost (including forest), so the goal is always reached.
-  while (queue.size) {
-    const p = queue.pop()!, tile = p.y * ctx.width + p.x;
-    if (p.cost !== distance[tile]) continue;
-    if (tile === to) break;
-    for (const [dx, dy] of STEPS) {
-      const x = p.x + dx, y = p.y + dy;
-      if (x < 1 || x >= ctx.width - 1 || y < 2 || y >= ctx.height - 2) continue;
-      const next = y * ctx.width + x;
-      const cost = p.cost + ([10, 19, 89].includes(terrain[next]) ? terrain[next] === 19 ? 8 : 6 : 1);
-      if (cost >= distance[next]) continue;
-      distance[next] = cost; parent[next] = tile; queue.push(x, y, cost);
-    }
-  }
-  for (let tile = to; tile !== -1; tile = parent[tile]) {
-    const x = tile % ctx.width, y = Math.floor(tile / ctx.width);
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx, ny = y + dy;
-      if (nx < 0 || nx >= ctx.width || ny < 0 || ny >= ctx.height) continue;
-      const at = ny * ctx.width + nx;
-      for (const i of reflect ? [at, reflect(at)] : [at]) {
-        if (forest[i] || [10, 19, 89].includes(terrain[i])) terrain[i] = 5;
-        forest[i] = 0; reserved[i] = 1;
-      }
-    }
-  }
+  const route = findForestRouteTiles(ctx.width, ctx.height, terrain, from, to);
+  stampForestRoute(ctx.width, ctx.height, terrain, forest, reserved, route, reflect);
 }
 
 /** v4's supported Black Forest passes. Work on the scanning half and reflect
@@ -2419,6 +2454,178 @@ function armyRouteTree(starts: Point[]): [number, number][] {
 }
 
 /**
+ * Team Black Forest v5 route topology: starts from the `armyRouteTree` MST
+ * and, for 4+ seat boards (2v2, 2v3, 3v2), adds a second opposing-flank
+ * crossing between the two sides separated by the longest MST bridge so both
+ * flanks have a distinct wallable forest choke instead of one single bottleneck.
+ */
+function armyBlackForestV5Routes(starts: Point[]): [number, number][] {
+  const edges = armyRouteTree(starts);
+  if (starts.length < 4 || edges.length < 3) return edges;
+  let bridgeIdx = 0;
+  let maxDist = -1;
+  for (let i = 0; i < edges.length; i++) {
+    const [a, b] = edges[i];
+    const d = Math.hypot(starts[a].x - starts[b].x, starts[a].y - starts[b].y);
+    if (d > maxDist) { maxDist = d; bridgeIdx = i; }
+  }
+  const [bu, bv] = edges[bridgeIdx];
+  const adj: number[][] = Array.from({ length: starts.length }, () => []);
+  for (let i = 0; i < edges.length; i++) {
+    if (i === bridgeIdx) continue;
+    const [a, b] = edges[i];
+    adj[a].push(b);
+    adj[b].push(a);
+  }
+  const collect = (root: number): number[] => {
+    const seen = new Set<number>([root]);
+    const queue = [root];
+    for (let i = 0; i < queue.length; i++) {
+      for (const next of adj[queue[i]]) if (!seen.has(next)) { seen.add(next); queue.push(next); }
+    }
+    return queue;
+  };
+  const compA = collect(bu).filter(s => s !== bu);
+  const compB = collect(bv).filter(s => s !== bv);
+  if (!compA.length || !compB.length) return edges;
+  let flank: { a: number; b: number; d: number } | undefined;
+  for (const a of compA) for (const b of compB) {
+    const d = Math.hypot(starts[a].x - starts[b].x, starts[a].y - starts[b].y);
+    if (!flank || d < flank.d) flank = { a, b, d };
+  }
+  if (flank) edges.push([flank.a, flank.b]);
+  return edges;
+}
+
+/**
+ * Shared multi-seat fish-dealing pass (#432): places deterministic shore and
+ * deep fish from an isolated RNG stream (`seed ^ 0xf15_4`) AFTER land openings
+ * so fish never perturb terrestrial spawns. Supports both per-seat clearing
+ * ponds (Black Forest v5, preferring home-facing cardinal banks) and full-board
+ * rivers/waterways (Windsor Thames).
+ */
+function dealArmyFish(
+  ctx: MapgenContext,
+  terrain: readonly number[],
+  fishSpec: NonNullable<MapDescriptor['fish']>,
+  options: {
+    starts?: readonly Point[];
+    landIds?: readonly number[];
+    perSeatClearing?: boolean;
+    blocked?: Uint8Array;
+    biome?: BiomeSpec;
+  } = {},
+): void {
+  if (!terrain.some(isOpenWater)) return;
+  const { width, height } = ctx;
+  const area = width * height;
+  const fishCtx: MapgenContext = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xf15_4) } };
+  const scale = area / 10_000;
+  const nodes = ctx.nodes ?? FALLBACK_RULES.nodes;
+  const hasCardinalDryBank = (x: number, y: number): boolean =>
+    STEPS.some(([dx, dy]) => {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) return false;
+      const n = ny * width + nx;
+      return !OPEN_WATER.has(terrain[n]) && (!options.blocked || !options.blocked[n]);
+    });
+  const sideAllows = (kind: NodeKind, x: number, y: number): boolean => {
+    const sides = nodes[kind].placementSideTerrain;
+    return !sides?.length || [-1, 0, 1].some(dy =>
+      [-1, 0, 1].some(dx => (dx !== 0 || dy !== 0)
+        && x + dx >= 0 && x + dx < width && y + dy >= 0 && y + dy < height
+        && sides.includes(terrain[(y + dy) * width + x + dx])));
+  };
+  const placePass = (
+    kind: NodeKind,
+    order: readonly number[],
+    count: number,
+    spacing: number,
+    ok: (tile: number, x: number, y: number) => boolean,
+    actorArea?: Uint8Array,
+    actorRadius = 0,
+  ): void => {
+    const tooNear = new Uint8Array(area);
+    let left = count;
+    for (const tile of order) {
+      if (left <= 0) break;
+      if (tooNear[tile] || (actorArea && actorArea[tile]) || !OPEN_WATER.has(terrain[tile])) continue;
+      const x = tile % width;
+      const y = Math.floor(tile / width);
+      if (!ok(tile, x, y) || !sideAllows(kind, x, y)) continue;
+      const here = tileCentre(x, y);
+      if (!ctx.free(here)) continue;
+      ctx.place(kind, here);
+      if (actorArea && actorRadius > 0) excludeAround(actorArea, width, x, y, actorRadius);
+      for (let dy = 1 - spacing; dy < spacing; dy++) {
+        for (let dx = 1 - spacing; dx < spacing; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx >= 0 && ny >= 0 && nx < width && ny < height) tooNear[ny * width + nx] = 1;
+        }
+      }
+      left--;
+    }
+  };
+
+  if (options.perSeatClearing && options.starts?.length && options.landIds) {
+    const fishActorArea = new Uint8Array(area);
+    const passes = fishSpec.shore.passes ?? 1;
+    const count = fishSpec.shore.tiles ?? Infinity;
+    const spacing = fishSpec.shore.spacing;
+    for (const [seat, start] of options.starts.entries()) {
+      const seatId = seat + 1;
+      let minX = width, minY = height, maxX = -1, maxY = -1;
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const tile = row + x;
+          if (options.landIds[tile] === seatId && OPEN_WATER.has(terrain[tile])) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX) continue;
+      for (let pass = 0; pass < passes; pass++) {
+        // Select the home-facing cardinal bank first so villagers never have to
+        // walk around the far side of an irregular clearing pond to gather fish.
+        const order = sortByStartDistance(
+          candidateOrderBox(fishCtx, minX, minY, maxX, maxY), width, start,
+        );
+        placePass(
+          'shore-fish', order, count, spacing,
+          (tile, x, y) => options.landIds![tile] === seatId && hasCardinalDryBank(x, y),
+          fishActorArea, 3,
+        );
+      }
+    }
+    return;
+  }
+
+  // Whole-board waterway fish (e.g. Windsor Thames): shore fish along cardinal
+  // dry banks, then deep schools clear of the shore by `zoneDistance`.
+  for (let pass = 0; pass < (fishSpec.shore.passes ?? 1); pass++) {
+    const order = candidateOrderBox(fishCtx, 0, 0, width - 1, height - 1);
+    placePass(
+      'shore-fish', order, fishSpec.shore.tiles ?? Infinity, fishSpec.shore.spacing,
+      (_tile, x, y) => hasCardinalDryBank(x, y),
+    );
+  }
+  for (const school of fishSpec.deep) {
+    const coast = nearNonWater(terrain as number[], width, height, school.zoneDistance);
+    const kind = options.biome?.name === 'PALAEARCTIC_MIDDLE_EAST_DESERT'
+      ? school.desertKind ?? school.kind : school.kind;
+    const order = candidateOrderBox(fishCtx, 0, 0, width - 1, height - 1);
+    placePass(
+      kind, order, Math.round(school.tiles * scale), school.spacing,
+      tile => coast[tile] === 0,
+    );
+  }
+}
+
+/**
  * Deal a real generated board for an army roster (#374/#366): the same
  * descriptors, passes and primitives as the two-player generator above, but
  * over every seat at once instead of one scanning half and its mirror. Each
@@ -2474,12 +2681,21 @@ export function generateArmyMap(
       !reserved[y * ctx.width + x] && ctx.free(tileCentre(x, y));
     ctx.beforeObjects?.({ terrain, elevation, landIds });
     placeArmyOpeningResources(ctx, descriptor, starts, terrain, free);
+    const bakedFish = descriptor.fish ?? descriptor.armyFish;
+    if (bakedFish) {
+      dealArmyFish(ctx, terrain, bakedFish, { blocked: ctx.openingGrid(terrain).blocked });
+    }
     return { terrain, elevation, landIds };
   }
-  const forestV4 = descriptor === BLACK_FOREST_V4 || descriptor === BLACK_FOREST_V5;
+  const forestV5 = descriptor === BLACK_FOREST_V5;
+  const forestV4 = descriptor === BLACK_FOREST_V4 || forestV5;
   const arabiaV5 = descriptor === ARABIA_V5;
-  const dressing = { seed: seedFrom(ctx.rng.seed ^ 0x5ee_d1) };
-  const relief = { ...ctx, rng: { seed: seedFrom(ctx.rng.seed ^ 0xe1e_4) } };
+  const initialSeed = ctx.rng.seed;
+  // Black_Forest.rms rolls POND_GENERATION before land generation; keep the
+  // wet/dry roll independent of land-growth RNG draws and team split.
+  const forestPonds = forestV5 && randInt({ seed: seedFrom(initialSeed ^ 0xbf005) }, 100) < 50;
+  const dressing = { seed: seedFrom(initialSeed ^ 0x5ee_d1) };
+  const relief = { ...ctx, rng: { seed: seedFrom(initialSeed ^ 0xe1e_4) } };
   const biome = (descriptor === ARABIA && ctx.mapgenVersion === 1) || arabiaV5
     ? selectArabiaBiome(dressing)
     : descriptor.biomes?.length ? descriptor.biomes[randInt(dressing, descriptor.biomes.length)] : undefined;
@@ -2640,11 +2856,90 @@ export function generateArmyMap(
       for (let tile = 0; tile < area; tile++) if (paintMask[tile]) terrain[tile] = paint;
     }
     // The wood between seats is cut by the cheapest routes joining every
-    // start, so no Town Center is trapped behind the forest wall.
-    for (const [a, b] of armyRouteTree(starts)) {
-      carveForestRoute(ctx, terrain, mask, reserved,
-        Math.floor(starts[a].y) * ctx.width + Math.floor(starts[a].x),
-        Math.floor(starts[b].y) * ctx.width + Math.floor(starts[b].x));
+    // start, so no Town Center is trapped behind the forest wall. v5 adds a
+    // second opposing-flank crossing on 4+ seat team boards and plans routes
+    // against the pre-carve forest so the second choke never collapses onto
+    // the first; v4 stays frozen on sequential MST carving.
+    if (forestV5) {
+      const planned = armyBlackForestV5Routes(starts).map(([a, b]) =>
+        findForestRouteTiles(
+          ctx.width, ctx.height, terrain,
+          Math.floor(starts[a].y) * ctx.width + Math.floor(starts[a].x),
+          Math.floor(starts[b].y) * ctx.width + Math.floor(starts[b].x),
+        ));
+      for (const route of planned) {
+        stampForestRoute(ctx.width, ctx.height, terrain, mask, reserved, route);
+      }
+    } else {
+      for (const [a, b] of armyRouteTree(starts)) {
+        carveForestRoute(ctx, terrain, mask, reserved,
+          Math.floor(starts[a].y) * ctx.width + Math.floor(starts[a].x),
+          Math.floor(starts[b].y) * ctx.width + Math.floor(starts[b].x));
+      }
+    }
+
+    // Black Forest v5 per-seat clearing ponds: one shared 50% POND_GENERATION
+    // roll per match (matching Black_Forest.rms), then one 48-tile pond inside
+    // each seat's own clearing (avoidance 14, distance 26, clear of woods and
+    // carved lanes) before hills & beachify so every pond gets a flat skirt.
+    if (forestPonds && descriptor.clearingPond) {
+      const { avoidance, distance: outer, tiles: quota } = descriptor.clearingPond;
+      for (const [seat, start] of starts.entries()) {
+        const seatId = seat + 1;
+        const pondLocal: MapgenContext = {
+          ...ctx,
+          rng: { seed: seedFrom(initialSeed ^ 0xbf500 ^ Math.imul(seatId, 2_654_435_761)) },
+        };
+        const sx = Math.floor(start.x), sy = Math.floor(start.y);
+        const minX = Math.max(2, sx - outer), maxX = Math.min(ctx.width - 3, sx + outer);
+        const minY = Math.max(2, sy - outer), maxY = Math.min(ctx.height - 3, sy + outer);
+        const onSeatClearing = (x: number, y: number): boolean => {
+          if (x < 2 || x >= ctx.width - 2 || y < 2 || y >= ctx.height - 2) return false;
+          if (landIds[y * ctx.width + x] !== seatId) return false;
+          if (tooClose(starts, x, y, avoidance)) return false;
+          if (Math.hypot(x + 0.5 - start.x, y + 0.5 - start.y) > outer) return false;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const n = (y + dy) * ctx.width + x + dx;
+            if (mask[n] || reserved[n] || OPEN_WATER.has(terrain[n])) return false;
+          }
+          return true;
+        };
+        const pondOrder = sortByStartDistance(
+          candidateOrderBox(pondLocal, minX, minY, maxX, maxY), ctx.width, start,
+        );
+        const seen = new Uint8Array(area);
+        const seedTile = pondOrder.find(tile => {
+          if (seen[tile] || !onSeatClearing(tile % ctx.width, Math.floor(tile / ctx.width))) return false;
+          const component = [tile];
+          seen[tile] = 1;
+          for (let i = 0; i < component.length; i++) {
+            const x = component[i] % ctx.width, y = Math.floor(component[i] / ctx.width);
+            for (const [dx, dy] of STEPS) {
+              const nx = x + dx, ny = y + dy;
+              if (nx < 2 || nx >= ctx.width - 2 || ny < 2 || ny >= ctx.height - 2) continue;
+              const next = ny * ctx.width + nx;
+              if (seen[next] || !onSeatClearing(nx, ny)) continue;
+              seen[next] = 1;
+              if (component.push(next) === quota) return true;
+            }
+          }
+          return false;
+        });
+        if (seedTile === undefined) continue;
+        const water = new Uint8Array(area);
+        const count = growClumps(
+          pondLocal, water,
+          [{ x: seedTile % ctx.width, y: Math.floor(seedTile / ctx.width) }],
+          quota, onSeatClearing, 15,
+        );
+        if (count !== quota) continue;
+        cleanMask(water, ctx.width, ctx.height, onSeatClearing);
+        for (let tile = 0; tile < area; tile++) if (water[tile]) {
+          terrain[tile] = TERRAIN_WATER;
+          reserved[tile] = 1;
+          mask[tile] = 0;
+        }
+      }
     }
   }
 
@@ -2704,7 +2999,7 @@ export function generateArmyMap(
   }
 
   if (descriptor.hills) {
-    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, p => p, true, arabiaV5);
+    generateHills(relief, descriptor.hills, elevation, terrain, mask, starts, p => p, true, arabiaV5 || forestV5);
   }
 
   beachify(terrain, ctx.width, ctx.height);
@@ -2783,6 +3078,16 @@ export function generateArmyMap(
 
   ctx.beforeObjects?.({ terrain, elevation, landIds });
   placeArmyOpeningResources(ctx, descriptor, starts, terrain, free);
+
+  if (forestV5 && descriptor.fish) {
+    dealArmyFish(ctx, terrain, descriptor.fish, {
+      starts,
+      landIds,
+      perSeatClearing: true,
+      blocked: ctx.openingGrid(terrain).blocked,
+      biome,
+    });
+  }
 
   return { terrain, elevation, landIds, biome };
 }

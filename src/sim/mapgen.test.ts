@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { createArmyGame, type ArmySeatSetup } from './army-scenario';
+import { playerFor } from './army-teams';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES, OPEN_WATER_TERRAINS, groundAllows, isAnimal, restrictionOf } from './data';
-import { createGame, stepGame } from './game';
+import { applyCommand, createGame, stepGame } from './game';
 import { ARABIA_BIOMES, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER, TERRAIN_WATER_MEDIUM, beachify, isOpenWater } from './mapgen';
 import { random01, seedFrom } from './random';
 import { biomeOf } from '../view/scatter';
+import { interpolatedElevationAt } from '../view/world';
 import { buildNavGrid, findPath } from './nav';
-import type { Entity, GameState } from './types';
+import type { Entity, GameState, PlayerId } from './types';
 
 /** Tiles of the player-1 half holding a tree, as a set of `y*width+x`. */
 const treeTiles = (state: GameState): Set<number> => {
@@ -571,5 +574,151 @@ describe('the ridge at senlac', () => {
       return checksumState(state);
     };
     expect(play()).toBe(play());
+  });
+});
+
+describe('5-player 200x200 Black Forest v5 co-op & multi-seat water fish (#432)', () => {
+  const seatsFor = (teams: number[]): ArmySeatSetup[] =>
+    teams.map((team, idx) => ({ id: (idx + 1) as PlayerId, team, civ: FALLBACK_RULES.civilization.key }));
+
+  const cardinalReachable = (
+    grid: ReturnType<typeof buildNavGrid>, sx: number, sy: number, gx: number, gy: number,
+  ): boolean => {
+    const seen = new Uint8Array(grid.width * grid.height);
+    const start = sy * grid.width + sx;
+    if (grid.blocked[start]) return false;
+    const queue = [start];
+    seen[start] = 1;
+    for (let i = 0; i < queue.length; i++) {
+      const t = queue[i], x = t % grid.width, y = Math.floor(t / grid.width);
+      if (Math.abs(x - gx) <= 2 && Math.abs(y - gy) <= 2) return true;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height) continue;
+        const next = ny * grid.width + nx;
+        if (!seen[next] && !grid.blocked[next]) { seen[next] = 1; queue.push(next); }
+      }
+    }
+    return false;
+  };
+
+  it('deals 200x200 Black Forest v5 with 2 team flank chokes, flat elevation-0 ponds, and gatherable home-bank shore fish', () => {
+    const seats2v3 = seatsFor([1, 1, 2, 2, 2]);
+    const seats3v2 = seatsFor([1, 1, 1, 2, 2]);
+
+    // Wet preset seeds (523 for 2v3, 524 for 3v2) deal 5/5 flat clearing ponds + 10 home-bank shore-fish.
+    for (const [label, seats, seed] of [
+      ['2v3', seats2v3, 523],
+      ['3v2', seats3v2, 524],
+    ] as const) {
+      const state = createArmyGame(seed, FALLBACK_RULES, seats, { map: 'black-forest' });
+      expect([state.width, state.height], label).toEqual([200, 200]);
+      expect(state.mapgenVersion, label).toBe(5);
+
+      const waterBySeat = [0, 0, 0, 0, 0];
+      for (let y = 0; y < state.height; y++) {
+        for (let x = 0; x < state.width; x++) {
+          const i = y * state.width + x;
+          if (!isOpenWater(state.terrain[i])) continue;
+          const lid = state.landIds![i];
+          if (lid >= 1 && lid <= 5) waterBySeat[lid - 1]++;
+          // Flat elevation-0 water vertices and 1-tile beach skirt.
+          expect(state.elevation[i], `${label} water elev (${x},${y})`).toBe(0);
+          for (const [cx, cy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            expect(interpolatedElevationAt(state, x + cx, y + cy), `${label} corner`).toBe(0);
+          }
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && ny >= 0 && nx < state.width && ny < state.height) {
+              expect(state.elevation[ny * state.width + nx], `${label} skirt (${nx},${ny})`).toBe(0);
+            }
+          }
+        }
+      }
+      const shoreFish = state.entities.filter(e => e.node === 'shore-fish');
+      expect(shoreFish.length, `${label} shore-fish total`).toBe(10);
+      for (let seatIdx = 0; seatIdx < 5; seatIdx++) {
+        expect(waterBySeat[seatIdx], `${label} seat ${seatIdx + 1} pond tiles`).toBeGreaterThanOrEqual(48);
+        const seatFish = shoreFish.filter(f =>
+          state.landIds![Math.floor(f.position.y) * state.width + Math.floor(f.position.x)] === seatIdx + 1);
+        expect(seatFish.length, `${label} seat ${seatIdx + 1} fish`).toBe(2);
+        // Every shore-fish sits on open water adjacent to a cardinal dry bank.
+        for (const f of seatFish) {
+          const fx = Math.floor(f.position.x), fy = Math.floor(f.position.y);
+          expect(isOpenWater(state.terrain[fy * state.width + fx])).toBe(true);
+          const hasCardinalDry = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) =>
+            !isOpenWater(state.terrain[(fy + dy) * state.width + (fx + dx)]));
+          expect(hasCardinalDry, `${label} cardinal dry bank`).toBe(true);
+        }
+      }
+
+      // Two distinct opposing-flank team chokes: walling a 13x13 cross-section
+      // across the primary forest corridor still leaves Team 1 <-> Team 2 connected!
+      const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+      const tcEnemy = state.entities.find(e => e.owner === 5 && e.kind === 'town-center')!;
+      const grid = buildNavGrid(state);
+      const from = { x: Math.floor(tc1.position.x) + 2.5, y: Math.floor(tc1.position.y) + 0.5 };
+      const to = { x: Math.floor(tcEnemy.position.x) + 2.5, y: Math.floor(tcEnemy.position.y) + 0.5 };
+      const primaryPath = findPath(grid, from, to)!;
+      expect(primaryPath.length, `${label} primary path`).toBeGreaterThan(0);
+      const forestPts = primaryPath.filter(pt =>
+        state.landIds![Math.floor(pt.y) * state.width + Math.floor(pt.x)] === 0);
+      expect(forestPts.length, `${label} forest corridor`).toBeGreaterThan(0);
+      const cut = forestPts[Math.floor(forestPts.length / 2)];
+      const blockedCopy = grid.blocked.slice();
+      for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+        const nx = Math.floor(cut.x) + dx, ny = Math.floor(cut.y) + dy;
+        if (nx >= 0 && ny >= 0 && nx < state.width && ny < state.height) blockedCopy[ny * state.width + nx] = 1;
+      }
+      expect(
+        cardinalReachable({ ...grid, blocked: blockedCopy }, Math.floor(from.x), Math.floor(from.y),
+          Math.floor(tcEnemy.position.x), Math.floor(tcEnemy.position.y)),
+        `${label} second opposing flank choke keeps teams connected`,
+      ).toBe(true);
+    }
+
+    // All 5 seats on a wet 2v3 board can walk to and bank food from their home-bank pond fish.
+    const live = createArmyGame(523, FALLBACK_RULES, seats2v3, { map: 'black-forest' });
+    const startFood = ([1, 2, 3, 4, 5] as PlayerId[]).map(p => playerFor(live, p).food);
+    for (const seat of [1, 2, 3, 4, 5] as PlayerId[]) {
+      const villager = live.entities.find(e => e.owner === seat && e.kind === 'villager')!;
+      const fish = live.entities.find(e =>
+        e.node === 'shore-fish' && live.landIds![Math.floor(e.position.y) * live.width + Math.floor(e.position.x)] === seat)!;
+      expect(applyCommand(live, {
+        kind: 'order', player: seat, entityIds: [villager.id], target: fish.position, targetId: fish.id,
+      }).ok).toBe(true);
+    }
+    for (let tick = 0; tick < 2000; tick++) stepGame(live);
+    for (const [idx, seat] of ([1, 2, 3, 4, 5] as PlayerId[]).entries()) {
+      expect(playerFor(live, seat).food, `seat ${seat} banked pond fish`).toBeGreaterThan(startFood[idx]);
+    }
+  }, 60_000);
+
+  it('spawns deterministic Thames shore and deep fish on multi-seat Windsor boards without touching 2-player Windsor (#432)', () => {
+    const seats = seatsFor([1, 1, 2, 2, 2]);
+    const a = createArmyGame(1217, FALLBACK_RULES, seats, { map: 'windsor' });
+    const b = createArmyGame(1217, FALLBACK_RULES, seats, { map: 'windsor' });
+    expect(checksumState(a)).toBe(checksumState(b));
+
+    const shoreFish = a.entities.filter(e => e.node === 'shore-fish');
+    const salmon = a.entities.filter(e => e.node === 'fish-salmon');
+    const deepFish = a.entities.filter(e => e.node === 'fish');
+    expect(shoreFish.length).toBeGreaterThanOrEqual(20);
+    expect(salmon.length + deepFish.length).toBeGreaterThanOrEqual(20);
+
+    for (const f of [...shoreFish, ...salmon, ...deepFish]) {
+      const fx = Math.floor(f.position.x), fy = Math.floor(f.position.y);
+      expect(isOpenWater(a.terrain[fy * a.width + fx]), `${f.node} on water`).toBe(true);
+    }
+    for (const f of shoreFish) {
+      const fx = Math.floor(f.position.x), fy = Math.floor(f.position.y);
+      const hasCardinalDry = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) =>
+        !isOpenWater(a.terrain[(fy + dy) * a.width + (fx + dx)]));
+      expect(hasCardinalDry, `shore-fish at ${fx},${fy} cardinal dry bank`).toBe(true);
+    }
+
+    // Two-player Windsor keeps its frozen zero-fish layout untouched.
+    const twoPlayer = createGame(42, FALLBACK_RULES, undefined, 'windsor');
+    expect(twoPlayer.entities.some(e => e.node === 'shore-fish' || e.node === 'fish' || e.node === 'fish-salmon')).toBe(false);
   });
 });

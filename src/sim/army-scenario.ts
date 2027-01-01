@@ -49,12 +49,15 @@ export interface ArmyScenarioOptions {
   mode?: GameMode;
   wonderVictory?: boolean;
   /**
-   * Opt-in real board (#374/#366): `'arabia'`, `'black-forest'` (dealt as v4),
+   * Opt-in real board (#374/#366): `'arabia'`, `'black-forest'` (dealt as v5
+   * by default; pass `mapgenVersion: 4` to reproduce frozen v4 layouts),
    * or surveyed historical maps `'senlac'` and `'windsor'` generate the match
    * on a real map with team-grouped starts instead of the default fixed
    * flat-land prototype board. Unsupported map names are refused fail-closed.
    */
   map?: string;
+  /** Optional Black Forest mapgen version override (defaults to `5`; pass `4` for frozen v4 parity). */
+  mapgenVersion?: 4 | 5;
 }
 
 /** Reasons shared with the lobby; never silently downgrade a requested mode. */
@@ -153,6 +156,9 @@ export function createArmyGame(
   if (mapName !== undefined && mapName !== 'arabia' && mapName !== 'black-forest' && mapName !== 'senlac' && mapName !== 'windsor') {
     throw new Error(`army matches are not dealt on ${mapName} boards yet`);
   }
+  if (options.mapgenVersion !== undefined && options.mapgenVersion !== 4 && options.mapgenVersion !== 5) {
+    throw new Error(`unsupported army mapgenVersion ${String(options.mapgenVersion)}`);
+  }
   const descriptor = mapName ? MAPS[mapName] : undefined;
   const width = descriptor?.baked?.width ?? (mapName ? ARMY_MAP_TILES : MAP_TILES);
   const height = descriptor?.baked?.height ?? (mapName ? ARMY_MAP_TILES : MAP_TILES);
@@ -238,7 +244,7 @@ export function createArmyGame(
   if (mapName) {
     // Keep the marker the view needs to reconstruct the dressing stream.
     if (mapName === 'arabia') state.mapgenVersion = 5;
-    else if (mapName === 'black-forest') state.mapgenVersion = 4;
+    else if (mapName === 'black-forest') state.mapgenVersion = options.mapgenVersion ?? 5;
     const dealt = generateArmyMap({
       rng: state, width: state.width, height: state.height,
       mapgenVersion: state.mapgenVersion,

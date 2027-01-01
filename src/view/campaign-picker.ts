@@ -7,6 +7,8 @@ import { assignTeamRoles, coopAiCommands, type CoopAiRole } from '../sim/ai-role
 import { occupiedSeats, playerFor } from '../sim/army-teams';
 import {
   ARABIA_COOP_3V2_ACCOUNT,
+  BLACK_FOREST_COOP_2V3_ACCOUNT,
+  BLACK_FOREST_COOP_3V2_ACCOUNT,
   compileBattleAccountToGame,
   HASTINGS_1066_ACCOUNT,
   WINDSOR_1216_ACCOUNT,
@@ -47,6 +49,8 @@ export interface LaunchedCampaign {
 }
 
 const CAMPAIGN_ENTRIES: readonly PlayableCampaignEntry[] = [
+  { id: 'black-forest-coop-2v3', account: BLACK_FOREST_COOP_2V3_ACCOUNT, layoutLabel: '2v3 Co-Op' },
+  { id: 'black-forest-coop-3v2', account: BLACK_FOREST_COOP_3V2_ACCOUNT, layoutLabel: '3v2 Co-Op' },
   { id: 'arabia-coop-3v2', account: ARABIA_COOP_3V2_ACCOUNT, layoutLabel: '3v2 Co-Op' },
   { id: 'senlac-1066', scenarioId: 'senlac-1066', account: HASTINGS_1066_ACCOUNT, layoutLabel: '2v1 Co-Op' },
   { id: 'windsor-1216', scenarioId: 'windsor-1216', account: WINDSOR_1216_ACCOUNT, layoutLabel: '2v2 Co-Op' },
@@ -121,7 +125,7 @@ export function stepCampaignAiCommands(
 export class CampaignPickerPanel {
   readonly element: HTMLElement;
   private entries: PlayableCampaignEntry[] = [...CAMPAIGN_ENTRIES];
-  private selectedId: string = 'senlac-1066';
+  private selectedId: string = 'black-forest-coop-2v3';
   private difficulty: CampaignDifficulty = 'standard';
   private cardsEl: HTMLDivElement;
   private diffEl: HTMLDivElement;

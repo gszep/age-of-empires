@@ -9,7 +9,7 @@ import { addNode, createGame, placementLegal } from './game';
 import { createArmyGame } from './army-scenario';
 import { checksumState } from './checksum';
 import { FALLBACK_RULES, groundAllows, restrictionOf } from './data';
-import { selectArabiaBiome, TERRAIN_WATER } from './mapgen';
+import { isOpenWater, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER } from './mapgen';
 import { seedFrom } from './random';
 import { biomeOf } from '../view/scatter';
 import { buildNavGrid } from './nav';
@@ -204,6 +204,8 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
   const seedsOneToTwenty = (map: 'arabia' | 'black-forest'): void => {
     const layouts = new Set<string>();
     const separations: number[] = [];
+    let wetForestSeeds = 0;
+    let dryForestSeeds = 0;
     for (let seed = 1; seed <= 20; seed++) {
       const state = createArmyGame(seed, FALLBACK_RULES, fiveSeats(), { map });
       const quality = armyBoardQuality(state);
@@ -217,12 +219,42 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
         expect(trees.length, label).toBeGreaterThanOrEqual(5 * 460);
         for (const seat of quality.seats) expect(seat.kinds.straggler.within12, label).toBeGreaterThanOrEqual(5);
       } else {
-        expect(state.mapgenVersion).toBe(4);
+        expect(state.mapgenVersion).toBe(5);
         const inClearing = trees.filter(e =>
           state.landIds![Math.floor(e.position.y) * state.width + Math.floor(e.position.x)] > 0);
         expect(inClearing.length, label).toBeGreaterThanOrEqual(5 * 128);
         expect(trees.length, label).toBeGreaterThan(state.terrain.length / 2);
         for (const seat of quality.seats) expect(seat.kinds.straggler.within12, label).toBeGreaterThanOrEqual(5);
+        // Black Forest v5 clearing ponds: flat elevation-0 water & 1-tile skirt + cardinal shore-fish per seat.
+        const waterBySeat = [0, 0, 0, 0, 0];
+        let totalWater = 0;
+        for (let y = 0; y < state.height; y++) for (let x = 0; x < state.width; x++) {
+          const i = y * state.width + x;
+          if (!isOpenWater(state.terrain[i])) continue;
+          totalWater++;
+          const lid = state.landIds![i];
+          if (lid >= 1 && lid <= 5) waterBySeat[lid - 1]++;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && ny >= 0 && nx < state.width && ny < state.height) {
+              expect(state.elevation[ny * state.width + nx], `${label} flat pond skirt (${nx},${ny})`).toBe(0);
+            }
+          }
+        }
+        const shoreFish = state.entities.filter(e => e.node === 'shore-fish');
+        if (totalWater > 0) {
+          wetForestSeeds++;
+          expect(state.terrain, `${label} pond beach`).toContain(TERRAIN_BEACH);
+          for (let seatIdx = 0; seatIdx < 5; seatIdx++) {
+            expect(waterBySeat[seatIdx], `${label} seat ${seatIdx + 1} pond`).toBeGreaterThanOrEqual(48);
+            const seatFish = shoreFish.filter(f =>
+              state.landIds![Math.floor(f.position.y) * state.width + Math.floor(f.position.x)] === seatIdx + 1);
+            expect(seatFish.length, `${label} seat ${seatIdx + 1} shore-fish`).toBeGreaterThanOrEqual(2);
+          }
+        } else {
+          dryForestSeeds++;
+          expect(shoreFish.length, `${label} no fish without water`).toBe(0);
+        }
       }
       separations.push(quality.minSeparation);
       layouts.add(layoutSnapshot(state).starts);
@@ -232,12 +264,16 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
     expect(layouts.size).toBeGreaterThanOrEqual(12);
     expect(Math.min(...separations)).toBeGreaterThanOrEqual(45);
     expect(Math.max(...separations)).toBeGreaterThan(Math.min(...separations));
+    if (map === 'black-forest') {
+      expect(wetForestSeeds).toBeGreaterThanOrEqual(5);
+      expect(dryForestSeeds).toBeGreaterThanOrEqual(5);
+    }
   };
 
   it('keeps Arabia five-seat starts separated, resourced, connected and varied across seeds 1-20',
     () => seedsOneToTwenty('arabia'), 300_000);
 
-  it('keeps Black Forest v4 five-seat starts separated, resourced, connected and varied across seeds 1-20',
+  it('keeps Black Forest v5 five-seat starts separated, resourced, connected, ponded and varied across seeds 1-20',
     () => seedsOneToTwenty('black-forest'), 300_000);
 
   it('deals deterministic five-seat boards per seed on both army maps', () => {
