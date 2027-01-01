@@ -119,3 +119,116 @@ describe('fog-memory lookup lifetime (#165)', () => {
     }
   });
 });
+
+describe('incremental refcount visibility edge cases (#438)', () => {
+  it('updates LOS on foundation completion, Town Watch, conversion, garrison/ungarrison, and Spies', () => {
+    const state = createGame(438);
+    const scout = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const enemy = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+    const tower: Entity = {
+      id: state.nextId++, kind: 'watch-tower', owner: 1,
+      position: { x: 40.5, y: 40.5 }, hp: 100, maxHp: 1020, radius: 0.9,
+      activity: 'idle', order: { kind: 'idle' }, buildProgress: 0.5,
+    };
+    scout.position = { x: 10.2, y: 10.3 };
+    enemy.position = { x: 95.4, y: 95.7 };
+    state.entities = [scout, tower, enemy];
+    state.visibility = createVisibility(state);
+    updateVisibility(state);
+
+    const tileOf = (x: number, y: number) => Math.floor(y) * state.width + Math.floor(x);
+    // Unfinished foundation sees nothing.
+    expect(visibilityFor(state, 1).visible[tileOf(40, 40)]).toBe(0);
+
+    // Completing foundation grants building LOS immediately.
+    tower.buildProgress = undefined;
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(40, 40)]).toBe(1);
+    const baseLos = state.rules.buildings['watch-tower'].lineOfSight;
+    const beyondBase = tileOf(40.5 + baseLos + 2, 40.5);
+    expect(visibilityFor(state, 1).visible[beyondBase]).toBe(0);
+
+    // Researching a Town Watch-style building LOS tech expands tower LOS incrementally.
+    state.rules = structuredClone(state.rules);
+    state.rules.technologies['town-watch-fixture'] = {
+      techId: 99900, name: 'Town Watch Fixture', researchedAt: 'town-center', requiresAge: 0,
+      researchSeconds: 1, cost: { food: 0, wood: 0, gold: 0, stone: 0 },
+      effects: [{ unit: 'watch-tower', attribute: 'lineOfSight', operation: 'add', amount: 4 }],
+    };
+    state.players[1]!.researched.push('town-watch-fixture');
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[beyondBase]).toBe(1);
+
+    // Converting tower to player 2 removes player 1 sight and grants player 2 sight.
+    tower.owner = 2;
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(40, 40)]).toBe(0);
+    expect(visibilityFor(state, 2).visible[tileOf(40, 40)]).toBe(1);
+
+    // Garrisoning (removing from entities) removes scout's sight; ungarrisoning restores it.
+    expect(visibilityFor(state, 1).visible[tileOf(10, 10)]).toBe(1);
+    state.entities = [tower, enemy];
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(10, 10)]).toBe(0);
+    state.entities = [scout, tower, enemy];
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(10, 10)]).toBe(1);
+
+    // Enabling Spies reveals enemy tiles and LOS discs, then disabling clears them.
+    state.rules = structuredClone(state.rules);
+    state.rules.technologies['spies-test'] = {
+      techId: 99901, name: 'Spies Test', researchedAt: 'castle', requiresAge: 0,
+      researchSeconds: 1, cost: { food: 0, wood: 0, gold: 0, stone: 0 },
+      effects: [{ resource: 'spies', operation: 'set', amount: 1 }],
+    };
+    state.players[1]!.researched.push('spies-test');
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(95, 95)]).toBe(1);
+    state.players[1]!.researched.pop();
+    state.tick++;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).visible[tileOf(95, 95)]).toBe(0);
+  });
+
+  it('recovers cleanly from external visible/explored/memory mutations between updates', () => {
+    const state = createGame(439);
+    const scout = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    scout.position = { x: 20.5, y: 20.5 };
+    state.entities = [scout];
+    state.visibility = createVisibility(state);
+    updateVisibility(state);
+
+    const vis = visibilityFor(state, 1);
+    const scoutTile = 20 * state.width + 20;
+    const farTile = 100 * state.width + 100;
+    expect(vis.visible[scoutTile]).toBe(1);
+    expect(vis.visible[farTile]).toBe(0);
+
+    // External .fill(1) on visible must be cleared on next updateVisibility.
+    vis.visible.fill(1);
+    updateVisibility(state);
+    expect(vis.visible[scoutTile]).toBe(1);
+    expect(vis.visible[farTile]).toBe(0);
+
+    // External .fill(0) on explored must re-stamp currently visible tiles.
+    vis.explored.fill(0);
+    updateVisibility(state);
+    expect(vis.explored[scoutTile]).toBe(1);
+    expect(vis.explored[farTile]).toBe(0);
+
+    // External manual memory insertion on a visible empty tile must be forgotten.
+    const ghostId = state.nextId++;
+    vis.memory[ghostId] = {
+      id: ghostId, kind: 'resource', owner: 0, x: 20.5, y: 20.5,
+      hp: 1, maxHp: 1, resource: 'gold', node: 'gold', amount: 800, lastSeenAt: 0,
+    };
+    updateVisibility(state);
+    expect(vis.memory[ghostId]).toBeUndefined();
+  });
+});
