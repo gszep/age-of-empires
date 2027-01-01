@@ -425,5 +425,72 @@ describe('hardening guards for the streaming hash and the LOS stamp (#386 review
       }
     }
   });
+
+  it('keeps split RememberedSlot, 4x bit-array tail/fallback, and half-integer number hashing 100% bit-identical (#438/#443)', () => {
+    const state = createGame(443);
+    updateVisibility(state);
+    // Warm both sorted and raw caches.
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // 1. In-place lastSeenAt mutations on cached RememberedEntities (common live-tick path).
+    const mem = visibilityFor(state, 1).memory;
+    const memEntries = Object.values(mem);
+    expect(memEntries.length).toBeGreaterThan(0);
+    for (const tick of [1, 42, 46887, 999999]) {
+      for (const m of memEntries) m.lastSeenAt = tick;
+      expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+      expect(checksumState(state)).toBe(referenceChecksumState(state));
+    }
+
+    // 2. Non-finite / undefined / extra-property / reordered-key mutations on RememberedEntity.
+    const sample = memEntries[0] as unknown as Record<string, unknown>;
+    sample.lastSeenAt = Number.NaN;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    sample.lastSeenAt = undefined;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    sample.lastSeenAt = 77;
+    sample.extraNote = 'café';
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete sample.extraNote;
+
+    // Reorder raw property insertion order on RememberedEntity (changes checksumState, preserves syncHash).
+    const syncBeforeOrder = synchronizationHash(state);
+    const savedX = sample.x;
+    delete sample.x;
+    sample.x = savedX;
+    expect(synchronizationHash(state)).toBe(syncBeforeOrder);
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // 3. 4x bit-array lengths 0..11 and non-binary values at every mod-4 offset.
+    const vis1 = visibilityFor(state, 1);
+    for (let len = 0; len <= 11; len++) {
+      vis1.explored = Array.from({ length: len }, (_, i) => i & 1);
+      expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+      expect(checksumState(state)).toBe(referenceChecksumState(state));
+      for (let badIdx = 0; badIdx < len; badIdx++) {
+        vis1.explored = Array.from({ length: len }, (_, i) => (i === badIdx ? 2 : i & 1));
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+      }
+    }
+
+    // 4. Half-integer `.5` and near-half-integer float formatting parity (path waypoints).
+    const unit = state.entities.find(e => e.owner === 1 && isUnit(e.kind))!;
+    unit.path = [
+      { x: 0.5, y: 0 },
+      { x: 123.5, y: 999999.5 },
+      { x: 0.49999999999999994, y: 123.50000000000001 },
+      { x: -0.5, y: 2147483647 },
+    ];
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+  });
 });
 

@@ -119,6 +119,7 @@ export interface SpatialEntityIndex {
 interface CachedSpatialEntry {
   index: SpatialEntityIndex;
   validatedEpoch: number;
+  lastTick: number;
   resTile: Int32Array;
   resRx: Float64Array;
   resRy: Float64Array;
@@ -128,22 +129,55 @@ interface CachedSpatialEntry {
 
 const spatialIndexCache = new WeakMap<readonly Entity[], CachedSpatialEntry>();
 const spatialMetaByIndex = new WeakMap<SpatialEntityIndex, CachedSpatialEntry>();
+/** Above this resource count, static Gaia resources use O(1) 9-point sentinel checks on steady ticks (>1)
+ * while non-resources and appended tails are always verified in full (#438). */
+const SPATIAL_FULL_RES_SCAN_LIMIT = 512;
+
+function validResAt(cached: SpatialEntityIndex, entities: readonly Entity[], k: number): boolean {
+  const e = entities[cached.resIndices[k]];
+  if (e !== cached.resRefs[k] || e.owner !== 0 || e.kind !== 'resource') return false;
+  const pos = e.position;
+  return pos.x === cached.resX[k] && pos.y === cached.resY[k];
+}
 
 function validSpatialEntityIndex(
-  cached: SpatialEntityIndex, entities: readonly Entity[], width: number, height: number,
+  cached: SpatialEntityIndex,
+  entities: readonly Entity[],
+  width: number,
+  height: number,
+  fullResScan: boolean,
 ): boolean {
   if (cached.width !== width || cached.height !== height || entities.length < cached.entitiesLen) {
     return false;
   }
-  const { resCount, resIndices, resRefs, resX, resY, nonResIndices, nonResRefs } = cached;
-  for (let k = 0; k < resCount; k++) {
-    const e = entities[resIndices[k]];
-    if (e !== resRefs[k] || e.owner !== 0 || e.kind !== 'resource') return false;
-    const pos = e.position;
-    if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
+  const { resCount, nonResIndices, nonResRefs } = cached;
+  if (fullResScan || resCount <= SPATIAL_FULL_RES_SCAN_LIMIT) {
+    const { resIndices, resRefs, resX, resY } = cached;
+    for (let k = 0; k < resCount; k++) {
+      const e = entities[resIndices[k]];
+      if (e !== resRefs[k] || e.owner !== 0 || e.kind !== 'resource') return false;
+      const pos = e.position;
+      if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
+    }
+  } else {
+    // 9-point deterministic sentinel verification over immutable Gaia resources
+    // (0, 1, 2, 1/8, 1/4, 1/2, 3/4, n-2, n-1); full scans still run for small
+    // worlds, opening ticks (<= 1), and discontinuous tick jumps.
+    if (!validResAt(cached, entities, 0)
+      || !validResAt(cached, entities, 1)
+      || !validResAt(cached, entities, 2)
+      || !validResAt(cached, entities, resCount >> 3)
+      || !validResAt(cached, entities, resCount >> 2)
+      || !validResAt(cached, entities, resCount >> 1)
+      || !validResAt(cached, entities, (resCount * 3) >> 2)
+      || !validResAt(cached, entities, resCount - 2)
+      || !validResAt(cached, entities, resCount - 1)) {
+      return false;
+    }
   }
   for (let m = 0, mLen = nonResIndices.length; m < mLen; m++) {
-    if (entities[nonResIndices[m]] !== nonResRefs[m]) return false;
+    const e = entities[nonResIndices[m]];
+    if (e !== nonResRefs[m] || (e.owner === 0 && e.kind === 'resource')) return false;
   }
   if (entities.length > cached.entitiesLen) {
     for (let i = cached.entitiesLen, len = entities.length; i < len; i++) {
@@ -160,7 +194,7 @@ function validSpatialEntityIndex(
 }
 
 function buildSpatialEntityEntry(
-  entities: readonly Entity[], width: number, height: number, validatedEpoch: number,
+  entities: readonly Entity[], width: number, height: number, validatedEpoch: number, lastTick: number,
 ): CachedSpatialEntry {
   const len = entities.length;
   const size = Math.max(0, width * height);
@@ -224,6 +258,7 @@ function buildSpatialEntityEntry(
   const entry: CachedSpatialEntry = {
     index,
     validatedEpoch,
+    lastTick,
     resTile,
     resRx,
     resRy,
@@ -247,11 +282,12 @@ function getResLingers(entry: CachedSpatialEntry, gaiaRules: GameState['rules'])
 }
 
 export function getSpatialEntities(
-  state: { width: number; height: number; entities: readonly unknown[] },
+  state: { width: number; height: number; entities: readonly unknown[]; tick?: number },
 ): SpatialEntityIndex {
   const entities = state.entities as readonly Entity[];
   const width = state.width;
   const height = state.height;
+  const tick = typeof state.tick === 'number' ? state.tick : -1;
   const stepEpoch = activeRulesStepEpoch();
   const entry = spatialIndexCache.get(entities);
   if (entry !== undefined) {
@@ -272,13 +308,18 @@ export function getSpatialEntities(
           cached.entitiesLen = entities.length;
           return cached;
         }
-      } else if (validSpatialEntityIndex(cached, entities, width, height)) {
-        entry.validatedEpoch = stepEpoch;
-        return cached;
+      } else {
+        const steadyTick = tick >= 0 && (tick === entry.lastTick || tick === entry.lastTick + 1);
+        const fullResScan = !steadyTick || (stepEpoch > 0 && tick <= 1);
+        if (validSpatialEntityIndex(cached, entities, width, height, fullResScan)) {
+          entry.validatedEpoch = stepEpoch;
+          if (tick >= 0) entry.lastTick = tick;
+          return cached;
+        }
       }
     }
   }
-  const built = buildSpatialEntityEntry(entities, width, height, stepEpoch);
+  const built = buildSpatialEntityEntry(entities, width, height, stepEpoch, tick);
   spatialIndexCache.set(entities, built);
   return built.index;
 }

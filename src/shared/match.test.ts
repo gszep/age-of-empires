@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { SharedMatch } from './match';
 import { LiveController } from './live-controller';
 import { createArmyGame } from '../sim/army-scenario';
+import { ARABIA_COOP_3V2_ACCOUNT } from '../sim/battle-account';
 import { FALLBACK_RULES } from '../sim/data';
 import { launchSeed, restartSetup, type MatchSetup } from '../match-setup';
 import { applyCommand, createGame, stepGame } from '../sim/game';
@@ -275,5 +276,68 @@ describe('one household match', () => {
       expect(playerFor(state, 2).autoReseedFarms).toBe(true);
       expect(synchronizationHash(state)).toBe(synchronizationHash(host.state));
     }
+  });
+
+  it('staggers multi-seat AI ticks deterministically (<=1 AI seat per tick, 10t cadence) while preserving 2-player tick%10===0 (#438)', () => {
+    // 1. Multi-seat 5-player co-op match: AI seats 3, 4, 5 run on distinct modulo-10 ticks
+    //    `(tick + seat * 3) % 10 === 0` (pre-step tick residues 1, 8, 5 -> post-step tick % 10 === 2, 9, 6),
+    //    never colliding with each other or the `tick % 100 === 0` syncHash tick.
+    const makeMatch = () => {
+      const m = new SharedMatch(createGame(7, FALLBACK_RULES));
+      m.humanTwo = true;
+      m.restartCampaign(ARABIA_COOP_3V2_ACCOUNT, 'standard', 325);
+      return m;
+    };
+    const hostA = makeMatch();
+    const hostB = makeMatch();
+    const clientA = JSON.parse(JSON.stringify(hostA.snapshot())).state as GameState;
+
+    const residuesBySeat = new Map<number, Set<number>>();
+    let hashTickCommands = 0;
+    for (let i = 0; i < 100; i++) {
+      const preTick = hostA.state.tick;
+      const msgA = JSON.parse(JSON.stringify(hostA.advance())) as ReturnType<SharedMatch['advance']>;
+      const msgB = hostB.advance();
+      expect(msgA.type).toBe('tick');
+      expect(msgB.type).toBe('tick');
+      if (msgA.type !== 'tick' || msgB.type !== 'tick') throw new Error('expected tick');
+      expect(msgA.commands).toEqual(msgB.commands);
+      expect(msgA.hash).toBe(msgB.hash);
+
+      const seatsThisTick = new Set(msgA.commands.map(c => c.player));
+      expect(seatsThisTick.size).toBeLessThanOrEqual(1);
+      expect(seatsThisTick.has(1)).toBe(false);
+      expect(seatsThisTick.has(2)).toBe(false);
+      if (msgA.hash !== undefined) hashTickCommands += msgA.commands.length;
+      for (const seat of seatsThisTick) {
+        const set = residuesBySeat.get(seat) ?? new Set<number>();
+        set.add(preTick % 10);
+        residuesBySeat.set(seat, set);
+      }
+
+      for (const cmd of msgA.commands) expect(applyCommand(clientA, cmd).ok).toBe(true);
+      stepGame(clientA);
+      if (msgA.hash) expect(synchronizationHash(clientA)).toBe(msgA.hash);
+    }
+
+    expect([...(residuesBySeat.get(3) ?? [])]).toEqual([1]);
+    expect([...(residuesBySeat.get(4) ?? [])]).toEqual([8]);
+    expect([...(residuesBySeat.get(5) ?? [])]).toEqual([5]);
+    expect(hashTickCommands).toBe(0);
+    expect(synchronizationHash(hostA.state)).toBe(synchronizationHash(hostB.state));
+    expect(synchronizationHash(clientA)).toBe(synchronizationHash(hostA.state));
+
+    // 2. Legacy 2-player match (no armies): AI seat 2 stays on exact `preTick % 10 === 0`.
+    const twoPlayer = new SharedMatch(createGame(42));
+    const twoPlayerResidues = new Set<number>();
+    for (let i = 0; i < 60; i++) {
+      const preTick = twoPlayer.state.tick;
+      const msg = twoPlayer.advance();
+      if (msg.type === 'tick' && msg.commands.length > 0) {
+        expect(msg.commands.every(c => c.player === 2)).toBe(true);
+        twoPlayerResidues.add(preTick % 10);
+      }
+    }
+    expect([...twoPlayerResidues]).toEqual([0]);
   });
 });

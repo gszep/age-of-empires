@@ -10,9 +10,9 @@ import { createArmyGame, type ArmySeatSetup } from './army-scenario';
 import { armySeat, occupiedSeats, playerFor } from './army-teams';
 import { rulesForPlayer } from './civilizations';
 import { FALLBACK_RULES, isAnimal, isUnit, type GameRules } from './data';
-import { addStartingEntity, recalculatePopulation } from './game';
+import { addStartingEntity, civHas, recalculatePopulation } from './game';
 import { updateVisibility } from './visibility';
-import type { GameState, PlayerId, Point, ReadonlyGameState } from './types';
+import type { GameState, PlayerId, Point, ReadonlyGameState, UnitKind } from './types';
 
 export type HistoricalScenarioId = 'senlac-1066' | 'windsor-1216';
 export type CampaignLayout = '2v1' | '2v2';
@@ -23,7 +23,7 @@ export interface DifficultyModifier {
   label: string;
   /** Bounded bonus resources granted to each enemy seat at tick 0. */
   enemyResourceBonus: { food: number; wood: number; gold: number; stone: number };
-  /** Extra starting militia guards spawned legally beside each enemy TC. */
+  /** Extra starting Barracks guards spawned legally beside each enemy TC. */
   enemyStartingGuards: number;
 }
 
@@ -198,6 +198,34 @@ export function scenarioSeatsFor(layout: CampaignLayout, alliedCiv: string, enem
   return seats;
 }
 
+/** Resolve a civ-legal Dark-Age Barracks guard unit for `seat` (#433). */
+function resolveGuardUnitKind(state: GameState, seat: PlayerId, seatRules: GameRules): UnitKind | undefined {
+  const legal = (kind: UnitKind): boolean => {
+    if (!Object.hasOwn(seatRules.units, kind)) return false;
+    const spec = seatRules.units[kind];
+    return civHas(state, seat, 'units', spec.treeUnitId ?? spec.datId);
+  };
+  if (legal('militia')) return 'militia';
+  const scout = seatRules.civilization.startingScout;
+  if (scout && legal(scout)
+    && seatRules.units[scout].trainedAt === 'barracks'
+    && seatRules.units[scout].trainButton === 1) {
+    return scout;
+  }
+  const entries = Object.entries(seatRules.units) as [UnitKind, GameRules['units'][UnitKind]][];
+  for (const [kind, spec] of entries) {
+    if (spec.trainedAt === 'barracks' && spec.trainButton === 1 && (spec.age ?? 0) === 0 && legal(kind)) {
+      return kind;
+    }
+  }
+  for (const [kind, spec] of entries) {
+    if (spec.trainedAt === 'barracks' && (spec.age ?? 0) === 0 && legal(kind)) {
+      return kind;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Apply bounded difficulty modifiers to enemy seats (team !== allyTeam) on an
  * army game state. Deterministic, fail-closed, and updates population & fog.
@@ -226,14 +254,16 @@ export function applyScenarioDifficulty(
     const tc = state.entities.find(e => e.owner === seat && e.kind === 'town-center' && !e.dead);
     if (!tc) continue;
     const seatRules = rulesForPlayer(state, seat);
-    const guardSpec = seatRules.units.militia;
+    const guardKind = resolveGuardUnitKind(state, seat, seatRules);
+    if (!guardKind) continue;
+    const guardSpec = seatRules.units[guardKind];
     for (let i = 0; i < mod.enemyStartingGuards && i < GUARD_OFFSETS.length; i++) {
       const offset = GUARD_OFFSETS[i];
       const pos = {
         x: Math.max(1.5, Math.min(state.width - 1.5, Math.floor(tc.position.x + offset.x) + 0.5)),
         y: Math.max(1.5, Math.min(state.height - 1.5, Math.floor(tc.position.y + offset.y) + 0.5)),
       };
-      addStartingEntity(state, 'militia', seat, pos, guardSpec);
+      addStartingEntity(state, guardKind, seat, pos, guardSpec);
     }
   }
   recalculatePopulation(state);
