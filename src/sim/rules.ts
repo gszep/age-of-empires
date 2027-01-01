@@ -4,50 +4,201 @@
  * table and nothing that computes sight ever read it); game.ts imports
  * visibility, so they moved here to keep the import graph acyclic.
  */
-import type { BuildingRules, GameRules, ProjectileRules, TechEffect, UnitRules } from './data';
+import type { BuildingRules, Cost, GameRules, ProjectileRules, TechEffect, UnitRules } from './data';
 import { isBuilding, isUnit } from './data';
 import { rulesForPlayer } from './civilizations';
-import { technologyFor } from './technologies';
+import { automaticNodeId, technologyFor } from './technologies';
 import { sameSide, seatValue, playerFor } from './army-teams';
-import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, ReadonlyGameState, UnitKind } from './types';
+import type { BuildingKind, DeepReadonly, Entity, GameState, PlayerId, PlayerState, ReadonlyGameState, UnitKind } from './types';
+
+type ResolvedTech = ReturnType<typeof technologyFor>;
+
+interface SharedUnitGuard {
+  verifiedEpoch: number;
+  gen: number;
+  hp: number;
+  speed: number;
+  lineOfSight: number;
+  searchRadius: number | undefined;
+  range: number | undefined;
+  minRange: number | undefined;
+  attackReloadSeconds: number;
+  attackReleaseSeconds: number | undefined;
+  secondAttackReleaseSeconds: number | undefined;
+  accuracyPercent: number | undefined;
+  blastRadius: number | undefined;
+  trainSeconds: number;
+  trainedAt: unknown;
+  trainLocations: unknown;
+  garrisonFirepower: number | undefined;
+  transportCapacity: number | undefined;
+  infantryCapacity: number | undefined;
+  tradeRatePerSecond: number | undefined;
+  gather: unknown;
+  convert: unknown;
+  heal: unknown;
+  fireCharge: unknown;
+  alternateAttack: unknown;
+  volley: unknown;
+  unpacked: unknown;
+  piercing: unknown;
+  projectileArt: string | undefined;
+  projectileSpeed: number | undefined;
+  interceptRadius: number | undefined;
+  abilityFlags: number | undefined;
+  conversionImmune: boolean | undefined;
+  treeUnitId: number | undefined;
+  datId: number | undefined;
+  healingAura: unknown;
+  killReward: unknown;
+  deathExplosion: unknown;
+  armors: unknown;
+  armorsLen: number;
+  attacks: unknown;
+  attacksLen: number;
+  cost: Cost;
+  food: number;
+  wood: number;
+  gold: number;
+  stone: number;
+}
+
+interface SharedBuildingGuard {
+  verifiedEpoch: number;
+  gen: number;
+  hp: number;
+  lineOfSight: number;
+  popSupport: number;
+  persistentPopSupport: number | undefined;
+  workRate: number | undefined;
+  buildSeconds: number;
+  additionalAge: number | undefined;
+  conversionImmune: boolean | undefined;
+  passable: boolean | undefined;
+  passableForOwner: boolean | undefined;
+  gateOpening: number | undefined;
+  farmAmount: number | undefined;
+  fishTrapAmount: number | undefined;
+  healingAura: unknown;
+  datId: number | undefined;
+  ageStats: unknown;
+  armors: unknown;
+  armorsLen: number;
+  garrison: unknown;
+  attack: BuildingRules['attack'];
+  atkRange: number | undefined;
+  atkMinRange: number | undefined;
+  atkReload: number | undefined;
+  atkAcc: number | undefined;
+  atkBlast: number | undefined;
+  atkArt: string | undefined;
+  atkSpeed: number | undefined;
+  atkAttacks: unknown;
+  atkAttacksLen: number;
+  cost: Cost;
+  food: number;
+  wood: number;
+  gold: number;
+  stone: number;
+}
+
+const sharedUnitGuards = new WeakMap<UnitRules, SharedUnitGuard>();
+const sharedBuildingGuards = new WeakMap<BuildingRules, SharedBuildingGuard>();
 
 interface CachedUnitRulesEntry {
-  age: number;
-  len: number;
-  last: string;
-  researched: readonly string[];
-  source: object;
+  baseRef: UnitRules;
+  guard: SharedUnitGuard;
+  guardGen: number;
+  hasHeal: boolean;
+  healRange: number | undefined;
+  healRate: number | undefined;
+  verifiedEpoch: number;
   rules: UnitRules;
+  unpackedRules?: UnitRules;
 }
 
 interface CachedBuildingRulesEntry {
-  age: number;
-  len: number;
-  last: string;
-  researched: readonly string[];
-  source: object;
+  baseRef: BuildingRules;
+  guard: SharedBuildingGuard;
+  guardGen: number;
+  verifiedEpoch: number;
   rules: BuildingRules;
 }
 
 interface CachedPlayerAttrEntry {
-  len: number;
-  last: string;
-  researched: readonly string[];
-  source: object;
+  baseVal: number | undefined;
+  depNames?: readonly string[];
+  depBaseVals?: readonly (number | undefined)[];
+  verifiedEpoch: number;
   value: number | undefined;
 }
 
-/** Rules cache state: active only during withRulesCache execution. Cleared on exit. */
+interface CompiledBuildingEffect {
+  readonly techId: number | undefined;
+  readonly order: number;
+  readonly effect: TechEffect;
+}
+
+interface SeatCompiledEffects {
+  readonly uniqueTechs: readonly ResolvedTech[];
+  readonly unitEffects: Map<string, TechEffect[]>;
+  readonly buildingEffects: Map<string, CompiledBuildingEffect[]>;
+  readonly attrEffects: Map<string, TechEffect[]>;
+  readonly projectileFroms: Set<string>;
+  readonly buildingProjectileFroms: readonly { techId: number | undefined; from: string }[];
+  readonly projectileReplacements: Map<string, string>;
+  readonly projectileAttackEffects: Map<string, TechEffect[]>;
+}
+
+interface SeatRulesCache {
+  playersObj: GameState['players'];
+  player: PlayerState;
+  rootRules: GameRules;
+  civilization: string;
+  source: GameRules;
+  age: number;
+  researched: readonly string[];
+  len: number;
+  last: string;
+  checkedEpoch: number;
+  researchedSnap: string[];
+  uniqueKeys: string[];
+  uAutoIds: (string | undefined)[];
+  techObjs: ResolvedTech[];
+  techEffectArrays: (TechEffect[] | undefined)[];
+  techEffectLens: number[];
+  compiled: SeatCompiledEffects | undefined;
+  readonly units: Map<string, CachedUnitRulesEntry>;
+  readonly buildings: Map<string, CachedBuildingRulesEntry>;
+  readonly attrs: Map<string, CachedPlayerAttrEntry>;
+}
+
+interface StateRulesCache {
+  readonly seats: (SeatRulesCache | undefined)[];
+}
+
+/** Persistent per-GameState rules cache, consulted only inside `withRulesCache`. */
+const stateRulesCache = new WeakMap<GameState, StateRulesCache>();
 let cacheDepth = 0;
-let cacheEpoch = 1;
-const unitCacheByOwner: (Map<string, CachedUnitRulesEntry> | undefined)[] = [];
-const buildingCacheByOwner: (Map<string, CachedBuildingRulesEntry> | undefined)[] = [];
-const attrCacheByOwner: (Map<string, CachedPlayerAttrEntry> | undefined)[] = [];
+/** Incremented on every top-level `withRulesCache` exit so cross-tick entries run
+ * an O(1) mutation guard once per tick while remaining O(1) hits within the tick. */
+let stepEpoch = 1;
+/** Persistent epoch shared by derived caches such as `game.ts`'s `researchedAttribute`.
+ * Stays stable across ticks and bumps only when an in-place researched/tech mutation is detected. */
+let externalEpoch = 1;
+/** 1-slot MRU avoiding WeakMap hashing during a tick; cleared on top-level `withRulesCache` exit. */
+let lastCacheState: GameState | undefined;
+let lastStateCache: StateRulesCache | undefined;
 
 /** Active scoped cache epoch (`0` outside `withRulesCache`), shared by derived
  * caches such as `researchedAttribute` so mutations outside a step never read stale rules. */
 export function activeRulesCacheEpoch(): number {
-  return cacheDepth > 0 ? cacheEpoch : 0;
+  return cacheDepth > 0 ? externalEpoch : 0;
+}
+
+/** Per-step cache epoch (`0` outside `withRulesCache`), incremented at each top-level exit. */
+export function activeRulesStepEpoch(): number {
+  return cacheDepth > 0 ? stepEpoch : 0;
 }
 
 /** Wraps function execution with an active rules cache for the duration. Nesting-safe. */
@@ -58,12 +209,486 @@ export function withRulesCache<T>(fn: () => T): T {
   } finally {
     cacheDepth--;
     if (cacheDepth === 0) {
-      cacheEpoch++;
-      for (let i = 0; i < unitCacheByOwner.length; i++) unitCacheByOwner[i]?.clear();
-      for (let i = 0; i < buildingCacheByOwner.length; i++) buildingCacheByOwner[i]?.clear();
-      for (let i = 0; i < attrCacheByOwner.length; i++) attrCacheByOwner[i]?.clear();
+      stepEpoch++;
+      lastCacheState = undefined;
+      lastStateCache = undefined;
     }
   }
+}
+
+function getStateRulesCache(state: GameState): StateRulesCache {
+  if (lastCacheState === state && lastStateCache !== undefined) return lastStateCache;
+  let cache = stateRulesCache.get(state);
+  if (cache === undefined) {
+    cache = { seats: [undefined, undefined, undefined, undefined, undefined, undefined] };
+    stateRulesCache.set(state, cache);
+  }
+  lastCacheState = state;
+  lastStateCache = cache;
+  return cache;
+}
+
+function populateSeatSnapshot(seat: SeatRulesCache, source: GameRules, researched: readonly string[]): void {
+  const len = researched.length;
+  const snap = seat.researchedSnap;
+  snap.length = len;
+  const uniqueKeys = seat.uniqueKeys;
+  const uAutoIds = seat.uAutoIds;
+  const techObjs = seat.techObjs;
+  const techEffectArrays = seat.techEffectArrays;
+  const techEffectLens = seat.techEffectLens;
+  uniqueKeys.length = 0;
+  uAutoIds.length = 0;
+  techObjs.length = 0;
+  techEffectArrays.length = 0;
+  techEffectLens.length = 0;
+  if (len === 0) return;
+  const seen = new Set<string>();
+  for (let i = 0; i < len; i++) {
+    const key = researched[i];
+    snap[i] = key;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const tech = technologyFor(source, key);
+    const effects = tech?.effects;
+    uniqueKeys.push(key);
+    uAutoIds.push(automaticNodeId(key));
+    techObjs.push(tech);
+    techEffectArrays.push(effects);
+    techEffectLens.push(effects ? effects.length : 0);
+  }
+}
+
+function syncSeatCache(state: GameState, owner: PlayerId): SeatRulesCache {
+  const stateCache = getStateRulesCache(state);
+  let seat = stateCache.seats[owner];
+  if (seat !== undefined
+    && seat.checkedEpoch === stepEpoch
+    && seat.playersObj === state.players
+    && seat.player === state.players[owner]
+    && seat.rootRules === state.rules) {
+    const player = seat.player;
+    const researched = player.researched;
+    const len = researched.length;
+    if (seat.civilization === player.civilization
+      && seat.age === player.age
+      && seat.researched === researched
+      && seat.len === len
+      && (len === 0 || seat.last === researched[len - 1])) {
+      return seat;
+    }
+  }
+
+  const player = playerFor(state, owner);
+  const source = rulesForPlayer(state, owner);
+  const researched = player.researched;
+  const len = researched.length;
+  const last = len > 0 ? researched[len - 1] : '';
+
+  if (seat !== undefined) {
+    if (seat.source === source && seat.researched === researched && seat.len === len && seat.last === last) {
+      let intact = true;
+      const snap = seat.researchedSnap;
+      for (let i = 0; i < len; i++) {
+        if (researched[i] !== snap[i]) { intact = false; break; }
+      }
+      if (intact) {
+        const uKeys = seat.uniqueKeys;
+        const uAutoIds = seat.uAutoIds;
+        const uObjs = seat.techObjs;
+        const uEffs = seat.techEffectArrays;
+        const uLens = seat.techEffectLens;
+        const directTechs = source.technologies;
+        const autoNodes = source.civilizationBonuses?.nodes;
+        for (let u = 0, uLen = uKeys.length; u < uLen; u++) {
+          const prevObj = uObjs[u];
+          const direct = directTechs[uKeys[u]];
+          const autoId = uAutoIds[u];
+          let tech: ResolvedTech;
+          if (direct !== undefined) {
+            tech = prevObj === undefined && autoId !== undefined ? technologyFor(source, uKeys[u]) : direct;
+          } else if (autoId !== undefined) {
+            tech = prevObj === undefined ? technologyFor(source, uKeys[u]) : autoNodes?.[autoId];
+          }
+          const effects = tech?.effects;
+          if (tech !== prevObj || effects !== uEffs[u] || (effects ? effects.length : 0) !== uLens[u]) {
+            intact = false;
+            break;
+          }
+        }
+      }
+      if (intact) {
+        seat.playersObj = state.players;
+        seat.player = player;
+        seat.rootRules = state.rules;
+        seat.civilization = player.civilization;
+        if (seat.age !== player.age) {
+          seat.age = player.age;
+          seat.buildings.clear();
+        }
+        seat.checkedEpoch = stepEpoch;
+        return seat;
+      }
+      // In-place researched edit or mutated tech effects with identical len/last:
+      // also invalidate derived cross-tick caches such as game.ts's researchedAttribute.
+      externalEpoch++;
+    }
+    seat.playersObj = state.players;
+    seat.player = player;
+    seat.rootRules = state.rules;
+    seat.civilization = player.civilization;
+    seat.source = source;
+    seat.age = player.age;
+    seat.researched = researched;
+    seat.len = len;
+    seat.last = last;
+    seat.checkedEpoch = stepEpoch;
+    seat.compiled = undefined;
+    seat.units.clear();
+    seat.buildings.clear();
+    seat.attrs.clear();
+    populateSeatSnapshot(seat, source, researched);
+    return seat;
+  }
+
+  seat = {
+    playersObj: state.players,
+    player,
+    rootRules: state.rules,
+    civilization: player.civilization,
+    source,
+    age: player.age,
+    researched,
+    len,
+    last,
+    checkedEpoch: stepEpoch,
+    researchedSnap: [],
+    uniqueKeys: [],
+    uAutoIds: [],
+    techObjs: [],
+    techEffectArrays: [],
+    techEffectLens: [],
+    compiled: undefined,
+    units: new Map(),
+    buildings: new Map(),
+    attrs: new Map(),
+  };
+  populateSeatSnapshot(seat, source, researched);
+  stateCache.seats[owner] = seat;
+  return seat;
+}
+
+function getCompiledSeatEffects(seat: SeatRulesCache): SeatCompiledEffects {
+  if (seat.compiled !== undefined) return seat.compiled;
+  const source = seat.source;
+  const uKeys = seat.uniqueKeys;
+  const uObjs = seat.techObjs;
+  const unitEffects = new Map<string, TechEffect[]>();
+  const buildingEffects = new Map<string, CompiledBuildingEffect[]>();
+  const attrEffects = new Map<string, TechEffect[]>();
+  const projectileFroms = new Set<string>();
+  const buildingProjectileFroms: { techId: number | undefined; from: string }[] = [];
+  const projectileReplacements = new Map<string, string>();
+  const projectileAttackEffects = new Map<string, TechEffect[]>();
+  let order = 0;
+
+  for (let u = 0, uLen = uKeys.length; u < uLen; u++) {
+    const key = uKeys[u];
+    const effects = uObjs[u]?.effects;
+    if (!effects || effects.length === 0) continue;
+    const directTech = source.technologies[key];
+    let techId: number | undefined;
+    if (directTech !== undefined) {
+      techId = directTech.techId;
+    } else {
+      const nodeId = automaticNodeId(key);
+      if (nodeId !== undefined) techId = Number(nodeId);
+    }
+    for (let j = 0, eLen = effects.length; j < eLen; j++) {
+      const effect = effects[j];
+      if (effect.resource !== undefined) {
+        let arr = attrEffects.get(effect.resource);
+        if (arr === undefined) { arr = []; attrEffects.set(effect.resource, arr); }
+        arr.push(effect);
+      }
+      if (effect.projectileFrom) {
+        projectileFroms.add(effect.projectileFrom);
+        buildingProjectileFroms.push({ techId, from: effect.projectileFrom });
+        if (effect.projectileTo && source.projectiles?.[effect.projectileTo]) {
+          projectileReplacements.set(effect.projectileFrom, effect.projectileTo);
+        }
+      }
+      const unitKey = effect.unit;
+      if (unitKey !== undefined) {
+        let uArr = unitEffects.get(unitKey);
+        if (uArr === undefined) { uArr = []; unitEffects.set(unitKey, uArr); }
+        uArr.push(effect);
+
+        let bArr = buildingEffects.get(unitKey);
+        if (bArr === undefined) { bArr = []; buildingEffects.set(unitKey, bArr); }
+        bArr.push({ techId, order: order++, effect });
+
+        if (effect.attribute === 'attack') {
+          let pArr = projectileAttackEffects.get(unitKey);
+          if (pArr === undefined) { pArr = []; projectileAttackEffects.set(unitKey, pArr); }
+          pArr.push(effect);
+        }
+      }
+    }
+  }
+
+  const compiled: SeatCompiledEffects = {
+    uniqueTechs: uObjs,
+    unitEffects,
+    buildingEffects,
+    attrEffects,
+    projectileFroms,
+    buildingProjectileFroms,
+    projectileReplacements,
+    projectileAttackEffects,
+  };
+  seat.compiled = compiled;
+  return compiled;
+}
+
+function writeUnitGuard(g: SharedUnitGuard, base: UnitRules): void {
+  const cost = base.cost;
+  g.hp = base.hp;
+  g.speed = base.speed;
+  g.lineOfSight = base.lineOfSight;
+  g.searchRadius = base.searchRadius;
+  g.range = base.range;
+  g.minRange = base.minRange;
+  g.attackReloadSeconds = base.attackReloadSeconds;
+  g.attackReleaseSeconds = base.attackReleaseSeconds;
+  g.secondAttackReleaseSeconds = base.secondAttackReleaseSeconds;
+  g.accuracyPercent = base.accuracyPercent;
+  g.blastRadius = base.blastRadius;
+  g.trainSeconds = base.trainSeconds;
+  g.trainedAt = base.trainedAt;
+  g.trainLocations = base.trainLocations;
+  g.garrisonFirepower = base.garrisonFirepower;
+  g.transportCapacity = base.transportCapacity;
+  g.infantryCapacity = base.infantryCapacity;
+  g.tradeRatePerSecond = base.tradeRatePerSecond;
+  g.gather = base.gather;
+  g.convert = base.convert;
+  g.heal = base.heal;
+  g.fireCharge = base.fireCharge;
+  g.alternateAttack = base.alternateAttack;
+  g.volley = base.volley;
+  g.unpacked = base.unpacked;
+  g.piercing = base.piercing;
+  g.projectileArt = base.projectileArt;
+  g.projectileSpeed = base.projectileSpeed;
+  g.interceptRadius = base.interceptRadius;
+  g.abilityFlags = base.abilityFlags;
+  g.conversionImmune = base.conversionImmune;
+  g.treeUnitId = base.treeUnitId;
+  g.datId = base.datId;
+  g.healingAura = base.healingAura;
+  g.killReward = base.killReward;
+  g.deathExplosion = base.deathExplosion;
+  g.armors = base.armors;
+  g.armorsLen = base.armors.length;
+  g.attacks = base.attacks;
+  g.attacksLen = base.attacks.length;
+  g.cost = cost;
+  g.food = cost.food;
+  g.wood = cost.wood;
+  g.gold = cost.gold;
+  g.stone = cost.stone;
+}
+
+function syncSharedUnitGuard(base: UnitRules): SharedUnitGuard {
+  let g = sharedUnitGuards.get(base);
+  if (g === undefined) {
+    g = {
+      verifiedEpoch: stepEpoch, gen: 1,
+      hp: 0, speed: 0, lineOfSight: 0, searchRadius: undefined, range: undefined, minRange: undefined,
+      attackReloadSeconds: 0, attackReleaseSeconds: undefined, secondAttackReleaseSeconds: undefined,
+      accuracyPercent: undefined, blastRadius: undefined, trainSeconds: 0, trainedAt: undefined,
+      trainLocations: undefined, garrisonFirepower: undefined, transportCapacity: undefined,
+      infantryCapacity: undefined, tradeRatePerSecond: undefined, gather: undefined, convert: undefined,
+      heal: undefined, fireCharge: undefined, alternateAttack: undefined, volley: undefined,
+      unpacked: undefined, piercing: undefined, projectileArt: undefined, projectileSpeed: undefined,
+      interceptRadius: undefined, abilityFlags: undefined, conversionImmune: undefined,
+      treeUnitId: undefined, datId: undefined, healingAura: undefined, killReward: undefined,
+      deathExplosion: undefined, armors: undefined, armorsLen: 0, attacks: undefined, attacksLen: 0,
+      cost: base.cost, food: 0, wood: 0, gold: 0, stone: 0,
+    };
+    writeUnitGuard(g, base);
+    sharedUnitGuards.set(base, g);
+    return g;
+  }
+  if (g.verifiedEpoch === stepEpoch) return g;
+  const cost = base.cost;
+  const unchanged = g.hp === base.hp
+    && g.speed === base.speed
+    && g.lineOfSight === base.lineOfSight
+    && g.searchRadius === base.searchRadius
+    && g.range === base.range
+    && g.minRange === base.minRange
+    && g.attackReloadSeconds === base.attackReloadSeconds
+    && g.attackReleaseSeconds === base.attackReleaseSeconds
+    && g.secondAttackReleaseSeconds === base.secondAttackReleaseSeconds
+    && g.accuracyPercent === base.accuracyPercent
+    && g.blastRadius === base.blastRadius
+    && g.trainSeconds === base.trainSeconds
+    && g.trainedAt === base.trainedAt
+    && g.trainLocations === base.trainLocations
+    && g.garrisonFirepower === base.garrisonFirepower
+    && g.transportCapacity === base.transportCapacity
+    && g.infantryCapacity === base.infantryCapacity
+    && g.tradeRatePerSecond === base.tradeRatePerSecond
+    && g.gather === base.gather
+    && g.convert === base.convert
+    && g.heal === base.heal
+    && g.fireCharge === base.fireCharge
+    && g.alternateAttack === base.alternateAttack
+    && g.volley === base.volley
+    && g.unpacked === base.unpacked
+    && g.piercing === base.piercing
+    && g.projectileArt === base.projectileArt
+    && g.projectileSpeed === base.projectileSpeed
+    && g.interceptRadius === base.interceptRadius
+    && g.abilityFlags === base.abilityFlags
+    && g.conversionImmune === base.conversionImmune
+    && g.treeUnitId === base.treeUnitId
+    && g.datId === base.datId
+    && g.healingAura === base.healingAura
+    && g.killReward === base.killReward
+    && g.deathExplosion === base.deathExplosion
+    && g.armors === base.armors
+    && g.armorsLen === base.armors.length
+    && g.attacks === base.attacks
+    && g.attacksLen === base.attacks.length
+    && g.cost === cost
+    && g.food === cost.food
+    && g.wood === cost.wood
+    && g.gold === cost.gold
+    && g.stone === cost.stone;
+  if (!unchanged) {
+    writeUnitGuard(g, base);
+    g.gen++;
+  }
+  g.verifiedEpoch = stepEpoch;
+  return g;
+}
+
+function writeBuildingGuard(g: SharedBuildingGuard, original: BuildingRules): void {
+  const cost = original.cost;
+  const atk = original.attack;
+  g.hp = original.hp;
+  g.lineOfSight = original.lineOfSight;
+  g.popSupport = original.popSupport;
+  g.persistentPopSupport = original.persistentPopSupport;
+  g.workRate = original.workRate;
+  g.buildSeconds = original.buildSeconds;
+  g.additionalAge = original.additionalAge;
+  g.conversionImmune = original.conversionImmune;
+  g.passable = original.passable;
+  g.passableForOwner = original.passableForOwner;
+  g.gateOpening = original.gateOpening;
+  g.farmAmount = original.farmAmount;
+  g.fishTrapAmount = original.fishTrapAmount;
+  g.healingAura = original.healingAura;
+  g.datId = original.datId;
+  g.ageStats = original.ageStats;
+  g.armors = original.armors;
+  g.armorsLen = original.armors.length;
+  g.garrison = original.garrison;
+  g.attack = atk;
+  g.atkRange = atk?.range;
+  g.atkMinRange = atk?.minRange;
+  g.atkReload = atk?.reloadSeconds;
+  g.atkAcc = atk?.accuracyPercent;
+  g.atkBlast = atk?.blastRadius;
+  g.atkArt = atk?.projectileArt;
+  g.atkSpeed = atk?.projectileSpeed;
+  g.atkAttacks = atk?.attacks;
+  g.atkAttacksLen = atk ? atk.attacks.length : 0;
+  g.cost = cost;
+  g.food = cost.food;
+  g.wood = cost.wood;
+  g.gold = cost.gold;
+  g.stone = cost.stone;
+}
+
+function syncSharedBuildingGuard(original: BuildingRules): SharedBuildingGuard {
+  let g = sharedBuildingGuards.get(original);
+  if (g === undefined) {
+    g = {
+      verifiedEpoch: stepEpoch, gen: 1,
+      hp: 0, lineOfSight: 0, popSupport: 0, persistentPopSupport: undefined, workRate: undefined,
+      buildSeconds: 0, additionalAge: undefined, conversionImmune: undefined, passable: undefined,
+      passableForOwner: undefined, gateOpening: undefined, farmAmount: undefined, fishTrapAmount: undefined,
+      healingAura: undefined, datId: undefined, ageStats: undefined, armors: undefined, armorsLen: 0,
+      garrison: undefined, attack: undefined, atkRange: undefined, atkMinRange: undefined,
+      atkReload: undefined, atkAcc: undefined, atkBlast: undefined, atkArt: undefined, atkSpeed: undefined,
+      atkAttacks: undefined, atkAttacksLen: 0, cost: original.cost, food: 0, wood: 0, gold: 0, stone: 0,
+    };
+    writeBuildingGuard(g, original);
+    sharedBuildingGuards.set(original, g);
+    return g;
+  }
+  if (g.verifiedEpoch === stepEpoch) return g;
+  const cost = original.cost;
+  const atk = original.attack;
+  const unchanged = g.hp === original.hp
+    && g.lineOfSight === original.lineOfSight
+    && g.popSupport === original.popSupport
+    && g.persistentPopSupport === original.persistentPopSupport
+    && g.workRate === original.workRate
+    && g.buildSeconds === original.buildSeconds
+    && g.additionalAge === original.additionalAge
+    && g.conversionImmune === original.conversionImmune
+    && g.passable === original.passable
+    && g.passableForOwner === original.passableForOwner
+    && g.gateOpening === original.gateOpening
+    && g.farmAmount === original.farmAmount
+    && g.fishTrapAmount === original.fishTrapAmount
+    && g.healingAura === original.healingAura
+    && g.datId === original.datId
+    && g.ageStats === original.ageStats
+    && g.armors === original.armors
+    && g.armorsLen === original.armors.length
+    && g.garrison === original.garrison
+    && g.attack === atk
+    && (atk === undefined || (
+      g.atkRange === atk.range
+      && g.atkMinRange === atk.minRange
+      && g.atkReload === atk.reloadSeconds
+      && g.atkAcc === atk.accuracyPercent
+      && g.atkBlast === atk.blastRadius
+      && g.atkArt === atk.projectileArt
+      && g.atkSpeed === atk.projectileSpeed
+      && g.atkAttacks === atk.attacks
+      && g.atkAttacksLen === atk.attacks.length
+    ))
+    && g.cost === cost
+    && g.food === cost.food
+    && g.wood === cost.wood
+    && g.gold === cost.gold
+    && g.stone === cost.stone;
+  if (!unchanged) {
+    writeBuildingGuard(g, original);
+    g.gen++;
+  }
+  g.verifiedEpoch = stepEpoch;
+  return g;
+}
+
+function basePlayerAttribute(rules: GameRules, name: string): number | undefined {
+  const attributes = rules.playerAttributes;
+  if (attributes && Object.hasOwn(attributes, name)) {
+    const v = attributes[name];
+    if (v !== undefined) return v;
+  }
+  if (name === 'farmFoodAmount') return rules.buildings.farm.farmAmount;
+  if (name === 'unitRepairCost') return rules.repairCostFraction.unit;
+  if (name === 'buildingRepairCost') return rules.repairCostFraction.building;
+  return undefined;
 }
 
 /** Shared by the build menu, placement preview and public build command. */
@@ -95,23 +720,65 @@ export function combine(operation: TechEffect['operation'], current: number, amo
 export function playerAttributeFor(
   state: GameState, owner: Entity['owner'], name: string,
 ): number | undefined {
+  if (owner === 0) return basePlayerAttribute(state.rules, name);
+  if (cacheDepth > 0) {
+    const seat = syncSeatCache(state, owner as PlayerId);
+    const rules = seat.source;
+    const baseVal = basePlayerAttribute(rules, name);
+    if (baseVal === undefined || seat.len === 0) return baseVal;
+    const hit = seat.attrs.get(name);
+    if (hit !== undefined) {
+      if (hit.verifiedEpoch === stepEpoch) return hit.value;
+      let valid = hit.baseVal === baseVal;
+      if (valid && hit.depNames !== undefined && hit.depBaseVals !== undefined) {
+        for (let i = 0; i < hit.depNames.length; i++) {
+          if (basePlayerAttribute(rules, hit.depNames[i]) !== hit.depBaseVals[i]) {
+            valid = false;
+            break;
+          }
+        }
+      }
+      if (valid) {
+        hit.verifiedEpoch = stepEpoch;
+        return hit.value;
+      }
+    }
+    const compiled = getCompiledSeatEffects(seat);
+    const effects = compiled.attrEffects.get(name);
+    let value = baseVal;
+    let reapplied = 1;
+    let multiplierResources: Set<string> | undefined;
+    if (effects !== undefined) {
+      for (let j = 0, eLen = effects.length; j < eLen; j++) {
+        const effect = effects[j];
+        if (effect.reapplyMultiplierFrom) {
+          if (!multiplierResources) multiplierResources = new Set();
+          multiplierResources.add(effect.reapplyMultiplierFrom);
+        } else if (effect.reapplyMultiplier) reapplied *= effect.amount;
+        else value = combine(effect.operation, value, effect.amount);
+      }
+    }
+    let depNames: string[] | undefined;
+    let depBaseVals: (number | undefined)[] | undefined;
+    if (multiplierResources) {
+      depNames = [];
+      depBaseVals = [];
+      for (const resource of multiplierResources) {
+        depNames.push(resource);
+        depBaseVals.push(basePlayerAttribute(rules, resource));
+        reapplied *= playerAttributeFor(state, owner, resource) ?? 1;
+      }
+    }
+    const result = value * reapplied;
+    seat.attrs.set(name, { baseVal, depNames, depBaseVals, verifiedEpoch: stepEpoch, value: result });
+    return result;
+  }
+
   const rules = rulesForPlayer(state, owner);
-  const legacy = name === 'farmFoodAmount' ? rules.buildings.farm.farmAmount
-    : name === 'unitRepairCost' ? rules.repairCostFraction.unit
-      : name === 'buildingRepairCost' ? rules.repairCostFraction.building : undefined;
-  const attributes = rules.playerAttributes;
-  let value = (attributes && Object.hasOwn(attributes, name) ? attributes[name] : undefined) ?? legacy;
-  if (value === undefined || owner === 0) return value;
+  let value = basePlayerAttribute(rules, name);
+  if (value === undefined) return value;
   const researched = playerFor(state, owner as PlayerId).researched;
   if (!researched.length) return value;
-  const lastTech = researched[researched.length - 1] ?? '';
-  if (cacheDepth > 0) {
-    const slot = attrCacheByOwner[owner];
-    const hit = slot?.get(name);
-    if (hit && hit.len === researched.length && hit.last === lastTech && hit.researched === researched && hit.source === rules) {
-      return hit.value;
-    }
-  }
   let reapplied = 1;
   let multiplierResources: Set<string> | undefined;
   for (let i = 0, rLen = researched.length; i < rLen; i++) {
@@ -132,18 +799,22 @@ export function playerAttributeFor(
   if (multiplierResources) {
     for (const resource of multiplierResources) reapplied *= playerAttributeFor(state, owner, resource) ?? 1;
   }
-  const result = value * reapplied;
-  if (cacheDepth > 0) {
-    let slot = attrCacheByOwner[owner];
-    if (!slot) { slot = new Map(); attrCacheByOwner[owner] = slot; }
-    slot.set(name, { len: researched.length, last: lastTech, researched, source: rules, value: result });
-  }
-  return result;
+  return value * reapplied;
 }
 
 export function populationLimitFor(state: GameState, owner: PlayerId): number {
   return (state.populationLimit ?? rulesForPlayer(state, owner).populationLimit ?? Infinity)
     + (playerAttributeFor(state, owner, 'unitLimit') ?? 0);
+}
+
+function makeUnpackedView(rules: UnitRules): UnitRules {
+  const unpacked = rules.unpacked!;
+  return {
+    ...rules,
+    lineOfSight: unpacked.lineOfSight ?? rules.lineOfSight,
+    searchRadius: unpacked.searchRadius ?? rules.searchRadius,
+    armors: unpacked.armors ?? rules.armors,
+  };
 }
 
 /** Existing units may carry a conversion snapshot; creation/availability uses
@@ -152,13 +823,28 @@ export function populationLimitFor(state: GameState, owner: PlayerId): number {
 export function unitRulesForEntity(state: GameState, entity: Entity): UnitRules;
 export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<UnitRules>;
 export function unitRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<UnitRules> {
-  if (entity.convertedRules && entity.owner !== 0) seatValue(state.players, entity.owner);
-  const rules = entity.convertedRules ?? unitRulesFor(state as GameState, entity.owner, entity.kind as UnitKind);
-  return entity.unpacked && rules.unpacked ? { ...rules,
-    lineOfSight: rules.unpacked.lineOfSight ?? rules.lineOfSight,
-    searchRadius: rules.unpacked.searchRadius ?? rules.searchRadius,
-    armors: rules.unpacked.armors ?? rules.armors,
-  } : rules;
+  if (entity.convertedRules) {
+    if (entity.owner !== 0) seatValue(state.players, entity.owner);
+    const cr = entity.convertedRules as UnitRules;
+    return entity.unpacked && cr.unpacked ? makeUnpackedView(cr) : cr;
+  }
+  if (entity.owner === 0) {
+    const base = (state as GameState).rules.units[entity.kind as UnitKind];
+    return entity.unpacked && base.unpacked ? makeUnpackedView(base) : base;
+  }
+  if (cacheDepth > 0) {
+    const entry = unitRulesEntryCached(state as GameState, entity.owner as PlayerId, entity.kind as UnitKind);
+    if (entry === undefined) {
+      const base = syncSeatCache(state as GameState, entity.owner as PlayerId).source.units[entity.kind as UnitKind];
+      return entity.unpacked && base.unpacked ? makeUnpackedView(base) : base;
+    }
+    if (entity.unpacked && entry.rules.unpacked) {
+      return entry.unpackedRules ?? (entry.unpackedRules = makeUnpackedView(entry.rules));
+    }
+    return entry.rules;
+  }
+  const rules = unitRulesFor(state as GameState, entity.owner, entity.kind as UnitKind);
+  return entity.unpacked && rules.unpacked ? makeUnpackedView(rules) : rules;
 }
 
 /** Capture before changing ownership. A second conversion keeps the first
@@ -198,23 +884,198 @@ export function inheritConvertedUnit(state: GameState, entity: Entity, owner: Pl
   entity.owner = owner;
 }
 
+function applyUnpackedUnitEffect(rules: UnitRules, effect: TechEffect): UnitRules {
+  if (effect.attribute === 'workRate') {
+    // This pair's work-rate modifier is an inverse packing clock.
+    const before = rules.unpacked!.workRate ?? 1;
+    const rate = combine(effect.operation, before, effect.amount);
+    return {
+      ...rules,
+      unpacked: {
+        ...rules.unpacked!,
+        workRate: rate,
+        seconds: rules.unpacked!.seconds * before / Math.max(Number.EPSILON, rate),
+      },
+    };
+  }
+  const deployed: UnitRules = {
+    ...rules,
+    ...rules.unpacked!,
+    armors: (rules.unpacked!.armors ?? rules.armors).map(a => ({ ...a })),
+    attacks: rules.unpacked!.attacks.map(a => ({ ...a })),
+  };
+  applyEffect(deployed, effect);
+  return {
+    ...rules,
+    unpacked: {
+      ...rules.unpacked!,
+      attacks: deployed.attacks,
+      armors: deployed.armors,
+      range: deployed.range!,
+      minRange: deployed.minRange!,
+      attackReloadSeconds: deployed.attackReloadSeconds,
+      lineOfSight: deployed.lineOfSight,
+      searchRadius: deployed.searchRadius,
+      accuracyPercent: deployed.accuracyPercent,
+      blastRadius: deployed.blastRadius,
+    },
+  };
+}
+
+function applyPiercingUnitEffect(rules: UnitRules, base: UnitRules, effect: TechEffect): UnitRules {
+  const attacks = (rules.piercing ?? base.piercing!).attacks.map(a => ({ ...a }));
+  const entry = attacks.find(a => a.class === effect.armorClass);
+  if (entry) entry.amount = combine(effect.operation, entry.amount, effect.amount);
+  else attacks.push({ class: effect.armorClass ?? 0, amount: combine(effect.operation, 0, effect.amount) });
+  return { ...rules, piercing: { ...base.piercing!, attacks } };
+}
+
+function finalizeUnitRules(
+  state: GameState,
+  owner: PlayerId,
+  source: GameRules,
+  base: UnitRules,
+  rules: UnitRules,
+  replacesPrimaryProjectile: boolean,
+  researched: readonly string[],
+  compiled: SeatCompiledEffects | undefined,
+): UnitRules {
+  if (rules.cost !== base.cost) roundCost(rules);
+  if (replacesPrimaryProjectile && rules.projectileArt && source.projectiles?.[rules.projectileArt]) {
+    const projectile = compiled !== undefined
+      ? projectileRulesCompiled(source, compiled, source.projectiles[rules.projectileArt])
+      : projectileRulesFor(source, researched, source.projectiles[rules.projectileArt]);
+    if (projectile.key !== rules.projectileArt) {
+      rules = {
+        ...rules,
+        projectileArt: projectile.key,
+        projectileSpeed: projectile.speed,
+        interceptRadius: projectile.interceptRadius,
+        piercing: projectile.piercing,
+      };
+    }
+  }
+  if (rules.volley?.secondary) {
+    const secondary = compiled !== undefined
+      ? projectileRulesCompiled(source, compiled, rules.volley.secondary)
+      : projectileRulesFor(source, researched, rules.volley.secondary);
+    rules = { ...rules, volley: { ...rules.volley, secondary } };
+  }
+  if (rules.alternateAttack) {
+    const projectile = compiled !== undefined
+      ? projectileRulesCompiled(source, compiled, rules.alternateAttack.projectile)
+      : projectileRulesFor(source, researched, rules.alternateAttack.projectile);
+    rules = { ...rules, alternateAttack: { ...rules.alternateAttack, projectile } };
+  }
+  const healRange = rules.heal ? playerAttributeFor(state, owner, 'healRange') : undefined;
+  if (rules.heal && healRange !== undefined && healRange > 0) rules = { ...rules, heal: { ...rules.heal, range: healRange } };
+  const healRate = rules.heal ? playerAttributeFor(state, owner, 'healRateModifer') : undefined;
+  // DAT resource89=0 is the default sentinel; Byzantine team400 sets2,
+  // corroborated by the owned +100% healing description (120156).
+  if (rules.heal && healRate !== undefined && healRate > 0) {
+    rules = { ...rules, heal: { ...rules.heal, hitPointsPerSecond: rules.heal.hitPointsPerSecond * healRate } };
+  }
+  return rules;
+}
+
+function unitRulesEntryCached(state: GameState, owner: PlayerId, kind: UnitKind): CachedUnitRulesEntry | undefined {
+  const seat = syncSeatCache(state, owner);
+  if (seat.len === 0) return undefined;
+  const source = seat.source;
+  const base = source.units[kind];
+  const existing = seat.units.get(kind);
+  if (existing !== undefined) {
+    if (existing.verifiedEpoch === stepEpoch) return existing;
+    if (existing.baseRef === base) {
+      const g = syncSharedUnitGuard(base);
+      if (g === existing.guard && g.gen === existing.guardGen
+        && (!existing.hasHeal
+          || (source.playerAttributes?.healRange === existing.healRange
+            && source.playerAttributes?.healRateModifer === existing.healRate))) {
+        existing.verifiedEpoch = stepEpoch;
+        return existing;
+      }
+    }
+  }
+
+  const compiled = getCompiledSeatEffects(seat);
+  let rules = base;
+  let replacesPrimaryProjectile = false;
+
+  if (!base.unpacked && !base.piercing) {
+    if (base.projectileArt && compiled.projectileFroms.has(base.projectileArt)) {
+      replacesPrimaryProjectile = true;
+    }
+    const effects = compiled.unitEffects.get(kind);
+    if (effects !== undefined && effects.length > 0) {
+      rules = {
+        ...rules,
+        armors: base.armors.map(a => ({ ...a })),
+        attacks: base.attacks.map(a => ({ ...a })),
+      };
+      for (let j = 0, eLen = effects.length; j < eLen; j++) {
+        applyEffect(rules, effects[j]);
+      }
+    }
+  } else {
+    const uTechs = compiled.uniqueTechs;
+    for (let u = 0, uLen = uTechs.length; u < uLen; u++) {
+      const effects = uTechs[u]?.effects;
+      if (!effects) continue;
+      for (let j = 0, eLen = effects.length; j < eLen; j++) {
+        const effect = effects[j];
+        if (effect.projectileFrom && effect.projectileFrom === base.projectileArt) replacesPrimaryProjectile = true;
+        if (rules.unpacked?.unit && effect.unit === rules.unpacked.unit) {
+          rules = applyUnpackedUnitEffect(rules, effect);
+          continue;
+        }
+        if (base.piercing && effect.unit === base.piercing.unit && effect.attribute === 'attack') {
+          rules = applyPiercingUnitEffect(rules, base, effect);
+          continue;
+        }
+        if (effect.unit !== kind) continue;
+        if (rules.attacks === base.attacks) {
+          rules = {
+            ...rules,
+            armors: base.armors.map(a => ({ ...a })),
+            attacks: base.attacks.map(a => ({ ...a })),
+          };
+        }
+        applyEffect(rules, effect);
+      }
+    }
+  }
+
+  rules = finalizeUnitRules(state, owner, source, base, rules, replacesPrimaryProjectile, seat.researched, compiled);
+  const guard = syncSharedUnitGuard(base);
+  const hasHeal = base.heal !== undefined;
+  const entry: CachedUnitRulesEntry = {
+    baseRef: base,
+    guard,
+    guardGen: guard.gen,
+    hasHeal,
+    healRange: hasHeal ? source.playerAttributes?.healRange : undefined,
+    healRate: hasHeal ? source.playerAttributes?.healRateModifer : undefined,
+    verifiedEpoch: stepEpoch,
+    rules,
+  };
+  seat.units.set(kind, entry);
+  return entry;
+}
+
 /** What a player has researched, applied to one unit kind's rules. */
 export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: UnitKind): UnitRules {
+  if (owner === 0) return state.rules.units[kind];
+  if (cacheDepth > 0) {
+    const entry = unitRulesEntryCached(state, owner as PlayerId, kind);
+    return entry !== undefined ? entry.rules : syncSeatCache(state, owner as PlayerId).source.units[kind];
+  }
+
   const source = rulesForPlayer(state, owner);
   const base = source.units[kind];
-  if (owner === 0) return base;
   const player = playerFor(state, owner as PlayerId);
   const researched = player.researched;
   if (!researched.length) return base;
-
-  const lastTech = researched[researched.length - 1] ?? '';
-  if (cacheDepth > 0) {
-    const slot = unitCacheByOwner[owner];
-    const entry = slot?.get(kind);
-    if (entry && entry.age === player.age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
-      return entry.rules;
-    }
-  }
 
   let rules = base;
   let replacesPrimaryProjectile = false;
@@ -224,33 +1085,11 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
     for (const effect of technologyFor(source, key)?.effects ?? []) {
       if (effect.projectileFrom && effect.projectileFrom === base.projectileArt) replacesPrimaryProjectile = true;
       if (rules.unpacked?.unit && effect.unit === rules.unpacked.unit) {
-        if (effect.attribute === 'workRate') {
-          // This pair's work-rate modifier is an inverse packing clock.
-          const before = rules.unpacked.workRate ?? 1;
-          const rate = combine(effect.operation, before, effect.amount);
-          rules = { ...rules, unpacked: { ...rules.unpacked, workRate: rate,
-            seconds: rules.unpacked.seconds * before / Math.max(Number.EPSILON, rate) } };
-          continue;
-        }
-        const deployed: UnitRules = { ...rules, ...rules.unpacked,
-          armors: (rules.unpacked.armors ?? rules.armors).map(a => ({ ...a })),
-          attacks: rules.unpacked.attacks.map(a => ({ ...a })),
-        };
-        applyEffect(deployed, effect);
-        rules = { ...rules, unpacked: { ...rules.unpacked,
-          attacks: deployed.attacks, armors: deployed.armors, range: deployed.range!,
-          minRange: deployed.minRange!, attackReloadSeconds: deployed.attackReloadSeconds,
-          lineOfSight: deployed.lineOfSight, searchRadius: deployed.searchRadius,
-          accuracyPercent: deployed.accuracyPercent, blastRadius: deployed.blastRadius,
-        } };
+        rules = applyUnpackedUnitEffect(rules, effect);
         continue;
       }
       if (base.piercing && effect.unit === base.piercing.unit && effect.attribute === 'attack') {
-        const attacks = (rules.piercing ?? base.piercing).attacks.map(a => ({ ...a }));
-        const entry = attacks.find(a => a.class === effect.armorClass);
-        if (entry) entry.amount = combine(effect.operation, entry.amount, effect.amount);
-        else attacks.push({ class: effect.armorClass ?? 0, amount: combine(effect.operation, 0, effect.amount) });
-        rules = { ...rules, piercing: { ...base.piercing, attacks } };
+        rules = applyPiercingUnitEffect(rules, base, effect);
         continue;
       }
       if (effect.unit !== kind) continue;
@@ -264,33 +1103,38 @@ export function unitRulesFor(state: GameState, owner: Entity['owner'], kind: Uni
       applyEffect(rules, effect);
     }
   }
-  if (rules.cost !== base.cost) roundCost(rules);
-  if (replacesPrimaryProjectile && rules.projectileArt && source.projectiles?.[rules.projectileArt]) {
-    const projectile = projectileRulesFor(source, researched, source.projectiles[rules.projectileArt]);
-    if (projectile.key !== rules.projectileArt) rules = { ...rules, projectileArt: projectile.key, projectileSpeed: projectile.speed,
-      interceptRadius: projectile.interceptRadius, piercing: projectile.piercing };
-  }
-  if (rules.volley?.secondary) rules = { ...rules, volley: { ...rules.volley, secondary: projectileRulesFor(source, researched, rules.volley.secondary) } };
-  if (rules.alternateAttack) rules = { ...rules, alternateAttack: { ...rules.alternateAttack,
-    projectile: projectileRulesFor(source, researched, rules.alternateAttack.projectile) } };
-  const healRange = rules.heal ? playerAttributeFor(state, owner, 'healRange') : undefined;
-  if (rules.heal && healRange !== undefined && healRange > 0) rules = { ...rules, heal: { ...rules.heal, range: healRange } };
-  const healRate = rules.heal ? playerAttributeFor(state, owner, 'healRateModifer') : undefined;
-  // DAT resource89=0 is the default sentinel; Byzantine team400 sets2,
-  // corroborated by the owned +100% healing description (120156).
-  if (rules.heal && healRate !== undefined && healRate > 0) rules = { ...rules,
-    heal: { ...rules.heal, hitPointsPerSecond: rules.heal.hitPointsPerSecond * healRate } };
-
-  if (cacheDepth > 0) {
-    let slot = unitCacheByOwner[owner];
-    if (!slot) { slot = new Map(); unitCacheByOwner[owner] = slot; }
-    slot.set(kind, { age: player.age, len: researched.length, last: lastTech, researched, source, rules });
-  }
-  return rules;
+  return finalizeUnitRules(state, owner as PlayerId, source, base, rules, replacesPrimaryProjectile, researched, undefined);
 }
 
 /** Projectile research has its own target IDs, including Rocketry's art swap. */
-function projectileRulesFor(source: GameRules, researched: string[], original: ProjectileRules): ProjectileRules {
+function projectileRulesCompiled(
+  source: GameRules,
+  compiled: SeatCompiledEffects,
+  original: ProjectileRules,
+): ProjectileRules {
+  let base = original;
+  const replacements = compiled.projectileReplacements;
+  if (replacements.size > 0 && replacements.has(base.key)) {
+    const seen = new Set<string>();
+    while (replacements.has(base.key) && !seen.has(base.key)) {
+      seen.add(base.key);
+      base = source.projectiles![replacements.get(base.key)!];
+    }
+  }
+  const attacks = base.attacks.map(a => ({ ...a }));
+  const effects = compiled.projectileAttackEffects.get(base.key);
+  if (effects !== undefined) {
+    for (let j = 0, eLen = effects.length; j < eLen; j++) {
+      const e = effects[j];
+      const entry = attacks.find(a => a.class === e.armorClass);
+      if (entry) entry.amount = combine(e.operation, entry.amount, e.amount);
+      else attacks.push({ class: e.armorClass ?? 0, amount: combine(e.operation, 0, e.amount) });
+    }
+  }
+  return { ...base, attacks, ...(base.piercing ? { piercing: { ...base.piercing, attacks } } : {}) };
+}
+
+function projectileRulesFor(source: GameRules, researched: readonly string[], original: ProjectileRules): ProjectileRules {
   let base = original;
   const replacements = new Map<string, string>();
   for (let i = 0; i < researched.length; i++) {
@@ -406,6 +1250,16 @@ function applyEffect(rules: UnitRules, effect: TechEffect): void {
   }
 }
 
+function applyBuildingArrowEffect(rules: BuildingRules, effect: TechEffect): BuildingRules {
+  const volley = rules.garrison?.volley;
+  if (!volley) return rules;
+  const attacks = (volley.arrowAttacks ?? []).map(a => ({ ...a }));
+  const entry = attacks.find(a => a.class === effect.armorClass);
+  if (entry) entry.amount = combine(effect.operation, entry.amount, effect.amount);
+  else attacks.push({ class: effect.armorClass ?? 0, amount: combine(effect.operation, 0, effect.amount) });
+  return { ...rules, garrison: { ...rules.garrison!, volley: { ...volley, arrowAttacks: attacks } } };
+}
+
 /**
  * A building's rules under what its owner has researched. The Castle Age gives
  * a watch tower a fifth more hit points, Arrowslits gives it another arrow,
@@ -416,21 +1270,126 @@ function applyEffect(rules: UnitRules, effect: TechEffect): void {
 export function buildingRulesFor(
   state: GameState, owner: Entity['owner'], kind: BuildingKind,
 ): BuildingRules {
+  if (owner === 0) return state.rules.buildings[kind];
+
+  if (cacheDepth > 0) {
+    const seat = syncSeatCache(state, owner as PlayerId);
+    const source = seat.source;
+    const original = source.buildings[kind];
+    const existing = seat.buildings.get(kind);
+    if (existing !== undefined) {
+      if (existing.verifiedEpoch === stepEpoch) return existing.rules;
+      if (existing.baseRef === original) {
+        const g = syncSharedBuildingGuard(original);
+        if (g === existing.guard && g.gen === existing.guardGen) {
+          existing.verifiedEpoch = stepEpoch;
+          return existing.rules;
+        }
+      }
+    }
+
+    const age = seat.age;
+    const ageStats = original.ageStats;
+    const variant = ageStats
+      ? (age >= 3 && ageStats.imperial ? 'imperial'
+        : age >= 2 && ageStats.castle ? 'castle'
+          : age >= 1 && ageStats.feudal ? 'feudal' : undefined)
+      : undefined;
+    const base = variant ? { ...original, ...ageStats![variant], datId: original.datId } : original;
+    if (seat.len === 0) {
+      const guard = syncSharedBuildingGuard(original);
+      seat.buildings.set(kind, {
+        baseRef: original,
+        guard,
+        guardGen: guard.gen,
+        verifiedEpoch: stepEpoch,
+        rules: base,
+      });
+      return base;
+    }
+
+    const compiled = getCompiledSeatEffects(seat);
+    const includedTechs = variant ? ageStats![variant].includedTechs : undefined;
+    let rules = base;
+
+    const kindList = compiled.buildingEffects.get(kind);
+    const arrowUnitId = base.garrison?.volley?.arrowUnitId;
+    const arrowList = arrowUnitId !== undefined
+      ? compiled.buildingEffects.get(`dat-projectile-${arrowUnitId}`)
+      : undefined;
+
+    const applyCompiledItem = (item: CompiledBuildingEffect, isArrow: boolean) => {
+      if (includedTechs !== undefined && item.techId !== undefined && includedTechs.includes(item.techId)) return;
+      const effect = item.effect;
+      if (isArrow) {
+        if (effect.attribute === 'attack') rules = applyBuildingArrowEffect(rules, effect);
+        return;
+      }
+      if (rules.armors === base.armors) {
+        rules = {
+          ...rules,
+          armors: base.armors.map(a => ({ ...a })),
+          ...(base.attack ? { attack: { ...base.attack, attacks: base.attack.attacks.map(a => ({ ...a })) } } : {}),
+        };
+      }
+      applyBuildingEffect(rules, effect);
+    };
+
+    if (kindList !== undefined && arrowList !== undefined) {
+      let ki = 0, ai = 0;
+      const kLen = kindList.length, aLen = arrowList.length;
+      while (ki < kLen && ai < aLen) {
+        if (kindList[ki].order < arrowList[ai].order) applyCompiledItem(kindList[ki++], false);
+        else applyCompiledItem(arrowList[ai++], true);
+      }
+      while (ki < kLen) applyCompiledItem(kindList[ki++], false);
+      while (ai < aLen) applyCompiledItem(arrowList[ai++], true);
+    } else if (kindList !== undefined) {
+      for (let ki = 0, kLen = kindList.length; ki < kLen; ki++) applyCompiledItem(kindList[ki], false);
+    } else if (arrowList !== undefined) {
+      for (let ai = 0, aLen = arrowList.length; ai < aLen; ai++) applyCompiledItem(arrowList[ai], true);
+    }
+
+    if (rules.cost !== base.cost) roundCost(rules);
+    const baseArt = base.attack?.projectileArt;
+    let replacesProjectile = false;
+    if (baseArt !== undefined) {
+      const froms = compiled.buildingProjectileFroms;
+      for (let fi = 0, fLen = froms.length; fi < fLen; fi++) {
+        const item = froms[fi];
+        if (item.from !== baseArt) continue;
+        if (includedTechs !== undefined && item.techId !== undefined && includedTechs.includes(item.techId)) continue;
+        replacesProjectile = true;
+        break;
+      }
+    }
+    const art = rules.attack?.projectileArt;
+    if (replacesProjectile && art && source.projectiles?.[art]) {
+      const projectile = projectileRulesCompiled(source, compiled, source.projectiles[art]);
+      if (projectile.key !== art) {
+        rules = {
+          ...rules,
+          attack: { ...rules.attack!, projectileArt: projectile.key, projectileSpeed: projectile.speed },
+        };
+      }
+    }
+
+    const guard = syncSharedBuildingGuard(original);
+    seat.buildings.set(kind, {
+      baseRef: original,
+      guard,
+      guardGen: guard.gen,
+      verifiedEpoch: stepEpoch,
+      rules,
+    });
+    return rules;
+  }
+
   const source = rulesForPlayer(state, owner);
   const original = source.buildings[kind];
-  if (owner === 0) return original;
   const player = playerFor(state, owner as PlayerId);
   const age = player.age;
   const researched = player.researched;
-  const lastTech = researched.length ? researched[researched.length - 1] : '';
-  // Check cache BEFORE allocating ageStats variant clones (#423).
-  if (cacheDepth > 0) {
-    const slot = buildingCacheByOwner[owner];
-    const entry = slot?.get(kind);
-    if (entry && entry.age === age && entry.len === researched.length && entry.last === lastTech && entry.researched === researched && entry.source === source) {
-      return entry.rules;
-    }
-  }
   const ageStats = original.ageStats;
   const variant = ageStats
     ? (age >= 3 && ageStats.imperial ? 'imperial'
@@ -438,32 +1397,22 @@ export function buildingRulesFor(
         : age >= 1 && ageStats.feudal ? 'feudal' : undefined)
     : undefined;
   const base = variant ? { ...original, ...ageStats![variant], datId: original.datId } : original;
-  if (!researched.length) {
-    if (cacheDepth > 0) {
-      let slot = buildingCacheByOwner[owner];
-      if (!slot) { slot = new Map(); buildingCacheByOwner[owner] = slot; }
-      slot.set(kind, { age, len: 0, last: '', researched, source, rules: base });
-    }
-    return base;
-  }
+  if (!researched.length) return base;
 
   let rules = base;
   let replacesProjectile = false;
   for (let i = 0; i < researched.length; i++) {
     const key = researched[i];
     if (researched.indexOf(key) !== i) continue;
-    const techId = source.technologies[key]?.techId ?? (key.startsWith('automatic-') ? Number(key.slice(10)) : undefined);
+    const nodeId = automaticNodeId(key);
+    const techId = source.technologies[key]?.techId ?? (nodeId !== undefined ? Number(nodeId) : undefined);
     if (variant && techId !== undefined && original.ageStats![variant].includedTechs?.includes(techId)) continue;
     for (const effect of technologyFor(source, key)?.effects ?? []) {
       const volley = rules.garrison?.volley;
       if (effect.projectileFrom && effect.projectileFrom === base.attack?.projectileArt) replacesProjectile = true;
       if (volley?.arrowUnitId !== undefined && effect.unit === `dat-projectile-${volley.arrowUnitId}`
         && effect.attribute === 'attack') {
-        const attacks = (volley.arrowAttacks ?? []).map(a => ({ ...a }));
-        const entry = attacks.find(a => a.class === effect.armorClass);
-        if (entry) entry.amount = combine(effect.operation, entry.amount, effect.amount);
-        else attacks.push({ class: effect.armorClass ?? 0, amount: combine(effect.operation, 0, effect.amount) });
-        rules = { ...rules, garrison: { ...rules.garrison!, volley: { ...volley, arrowAttacks: attacks } } };
+        rules = applyBuildingArrowEffect(rules, effect);
         continue;
       }
       if (effect.unit !== kind) continue;
@@ -484,20 +1433,17 @@ export function buildingRulesFor(
     if (projectile.key !== art) rules = { ...rules, attack: { ...rules.attack!,
       projectileArt: projectile.key, projectileSpeed: projectile.speed } };
   }
-
-  if (cacheDepth > 0) {
-    let slot = buildingCacheByOwner[owner];
-    if (!slot) { slot = new Map(); buildingCacheByOwner[owner] = slot; }
-    slot.set(kind, { age, len: researched.length, last: lastTech, researched, source, rules });
-  }
   return rules;
 }
 
 export function buildingRulesForEntity(state: GameState, entity: Entity): BuildingRules;
 export function buildingRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<BuildingRules>;
 export function buildingRulesForEntity(state: ReadonlyGameState, entity: DeepReadonly<Entity>): DeepReadonly<BuildingRules> {
-  if (entity.convertedBuildingRules && entity.owner !== 0) seatValue(state.players, entity.owner);
-  return entity.convertedBuildingRules ?? buildingRulesFor(state as GameState, entity.owner, entity.kind as BuildingKind);
+  if (entity.convertedBuildingRules) {
+    if (entity.owner !== 0) seatValue(state.players, entity.owner);
+    return entity.convertedBuildingRules;
+  }
+  return buildingRulesFor(state as GameState, entity.owner, entity.kind as BuildingKind);
 }
 
 function roundCost(rules: Pick<UnitRules, 'cost'>): void {

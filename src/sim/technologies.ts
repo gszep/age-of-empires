@@ -6,6 +6,19 @@ import { hostileTarget, seatValue, playerFor } from './army-teams';
 
 /** Disabled automatic technologies. Legacy imports lost these live relic-count prerequisites. */
 const DISABLED = new Set(['automatic-699', 'automatic-700', 'automatic-701', 'automatic-702']);
+const AUTO_PREFIX = 'automatic-';
+const autoNodeIdCache = new Map<string, string>();
+
+/** Extract the numeric suffix of an `automatic-<id>` key without allocating on repeat lookups. */
+export function automaticNodeId(key: string): string | undefined {
+  if (key.length <= 10 || key.charCodeAt(0) !== 97 || !key.startsWith(AUTO_PREFIX)) return undefined;
+  let id = autoNodeIdCache.get(key);
+  if (id === undefined) {
+    id = key.slice(10);
+    autoNodeIdCache.set(key, id);
+  }
+  return id;
+}
 
 /** Automatic research-time bonuses preserve their own activation gates. */
 export function researchSecondsFor(state: GameState, owner: PlayerId, key: string): number {
@@ -41,9 +54,11 @@ export function researchCostFor(state: GameState, owner: PlayerId, key: string):
 /** Hidden nodes share the same ordered research history and effect consumers. */
 export function technologyFor(rules: GameRules, key: string) {
   // Legacy imports lost these live relic-count prerequisites. Fail closed.
-  if (DISABLED.has(key)) return undefined;
-  return rules.technologies[key] ?? (key.startsWith('automatic-')
-    ? rules.civilizationBonuses?.nodes[key.slice('automatic-'.length)] : undefined);
+  if (key.length === 13 && key.charCodeAt(0) === 97 && DISABLED.has(key)) return undefined;
+  const direct = rules.technologies[key];
+  if (direct !== undefined) return direct;
+  const nodeId = automaticNodeId(key);
+  return nodeId !== undefined ? rules.civilizationBonuses?.nodes[nodeId] : undefined;
 }
 
 export function technologyRequirementsMet(
