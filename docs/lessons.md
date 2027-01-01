@@ -261,6 +261,16 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
   check** — `observe` filters it and the canvas does not — so a bug there
   (#17, a claimed sheep still drawn as a memory) is found only by looking.
   Test the renderer's filter directly.
+- **Verify XS probe symbols against `Constants.xs` and `AoE2DE_s.exe` strings,
+  not mock allowlists.** Four real-engine defects passed every mock check and
+  broke live private Steam captures until verified directly: `cGoldMine = 932`
+  (not `948`), `xsGetUnitHitpoints` + `cAttributeKills`, `xsGetUnitTargetUnitId`
+  (not `xsGetUnitTargetId`), real DAT forage IDs `59`/`1059` (not wood tree
+  `302`), and `profile/<stem>Host.xsdat` output naming from RMS hosts.
+- **Do not run `tools/shared-release.mjs` from a temporary worktree you later
+  delete without repointing symlinks.** `createRelease` symlinks `node_modules`
+  and non-JSON `public/` assets back to the source root, breaking the service
+  once the scratch worktree is removed.
 
 ## Before starting, waiting on, or restarting a job
 
