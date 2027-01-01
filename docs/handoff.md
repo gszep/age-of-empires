@@ -8,21 +8,23 @@ reviews. Do not append old test counts here as if they describe the latest tree.
 
 ### Integrated main and served versions
 
-- `main` carries the full Path 1 sprint through Batch 21 (format 20, protocol
+- `main` carries the full Path 1 sprint through Batch 22 (format 20, protocol
   12): 40 pure-view AoE2:DE UX improvements, zero-seam terrain/shoreline blend
   windows (`#113`/`#284`/`#320`), hand-authored historical co-op campaigns
   (Hastings 1066 2v1, Windsor 1216 2v2, Grand Siege of Windsor 2v3), household
   LAN co-op lobby with out-of-band All/Team chat (`#318`) and isometric/board
   allied flares (`#316`), Example AI `#124` finishing repertoire & passing
   `AI_PROGRESS_ACCEPTANCE=1`, `#413` 6-co-miner unstack, `#382` sparse seat
-  accessors, native `.aoe2scenario` reader (`#309`), `#420`/`#422` Grove wood
-  bounce fixes, `#423` 392×392 5-seat performance & client-frame caching
-  (`stepGame` `24.3 -> 10.6 ms`, `updateVisibility` `13.3 -> 2.7 ms`), `#424`
-  2D spatial hash tree variants, `#425` authentic DE military action/stance
-  icons, `#426` paused-solo effect-cache invalidation, and hands-free private
-  single-player Steam AoE2:DE XS telemetry (`x11_menu_driver.mjs`) validated
-  across all three probes (`OEL349ArabiaProbe`, `OEL272Combat`,
-  `OEL349GatherProbe`) plus real-DE vs OEL gather comparison.
+  accessors, native `.aoe2scenario` reader (`#309`), `#420`/`#421`/`#422` Grove
+  wood-bounce and Feudal/Castle progression fixes (Arabia seed 7 completes
+  0→1→2→3 Imperial by `1,778s`, verified on deterministic replay `ffe003de`),
+  `#423` 392×392 5-seat performance & client-frame caching (`stepGame`
+  `24.3 -> 10.6 ms`, `updateVisibility` `13.3 -> 2.7 ms`), `#424` 2D spatial
+  hash tree variants, `#425` authentic DE military action/stance icons, `#426`
+  paused-solo effect-cache invalidation, and hands-free private single-player
+  Steam AoE2:DE XS telemetry (`x11_menu_driver.mjs`) validated across all three
+  probes (`OEL349ArabiaProbe`, `OEL272Combat`, `OEL349GatherProbe`) plus
+  real-DE vs OEL gather comparison.
 - **Household endpoints**:
   - Ysgramor `:5173` (`open-empires-shared.service`) serves the latest
     `play-20270101-*` pinned release with byte-identical backup verification of

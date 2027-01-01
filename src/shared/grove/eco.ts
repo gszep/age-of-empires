@@ -151,8 +151,11 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   // A local emergency buys defenders, but never consumes the last villager's
   // food. Boom invests first; pressure keeps a larger field force before banking.
   const forceFloor = p.development === 'boom' ? 0 : p.development === 'balanced' ? 3 : 6;
-  const hardBank = saving && (!emergency || o.food >= agePrice.food)
-    && (o.age === 0 || army >= forceFloor || o.food >= agePrice.food * .75);
+  const hardBank = (saving || (!!ageKey && o.age >= 1 && p.development !== 'pressure'
+    && !emergency && (o.age === 1 || !ageing)))
+    && (!emergency || o.food >= agePrice.food)
+    && (o.age === 0 || (!!ageKey && o.age >= 1 && !emergency && p.development !== 'pressure')
+      || army >= forceFloor || o.food >= agePrice.food * .75);
   let reserve = hardBank ? agePrice : cost(saving ? 100 : 50);
   const research = (key: string, buildingId: number, held = reserve) => {
     const t = techs[key], at = byId.get(buildingId);
@@ -188,7 +191,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
         : undefined;
   const nextProducer = !own.some(e => e.kind === 'barracks') ? 'barracks'
     : o.age >= 1 && ready('barracks') && !own.some(e => e.kind === 'archery-range') ? 'archery-range'
-      : o.age >= 1 && ready('archery-range') ? nextSecondary : undefined;
+      : o.age >= 1 && own.some(e => e.kind === 'archery-range') ? nextSecondary : undefined;
   const producerWood = farms.length >= 3 && nextProducer
     ? (nextProducer === 'settlement' ? 125 : FALLBACK_RULES.buildings[nextProducer].cost.wood)
     : 0;
@@ -196,8 +199,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const currentResource = (e: ObservedEntity): ResourceKind | undefined =>
     known.get(e.gatherTargetId ?? -1)?.resource ?? e.carrying?.kind;
   const goldBottleneck = saving && o.food >= agePrice.food && o.gold < agePrice.gold;
-  const desiredGold = o.age === 0 ? 0 : Math.max(1, Math.round(workers.length *
-    (goldBottleneck ? .4 : o.age === 2 && !ageing ? .25 : p.development === 'pressure' ? .2 : .14)));
+  const goldSurplus = o.age === 2 && !!ageKey && !ageing && agePrice.gold > 0
+    && o.gold >= agePrice.gold && o.food < agePrice.food;
+  const desiredGold = o.age === 0 ? 0 : goldSurplus ? 1 : Math.max(1, Math.round(workers.length *
+    (goldBottleneck ? .4 : o.age === 2 && !ageing ? .22 : p.development === 'pressure' ? .2 : .14)));
   const desiredWood = Math.max(1, Math.round(workers.length * (o.wood > 400 ? .2 : .3)));
   const desired = { wood: desiredWood, gold: desiredGold, stone: 0,
     food: Math.max(1, workers.length - desiredWood - desiredGold) };
@@ -217,7 +222,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const served = (node: typeof sources[number]) => bankDistance(node) <= 8;
   const workedWood = workers.filter(w => w.order === 'gather' && currentResource(w) === 'wood')
     .flatMap(w => { const node = known.get(w.gatherTargetId!); return node ? [node] : []; });
+  const workedGold = workers.filter(w => w.order === 'gather' && currentResource(w) === 'gold')
+    .flatMap(w => { const node = known.get(w.gatherTargetId!); return node ? [node] : []; });
   const campSites = own.filter(e => e.kind === 'lumber-camp');
+  const mineCampSites = own.filter(e => e.kind === 'mining-camp');
   // Save the actual first-camp price even BEFORE the scout reveals wood.
   // Previously the second farm spent 60 of 90 wood at 57/60s, before discovery.
   // The initial emergency plot remains available; paid camp foundations count.
@@ -295,6 +303,39 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     }
   };
   builds.filter(critical).forEach(acceptBuild);
+  // Once ageing to Feudal or beyond, place a drop-off camp near an unserved
+  // woodline or gold patch instead of waiting minutes for a baseline proposal.
+  const placeCamp = (kind: 'lumber-camp' | 'mining-camp', worked: ObservedEntity[]) => {
+    if (built || bank.wood < 100) return;
+    const unserved = worked.filter(n => bankDistance(n) > 8);
+    if (!unserved.length) return;
+    const anchor = unserved.slice().sort((a, b) =>
+      unserved.reduce((n, e) => n + distance(a, e), 0)
+      - unserved.reduce((n, e) => n + distance(b, e), 0) || a.id - b.id)[0];
+    const available = builders();
+    if (!anchor || !available.length) return;
+    const screen = site ??= constructionScreen(o);
+    const candidates: Point[] = [];
+    for (let y = -8; y <= 8; y++) for (let x = -8; x <= 8; x++)
+      candidates.push({ x: Math.round(anchor.x) + x, y: Math.round(anchor.y) + y });
+    candidates.sort((a, b) => unserved.reduce((n, e) => n + distance(a, e), 0)
+      - unserved.reduce((n, e) => n + distance(b, e), 0) || distance(a, home) - distance(b, home)
+      || a.y - b.y || a.x - b.x);
+    for (const at of candidates) {
+      if (distance(at, anchor) > 8 || danger(at) || !screen.validSite(kind, at)) continue;
+      const builder = available.find(w => screen.approach(w, at));
+      if (!builder) continue;
+      if (pay({ kind: 'build', player: o.player, builderIds: [builder.id], building: kind, target: at }, cost(0, 100))) {
+        protectedWorkers.add(builder.id);
+        built = true;
+      }
+      break;
+    }
+  };
+  if (o.age >= 1 || ageing) {
+    if (!campSites.length) placeCamp('lumber-camp', workedWood);
+    else if (o.age >= 1 && !mineCampSites.length) placeCamp('mining-camp', workedGold);
+  }
   // Reuse the baseline's proposed builder for a farm only if it was proposing a
   // discretionary building; ongoing construction is never interrupted.
   for (const c of builds.filter(c => !critical(c))) for (const id of c.builderIds)
@@ -305,6 +346,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   // A funded producer grant from the site-recovery stage must not lose its
   // budget or builder to discretionary farms in this stage.
   if (!built) builds.filter(c => producerKinds.includes(c.building)).forEach(acceptBuild);
+  if (!built && o.age >= 1 && nextProducer && nextProducer !== 'barracks' && (farms.length >= 3 || foodSupply >= 450)) {
+    const producerCost = nextProducer === 'settlement' ? cost(0, 125) : FALLBACK_RULES.buildings[nextProducer].cost;
+    place(nextProducer, producerCost);
+  }
   if (nextCastle && (farms.length >= 3 || foodSupply >= 450))
     place(nextCastle, FALLBACK_RULES.buildings[nextCastle].cost);
   // Farms require a completed Mill (or Inca Settlement) (#405).
@@ -370,9 +415,15 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   // Once income is established, paid eco upgrades are useful without raiding the
   // age account. Their prerequisites and costs were checked against the input.
   if (p.development !== 'pressure' && workers.length >= 12) {
+    // Research Double-Bit Axe as soon as the lumber camp finishes (+20% wood
+    // across all of Feudal/Castle); Horse Collar waits behind age banking.
     for (const key of ['double-bit-axe', 'horse-collar']) {
       const at = ready(techs[key].at);
-      if (at) research(key, at.id);
+      const ecoHeld = key === 'double-bit-axe'
+        ? cost(50, woodInfrastructure)
+        : o.age >= 1 && !saving ? cost(50, woodInfrastructure)
+          : { ...reserve, wood: Math.max(reserve.wood, woodInfrastructure) };
+      if (at) research(key, at.id, ecoHeld);
     }
   }
   for (const c of commands) if (c.kind === 'train' && c.unit !== 'villager') {
