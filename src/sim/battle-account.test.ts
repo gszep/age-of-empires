@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
 import { exampleAiCommands } from './ai';
 import {
   ARABIA_COOP_3V2_ACCOUNT,
@@ -17,6 +18,7 @@ import { applyCommand, civHas, stepGame } from './game';
 import { isOpenWater, TERRAIN_BEACH } from './mapgen';
 import { observe } from './observe';
 import { playerFor } from './army-teams';
+import { seedFrom } from './random';
 import type { PlayerId, UnitKind } from './types';
 
 function britonsIncasRules() {
@@ -302,4 +304,32 @@ describe('historical battle-account compiler', () => {
       expect(state.entities.filter(e => e.node === 'shore-fish').length, `${account.id} shore-fish`).toBe(10);
     }
   }, 30_000);
+
+  it('wires Black Forest default seeds, teams and real civs through the account compiler', () => {
+    const owned = existsSync('public/imported/aoe2/manifest.json');
+    const rules = owned
+      ? rulesFromManifest(JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8')))
+      : FALLBACK_RULES;
+    for (const [account, seed, teams, civs] of [
+      [BLACK_FOREST_COOP_2V3_ACCOUNT, 523, [1, 1, 2, 2, 2], ['britons', 'incas', 'britons', 'incas', 'britons']],
+      [BLACK_FOREST_COOP_3V2_ACCOUNT, 524, [1, 1, 1, 2, 2], ['britons', 'incas', 'britons', 'britons', 'incas']],
+    ] as const) {
+      expect(account.defaultSeed).toBe(seed);
+      const { state } = compileBattleAccountToGame(account, { rules, fallbackCiv: !owned });
+      expect(state.matchSeed).toBe(seedFrom(seed));
+      expect([state.width, state.height, state.mapgenVersion]).toEqual([200, 200, 5]);
+      expect(state.armies!.seats.map(s => s.team)).toEqual(teams);
+      expect(state.armies!.seats.map(s => playerFor(state, s.id).civilization))
+        .toEqual(owned ? civs : civs.map(() => rules.civilization.key));
+      expect(state.entities.some(e => e.kind === 'militia')).toBe(false);
+      for (const { id } of state.armies!.seats) {
+        expect(playerFor(state, id).age).toBe(0);
+        const profile = rulesForPlayer(state, id);
+        for (const unit of state.entities.filter(e => e.owner === id && isUnit(e.kind))) {
+          expect(civHas(state, id, 'units',
+            profile.units[unit.kind as UnitKind].treeUnitId ?? profile.units[unit.kind as UnitKind].datId)).toBe(true);
+        }
+      }
+    }
+  });
 });
