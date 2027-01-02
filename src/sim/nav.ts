@@ -216,6 +216,7 @@ export function someSolidPileInBox(
 
 /** Drop the current tick's solid-pile snapshot when a resource dies or depletes mid-tick. */
 export function invalidateSolidPiles(state: GameState): void {
+  if (navStepState === state) navStepSolidCache = undefined;
   const cached = solidPileCache.get(state);
   if (cached) {
     cached.tick = -1;
@@ -240,9 +241,30 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
   const version = state.solidResourceVersion;
   if (!version) return undefined;
   const entities = state.entities;
+  const inStep = navStepState === state;
+  if (inStep && navStepSolidCache !== undefined && !navStepSolidCache.dirty
+    && navStepSolidCache.tick === state.tick && navStepSolidCache.version === version
+    && navStepSolidCache.entitiesRef === entities) {
+    if (navStepSolidCache.entitiesLen === entities.length) return navStepSolidCache;
+    if (entities.length > navStepSolidCache.entitiesLen) {
+      let solidAdded = false;
+      for (let i = navStepSolidCache.entitiesLen, len = entities.length; i < len; i++) {
+        const entity = entities[i];
+        if (entity.kind === 'resource' && isSolidCandidateResource(entity, version)) {
+          solidAdded = true;
+          break;
+        }
+      }
+      if (!solidAdded) {
+        navStepSolidCache.entitiesLen = entities.length;
+        return navStepSolidCache;
+      }
+    }
+  }
   let cached = solidPileCache.get(state);
   if (cached && !cached.dirty && cached.tick === state.tick && cached.version === version
     && cached.entitiesRef === entities && cached.entitiesLen === entities.length) {
+    if (inStep) navStepSolidCache = cached;
     return cached;
   }
   let candidates: Entity[];
@@ -271,7 +293,6 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
   // Under solidResourceVersion >= 2 on steady stepGame ticks (tick > 1) with >512
   // candidates, every resource death/depletion/blast calls invalidateSolidPiles(),
   // so O(1) 9-point sentinel verification replaces scanning 22k+ trees per tick.
-  const inStep = navStepState === state;
   if (cached && candidatesUnchanged) {
     const cLen = candidates.length;
     if (
@@ -279,7 +300,7 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
       && version >= 2
       && !cached.dirty
       && state.tick > 1
-      && state.tick === cached.lastStepTick + 1
+      && (state.tick === cached.lastStepTick || state.tick === cached.lastStepTick + 1)
       && cLen > NAV_FULL_RES_SCAN_LIMIT
       && cached.candPilePos.length === cLen
       && validSolidCandidateAt(cached, 0)
@@ -295,6 +316,7 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
       cached.tick = state.tick;
       cached.lastStepTick = state.tick;
       cached.entitiesLen = entities.length;
+      navStepSolidCache = cached;
       return cached;
     }
     const prevPiles = cached.piles;
@@ -315,6 +337,7 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
       cached.lastStepTick = inStep ? state.tick : -2;
       cached.dirty = false;
       cached.entitiesLen = entities.length;
+      if (inStep) navStepSolidCache = cached;
       return cached;
     }
   }
@@ -345,6 +368,7 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
     ids,
   };
   solidPileCache.set(state, cached);
+  if (inStep) navStepSolidCache = cached;
   return cached;
 }
 
@@ -438,32 +462,51 @@ export function buildNavGrid(
 const terrainLayerIds = new WeakMap<Uint8Array, number>();
 let nextTerrainLayerId = 1;
 const terrainLayers = new WeakMap<number[], WeakMap<GameRules['terrainRestrictions'], Map<number, Uint8Array>>>();
+let lastTerrainRef: number[] | undefined;
+let lastTerrainTrRef: GameRules['terrainRestrictions'] | undefined;
+let lastTerrainRestriction = -1;
+let lastTerrainLayer: Uint8Array | undefined;
+
 export function terrainLayer(state: GameState, restriction: number, owner: Entity['owner'] = 0): Uint8Array {
   const terrain = state.terrain;
   const rules = rulesForPlayer(state, owner);
+  const tr = rules.terrainRestrictions;
+  if (terrain === lastTerrainRef && tr === lastTerrainTrRef && restriction === lastTerrainRestriction && lastTerrainLayer !== undefined) {
+    return lastTerrainLayer;
+  }
   let tables = terrainLayers.get(terrain);
   if (!tables) {
     tables = new WeakMap();
     terrainLayers.set(terrain, tables);
   }
-  let rows = tables.get(rules.terrainRestrictions);
+  let rows = tables.get(tr);
   if (!rows) {
     rows = new Map();
-    tables.set(rules.terrainRestrictions, rows);
+    tables.set(tr, rows);
   }
   let layer = rows.get(restriction);
-  if (layer) return layer;
+  if (layer) {
+    lastTerrainRef = terrain;
+    lastTerrainTrRef = tr;
+    lastTerrainRestriction = restriction;
+    lastTerrainLayer = layer;
+    return layer;
+  }
   // Rows that agree over this board's terrains share one layer object -- the
   // scout's row 28 and the villager's row 7 differ only on shores no board
   // paints -- so a caller keying on the layer sees one map, not three.
-  const allowed = rules.terrainRestrictions[restriction];
+  const allowed = tr[restriction];
   for (const [other, built] of rows) {
-    const otherAllowed = rules.terrainRestrictions[other];
+    const otherAllowed = tr[other];
     const same = allowed === otherAllowed
       || (allowed !== undefined && otherAllowed !== undefined
         && allowed.length === otherAllowed.length && allowed.every(id => otherAllowed.includes(id)));
     if (same) {
       rows.set(restriction, built);
+      lastTerrainRef = terrain;
+      lastTerrainTrRef = tr;
+      lastTerrainRestriction = restriction;
+      lastTerrainLayer = built;
       return built;
     }
   }
@@ -485,6 +528,10 @@ export function terrainLayer(state: GameState, restriction: number, owner: Entit
   }
   terrainLayerIds.set(layer, nextTerrainLayerId++);
   rows.set(restriction, layer);
+  lastTerrainRef = terrain;
+  lastTerrainTrRef = tr;
+  lastTerrainRestriction = restriction;
+  lastTerrainLayer = layer;
   return layer;
 }
 
@@ -555,6 +602,7 @@ let navStepEntitiesRef: Entity[] | undefined;
 let navStepEntitiesLen = -1;
 let navStepCached: CachedResourceGrid | undefined;
 let navStepSolidVersion = -1;
+let navStepSolidCache: CachedSolidPiles | undefined;
 
 export function beginNavStep(state: GameState): void {
   navStepState = state;
@@ -562,6 +610,7 @@ export function beginNavStep(state: GameState): void {
   navStepEntitiesRef = undefined;
   navStepEntitiesLen = -1;
   navStepSolidVersion = -1;
+  navStepSolidCache = undefined;
 }
 
 export function endNavStep(): void {
@@ -570,6 +619,7 @@ export function endNavStep(): void {
   navStepEntitiesRef = undefined;
   navStepEntitiesLen = -1;
   navStepSolidVersion = -1;
+  navStepSolidCache = undefined;
 }
 
 export function invalidateNavStep(state: GameState): void {
@@ -730,7 +780,7 @@ function ensureSyncedObstacleCache(state: GameState): CachedResourceGrid {
     && cached !== undefined
     && !cached.resDirty
     && state.tick > 1
-    && state.tick === cached.lastStepTick + 1;
+    && (state.tick === cached.lastStepTick || state.tick === cached.lastStepTick + 1);
   if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion, !steadyStep)) {
     cached = buildResourceGridCache(entities, width, height, solidVersion);
     resourceGridCache.set(entities, cached);

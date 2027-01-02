@@ -139,3 +139,73 @@ it('keeps original context across a new match and replaces only on another check
   expect(client.stats.lastChecksumMismatch).not.toEqual(original);
   expect(client.stats.resyncs).toBe(3);
 });
+
+it('interpolates both owned units and living Gaia animals via nonResRefs during pump (#455)', async () => {
+  const host = createGame(123);
+  const vil = host.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+  const sheepRules = host.rules.units.sheep;
+  const deerRules = host.rules.units.deer;
+  const gaiaSheep: GameState['entities'][number] = {
+    id: host.nextId++,
+    kind: 'sheep',
+    owner: 0,
+    position: { x: 40.5, y: 40.5 },
+    hp: sheepRules.hp,
+    maxHp: sheepRules.hp,
+    radius: sheepRules.radius,
+    resourceKind: 'food',
+    amount: sheepRules.foodAmount ?? 100,
+    activity: 'moving',
+    order: { kind: 'move', target: { x: 48.5, y: 40.5 } },
+  };
+  const gaiaDeer: GameState['entities'][number] = {
+    id: host.nextId++,
+    kind: 'deer',
+    owner: 0,
+    position: { x: 44.5, y: 44.5 },
+    hp: deerRules.hp,
+    maxHp: deerRules.hp,
+    radius: deerRules.radius,
+    resourceKind: 'food',
+    amount: deerRules.foodAmount ?? 140,
+    activity: 'moving',
+    order: { kind: 'move', target: { x: 52.5, y: 44.5 } },
+  };
+  host.entities.push(gaiaSheep, gaiaDeer);
+
+  const { client, socket } = await join(host);
+  const beforeVil = { ...vil.position };
+  const beforeSheep = { ...gaiaSheep.position };
+  const beforeDeer = { ...gaiaDeer.position };
+
+  const moveCmd: Command = {
+    kind: 'order',
+    player: 2,
+    entityIds: [vil.id],
+    target: { x: vil.position.x - 8, y: vil.position.y },
+  };
+  socket.receive(tick(host, [moveCmd]));
+  await vi.advanceTimersByTimeAsync(30);
+
+  // Sample midpoint interpolation (`previousDue = 25`, `interval = 50`, `now = 50` -> `alpha = 0.5`).
+  client.beginRender(50);
+  const cVil = client.state.entities.find(e => e.id === vil.id)!;
+  const cSheep = client.state.entities.find(e => e.id === gaiaSheep.id)!;
+  const cDeer = client.state.entities.find(e => e.id === gaiaDeer.id)!;
+
+  expect(cVil.position.x).toBeLessThan(beforeVil.x);
+  expect(cSheep.position.x).toBeGreaterThan(beforeSheep.x);
+  expect(cDeer.position.x).toBeGreaterThan(beforeDeer.x);
+
+  // Mid-tick render positions lie strictly between previous-tick and current-tick positions.
+  const rVil = client.renderPosition(cVil);
+  const rSheep = client.renderPosition(cSheep);
+  const rDeer = client.renderPosition(cDeer);
+  expect(rVil.x).toBeLessThan(beforeVil.x);
+  expect(rVil.x).toBeGreaterThan(cVil.position.x);
+  expect(rSheep.x).toBeGreaterThan(beforeSheep.x);
+  expect(rSheep.x).toBeLessThan(cSheep.position.x);
+  expect(rDeer.x).toBeGreaterThan(beforeDeer.x);
+  expect(rDeer.x).toBeLessThan(cDeer.position.x);
+  expect(client.stats.resyncs).toBe(0);
+});

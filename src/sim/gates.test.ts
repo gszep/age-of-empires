@@ -135,3 +135,58 @@ it('ignores dead units and neutral wildlife and resolves contact independent of 
   updateGates(state);
   expect(gate.gateState).toBe('open');
 });
+
+it('resolves single and multiple gates identically via nonResRefs on maps with thousands of Gaia resources (#455)', () => {
+  const { state, gate, at, unit } = fixture('stone-gate', 'x');
+  // Populate >1,000 Gaia resources so `getSpatialEntities` separates resRefs from nonResRefs.
+  const treeRules = state.rules.nodes.tree;
+  for (let i = 0; i < 1200; i++) {
+    state.entities.push({
+      id: state.nextId++,
+      kind: 'resource',
+      owner: 0,
+      position: { x: 1.5 + (i % 60), y: 1.5 + Math.floor(i / 60) },
+      hp: 1,
+      maxHp: 1,
+      radius: treeRules.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+      resourceKind: 'wood',
+      amount: treeRules.amount,
+      node: 'tree',
+    });
+  }
+  const friend1 = unit(1, 40, 38.5);
+  updateGates(state);
+  expect(gate.gateState).toBe('open');
+
+  // Add a second gate and an enemy blocking gate 1 while friend2 opens gate 2.
+  const gate2Rules = state.rules.buildings['palisade-gate'];
+  const gate2: Entity = {
+    id: state.nextId++,
+    kind: 'palisade-gate',
+    owner: 1,
+    position: at(60, 40.5),
+    hp: gate2Rules.hp,
+    maxHp: gate2Rules.hp,
+    radius: gate2Rules.radius,
+    footprint: { x: 1, y: 0.5 },
+    activity: 'idle',
+    order: { kind: 'idle' },
+  };
+  state.entities.push(gate2);
+  const enemy = unit(2, 40, 40.5);
+  const friend2 = unit(1, 60, 38.5);
+  updateGates(state);
+  expect(gate.gateState).toBe('blocked');
+  expect(gate2.gateState).toBe('open');
+
+  // Retreat enemy and friends, lock gate2.
+  enemy.position = at(40, 52);
+  friend1.position = at(40, 20);
+  friend2.position = at(60, 38.5);
+  gate2.gateLocked = true;
+  updateGates(state);
+  expect(gate.gateState).toBe('closed');
+  expect(gate2.gateState).toBe('closed');
+});
