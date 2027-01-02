@@ -12,8 +12,8 @@ import { updateGates } from './gates';
 import { elevationAt, elevationAllowsPlacement, elevationDamageMultiplier, levelStartingFootprint } from './elevation';
 import {
   beginNavStep, buildNavGrid, distance, endNavStep, entityGrid, findPath, findPathWithinRange, halfExtent,
-  invalidateNavStep, invalidateSolidPiles, isBlocked, separateUnits, sharedEntityGrid, solidPileById, solidPilesFor,
-  someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile,
+  invalidateNavStep, invalidateSolidPiles, isBlocked, migrateNavCachesOnCompaction, separateUnits, sharedEntityGrid,
+  solidPileById, solidPilesFor, someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile,
   type NavGrid, type SolidPile,
   hasSeparationObserver, motionObserverBoundaryActive, notifyMotionObserver, withMotionObserverErrors,
 } from './nav';
@@ -37,7 +37,7 @@ import { canConvert, conversionPermissionError, conversionWindow, rechargeFaith,
 import { placeMapRelics } from './relic-placement';
 import relicReference from './refdata/relic-placement.json';
 import { applyTreason, livingKings, matchOver, placeRegicideStart } from './regicide';
-import { createVisibility, getSpatialEntities, isEntityVisible, isTileVisible, lineOfSightOf, updateVisibility, type SpatialEntityIndex } from './visibility';
+import { createVisibility, getSpatialEntities, isEntityVisible, isTileVisible, lineOfSightOf, markResourceVisChanged, migrateSpatialEntityIndex, updateVisibility, type SpatialEntityIndex } from './visibility';
 import { buildKnownNavGrid, canAutoScout, pickAutoScoutTarget, targetStillReveals } from './auto-scout';
 export { canAutoScout } from './auto-scout';
 import { FORMATION_GAP, computeFormationSlots, offsetFormationWaypoints, planGroupFormationSlots } from './formation';
@@ -1010,15 +1010,25 @@ export function isCarcass(entity: Entity): boolean {
 let farmClaimsValid = false;
 const farmClaims = new Map<number, Entity>();
 const fishTrapClaims = new Map<number, Entity>();
+const farmClaimWorkerIds = new Set<number>();
 
 function invalidateFarmClaims(): void {
   farmClaimsValid = false;
+}
+
+function invalidateFarmClaimsFor(entity: Entity, newTarget?: Entity): void {
+  if (!farmClaimsValid) return;
+  if ((newTarget !== undefined && (newTarget.kind === 'farm' || newTarget.kind === 'fish-trap'))
+    || farmClaimWorkerIds.has(entity.id)) {
+    farmClaimsValid = false;
+  }
 }
 
 function ensureFarmClaims(state: GameState): void {
   if (farmClaimsValid) return;
   farmClaims.clear();
   fishTrapClaims.clear();
+  farmClaimWorkerIds.clear();
   const candidates = nonResourcesOf(state);
   const cache = getPersistentCache(state);
   for (let i = 0, len = candidates.length; i < len; i++) {
@@ -1028,12 +1038,14 @@ function ensureFarmClaims(state: GameState): void {
     if (worker.kind === 'villager') {
       const target = cacheGetById(cache, targetId);
       if (target && target.kind === 'farm') {
+        farmClaimWorkerIds.add(worker.id);
         const prev = farmClaims.get(targetId);
         if (!prev || worker.id < prev.id) farmClaims.set(targetId, worker);
       }
     } else if (worker.kind === 'fishing-ship') {
       const target = cacheGetById(cache, targetId);
       if (target && target.kind === 'fish-trap') {
+        farmClaimWorkerIds.add(worker.id);
         const key = targetId * 16 + worker.owner;
         const prev = fishTrapClaims.get(key);
         if (!prev || worker.id < prev.id) fishTrapClaims.set(key, worker);
@@ -1281,7 +1293,8 @@ function assignOrder(state: GameState, entity: Entity, target: Point, targetEnti
     if ((state.solidResourceVersion ?? 0) >= 2 && state.controlFeelVersion) clearPath(entity);
   }
   entity.order = order;
-  if (entity.kind === 'villager' || entity.kind === 'fishing-ship') invalidateFarmClaims();
+  if (order.kind === 'attack') invalidateAttackByTarget();
+  if (entity.kind === 'villager' || entity.kind === 'fishing-ship') invalidateFarmClaimsFor(entity, targetEntity);
   entity.activity = 'moving';
   entity.gatherProgress = 0;
 }
@@ -2650,9 +2663,60 @@ function ecoPlaytestV20(state: GameState): boolean {
   return !!state.controlFeelVersion && (state.solidResourceVersion ?? 0) >= 2;
 }
 
+const herdableKindsByRules = new WeakMap<GameRules, Set<string>>();
+const animalKindsByRules = new WeakMap<GameRules, Set<string>>();
+let lastHerdRules: GameRules | undefined;
+let lastHerdSet: Set<string> | undefined;
+let lastAnimalRules: GameRules | undefined;
+let lastAnimalSet: Set<string> | undefined;
+
+function allHerdableKinds(rules: GameRules): Set<string> {
+  if (rules === lastHerdRules && lastHerdSet !== undefined) return lastHerdSet;
+  let set = herdableKindsByRules.get(rules);
+  if (set === undefined) {
+    set = new Set<string>();
+    const scanUnits = (r: Pick<GameRules, 'units'>) => {
+      for (const kind of Object.keys(r.units)) {
+        const u = r.units[kind as UnitKind];
+        if (u && u.herdRange !== undefined && isAnimal(kind as Entity['kind'], r)) set!.add(kind);
+      }
+    };
+    scanUnits(rules);
+    if (rules.civilizations) {
+      for (const civ of Object.values(rules.civilizations)) scanUnits(civ);
+    }
+    herdableKindsByRules.set(rules, set);
+  }
+  lastHerdRules = rules;
+  lastHerdSet = set;
+  return set;
+}
+
+function allAnimalKinds(rules: GameRules): Set<string> {
+  if (rules === lastAnimalRules && lastAnimalSet !== undefined) return lastAnimalSet;
+  let set = animalKindsByRules.get(rules);
+  if (set === undefined) {
+    set = new Set<string>(['sheep', 'deer', 'boar']);
+    const scanUnits = (r: Pick<GameRules, 'units'>) => {
+      for (const kind of Object.keys(r.units)) {
+        if (isAnimal(kind as Entity['kind'], r)) set!.add(kind);
+      }
+    };
+    scanUnits(rules);
+    if (rules.civilizations) {
+      for (const civ of Object.values(rules.civilizations)) scanUnits(civ);
+    }
+    animalKindsByRules.set(rules, set);
+  }
+  lastAnimalRules = rules;
+  lastAnimalSet = set;
+  return set;
+}
+
 /** Whether `kind` is a livestock/herdable animal (e.g. sheep, Inca llama). */
 function isHerdableKind(state: GameState, owner: Entity['owner'], kind: Entity['kind'] | undefined): boolean {
   if (!kind || kind === 'resource' || isBuilding(kind)) return false;
+  if (!allHerdableKinds(state.rules).has(kind)) return false;
   const rules = rulesForPlayer(state, owner);
   const ownUnit = rules.units[kind as UnitKind];
   if (ownUnit) return isAnimal(kind, rules) && ownUnit.herdRange !== undefined;
@@ -3052,6 +3116,7 @@ function verifyResourceSentinels(cache: PersistentEntityCache): boolean {
 
 function markResourceDirty(state: GameState, entity: Entity): void {
   if (entity.kind !== 'resource') return;
+  markResourceVisChanged(state, entity);
   const cache = activeTickState === state && activeTickCache !== undefined
     ? activeTickCache
     : persistentEntityCache.get(state);
@@ -3239,28 +3304,316 @@ function selectOwnedEntities(state: GameState, player: PlayerId, entityIds: read
 let activeTickState: GameState | undefined;
 let dropSitesValid = false;
 const dropSitesByOwner = new Map<Entity['owner'], Entity[]>();
+const marketsByOwner = new Map<Entity['owner'], Entity[]>();
+const docksByOwner = new Map<Entity['owner'], Entity[]>();
+const allCompletedMarkets: Entity[] = [];
+const allCompletedDocks: Entity[] = [];
 
 function invalidateDropSites(): void {
   dropSitesValid = false;
 }
 
-function dropSitesForOwner(state: GameState, owner: Entity['owner']): readonly Entity[] {
-  if (!dropSitesValid) {
-    dropSitesByOwner.clear();
-    const buildings = getPersistentCache(state).buildings;
-    for (let i = 0, len = buildings.length; i < len; i++) {
-      const b = buildings[i];
-      if (b.dead || b.buildProgress !== undefined) continue;
-      const accepts = (b.convertedBuildingRules
-        ?? rulesForPlayer(state, b.owner).buildings[b.kind as BuildingKind]).accepts;
-      if (!accepts.length) continue;
-      let list = dropSitesByOwner.get(b.owner);
-      if (!list) { list = []; dropSitesByOwner.set(b.owner, list); }
-      list.push(b);
+function ensureBuildingRoleCaches(state: GameState): void {
+  if (dropSitesValid) return;
+  dropSitesByOwner.clear();
+  marketsByOwner.clear();
+  docksByOwner.clear();
+  allCompletedMarkets.length = 0;
+  allCompletedDocks.length = 0;
+  const buildings = getPersistentCache(state).buildings;
+  for (let i = 0, len = buildings.length; i < len; i++) {
+    const b = buildings[i];
+    if (b.dead || b.buildProgress !== undefined) continue;
+    const owner = b.owner;
+    if (b.kind === 'market') {
+      allCompletedMarkets.push(b);
+      let mList = marketsByOwner.get(owner);
+      if (!mList) { mList = []; marketsByOwner.set(owner, mList); }
+      mList.push(b);
+    } else if (b.kind === 'dock') {
+      allCompletedDocks.push(b);
+      let dList = docksByOwner.get(owner);
+      if (!dList) { dList = []; docksByOwner.set(owner, dList); }
+      dList.push(b);
     }
-    dropSitesValid = true;
+    const accepts = (b.convertedBuildingRules
+      ?? rulesForPlayer(state, owner).buildings[b.kind as BuildingKind]).accepts;
+    if (!accepts.length) continue;
+    let list = dropSitesByOwner.get(owner);
+    if (!list) { list = []; dropSitesByOwner.set(owner, list); }
+    list.push(b);
   }
+  dropSitesValid = true;
+}
+
+function dropSitesForOwner(state: GameState, owner: Entity['owner']): readonly Entity[] {
+  ensureBuildingRoleCaches(state);
   return dropSitesByOwner.get(owner) ?? [];
+}
+
+interface NonResSpatialGrid {
+  tick: number;
+  entitiesRef: Entity[] | undefined;
+  nonResLen: number;
+  width: number;
+  height: number;
+  cols: number;
+  rows: number;
+  head: Int32Array;
+  next: Int32Array;
+  touched: Int32Array;
+  touchedCount: number;
+  maxRadius: number;
+}
+
+const NON_RES_CELL_SHIFT = 3; // 8x8 tile cells
+const nonResGridPool = new WeakMap<GameState, NonResSpatialGrid>();
+let activeNonResGrid: NonResSpatialGrid | undefined;
+const activeHostileMask = new Uint8Array(6);
+let activeHostileMaskValid = false;
+let activeAttackByTarget: Map<number, Entity[]> | undefined;
+let activeAttackByTargetUnitsRef: readonly Entity[] | undefined;
+let activeAttackByTargetUnitsLen = -1;
+const targetHitIdxScratch = new Int32Array(256);
+
+function invalidateAttackByTarget(): void {
+  activeAttackByTarget = undefined;
+  activeAttackByTargetUnitsRef = undefined;
+  activeAttackByTargetUnitsLen = -1;
+}
+
+function initActiveHostileMasks(state: GameState): void {
+  for (let a = 0; a <= 5; a++) {
+    let mask = 0;
+    for (let b = 1; b <= 5; b++) {
+      if (!sameSide(state, a as Entity['owner'], b as PlayerId)) mask |= (1 << b);
+    }
+    activeHostileMask[a] = mask;
+  }
+  activeHostileMaskValid = true;
+}
+
+function ensureNonResSpatialGrid(state: GameState): { grid: NonResSpatialGrid; nonRes: readonly Entity[] } | undefined {
+  if (activeTickState !== state) return undefined;
+  const width = state.width, height = state.height;
+  if (width <= 0 || height <= 0) return undefined;
+  const cache = getPersistentCache(state);
+  const nonRes = cache.nonResources;
+  const len = nonRes.length;
+  if (len <= 32) return undefined;
+
+  const cols = (width >> NON_RES_CELL_SHIFT) + 2;
+  const rows = (height >> NON_RES_CELL_SHIFT) + 2;
+  const totalCells = cols * rows;
+  let grid = activeNonResGrid;
+  if (grid !== undefined && grid.tick === state.tick && grid.entitiesRef === state.entities
+    && grid.width === width && grid.height === height) {
+    if (grid.nonResLen === len) return { grid, nonRes };
+    if (len > grid.nonResLen) {
+      if (grid.next.length < len) {
+        let cap = Math.max(256, grid.next.length * 2);
+        while (cap < len) cap *= 2;
+        const nextArr = new Int32Array(cap);
+        nextArr.set(grid.next);
+        grid.next = nextArr;
+      }
+      if (grid.touched.length < len) {
+        let cap = Math.max(256, grid.touched.length * 2);
+        while (cap < len) cap *= 2;
+        const tArr = new Int32Array(cap);
+        tArr.set(grid.touched);
+        grid.touched = tArr;
+      }
+      const head = grid.head, next = grid.next, touched = grid.touched;
+      const maxCol = cols - 1, maxRow = rows - 1;
+      let touchedCount = grid.touchedCount;
+      let maxR = grid.maxRadius;
+      for (let i = grid.nonResLen; i < len; i++) {
+        const e = nonRes[i];
+        if (e.dead) continue;
+        if (e.radius > maxR) maxR = e.radius;
+        const ex = e.position.x, ey = e.position.y;
+        let cx = ex < 0 ? 0 : (ex | 0) >> NON_RES_CELL_SHIFT;
+        if (cx > maxCol) cx = maxCol;
+        let cy = ey < 0 ? 0 : (ey | 0) >> NON_RES_CELL_SHIFT;
+        if (cy > maxRow) cy = maxRow;
+        const cell = cy * cols + cx;
+        const prev = head[cell];
+        if (prev === -1) touched[touchedCount++] = cell;
+        next[i] = prev;
+        head[cell] = i;
+      }
+      grid.touchedCount = touchedCount;
+      grid.maxRadius = maxR;
+      grid.nonResLen = len;
+      return { grid, nonRes };
+    }
+  }
+
+  grid = nonResGridPool.get(state);
+  if (!grid) {
+    grid = {
+      tick: -1, entitiesRef: undefined, nonResLen: 0, width, height, cols, rows,
+      head: new Int32Array(totalCells).fill(-1),
+      next: new Int32Array(Math.max(256, len)),
+      touched: new Int32Array(Math.max(256, len)),
+      touchedCount: 0, maxRadius: 0,
+    };
+    nonResGridPool.set(state, grid);
+  } else {
+    if (grid.head.length < totalCells) {
+      grid.head = new Int32Array(totalCells).fill(-1);
+      grid.touchedCount = 0;
+    } else {
+      const h = grid.head, t = grid.touched;
+      for (let i = 0, tc = grid.touchedCount; i < tc; i++) h[t[i]] = -1;
+      grid.touchedCount = 0;
+    }
+    if (grid.next.length < len) {
+      let cap = Math.max(256, grid.next.length * 2);
+      while (cap < len) cap *= 2;
+      grid.next = new Int32Array(cap);
+    }
+    if (grid.touched.length < len) {
+      let cap = Math.max(256, grid.touched.length * 2);
+      while (cap < len) cap *= 2;
+      grid.touched = new Int32Array(cap);
+    }
+    grid.width = width;
+    grid.height = height;
+    grid.cols = cols;
+    grid.rows = rows;
+  }
+  const head = grid.head, next = grid.next, touched = grid.touched;
+  const maxCol = cols - 1, maxRow = rows - 1;
+  let touchedCount = 0;
+  let maxR = 0;
+  for (let i = 0; i < len; i++) {
+    const e = nonRes[i];
+    if (e.dead) continue;
+    if (e.radius > maxR) maxR = e.radius;
+    const ex = e.position.x, ey = e.position.y;
+    let cx = ex < 0 ? 0 : (ex | 0) >> NON_RES_CELL_SHIFT;
+    if (cx > maxCol) cx = maxCol;
+    let cy = ey < 0 ? 0 : (ey | 0) >> NON_RES_CELL_SHIFT;
+    if (cy > maxRow) cy = maxRow;
+    const cell = cy * cols + cx;
+    const prev = head[cell];
+    if (prev === -1) touched[touchedCount++] = cell;
+    next[i] = prev;
+    head[cell] = i;
+  }
+  grid.tick = state.tick;
+  grid.entitiesRef = state.entities;
+  grid.nonResLen = len;
+  grid.touchedCount = touchedCount;
+  grid.maxRadius = maxR;
+  activeNonResGrid = grid;
+  return { grid, nonRes };
+}
+
+interface HealingAuraTechCache {
+  rulesRef: GameRules;
+  seatMask: number;
+  resLens: Int32Array;
+  resLast: (string | undefined)[];
+  hasTech: boolean;
+}
+const healingAuraTechCache = new WeakMap<GameState, HealingAuraTechCache>();
+
+function stateHasHealingAuraTech(state: GameState): boolean {
+  const seats = occupiedSeats(state);
+  let seatMask = 0;
+  for (let i = 0; i < seats.length; i++) seatMask |= 1 << seats[i];
+  const cached = healingAuraTechCache.get(state);
+  if (cached && cached.rulesRef === state.rules && cached.seatMask === seatMask) {
+    let valid = true;
+    for (let i = 0; i < seats.length; i++) {
+      const p = seats[i];
+      const researched = playerFor(state, p).researched;
+      const rLen = researched.length;
+      if (cached.resLens[p] !== rLen || (rLen > 0 && cached.resLast[p] !== researched[rLen - 1])) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) return cached.hasTech;
+  }
+  const resLens = cached ? cached.resLens : new Int32Array(6);
+  const resLast = cached ? cached.resLast : new Array<string | undefined>(6);
+  let hasTech = false;
+  for (let i = 0; i < seats.length; i++) {
+    const p = seats[i];
+    const researched = playerFor(state, p).researched;
+    const rLen = researched.length;
+    resLens[p] = rLen;
+    resLast[p] = rLen > 0 ? researched[rLen - 1] : undefined;
+    if (hasTech || rLen === 0) continue;
+    const rules = rulesForPlayer(state, p);
+    for (let r = 0; r < rLen && !hasTech; r++) {
+      const effects = technologyFor(rules, researched[r])?.effects;
+      if (!effects) continue;
+      for (let e = 0, eLen = effects.length; e < eLen; e++) {
+        if (effects[e].healingAura && effects[e].unit) { hasTech = true; break; }
+      }
+    }
+  }
+  healingAuraTechCache.set(state, { rulesRef: state.rules, seatMask, resLens, resLast, hasTech });
+  return hasTech;
+}
+
+function removeSingleEntityWithCacheMigration(state: GameState, target: Entity): void {
+  const prevEntities = state.entities;
+  const prevLen = prevEntities.length;
+  const cache = activeTickState === state && activeTickCache !== undefined && activeTickCache.entitiesRef === prevEntities
+    ? activeTickCache
+    : persistentEntityCache.get(state);
+  let idx = cache && cache.entitiesRef === prevEntities && cache.entitiesLen === prevLen
+    ? cacheGetIndexById(cache, target.id) : -1;
+  if (idx < 0 || prevEntities[idx] !== target) {
+    idx = prevEntities.indexOf(target);
+  }
+  if (idx < 0) return;
+  const nextEntities = prevEntities.slice(0, idx);
+  for (let i = idx + 1; i < prevLen; i++) nextEntities.push(prevEntities[i]);
+  state.entities = nextEntities;
+  const removedIndices = [idx];
+  const removedEntities = [target];
+  const resourceRemoved = target.kind === 'resource';
+  if (cache && cache.entitiesRef === prevEntities && cache.entitiesLen === prevLen) {
+    const id = target.id;
+    if (id >= 0 && id < cache.byIdArr.length && cache.byIdArr[id] === target) {
+      cache.byIdArr[id] = undefined;
+      cache.indexByIdArr[id] = -1;
+    } else if (cache.byIdOverflow.get(id) === target) {
+      cache.byIdOverflow.delete(id);
+      cache.indexByIdOverflow.delete(id);
+    }
+    for (let i = idx, nLen = nextEntities.length; i < nLen; i++) {
+      cacheSetEntity(cache, nextEntities[i], i);
+    }
+    if (resourceRemoved) {
+      const rArr = cache.resources;
+      const rPos = rArr.indexOf(target);
+      if (rPos >= 0) rArr.splice(rPos, 1);
+    } else {
+      const nr = cache.nonResources;
+      const nPos = nr.indexOf(target);
+      if (nPos >= 0) nr.splice(nPos, 1);
+      if (isBuilding(target.kind)) {
+        const bl = cache.buildings;
+        const bPos = bl.indexOf(target);
+        if (bPos >= 0) bl.splice(bPos, 1);
+      }
+    }
+    cache.entitiesRef = nextEntities;
+    cache.entitiesLen = nextEntities.length;
+  }
+  if (activeNonResGrid !== undefined && activeNonResGrid.entitiesRef === prevEntities) {
+    activeNonResGrid = undefined;
+  }
+  migrateSpatialEntityIndex(prevEntities, nextEntities, idx, removedIndices, removedEntities);
+  migrateNavCachesOnCompaction(state, prevEntities, nextEntities, idx, removedIndices, removedEntities, resourceRemoved);
 }
 
 function nonResourcesOf(state: GameState): readonly Entity[] {
@@ -3326,7 +3679,7 @@ function nearestDropSite(state: GameState, entity: Entity, resource?: ResourceKi
 
 function becomeIdle(entity: Entity): void {
   if (entity.order.kind === 'gather' && (entity.kind === 'villager' || entity.kind === 'fishing-ship')) {
-    invalidateFarmClaims();
+    invalidateFarmClaimsFor(entity);
   }
   entity.attackApproachTarget = undefined;
   entity.attackVolley = undefined;
@@ -3432,11 +3785,11 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
   entity.dead = true;
   if (entity.kind === 'resource') {
     markResourceDirty(state, entity);
-    if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
+    if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state, entity);
   }
   if (entity.kind === 'resource' || isBuilding(entity.kind)) invalidateNavStep(state);
   if (isBuilding(entity.kind)) invalidateDropSites();
-  if (entity.kind === 'villager' || entity.kind === 'fishing-ship') invalidateFarmClaims();
+  if (entity.kind === 'villager' || entity.kind === 'fishing-ship') invalidateFarmClaimsFor(entity);
   entity.activity = 'dying';
   entity.order = { kind: 'idle' };
   entity.training = undefined;
@@ -3534,7 +3887,7 @@ function nextSolidNode(
  * what the player queued behind it; the next click takes over next tick. */
 function parkSolidGatherer(entity: Entity): void {
   if (entity.order.kind === 'gather' && (entity.kind === 'villager' || entity.kind === 'fishing-ship')) {
-    invalidateFarmClaims();
+    invalidateFarmClaimsFor(entity);
   }
   entity.order = { kind: 'idle' };
   entity.activity = 'idle';
@@ -3778,7 +4131,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     }
     if (node) {
       entity.order = { kind: 'gather', targetId: node.id };
-      invalidateFarmClaims();
+      invalidateFarmClaimsFor(entity, node);
     } else if (carrying && carrying.amount > 0) {
       // Nothing left to gather: bank what is carried, then idle -- unless a
       // remembered fallow plot is still this worker's to re-sow (#410), in
@@ -3835,7 +4188,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         if (reach) {
           clearSolidPath(entity);
           entity.order = { kind: 'gather', targetId: reach.id };
-          invalidateFarmClaims();
+          invalidateFarmClaimsFor(entity, reach);
         }
         else finishSolidGatherer(state, grid, entity, speed);
       } else if (slot.point) moveSolidTracked(state, grid, entity, slot.point, speed, ctx, 1.2);
@@ -3855,7 +4208,7 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
         : nextToWork(state, grid, entity, node.resourceKind!, node.kind);
       if (reachable && reachable.id !== node.id) {
         entity.order = { kind: 'gather', targetId: reachable.id };
-        invalidateFarmClaims();
+        invalidateFarmClaimsFor(entity, reachable);
       } else {
         becomeIdle(entity);
       }
@@ -3899,7 +4252,9 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
   if (productivity === 0) return;
   const gatherRate = rateOn(state, entity, node, task);
   entity.gatherProgress = (entity.gatherProgress ?? 0) + gatherRate * productivity * TICK_SECONDS;
+  let harvested = false;
   while ((entity.gatherProgress ?? 0) >= 1 && (node.amount ?? 0) > 0 && (entity.carrying?.amount ?? 0) < activeCapacity) {
+    harvested = true;
     entity.gatherProgress! -= 1;
     node.amount! -= 1 / productivity;
     if (productivity !== 1 && node.amount! < 1e-9) node.amount = 0;
@@ -3909,9 +4264,12 @@ function updateGatherer(state: GameState, grid: NavGrid, entity: Entity): void {
     entity.carrying.node = node.kind === 'resource' ? nodeOf(node) : undefined;
     if (isVillager) entity.carrying.task = task;
   }
+  if (harvested && node.kind === 'resource') {
+    markResourceVisChanged(state, node);
+  }
   if (node.kind === 'resource' && (node.amount ?? 0) <= 0) {
     markResourceDirty(state, node);
-    if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
+    if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state, node);
   }
   // In-field travel remains part of the existing harvest-rate budget; it must
   // not multiply output or silently reduce it by inserting unpaid work ticks.
@@ -3964,7 +4322,14 @@ export function isTradePartner(state: ReadonlyGameState, cart: Pick<Entity, 'kin
 function fallbackTradePartner(state: GameState, entity: Entity): Entity | undefined {
   let best: Entity | undefined;
   let bestDistance = Infinity;
-  const candidates = buildingsOf(state);
+  const isCog = entity.kind === 'trade-cog';
+  let candidates: readonly Entity[];
+  if (activeTickState === state) {
+    ensureBuildingRoleCaches(state);
+    candidates = isCog ? allCompletedDocks : allCompletedMarkets;
+  } else {
+    candidates = buildingsOf(state);
+  }
   for (let i = 0, len = candidates.length; i < len; i++) {
     const candidate = candidates[i];
     if (!isTradePartner(state, entity, candidate)) continue;
@@ -3981,10 +4346,27 @@ function fallbackTradePartner(state: GameState, entity: Entity): Entity | undefi
 function homeMarket(state: GameState, entity: Entity): Entity | undefined {
   let best: Entity | undefined;
   let bestDistance = Infinity;
+  const isCog = entity.kind === 'trade-cog';
+  if (activeTickState === state) {
+    ensureBuildingRoleCaches(state);
+    const candidates = (isCog ? docksByOwner : marketsByOwner).get(entity.owner);
+    if (!candidates) return undefined;
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const candidate = candidates[i];
+      if (candidate.dead || candidate.buildProgress !== undefined || candidate.owner !== entity.owner) continue;
+      const d = distance(entity.position, candidate.position);
+      if (d < bestDistance || (d === bestDistance && best && candidate.id < best.id)) {
+        best = candidate;
+        bestDistance = d;
+      }
+    }
+    return best;
+  }
+  const wantedKind = isCog ? 'dock' : 'market';
   const candidates = buildingsOf(state);
   for (let i = 0, len = candidates.length; i < len; i++) {
     const candidate = candidates[i];
-    if (candidate.dead || candidate.kind !== (entity.kind === 'trade-cog' ? 'dock' : 'market')) continue;
+    if (candidate.dead || candidate.kind !== wantedKind) continue;
     if (candidate.owner !== entity.owner || candidate.buildProgress !== undefined) continue;
     const d = distance(entity.position, candidate.position);
     if (d < bestDistance || (d === bestDistance && best && candidate.id < best.id)) {
@@ -4010,11 +4392,6 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
   const rules = unitRulesForEntity(state, entity);
   const rate = rules.tradeRatePerSecond ?? 0;
   const capacity = rules.tradeCapacity ?? 0;
-  const safeProgress = () => Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
-  const goods = () => Math.max(0, Math.min(capacity, Math.floor(safeProgress())));
-  const travel = () => {
-    entity.gatherProgress = Math.min(capacity + 1, safeProgress() + rate * TICK_SECONDS);
-  };
 
   if (!entity.carrying) {
     let far = findEntity(state, (entity.order as { targetId: number }).targetId);
@@ -4027,7 +4404,8 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
     }
     entity.activity = 'moving';
     if (!inRange(entity, far, 0.3)) {
-      travel();
+      const gp = Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+      entity.gatherProgress = Math.min(capacity + 1, gp + rate * TICK_SECONDS);
       // `moveAlong` reports true for arrived *or* unreachable, and a market
       // walled in by trees is a real map outcome. Stopping short of one has to
       // end the order, or the cart walks on the spot for the rest of the match.
@@ -4037,7 +4415,8 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
       return;
     }
     clearPath(entity);
-    entity.carrying = { kind: 'gold', amount: goods() };
+    const gp = Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+    entity.carrying = { kind: 'gold', amount: Math.max(0, Math.min(capacity, Math.floor(gp))) };
     return;
   }
 
@@ -4045,17 +4424,20 @@ function updateTrader(state: GameState, grid: NavGrid, entity: Entity): void {
   if (!home) { becomeIdle(entity); return; }
   entity.activity = 'carrying';
   if (!inRange(entity, home, 0.3)) {
-    travel();
-    entity.carrying.amount = goods();
+    const gp = Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+    const nextGp = Math.min(capacity + 1, gp + rate * TICK_SECONDS);
+    entity.gatherProgress = nextGp;
+    entity.carrying.amount = Math.max(0, Math.min(capacity, Math.floor(nextGp)));
     if (moveAlong(state, grid, entity, home.position, rules.speed, interactionRange(home))) {
       becomeIdle(entity);
     }
     return;
   }
   clearPath(entity);
-  const delivered = goods();
+  const gp = Number.isFinite(entity.gatherProgress) ? entity.gatherProgress! : 0;
+  const delivered = Math.max(0, Math.min(capacity, Math.floor(gp)));
   playerFor(state, entity.owner as PlayerId).gold += delivered;
-  entity.gatherProgress = Math.max(0, safeProgress() - delivered);
+  entity.gatherProgress = Math.max(0, gp - delivered);
   entity.carrying = undefined;
 }
 
@@ -4174,7 +4556,7 @@ function resumeAfterDrop(state: GameState, grid: NavGrid, entity: Entity): void 
   const resume = foundResume && (!foundResume.dead || isCarcass(foundResume)) ? foundResume : undefined;
   if (resume && isGatherable(state, resume, entity)) {
     entity.order = { kind: 'gather', targetId: resume.id };
-    invalidateFarmClaims();
+    invalidateFarmClaimsFor(entity, resume);
     entity.activity = 'moving';
     entity.gatherProgress = 0;
     return;
@@ -4183,7 +4565,7 @@ function resumeAfterDrop(state: GameState, grid: NavGrid, entity: Entity): void 
   const next = wanted ? nextToWork(state, grid, entity, wanted, entity.lastWorked) : undefined;
   if (next) {
     entity.order = { kind: 'gather', targetId: next.id };
-    invalidateFarmClaims();
+    invalidateFarmClaimsFor(entity, next);
     entity.activity = 'moving';
     entity.gatherProgress = 0;
     return;
@@ -4209,11 +4591,45 @@ function sharedMeleeApproachPoint(
   state: GameState, grid: NavGrid, entity: Entity, target: Entity, livingUnits: readonly Entity[],
 ): Point | undefined {
   const group: Entity[] = [];
-  for (const other of livingUnits) {
-    if (other.dead || other.order.kind !== 'attack' || other.order.targetId !== target.id) continue;
-    if (!sameSide(state, entity.owner, other.owner)) continue;
-    if (attackRange(state, other, target) > 0) continue;
-    group.push(other);
+  if (activeTickState === state) {
+    if (activeAttackByTarget === undefined || activeAttackByTargetUnitsRef !== livingUnits
+      || activeAttackByTargetUnitsLen !== livingUnits.length) {
+      const map = new Map<number, Entity[]>();
+      for (let i = 0, len = livingUnits.length; i < len; i++) {
+        const u = livingUnits[i];
+        if (!u.dead && u.order.kind === 'attack') {
+          let list = map.get(u.order.targetId);
+          if (list === undefined) { list = []; map.set(u.order.targetId, list); }
+          list.push(u);
+        }
+      }
+      activeAttackByTarget = map;
+      activeAttackByTargetUnitsRef = livingUnits;
+      activeAttackByTargetUnitsLen = livingUnits.length;
+    }
+    const bucket = activeAttackByTarget.get(target.id);
+    let sawSelf = false;
+    if (bucket !== undefined) {
+      for (let i = 0, len = bucket.length; i < len; i++) {
+        const other = bucket[i];
+        if (other.dead || other.order.kind !== 'attack' || other.order.targetId !== target.id) continue;
+        if (!sameSide(state, entity.owner, other.owner)) continue;
+        if (attackRange(state, other, target) > 0) continue;
+        if (other === entity) sawSelf = true;
+        group.push(other);
+      }
+    }
+    if (!sawSelf && !entity.dead && entity.order.kind === 'attack' && entity.order.targetId === target.id
+      && attackRange(state, entity, target) <= 0) {
+      group.push(entity);
+    }
+  } else {
+    for (const other of livingUnits) {
+      if (other.dead || other.order.kind !== 'attack' || other.order.targetId !== target.id) continue;
+      if (!sameSide(state, entity.owner, other.owner)) continue;
+      if (attackRange(state, other, target) > 0) continue;
+      group.push(other);
+    }
   }
   if (group.length < 2) return undefined;
   group.sort((a, b) => a.id - b.id);
@@ -4273,11 +4689,71 @@ function overlappingEngagedAlly(
 ): Entity | undefined {
   let blocker: Entity | undefined;
   let closest = Infinity;
+  const ex = entity.position.x, ey = entity.position.y, er = entity.radius;
+  const spatial = ensureNonResSpatialGrid(state);
+  if (spatial !== undefined) {
+    const { grid, nonRes } = spatial;
+    const head = grid.head, next = grid.next;
+    const cols = grid.cols, rows = grid.rows;
+    const boxReach = er + grid.maxRadius + 2.5;
+    const c0 = Math.max(0, Math.floor(ex - boxReach) >> NON_RES_CELL_SHIFT);
+    const c1 = Math.min(cols - 1, Math.floor(ex + boxReach) >> NON_RES_CELL_SHIFT);
+    const r0 = Math.max(0, Math.floor(ey - boxReach) >> NON_RES_CELL_SHIFT);
+    const r1 = Math.min(rows - 1, Math.floor(ey + boxReach) >> NON_RES_CELL_SHIFT);
+    let hitCount = 0;
+    let overflow: number[] | undefined;
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        for (let idx = head[rowBase + c]; idx !== -1; idx = next[idx]) {
+          const other = nonRes[idx];
+          if (other === entity || other.dead || other.activity !== 'attacking') continue;
+          const reach = er + other.radius - 0.015;
+          const dx = ex - other.position.x;
+          if (dx >= reach || dx <= -reach) continue;
+          const dy = ey - other.position.y;
+          if (dy >= reach || dy <= -reach) continue;
+          if (!isUnit(other.kind) || !sameSide(state, entity.owner, other.owner)) continue;
+          const gap = Math.hypot(dx, dy);
+          if (gap >= reach) continue;
+          if (overflow !== undefined) {
+            overflow.push(idx);
+          } else if (hitCount < targetHitIdxScratch.length) {
+            let pos = hitCount;
+            while (pos > 0 && targetHitIdxScratch[pos - 1] > idx) {
+              targetHitIdxScratch[pos] = targetHitIdxScratch[pos - 1];
+              pos--;
+            }
+            targetHitIdxScratch[pos] = idx;
+            hitCount++;
+          } else {
+            overflow = Array.from(targetHitIdxScratch.subarray(0, hitCount));
+            overflow.push(idx);
+          }
+        }
+      }
+    }
+    if (overflow !== undefined) {
+      overflow.sort((a, b) => a - b);
+      for (let i = 0; i < overflow.length; i++) {
+        const other = nonRes[overflow[i]];
+        const gap = distance(entity.position, other.position);
+        if (gap < closest) { blocker = other; closest = gap; }
+      }
+    } else {
+      for (let i = 0; i < hitCount; i++) {
+        const other = nonRes[targetHitIdxScratch[i]];
+        const gap = distance(entity.position, other.position);
+        if (gap < closest) { blocker = other; closest = gap; }
+      }
+    }
+    return blocker;
+  }
   for (const other of livingUnits) {
     if (other === entity || other.dead || other.activity !== 'attacking') continue;
-    const reach = entity.radius + other.radius - 0.015;
-    if (Math.abs(entity.position.x - other.position.x) >= reach
-      || Math.abs(entity.position.y - other.position.y) >= reach) continue;
+    const reach = er + other.radius - 0.015;
+    if (Math.abs(ex - other.position.x) >= reach
+      || Math.abs(ey - other.position.y) >= reach) continue;
     if (!sameSide(state, entity.owner, other.owner)) continue;
     const gap = distance(entity.position, other.position);
     if (gap < reach && gap < closest) {
@@ -4349,7 +4825,7 @@ function updateAttacker(
     const carcass = rawTarget;
     if (!queuedPlanWaiting(state, entity) && entity.kind === 'villager' && carcass && isGatherable(state, carcass, entity)) {
       entity.order = { kind: 'gather', targetId };
-      invalidateFarmClaims();
+      invalidateFarmClaimsFor(entity, carcass);
       entity.activity = 'moving';
       return;
     }
@@ -4869,7 +5345,7 @@ function updateGarrisoner(state: GameState, grid: NavGrid, entity: Entity): void
   entity.path = undefined;
   const from = unitTeleportObserver ? { ...entity.position } : undefined;
   entity.position = { ...building.position };
-  state.entities = state.entities.filter(e => e.id !== entity.id);
+  removeSingleEntityWithCacheMigration(state, entity);
   (building.garrison ??= []).push(entity);
   if (from) notifyMotionObserver(unitTeleportObserver!, state, {
     entityId: entity.id, carrierId: building.id, from, to: { ...entity.position }, reason: 'board',
@@ -5037,6 +5513,7 @@ function applyDamage(
   const dealt = damageFrom(state, target, attacks, origin, ignoresArmor);
   if (!Number.isFinite(dealt) || dealt <= 0) return;
   target.hp -= dealt;
+  if (target.kind === 'resource') markResourceVisChanged(state, target);
   if (target.hp <= 0) {
     const attacker = findEntity(state, attackerId);
     if (!target.dead && attacker && !sameSide(state, attacker.owner, target.owner) && attacker.owner !== 0 && isUnit(attacker.kind) && isUnit(target.kind)) {
@@ -5059,6 +5536,7 @@ function applyDamage(
     const attacker = foundAttacker && !foundAttacker.dead ? foundAttacker : undefined;
     if (attacker && !sameSide(state, attacker.owner, target.owner)) {
       target.order = { kind: 'attack', targetId: attackerId };
+      invalidateAttackByTarget();
       target.activity = 'moving';
     }
   }
@@ -5232,7 +5710,7 @@ function applyBlast(
           if (distance(other.position, at) - other.radius > radius) continue;
           other.amount = 0;
           markResourceDirty(state, other);
-          if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
+          if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state, other);
         }
       }
     }
@@ -5245,7 +5723,7 @@ function applyBlast(
       if (other.kind === 'resource') {
         other.amount = 0;
         markResourceDirty(state, other);
-        if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
+        if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state, other);
         continue;
       }
       const splash = blastDamage < 0 ? -blastDamage : damageFrom(state, other, attacks, origin, ignoresArmor) * blastDamage;
@@ -5265,7 +5743,7 @@ function applyBlast(
       // in AoE2: a felled node is a spent one.
       other.amount = 0;
       markResourceDirty(state, other);
-      if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state);
+      if ((state.solidResourceVersion ?? 0) >= 2) invalidateSolidPiles(state, other);
       continue;
     }
     const splash = blastDamage < 0 ? -blastDamage : damageFrom(state, other, attacks, origin, ignoresArmor) * blastDamage;
@@ -5451,25 +5929,117 @@ function autoAcquire(state: GameState, entity: Entity): void {
 
 function findNearestAutomaticTarget(state: GameState, entity: Entity): Entity | undefined {
   const rules = unitRulesForEntity(state, entity);
-  if (!(rules.unpacked?.attacks ?? rules.attacks).some(attack => attack.amount > 0)) return undefined;
+  const atkList = rules.unpacked?.attacks ?? rules.attacks;
+  let hasPositiveAttack = false;
+  for (let i = 0, len = atkList.length; i < len; i++) {
+    if (atkList[i].amount > 0) { hasPositiveAttack = true; break; }
+  }
+  if (!hasPositiveAttack) return undefined;
   // Native build185872: idle packed engines do not deploy even for a visible
   // in-range building. Public attack orders still approach and unpack normally.
   // Pre-v8 recordings/marker-less snapshots retain suppression-aware deployment.
   if (rules.unpacked && !entity.unpacked
     && (state.trebuchetTargetingVersion === 1 || entity.autoUnpackSuppressed)) return undefined;
   const los = Math.min(rules.lineOfSight, rules.searchRadius ?? rules.lineOfSight);
+  const ex = entity.position.x, ey = entity.position.y;
+  const owner = entity.owner;
+  const v20 = ecoPlaytestV20(state);
+  const herdKinds = v20 ? allHerdableKinds(state.rules) : undefined;
+  const useMask = activeHostileMaskValid && owner >= 0 && owner <= 5;
+  const hMask = useMask ? activeHostileMask[owner] : 0;
   let best: Entity | undefined;
   let bestDistance = Infinity;
+
+  const spatial = ensureNonResSpatialGrid(state);
+  if (spatial !== undefined) {
+    const { grid, nonRes } = spatial;
+    const head = grid.head, next = grid.next;
+    const cols = grid.cols, rows = grid.rows;
+    const boxReach = los + grid.maxRadius + 2.5;
+    const c0 = Math.max(0, Math.floor(ex - boxReach) >> NON_RES_CELL_SHIFT);
+    const c1 = Math.min(cols - 1, Math.floor(ex + boxReach) >> NON_RES_CELL_SHIFT);
+    const r0 = Math.max(0, Math.floor(ey - boxReach) >> NON_RES_CELL_SHIFT);
+    const r1 = Math.min(rows - 1, Math.floor(ey + boxReach) >> NON_RES_CELL_SHIFT);
+    let hitCount = 0;
+    let overflow: number[] | undefined;
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        for (let idx = head[rowBase + c]; idx !== -1; idx = next[idx]) {
+          const candidate = nonRes[idx];
+          if (candidate.dead) continue;
+          const cOwner = candidate.owner;
+          if (useMask ? ((hMask & (1 << cOwner)) === 0) : !hostileTarget(state, owner, cOwner)) continue;
+          const maxD = los + candidate.radius;
+          const dx = candidate.position.x - ex;
+          if (dx > maxD || dx < -maxD) continue;
+          const dy = candidate.position.y - ey;
+          if (dy > maxD || dy < -maxD) continue;
+          if (Math.hypot(dx, dy) - candidate.radius > los) continue;
+          if (herdKinds !== undefined && herdKinds.has(candidate.kind) && isLivingHerdable(state, candidate)) continue;
+          if (rules.unpacked && (candidate.hp <= 0 || !isBuilding(candidate.kind)
+            || !isEntityVisible(state, owner as PlayerId, candidate)
+            || !inRange(entity, candidate, .35 + rules.unpacked.range)
+            || (rules.unpacked.minRange > 0 && inRange(entity, candidate, rules.unpacked.minRange)))) continue;
+          if (overflow !== undefined) {
+            overflow.push(idx);
+          } else if (hitCount < targetHitIdxScratch.length) {
+            let pos = hitCount;
+            while (pos > 0 && targetHitIdxScratch[pos - 1] > idx) {
+              targetHitIdxScratch[pos] = targetHitIdxScratch[pos - 1];
+              pos--;
+            }
+            targetHitIdxScratch[pos] = idx;
+            hitCount++;
+          } else {
+            overflow = Array.from(targetHitIdxScratch.subarray(0, hitCount));
+            overflow.push(idx);
+          }
+        }
+      }
+    }
+    if (overflow !== undefined) {
+      overflow.sort((a, b) => a - b);
+      for (let i = 0, len = overflow.length; i < len; i++) {
+        const candidate = nonRes[overflow[i]];
+        const d = distance(entity.position, candidate.position) - candidate.radius;
+        if (d <= los && (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (best?.id ?? Infinity) > candidate.id))) {
+          if (automaticBlastRisk(state, entity, candidate, rules)) continue;
+          best = candidate;
+          bestDistance = d;
+        }
+      }
+    } else {
+      for (let i = 0; i < hitCount; i++) {
+        const candidate = nonRes[targetHitIdxScratch[i]];
+        const d = distance(entity.position, candidate.position) - candidate.radius;
+        if (d <= los && (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (best?.id ?? Infinity) > candidate.id))) {
+          if (automaticBlastRisk(state, entity, candidate, rules)) continue;
+          best = candidate;
+          bestDistance = d;
+        }
+      }
+    }
+    return best;
+  }
+
   const candidates = nonResourcesOf(state);
   for (let i = 0, len = candidates.length; i < len; i++) {
     const candidate = candidates[i];
-    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)
-      || (ecoPlaytestV20(state) && isLivingHerdable(state, candidate))) continue;
+    if (candidate.dead) continue;
+    const cOwner = candidate.owner;
+    if (useMask ? ((hMask & (1 << cOwner)) === 0) : !hostileTarget(state, owner, cOwner)) continue;
+    const maxD = los + candidate.radius;
+    const dx = candidate.position.x - ex;
+    if (dx > maxD || dx < -maxD) continue;
+    const dy = candidate.position.y - ey;
+    if (dy > maxD || dy < -maxD) continue;
+    if (herdKinds !== undefined && herdKinds.has(candidate.kind) && isLivingHerdable(state, candidate)) continue;
     if (rules.unpacked && (candidate.hp <= 0 || !isBuilding(candidate.kind)
-      || !isEntityVisible(state, entity.owner as PlayerId, candidate)
+      || !isEntityVisible(state, owner as PlayerId, candidate)
       || !inRange(entity, candidate, .35 + rules.unpacked.range)
       || (rules.unpacked.minRange > 0 && inRange(entity, candidate, rules.unpacked.minRange)))) continue;
-    const d = distance(entity.position, candidate.position) - candidate.radius;
+    const d = Math.hypot(dx, dy) - candidate.radius;
     if (d <= los && (d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (best?.id ?? Infinity) > candidate.id))) {
       if (automaticBlastRisk(state, entity, candidate, rules)) continue;
       best = candidate;
@@ -5488,6 +6058,7 @@ function acquireAutomaticTarget(state: GameState, entity: Entity): void {
     entity.order = rules.unpacked || guardsFriendlyBlast(entity, rules)
       ? { kind: 'attack', targetId: best.id, automatic: true }
       : { kind: 'attack', targetId: best.id };
+    invalidateAttackByTarget();
     entity.activity = 'moving';
   }
 }
@@ -5599,30 +6170,93 @@ function updateTower(state: GameState, entity: Entity): void {
   }
 
   if (!target) {
-    const candidates = nonResourcesOf(state);
     const maxRange = entity.radius + attack.range;
     const ex = entity.position.x, ey = entity.position.y;
-    for (let i = 0, len = candidates.length; i < len; i++) {
-      const candidate = candidates[i];
-      if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)
-        || (ecoPlaytestV20(state) && isLivingHerdable(state, candidate))) continue;
+    const owner = entity.owner;
+    const v20 = ecoPlaytestV20(state);
+    const herdKinds = v20 ? allHerdableKinds(state.rules) : undefined;
+    const useMask = activeHostileMaskValid && owner >= 0 && owner <= 5;
+    const hMask = useMask ? activeHostileMask[owner] : 0;
+    const consider = (candidate: Entity): void => {
       // Buildings are valid targets too, but a unit in range is the live threat,
       // so units outrank them however close the building is.
-      if (target && isUnit(target.kind) && !isUnit(candidate.kind)) continue;
-      const maxReach = maxRange + candidate.radius;
+      if (target && isUnit(target.kind) && !isUnit(candidate.kind)) return;
       const dx = candidate.position.x - ex;
-      if (dx > maxReach || dx < -maxReach) continue;
       const dy = candidate.position.y - ey;
-      if (dy > maxReach || dy < -maxReach) continue;
       const outranks = isUnit(candidate.kind) && target && !isUnit(target.kind);
       const d = Math.hypot(dx, dy) - candidate.radius;
-      if (d > maxRange) continue;
+      if (d > maxRange) return;
       // ...and not somebody stood against the wall, inside the minimum range
       // the DAT gives a tower. Murder Holes is the technology that removes it.
-      if (tooClose(state, entity, candidate)) continue;
+      if (tooClose(state, entity, candidate)) return;
       if (outranks || d < bestDistance - 1e-9 || (Math.abs(d - bestDistance) <= 1e-9 && (target?.id ?? Infinity) > candidate.id)) {
         target = candidate;
         bestDistance = d;
+      }
+    };
+    const spatial = ensureNonResSpatialGrid(state);
+    if (spatial !== undefined) {
+      const { grid, nonRes } = spatial;
+      const head = grid.head, next = grid.next;
+      const cols = grid.cols, rows = grid.rows;
+      const boxReach = maxRange + grid.maxRadius + 2.5;
+      const c0 = Math.max(0, Math.floor(ex - boxReach) >> NON_RES_CELL_SHIFT);
+      const c1 = Math.min(cols - 1, Math.floor(ex + boxReach) >> NON_RES_CELL_SHIFT);
+      const r0 = Math.max(0, Math.floor(ey - boxReach) >> NON_RES_CELL_SHIFT);
+      const r1 = Math.min(rows - 1, Math.floor(ey + boxReach) >> NON_RES_CELL_SHIFT);
+      let hitCount = 0;
+      let overflow: number[] | undefined;
+      for (let r = r0; r <= r1; r++) {
+        const rowBase = r * cols;
+        for (let c = c0; c <= c1; c++) {
+          for (let idx = head[rowBase + c]; idx !== -1; idx = next[idx]) {
+            const candidate = nonRes[idx];
+            if (candidate.dead) continue;
+            const cOwner = candidate.owner;
+            if (useMask ? ((hMask & (1 << cOwner)) === 0) : !hostileTarget(state, owner, cOwner)) continue;
+            const maxReach = maxRange + candidate.radius;
+            const dx = candidate.position.x - ex;
+            if (dx > maxReach || dx < -maxReach) continue;
+            const dy = candidate.position.y - ey;
+            if (dy > maxReach || dy < -maxReach) continue;
+            if (herdKinds !== undefined && herdKinds.has(candidate.kind) && isLivingHerdable(state, candidate)) continue;
+            if (overflow !== undefined) {
+              overflow.push(idx);
+            } else if (hitCount < targetHitIdxScratch.length) {
+              let pos = hitCount;
+              while (pos > 0 && targetHitIdxScratch[pos - 1] > idx) {
+                targetHitIdxScratch[pos] = targetHitIdxScratch[pos - 1];
+                pos--;
+              }
+              targetHitIdxScratch[pos] = idx;
+              hitCount++;
+            } else {
+              overflow = Array.from(targetHitIdxScratch.subarray(0, hitCount));
+              overflow.push(idx);
+            }
+          }
+        }
+      }
+      if (overflow !== undefined) {
+        overflow.sort((a, b) => a - b);
+        for (let i = 0, len = overflow.length; i < len; i++) consider(nonRes[overflow[i]]);
+      } else {
+        for (let i = 0; i < hitCount; i++) consider(nonRes[targetHitIdxScratch[i]]);
+      }
+    } else {
+      const candidates = nonResourcesOf(state);
+      for (let i = 0, len = candidates.length; i < len; i++) {
+        const candidate = candidates[i];
+        if (candidate.dead) continue;
+        const cOwner = candidate.owner;
+        if (useMask ? ((hMask & (1 << cOwner)) === 0) : !hostileTarget(state, owner, cOwner)) continue;
+        const maxReach = maxRange + candidate.radius;
+        const dx = candidate.position.x - ex;
+        if (dx > maxReach || dx < -maxReach) continue;
+        const dy = candidate.position.y - ey;
+        if (dy > maxReach || dy < -maxReach) continue;
+        if (herdKinds !== undefined && herdKinds.has(candidate.kind) && isLivingHerdable(state, candidate)) continue;
+        consider(candidate);
       }
     }
   }
@@ -6057,7 +6691,7 @@ function nextResourceForRally(
   const solidFamily = !fish ? solidNodeOf(depletedTarget, state.solidResourceVersion) : undefined;
 
   if (solidFamily) {
-    if (solidPileById(solidPilesFor(state), excludeId)) invalidateSolidPiles(state);
+    if (solidPileById(solidPilesFor(state), excludeId)) invalidateSolidPiles(state, depletedTarget);
     const ctx = solidContext(state);
     const grid = sharedEntityGrid(state, owner, layer, false);
     const ox = origin.x;
@@ -6279,7 +6913,7 @@ function spawnTrainedUnit(state: GameState, building: Entity, kind: UnitKind, pa
       unit.bellReturn = { townCenterId: building.id, order: structuredClone(unit.order) };
       becomeIdle(unit);
     }
-    state.entities = state.entities.filter(e => e.id !== unit.id);
+    removeSingleEntityWithCacheMigration(state, unit);
     (building.garrison ??= []).push(unit);
     return;
   }
@@ -6754,10 +7388,37 @@ function isDefeated(state: GameState, player: PlayerId, candidates: readonly Ent
  * another player's control; stop active orders and production. */
 function updateArmyConquest(state: GameState, candidates: readonly Entity[] = state.entities): void {
   const seats = state.armies!.seats;
+  let needMask = 0;
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i];
+    if (!seat.defeated) needMask |= 1 << seat.id;
+  }
+  let hasTcMask = 0;
+  let hasUnitMask = 0;
+  if (needMask !== 0) {
+    const animalKinds = allAnimalKinds(state.rules);
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const entity = candidates[i];
+      if (entity.dead) continue;
+      const owner = entity.owner;
+      const bit = 1 << owner;
+      if ((needMask & bit) === 0 || entity.kind === 'resource') continue;
+      if (animalKinds.has(entity.kind) && isAnimal(entity.kind, rulesForPlayer(state, owner))) continue;
+      if (entity.kind === 'town-center') hasTcMask |= bit;
+      if (isUnit(entity.kind) || entity.garrison?.length) hasUnitMask |= bit;
+      if ((hasTcMask & bit) !== 0 && (hasUnitMask & bit) !== 0) {
+        needMask &= ~bit;
+        if (needMask === 0) break;
+      }
+    }
+  }
   let team = 0, contested = false;
-  for (const seat of seats) {
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i];
     if (seat.defeated) continue;
-    if (isDefeated(state, seat.id, candidates)) {
+    const bit = 1 << seat.id;
+    const confirmedAlive = (hasTcMask & bit) !== 0 && (hasUnitMask & bit) !== 0;
+    if (!confirmedAlive && isDefeated(state, seat.id, candidates)) {
       seat.defeated = true;
       for (const entity of state.entities) {
         if (entity.dead || entity.owner !== seat.id) continue;
@@ -6785,28 +7446,51 @@ function updateAnimals(state: GameState, candidates: readonly Entity[] = state.e
   const animalTick = state.tick % ANIMAL_INTERVAL === 0;
   if (!state.herdClaimVersion && !animalTick) return;
   const v20 = ecoPlaytestV20(state);
+  const onlyGaiaClaim = !animalTick;
+  const animalKinds = allAnimalKinds(state.rules);
+  const herdKinds = allHerdableKinds(state.rules);
   const animals: Entity[] = [];
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const entity = candidates[i];
+    if (entity.dead || entity.kind === 'resource') continue;
+    if (onlyGaiaClaim && entity.owner !== 0) continue;
+    if (onlyGaiaClaim ? !herdKinds.has(entity.kind) : !animalKinds.has(entity.kind)) continue;
+    if (entity.order.kind === 'attack') continue;
+    if (isUnit(entity.kind)
+      && (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) || (v20 && isHerdableKind(state, entity.owner, entity.kind)))) {
+      animals.push(entity);
+    }
+  }
+  if (!animals.length) return;
+  let defeatedMask = 0;
+  if (state.armies) {
+    const seats = state.armies.seats;
+    for (let i = 0; i < seats.length; i++) {
+      if (seats[i].defeated) defeatedMask |= 1 << seats[i].id;
+    }
+  }
   const units: Entity[] = [];
   const guards: Entity[] = [];
-  const onlyGaiaClaim = !animalTick;
   for (let i = 0, len = candidates.length; i < len; i++) {
     const entity = candidates[i];
     if (entity.dead || entity.kind === 'resource') continue;
     if (isUnit(entity.kind)) {
-      if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) || (v20 && isHerdableKind(state, entity.owner, entity.kind))) {
-        if (!onlyGaiaClaim || entity.owner === 0) animals.push(entity);
-      } else if (entity.owner !== 0 && !armySeat(state, entity.owner)?.defeated) {
+      if (animalKinds.has(entity.kind)
+        && (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) || (v20 && isHerdableKind(state, entity.owner, entity.kind)))) {
+        continue;
+      }
+      if (entity.owner !== 0 && (defeatedMask & (1 << entity.owner)) === 0) {
         units.push(entity);
         if (v20) guards.push(entity);
       }
     } else if (v20 && entity.owner !== 0 && isBuilding(entity.kind)
       && entity.buildProgress === undefined && entity.kind !== 'farm'
       && entity.kind !== 'fish-trap' && !isWallLineKind(entity.kind)
-      && !armySeat(state, entity.owner)?.defeated) {
+      && (defeatedMask & (1 << entity.owner)) === 0) {
       guards.push(entity);
     }
   }
-  if (!animals.length || (!units.length && !guards.length)) return;
+  if (!units.length && !guards.length) return;
   for (let ai = 0; ai < animals.length; ai++) {
     const animal = animals[ai];
     if (animal.order.kind === 'attack') continue;
@@ -6922,6 +7606,22 @@ function updateAnimals(state: GameState, candidates: readonly Entity[] = state.e
   }
 }
 
+const regenKindsCache = new WeakMap<GameRules, ReadonlySet<string>>();
+
+function regenKindsForRules(rules: GameRules): ReadonlySet<string> {
+  let set = regenKindsCache.get(rules);
+  if (set === undefined) {
+    const built = new Set<string>();
+    const units = rules.units;
+    for (const kind in units) {
+      if ((units[kind as UnitKind]?.regenerationPerMinute ?? 0) > 0) built.add(kind);
+    }
+    regenKindsCache.set(rules, built);
+    set = built;
+  }
+  return set;
+}
+
 function applyPassiveRegeneration(state: GameState, entity: Entity): void {
   if (!entity.dead && entity.hp > 0 && entity.hp < entity.maxHp && isUnit(entity.kind)) {
     const rate = unitRulesForEntity(state, entity).regenerationPerMinute ?? 0;
@@ -6932,12 +7632,17 @@ function applyPassiveRegeneration(state: GameState, entity: Entity): void {
   }
 }
 
+const stepStartsPool: (Point & { activity: Entity['activity'] })[] = [];
+
 function stepGameBody(state: GameState): void {
   if (matchOver(state)) return;
   const previousTickState = activeTickState;
   const previousTickCache = activeTickCache;
   activeTickState = state;
   activeTickCache = undefined;
+  activeNonResGrid = undefined;
+  activeHostileMaskValid = false;
+  invalidateAttackByTarget();
   farmClaimsValid = false;
   dropSitesValid = false;
   invalidateVillagerGatherCache();
@@ -6945,6 +7650,7 @@ function stepGameBody(state: GameState): void {
   try {
     activateAutomaticTechnologies(state);
     state.tick += 1;
+    initActiveHostileMasks(state);
 
     // Reuse the persistent per-GameState entity index (flat dense ID arrays +
     // steady-tick dead/dirty resource tracking avoids scanning 22,000+ Gaia trees).
@@ -7071,6 +7777,7 @@ function stepGameBody(state: GameState): void {
     const healedTargets = new Set<number>();
     const movable: Entity[] = [];
     const starts: (Point & { activity: Entity['activity'] })[] = [];
+    let startCount = 0;
     let unitSnapshot: Entity[] | undefined;
     let unitEntitiesRef = state.entities;
     let unitEntitiesLen = state.entities.length;
@@ -7078,7 +7785,7 @@ function stepGameBody(state: GameState): void {
       if (!unitSnapshot || state.entities !== unitEntitiesRef || state.entities.length < unitEntitiesLen) {
         unitSnapshot = [];
         unitEntitiesRef = state.entities;
-        const src = state.entities === entitiesStart ? active : state.entities;
+        const src = state.entities === entitiesStart ? active : getPersistentCache(state).nonResources;
         for (let i = 0, len = src.length; i < len; i++) {
           const e = src[i];
           if (!e.dead && e.kind !== 'resource' && isUnit(e.kind)) unitSnapshot.push(e);
@@ -7094,6 +7801,13 @@ function stepGameBody(state: GameState): void {
       return unitSnapshot;
     };
     const entitiesRefBeforeUnits = state.entities;
+    let defeatedMask = 0;
+    if (state.armies) {
+      const seats = state.armies.seats;
+      for (let i = 0; i < seats.length; i++) {
+        if (seats[i].defeated) defeatedMask |= 1 << seats[i].id;
+      }
+    }
     for (let i = 0; i < active.length; i++) {
       const entity = active[i];
       if (entity.dead) {
@@ -7109,9 +7823,20 @@ function stepGameBody(state: GameState): void {
         }
         continue;
       }
-      if (entity.owner && armySeat(state, entity.owner)?.defeated) continue;
+      if (entity.owner !== 0 && (defeatedMask & (1 << entity.owner)) !== 0) continue;
       if (isUnit(entity.kind)) {
-        if (state.movingSeparationVersion) starts.push({ ...entity.position, activity: entity.activity });
+        if (state.movingSeparationVersion) {
+          let st = stepStartsPool[startCount];
+          if (st === undefined) {
+            st = { x: entity.position.x, y: entity.position.y, activity: entity.activity };
+            stepStartsPool[startCount] = st;
+          } else {
+            st.x = entity.position.x;
+            st.y = entity.position.y;
+            st.activity = entity.activity;
+          }
+          starts[startCount++] = st;
+        }
         updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets, getUnits);
         movable.push(entity);
       } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
@@ -7132,11 +7857,12 @@ function stepGameBody(state: GameState): void {
     // carrier; new matches exclude it (and the carrier's overlap with it) from
     // this tick's separation. Older markers keep the legacy boarding-tick shove.
     if (state.boardingSeparationVersion && state.entities !== entitiesRefBeforeUnits) {
-      const present = new Set(state.entities);
+      const bCache = getPersistentCache(state);
       let kept = 0;
       for (let i = 0; i < movable.length; i++) {
-        if (!present.has(movable[i])) continue;
-        movable[kept] = movable[i];
+        const m = movable[i];
+        if (cacheGetById(bCache, m.id) !== m) continue;
+        movable[kept] = m;
         if (starts.length) starts[kept] = starts[i];
         kept++;
       }
@@ -7154,16 +7880,40 @@ function stepGameBody(state: GameState): void {
         }
       }
     } else {
-      postActive = [];
-      for (let i = 0, len = state.entities.length; i < len; i++) {
-        const e = state.entities[i];
-        if (e.dead || e.kind !== 'resource') postActive.push(e);
+      const pCache = getPersistentCache(state);
+      postActive = pCache.nonResources.slice();
+      const dRes = pCache.deadResources;
+      for (let i = 0, dLen = dRes.length; i < dLen; i++) {
+        const e = dRes[i];
+        if (e.dead && cacheGetById(pCache, e.id) === e) postActive.push(e);
       }
     }
     // Passive regeneration also reaches transported/garrisoned units. A captured
     // Berserk retains its source rule; the capturing player's civ is irrelevant.
-    for (let i = 0; i < postActive.length; i++) applyPassiveRegeneration(state, postActive[i]);
-    updateHealingAuras(state, postActive);
+    const regenByOwner: (ReadonlySet<string> | undefined)[] = [
+      regenKindsForRules(rulesForPlayer(state, 0)),
+      undefined, undefined, undefined, undefined, undefined,
+    ];
+    for (let owner = 1; owner <= 5; owner++) {
+      if (isOccupied(state, owner as PlayerId)) {
+        regenByOwner[owner] = regenKindsForRules(rulesForPlayer(state, owner as PlayerId));
+      }
+    }
+    let hasConvertedAura = false;
+    for (let i = 0; i < postActive.length; i++) {
+      const e = postActive[i];
+      if (!e.dead && (e.convertedRules?.healingAura || e.convertedBuildingRules?.healingAura)) {
+        hasConvertedAura = true;
+      }
+      if (e.garrison !== undefined
+        || (!e.dead && e.hp > 0 && e.hp < e.maxHp
+          && (e.convertedRules !== undefined || (regenByOwner[e.owner]?.has(e.kind) ?? false)))) {
+        applyPassiveRegeneration(state, e);
+      }
+    }
+    if (hasConvertedAura || stateHasHealingAuraTech(state)) {
+      updateHealingAuras(state, postActive);
+    }
     updateProjectiles(state);
     if (builderCounts.size > 0) {
       for (let si = 0; si < postActive.length; si++) {
@@ -7476,12 +8226,79 @@ function stepGameBody(state: GameState): void {
         }
       }
       const prevEntities = state.entities;
-      const nextEntities: Entity[] = [];
-      for (let i = 0, len = prevEntities.length; i < len; i++) {
+      const prevLen = prevEntities.length;
+      let firstExpIdx = prevLen;
+      for (let i = 0; i < prevLen; i++) {
         const e = prevEntities[i];
-        if (!e.dead || (e.decayTicks ?? 0) > 0 || (e.amount ?? 0) > 0) nextEntities.push(e);
+        if (e.dead && (e.decayTicks ?? 0) <= 0 && (e.amount ?? 0) <= 0) {
+          firstExpIdx = i;
+          break;
+        }
+      }
+      const nextEntities = firstExpIdx < prevLen ? prevEntities.slice(0, firstExpIdx) : prevEntities.slice();
+      const removedIndices: number[] = [];
+      const removedEntities: Entity[] = [];
+      let resourceRemoved = false;
+      for (let i = firstExpIdx; i < prevLen; i++) {
+        const e = prevEntities[i];
+        if (!e.dead || (e.decayTicks ?? 0) > 0 || (e.amount ?? 0) > 0) {
+          nextEntities.push(e);
+        } else {
+          removedIndices.push(i);
+          removedEntities.push(e);
+          if (e.kind === 'resource') resourceRemoved = true;
+        }
       }
       state.entities = nextEntities;
+      // Migrate persistent, spatial, and nav caches across end-of-tick compaction
+      // (both non-resource corpse expiry and dead tree-stump expiry).
+      if (firstExpIdx < prevLen) {
+        if (removedEntities.length <= 16 && endCache.entitiesRef === prevEntities && endCache.entitiesLen === prevLen) {
+          for (let i = 0; i < removedEntities.length; i++) {
+            const rem = removedEntities[i];
+            const id = rem.id;
+            if (id >= 0 && id < endCache.byIdArr.length && endCache.byIdArr[id] === rem) {
+              endCache.byIdArr[id] = undefined;
+              endCache.indexByIdArr[id] = -1;
+            } else if (endCache.byIdOverflow.get(id) === rem) {
+              endCache.byIdOverflow.delete(id);
+              endCache.indexByIdOverflow.delete(id);
+            }
+          }
+          for (let i = firstExpIdx, nLen = nextEntities.length; i < nLen; i++) {
+            cacheSetEntity(endCache, nextEntities[i], i);
+          }
+          const removedSet = removedEntities.length === 1 ? undefined : new Set(removedEntities);
+          const singleRem = removedEntities.length === 1 ? removedEntities[0] : undefined;
+          if (resourceRemoved) {
+            const res = endCache.resources;
+            let rKeep = 0;
+            for (let i = 0, len = res.length; i < len; i++) {
+              const e = res[i];
+              if (singleRem !== undefined ? e !== singleRem : !removedSet!.has(e)) res[rKeep++] = e;
+            }
+            res.length = rKeep;
+          }
+          const nr = endCache.nonResources;
+          let nrKeep = 0;
+          for (let i = 0, len = nr.length; i < len; i++) {
+            const e = nr[i];
+            if (singleRem !== undefined ? e !== singleRem : !removedSet!.has(e)) nr[nrKeep++] = e;
+          }
+          nr.length = nrKeep;
+          const bl = endCache.buildings;
+          let bKeep = 0;
+          for (let i = 0, len = bl.length; i < len; i++) {
+            const e = bl[i];
+            if (singleRem !== undefined ? e !== singleRem : !removedSet!.has(e)) bl[bKeep++] = e;
+          }
+          bl.length = bKeep;
+          endCache.entitiesRef = nextEntities;
+          endCache.entitiesLen = nextEntities.length;
+        }
+        migrateSpatialEntityIndex(prevEntities, nextEntities, firstExpIdx, removedIndices, removedEntities);
+        migrateNavCachesOnCompaction(state, prevEntities, nextEntities, firstExpIdx, removedIndices, removedEntities, resourceRemoved);
+      }
     }
     if (newlyDead || expired) recalculatePopulation(state);
 
@@ -7527,6 +8344,9 @@ function stepGameBody(state: GameState): void {
     updateWonderVictory(state);
   } finally {
     endNavStep();
+    activeNonResGrid = undefined;
+    activeHostileMaskValid = false;
+    invalidateAttackByTarget();
     farmClaimsValid = false;
     dropSitesValid = false;
     invalidateVillagerGatherCache();

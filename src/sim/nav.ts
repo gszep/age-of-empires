@@ -90,19 +90,32 @@ interface CachedSolidPiles {
   tick: number;
   lastStepTick: number;
   dirty: boolean;
+  dirtyFull: boolean;
+  dirtyEntities: Entity[];
   version: number;
   entitiesRef: Entity[];
   entitiesLen: number;
   candidates: Entity[];
+  candPiles: SolidPile[];
   candPilePos: Int32Array;
+  candIdxById: Int32Array;
+  candIdxOverflow: Map<number, number>;
+  expiredCount: number;
   piles: SolidPile[];
   ids: Set<number>;
 }
 const solidPileCache = new WeakMap<GameState, CachedSolidPiles>();
 const NAV_FULL_RES_SCAN_LIMIT = 512;
+const PILE_DENSE_ID_LIMIT = 262144;
 
 export interface PileIndex {
-  byId: Map<number, SolidPile>;
+  readonly byId: Map<number, SolidPile>;
+  byIdArr?: (SolidPile | undefined)[];
+  byIdOverflow?: Map<number, SolidPile>;
+  len: number;
+  firstRef?: SolidPile;
+  midRef?: SolidPile;
+  lastRef?: SolidPile;
   ox: number;
   oy: number;
   cols: number;
@@ -120,37 +133,95 @@ const pileIndexCache = new WeakMap<SolidPile[], PileIndex>();
 let lastPilesRef: SolidPile[] | undefined;
 let lastPileIndex: PileIndex | undefined;
 
+function isPileIndexCurrent(cached: PileIndex, piles: SolidPile[], len: number): boolean {
+  if (cached.len !== len) return false;
+  if (len > 32 && cached.head === undefined) return false;
+  if (len === 0) return true;
+  return cached.firstRef === piles[0]
+    && cached.midRef === piles[len >> 1]
+    && cached.lastRef === piles[len - 1];
+}
+
+/** Drop any cached spatial index for a mutable `SolidPile[]` scratch array. */
+export function invalidatePileIndex(piles: SolidPile[]): void {
+  if (lastPilesRef === piles) {
+    lastPilesRef = undefined;
+    lastPileIndex = undefined;
+  }
+  pileIndexCache.delete(piles);
+}
+
+function makePileIndexObj(
+  piles: SolidPile[],
+  byIdArr: (SolidPile | undefined)[] | undefined,
+  byIdOverflow: Map<number, SolidPile> | undefined,
+  len: number,
+  firstRef: SolidPile | undefined,
+  midRef: SolidPile | undefined,
+  lastRef: SolidPile | undefined,
+  ox: number, oy: number, cols: number, rows: number, maxRadius: number,
+  head?: Int32Array, next?: Int32Array, px?: Float64Array, py?: Float64Array, pr?: Float64Array,
+): PileIndex {
+  let materializedMap: Map<number, SolidPile> | undefined;
+  return {
+    get byId(): Map<number, SolidPile> {
+      if (materializedMap === undefined) {
+        materializedMap = new Map<number, SolidPile>();
+        for (let i = 0; i < len; i++) {
+          const p = piles[i];
+          if (p !== undefined) materializedMap.set(p.id, p);
+        }
+      }
+      return materializedMap;
+    },
+    byIdArr, byIdOverflow, len, firstRef, midRef, lastRef, ox, oy, cols, rows, maxRadius, head, next, px, py, pr,
+  };
+}
+
 export function indexForPiles(piles: SolidPile[]): PileIndex {
-  if (piles === lastPilesRef && lastPileIndex !== undefined) return lastPileIndex;
+  const len = piles.length;
+  if (piles === lastPilesRef && lastPileIndex !== undefined && isPileIndexCurrent(lastPileIndex, piles, len)) {
+    return lastPileIndex;
+  }
   let cached = pileIndexCache.get(piles);
-  if (cached) {
+  if (cached && isPileIndexCurrent(cached, piles, len)) {
     lastPilesRef = piles;
     lastPileIndex = cached;
     return cached;
   }
-  const byId = new Map<number, SolidPile>();
-  const len = piles.length;
+  const firstRef = len > 0 ? piles[0] : undefined;
+  const midRef = len > 0 ? piles[len >> 1] : undefined;
+  const lastRef = len > 0 ? piles[len - 1] : undefined;
   if (len <= 32) {
     let maxRadius = 0;
+    let maxId = -1;
     for (let i = 0; i < len; i++) {
       const pile = piles[i]!;
-      byId.set(pile.id, pile);
       if (pile.radius > maxRadius) maxRadius = pile.radius;
+      const id = pile.id;
+      if (id >= 0 && id < PILE_DENSE_ID_LIMIT && (id | 0) === id && id > maxId) maxId = id;
     }
-    cached = { byId, ox: 0, oy: 0, cols: 0, rows: 0, maxRadius };
+    const byIdArr = maxId >= 0 ? new Array<SolidPile | undefined>(maxId + 1) : undefined;
+    let byIdOverflow: Map<number, SolidPile> | undefined;
+    for (let i = 0; i < len; i++) {
+      const pile = piles[i]!;
+      const id = pile.id;
+      if (byIdArr !== undefined && id >= 0 && id < byIdArr.length && (id | 0) === id) byIdArr[id] = pile;
+      else (byIdOverflow ??= new Map()).set(id, pile);
+    }
+    cached = makePileIndexObj(piles, byIdArr, byIdOverflow, len, firstRef, midRef, lastRef, 0, 0, 0, 0, maxRadius);
     pileIndexCache.set(piles, cached);
     lastPilesRef = piles;
     lastPileIndex = cached;
     return cached;
   }
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, maxRadius = 0;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, maxRadius = 0, maxId = -1;
   const px = new Float64Array(len);
   const py = new Float64Array(len);
   const pr = new Float64Array(len);
   for (let i = 0; i < len; i++) {
     const pile = piles[i]!;
-    const x = pile.x, y = pile.y, r = pile.radius;
-    byId.set(pile.id, pile);
+    const x = pile.x, y = pile.y, r = pile.radius, id = pile.id;
     px[i] = x;
     py[i] = y;
     pr[i] = r;
@@ -159,6 +230,15 @@ export function indexForPiles(piles: SolidPile[]): PileIndex {
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
     if (r > maxRadius) maxRadius = r;
+    if (id >= 0 && id < PILE_DENSE_ID_LIMIT && (id | 0) === id && id > maxId) maxId = id;
+  }
+  const byIdArr = maxId >= 0 ? new Array<SolidPile | undefined>(maxId + 1) : undefined;
+  let byIdOverflow: Map<number, SolidPile> | undefined;
+  for (let i = 0; i < len; i++) {
+    const pile = piles[i]!;
+    const id = pile.id;
+    if (byIdArr !== undefined && id >= 0 && id < byIdArr.length && (id | 0) === id) byIdArr[id] = pile;
+    else (byIdOverflow ??= new Map()).set(id, pile);
   }
   const ox = Math.floor(minX) - 1;
   const oy = Math.floor(minY) - 1;
@@ -171,15 +251,23 @@ export function indexForPiles(piles: SolidPile[]): PileIndex {
     next[i] = head[cell]!;
     head[cell] = i;
   }
-  cached = { byId, ox, oy, cols, rows, maxRadius, head, next, px, py, pr };
+  cached = makePileIndexObj(
+    piles, byIdArr, byIdOverflow, len, firstRef, midRef, lastRef,
+    ox, oy, cols, rows, maxRadius, head, next, px, py, pr,
+  );
   pileIndexCache.set(piles, cached);
   lastPilesRef = piles;
   lastPileIndex = cached;
   return cached;
 }
 
-export const solidPileById = (piles: SolidPile[], id: number): SolidPile | undefined =>
-  piles.length === 0 ? undefined : indexForPiles(piles).byId.get(id);
+export function solidPileById(piles: SolidPile[], id: number): SolidPile | undefined {
+  if (piles.length === 0) return undefined;
+  const idx = indexForPiles(piles);
+  const arr = idx.byIdArr;
+  if (arr !== undefined && id >= 0 && id < arr.length && (id | 0) === id) return arr[id];
+  return idx.byIdOverflow?.get(id);
+}
 
 /** Visit every pile whose center can lie within `pile.radius + extraRadius` of
  * `[minX, maxX] x [minY, maxY]`. Stops early and returns true when `test`
@@ -191,7 +279,8 @@ export function someSolidPileInBox(
   const len = piles.length;
   if (len <= 32) {
     for (let i = 0; i < len; i++) {
-      if (test(piles[i]!, i)) return true;
+      const pile = piles[i];
+      if (pile !== undefined && test(pile, i)) return true;
     }
     return false;
   }
@@ -207,23 +296,40 @@ export function someSolidPileInBox(
     const rowBase = r * cols;
     for (let c = c0; c <= c1; c++) {
       for (let i = head[rowBase + c]!; i !== -1; i = next[i]!) {
-        if (test(piles[i]!, i)) return true;
+        const pile = piles[i];
+        if (pile !== undefined && test(pile, i)) return true;
       }
     }
   }
   return false;
 }
 
-/** Drop the current tick's solid-pile snapshot when a resource dies or depletes mid-tick. */
-export function invalidateSolidPiles(state: GameState): void {
+/** Drop the current tick's solid-pile snapshot when a resource dies or depletes mid-tick.
+ * Passing the depleted/dead `entity` lets large maps update just that single tile & pile
+ * incrementally instead of rescanning and re-rasterizing 22k+ trees. */
+export function invalidateSolidPiles(state: GameState, entity?: Entity): void {
   if (navStepState === state) navStepSolidCache = undefined;
   const cached = solidPileCache.get(state);
   if (cached) {
     cached.tick = -1;
     cached.dirty = true;
+    if (entity !== undefined && !cached.dirtyFull) {
+      cached.dirtyEntities.push(entity);
+    } else {
+      cached.dirtyFull = true;
+      cached.dirtyEntities.length = 0;
+    }
   }
   const rg = resourceGridCache.get(state.entities);
-  if (rg) rg.resDirty = true;
+  if (rg) {
+    rg.resDirty = true;
+    if (entity !== undefined && !rg.resDirtyFull) {
+      rg.dirtyResEntities.push(entity);
+    } else {
+      rg.resDirtyFull = true;
+      rg.dirtyResEntities.length = 0;
+    }
+  }
   invalidateNavStep(state);
 }
 
@@ -319,6 +425,89 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
       navStepSolidCache = cached;
       return cached;
     }
+    // Incremental single-/few-entity update when invalidateSolidPiles(state, entity) was called
+    // on a large steady-step map: avoids allocating 21k SolidPile objects + rebuilding a 21k Set.
+    if (
+      inStep
+      && version >= 2
+      && cached.dirty
+      && !cached.dirtyFull
+      && cached.dirtyEntities.length > 0
+      && state.tick > 1
+      && (state.tick === cached.lastStepTick || state.tick === cached.lastStepTick + 1)
+      && cLen > NAV_FULL_RES_SCAN_LIMIT
+      && cached.candPilePos.length === cLen
+      && cached.candPiles.length === cLen
+    ) {
+      const dirtyList = cached.dirtyEntities;
+      const candIdxById = cached.candIdxById;
+      const candIdxOv = cached.candIdxOverflow;
+      const candPilePos = cached.candPilePos;
+      const candPiles = cached.candPiles;
+      const ids = cached.ids;
+      let canPatch = true;
+      let changed = false;
+      const removedPositions: number[] = [];
+      for (let d = 0, dLen = dirtyList.length; d < dLen; d++) {
+        const e = dirtyList[d];
+        const eid = e.id;
+        const ci = eid >= 0 && eid < candIdxById.length ? candIdxById[eid] : (candIdxOv.get(eid) ?? -1);
+        if (ci < 0 || candidates[ci] !== e) {
+          if (e.kind === 'resource' && isSolidCandidateResource(e, version)) { canPatch = false; break; }
+          continue;
+        }
+        const alive = !e.dead && (e.amount ?? 0) > 0;
+        const prevPos = candPilePos[ci];
+        if (!alive) {
+          if (prevPos !== -1) {
+            candPilePos[ci] = -1;
+            ids.delete(eid);
+            removedPositions.push(prevPos);
+            changed = true;
+          }
+        } else {
+          if (prevPos === -1) { canPatch = false; break; }
+          const p = candPiles[ci];
+          if (p.x !== e.position.x || p.y !== e.position.y || p.radius !== e.radius) {
+            canPatch = false;
+            break;
+          }
+        }
+      }
+      if (canPatch) {
+        dirtyList.length = 0;
+        if (changed) {
+          const prevPiles = cached.piles;
+          const prevLen = prevPiles.length;
+          if (removedPositions.length === 1) {
+            const rPos = removedPositions[0];
+            const nextPiles = new Array<SolidPile>(prevLen - 1);
+            for (let i = 0; i < rPos; i++) nextPiles[i] = prevPiles[i];
+            for (let i = rPos + 1; i < prevLen; i++) nextPiles[i - 1] = prevPiles[i];
+            cached.piles = nextPiles;
+            for (let i = 0; i < cLen; i++) {
+              if (candPilePos[i] > rPos) candPilePos[i]--;
+            }
+          } else {
+            const nextPiles: SolidPile[] = [];
+            for (let i = 0; i < cLen; i++) {
+              if (candPilePos[i] !== -1) {
+                candPilePos[i] = nextPiles.length;
+                nextPiles.push(candPiles[i]);
+              }
+            }
+            cached.piles = nextPiles;
+          }
+        }
+        cached.tick = state.tick;
+        cached.lastStepTick = state.tick;
+        cached.dirty = false;
+        cached.dirtyFull = false;
+        cached.entitiesLen = entities.length;
+        navStepSolidCache = cached;
+        return cached;
+      }
+    }
     const prevPiles = cached.piles;
     let pIdx = 0;
     let same = true;
@@ -336,6 +525,8 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
       cached.tick = state.tick;
       cached.lastStepTick = inStep ? state.tick : -2;
       cached.dirty = false;
+      cached.dirtyFull = false;
+      cached.dirtyEntities.length = 0;
       cached.entitiesLen = entities.length;
       if (inStep) navStepSolidCache = cached;
       return cached;
@@ -343,27 +534,57 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
   }
   const cLen = candidates.length;
   const candPilePos = new Int32Array(cLen);
+  const reuseCandPiles = cached && candidatesUnchanged && cached.candPiles.length === cLen ? cached.candPiles : undefined;
+  const candPiles = reuseCandPiles ?? new Array<SolidPile>(cLen);
   const piles: SolidPile[] = [];
   const ids = new Set<number>();
+  let maxCandId = -1;
   for (let i = 0; i < cLen; i++) {
     const entity = candidates[i];
+    const eid = entity.id;
+    if (eid >= 0 && eid < PILE_DENSE_ID_LIMIT && (eid | 0) === eid && eid > maxCandId) maxCandId = eid;
+    let p = reuseCandPiles ? candPiles[i] : undefined;
+    if (p === undefined || p.id !== eid || p.x !== entity.position.x || p.y !== entity.position.y || p.radius !== entity.radius) {
+      p = { id: eid, x: entity.position.x, y: entity.position.y, radius: entity.radius };
+      candPiles[i] = p;
+    }
     if (entity.dead || (entity.amount ?? 0) <= 0) {
       candPilePos[i] = -1;
       continue;
     }
     candPilePos[i] = piles.length;
-    piles.push({ id: entity.id, x: entity.position.x, y: entity.position.y, radius: entity.radius });
-    ids.add(entity.id);
+    piles.push(p);
+    ids.add(eid);
+  }
+  let candIdxById: Int32Array;
+  let candIdxOverflow: Map<number, number>;
+  if (cached && candidatesUnchanged && cached.candIdxById.length > maxCandId) {
+    candIdxById = cached.candIdxById;
+    candIdxOverflow = cached.candIdxOverflow;
+  } else {
+    candIdxById = new Int32Array(maxCandId >= 0 ? maxCandId + 1 : 0).fill(-1);
+    candIdxOverflow = new Map<number, number>();
+    for (let i = 0; i < cLen; i++) {
+      const eid = candidates[i].id;
+      if (eid >= 0 && eid < candIdxById.length && (eid | 0) === eid) candIdxById[eid] = i;
+      else candIdxOverflow.set(eid, i);
+    }
   }
   cached = {
     tick: state.tick,
     lastStepTick: inStep ? state.tick : -2,
     dirty: false,
+    dirtyFull: false,
+    dirtyEntities: [],
     version,
     entitiesRef: entities,
     entitiesLen: entities.length,
     candidates,
+    candPiles,
     candPilePos,
+    candIdxById,
+    candIdxOverflow,
+    expiredCount: 0,
     piles,
     ids,
   };
@@ -573,9 +794,11 @@ interface CachedResourceGrid {
   resCount: number;
   resIndices: Int32Array;
   resRefs: Entity[];
+  resKById: Int32Array;
+  resKOverflow: Map<number, number>;
   /** 1 when the resource's node kind is a solid candidate (gold/stone/berries). */
   resSolidCandidate: Uint8Array;
-  /** Bit 0: dead; bit 1: solid pile active. */
+  /** 0: living non-solid, 1: dead, 2: living solid pile active. */
   resState: Uint8Array;
   resX: Float64Array;
   resY: Float64Array;
@@ -583,8 +806,13 @@ interface CachedResourceGrid {
   nonResRefs: Entity[];
   resourceBlocked: Uint8Array;
   resourceSolidMask?: Uint8Array;
+  resTileCount: Uint16Array;
+  resNonSolidCount: Uint16Array;
   obstacleEpoch: number;
   resDirty: boolean;
+  resDirtyFull: boolean;
+  dirtyResEntities: Entity[];
+  tombstoneCount: number;
   lastStepTick: number;
   buildingSnap?: BuildingSnapshot;
   layerGrids: Map<string, NavGrid>;
@@ -628,8 +856,246 @@ export function invalidateNavStep(state: GameState): void {
   }
   if ((state.solidResourceVersion ?? 0) < 2) {
     const rg = resourceGridCache.get(state.entities);
-    if (rg) rg.resDirty = true;
+    if (rg) {
+      rg.resDirty = true;
+      rg.resDirtyFull = true;
+      rg.dirtyResEntities.length = 0;
+    }
   }
+}
+
+/** Migrate cached resource-grid and solid-pile caches across an in-step entity
+ * compaction/removal (garrison boarding or dead corpse/stump expiry). */
+export function migrateNavCachesOnCompaction(
+  state: GameState,
+  prevEntities: Entity[],
+  nextEntities: Entity[],
+  firstRemovedIdx: number,
+  removedIndices: readonly number[],
+  removedEntities: readonly Entity[],
+  resourceRemoved: boolean,
+): void {
+  const nextLen = nextEntities.length;
+  const remCount = removedEntities.length;
+  if (remCount === 0 || remCount > 16) return;
+
+  const rg = resourceGridCache.get(prevEntities);
+  if (rg !== undefined && rg.entitiesLen === prevEntities.length) {
+    let lastResIdx = -1;
+    const rgResIndices = rg.resIndices;
+    for (let k = rg.resCount - 1; k >= 0; k--) {
+      if (rgResIndices[k] !== -1) { lastResIdx = rgResIndices[k]; break; }
+    }
+    if (!resourceRemoved && lastResIdx < firstRemovedIdx) {
+      let hasResTail = false;
+      for (let i = firstRemovedIdx; i < nextLen; i++) {
+        if (nextEntities[i].kind === 'resource') { hasResTail = true; break; }
+      }
+      if (!hasResTail) {
+        const nonResIndices = rg.nonResIndices;
+        const nonResRefs = rg.nonResRefs;
+        let keep = nonResIndices.length;
+        while (keep > 0 && nonResIndices[keep - 1] >= firstRemovedIdx) keep--;
+        nonResIndices.length = keep;
+        nonResRefs.length = keep;
+        for (let i = firstRemovedIdx; i < nextLen; i++) {
+          nonResIndices.push(i);
+          nonResRefs.push(nextEntities[i]);
+        }
+        rg.entitiesLen = nextLen;
+        resourceGridCache.set(nextEntities, rg);
+        if (navStepState === state && navStepCached === rg) {
+          navStepEntitiesRef = nextEntities;
+          navStepEntitiesLen = nextLen;
+        }
+      }
+    } else {
+      // Tombstone path: dead resource stumps or early non-resources removed before last resource.
+      let canMigrate = true;
+      const deadResKs: number[] = [];
+      for (let i = 0; i < remCount; i++) {
+        const rem = removedEntities[i];
+        if (rem.kind !== 'resource') continue;
+        const eid = rem.id;
+        const k = eid >= 0 && eid < rg.resKById.length ? rg.resKById[eid] : (rg.resKOverflow.get(eid) ?? -1);
+        // Only migrate when the removed resource is already dead (contributed 0 to blocked/solid masks).
+        if (k < 0 || rg.resRefs[k] !== rem || rg.resState[k] !== 1) {
+          canMigrate = false;
+          break;
+        }
+        deadResKs.push(k);
+      }
+      if (canMigrate && rg.tombstoneCount + deadResKs.length <= 256) {
+        const resIndices = rg.resIndices;
+        for (let i = 0; i < deadResKs.length; i++) {
+          const k = deadResKs[i];
+          const eid = rg.resRefs[k].id;
+          resIndices[k] = -1;
+          if (eid >= 0 && eid < rg.resKById.length && rg.resKById[eid] === k) rg.resKById[eid] = -1;
+          else rg.resKOverflow.delete(eid);
+        }
+        rg.tombstoneCount += deadResKs.length;
+        const rc = rg.resCount;
+        if (remCount === 1) {
+          const r0 = removedIndices[0];
+          for (let k = 0; k < rc; k++) {
+            const idx = resIndices[k];
+            if (idx > r0) resIndices[k] = idx - 1;
+          }
+        } else {
+          for (let k = 0; k < rc; k++) {
+            const idx = resIndices[k];
+            if (idx <= firstRemovedIdx) continue;
+            let shift = 0;
+            for (let r = 0; r < remCount; r++) {
+              if (removedIndices[r] < idx) shift++;
+              else break;
+            }
+            resIndices[k] = idx - shift;
+          }
+        }
+        const nonResIndices = rg.nonResIndices;
+        const nonResRefs = rg.nonResRefs;
+        const removedSet = remCount === 1 ? undefined : new Set(removedEntities);
+        const singleRem = remCount === 1 ? removedEntities[0] : undefined;
+        let w = 0;
+        for (let i = 0, nLen = nonResIndices.length; i < nLen; i++) {
+          const e = nonResRefs[i];
+          if (singleRem !== undefined ? e === singleRem : removedSet!.has(e)) continue;
+          let idx = nonResIndices[i];
+          if (idx > firstRemovedIdx) {
+            if (remCount === 1) idx -= 1;
+            else {
+              let shift = 0;
+              for (let r = 0; r < remCount; r++) {
+                if (removedIndices[r] < idx) shift++;
+                else break;
+              }
+              idx -= shift;
+            }
+          }
+          nonResIndices[w] = idx;
+          nonResRefs[w] = e;
+          w++;
+        }
+        nonResIndices.length = w;
+        nonResRefs.length = w;
+        rg.entitiesLen = nextLen;
+        resourceGridCache.set(nextEntities, rg);
+        if (navStepState === state && navStepCached === rg) {
+          navStepEntitiesRef = nextEntities;
+          navStepEntitiesLen = nextLen;
+        }
+      }
+    }
+  }
+
+  const solid = solidPileCache.get(state);
+  if (solid !== undefined && solid.entitiesRef === prevEntities && solid.entitiesLen === prevEntities.length) {
+    if (!resourceRemoved) {
+      solid.entitiesRef = nextEntities;
+      solid.entitiesLen = nextLen;
+    } else {
+      let ok = true;
+      let deadCandCount = 0;
+      for (let i = 0; i < remCount; i++) {
+        const rem = removedEntities[i];
+        if (rem.kind !== 'resource') continue;
+        const eid = rem.id;
+        const ci = eid >= 0 && eid < solid.candIdxById.length
+          ? solid.candIdxById[eid] : (solid.candIdxOverflow.get(eid) ?? -1);
+        if (ci >= 0) {
+          if (solid.candPilePos[ci] !== -1 || !rem.dead) { ok = false; break; }
+          deadCandCount++;
+        }
+      }
+      if (ok && solid.expiredCount + deadCandCount <= 256) {
+        solid.expiredCount += deadCandCount;
+        solid.entitiesRef = nextEntities;
+        solid.entitiesLen = nextLen;
+      }
+    }
+  }
+}
+
+function sameBuildingObstacles(a: BuildingSnapshot, b: BuildingSnapshot): boolean {
+  if (a.count !== b.count || a.hasOpenableGate !== b.hasOpenableGate
+    || a.rulesRef !== b.rulesRef || a.armiesRef !== b.armiesRef) return false;
+  const oLen = Math.max(a.ownerRules.length, b.ownerRules.length);
+  for (let i = 0; i < oLen; i++) {
+    if (a.ownerRules[i] !== b.ownerRules[i]) return false;
+  }
+  const n = a.count;
+  for (let i = 0; i < n; i++) {
+    if (a.refs[i] !== b.refs[i] || a.kinds[i] !== b.kinds[i] || a.owners[i] !== b.owners[i]
+      || a.convertedRules[i] !== b.convertedRules[i] || a.completed[i] !== b.completed[i]
+      || a.gateLocked[i] !== b.gateLocked[i] || a.gateStates[i] !== b.gateStates[i]
+      || a.xs[i] !== b.xs[i] || a.ys[i] !== b.ys[i] || a.hxs[i] !== b.hxs[i] || a.hys[i] !== b.hys[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyDirtyResourceUpdates(
+  cached: CachedResourceGrid, entities: Entity[], width: number, height: number, solidVersion: number,
+): boolean {
+  if (cached.width !== width || cached.height !== height || cached.solidVersion !== solidVersion
+    || entities.length < cached.entitiesLen || cached.resDirtyFull) {
+    return false;
+  }
+  const dirty = cached.dirtyResEntities;
+  const dLen = dirty.length;
+  if (dLen === 0) return false;
+  const {
+    resIndices, resRefs, resKById, resKOverflow, resSolidCandidate, resState, resX, resY,
+    resourceBlocked, resourceSolidMask, resTileCount, resNonSolidCount,
+  } = cached;
+  let anyChanged = false;
+  for (let d = 0; d < dLen; d++) {
+    const e = dirty[d];
+    if (e.kind !== 'resource') continue;
+    const eid = e.id;
+    const k = eid >= 0 && eid < resKById.length ? resKById[eid] : (resKOverflow.get(eid) ?? -1);
+    if (k < 0 || resRefs[k] !== e || entities[resIndices[k]] !== e) return false;
+    const oldState = resState[k];
+    const newState = e.dead ? 1 : (resSolidCandidate[k] && (e.amount ?? 0) > 0 ? 2 : 0);
+    if (newState === oldState) continue;
+    if (oldState !== 1 && (e.position.x !== resX[k] || e.position.y !== resY[k])) return false;
+    const px = oldState !== 1 ? resX[k] : e.position.x;
+    const py = oldState !== 1 ? resY[k] : e.position.y;
+    const fp = e.footprint;
+    const hx = fp ? fp.x : e.radius;
+    const hy = fp ? fp.y : e.radius;
+    const minX = Math.max(0, Math.floor(px - hx + 1e-6));
+    const maxX = Math.min(width - 1, Math.ceil(px + hx - 1e-6) - 1);
+    const minY = Math.max(0, Math.floor(py - hy + 1e-6));
+    const maxY = Math.min(height - 1, Math.ceil(py + hy - 1e-6) - 1);
+    const dTotal = (newState !== 1 ? 1 : 0) - (oldState !== 1 ? 1 : 0);
+    const dNonSolid = (newState === 0 ? 1 : 0) - (oldState === 0 ? 1 : 0);
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * width;
+      for (let x = minX; x <= maxX; x++) {
+        const at = row + x;
+        const cnt = resTileCount[at] + dTotal;
+        const ns = resNonSolidCount[at] + dNonSolid;
+        resTileCount[at] = cnt;
+        resNonSolidCount[at] = ns;
+        resourceBlocked[at] = cnt > 0 ? 1 : 0;
+        if (resourceSolidMask) resourceSolidMask[at] = cnt > 0 && ns === 0 ? 1 : 0;
+      }
+    }
+    resState[k] = newState;
+    if (newState !== 1) { resX[k] = e.position.x; resY[k] = e.position.y; }
+    anyChanged = true;
+  }
+  dirty.length = 0;
+  if (anyChanged) {
+    cached.obstacleEpoch = nextObstacleEpoch++;
+    cached.layerGrids.clear();
+    cached.routedGrids.clear();
+  }
+  return true;
 }
 
 function validBuildingSnapshot(state: GameState, nonRes: Entity[], snap: BuildingSnapshot): boolean {
@@ -775,23 +1241,39 @@ function ensureSyncedObstacleCache(state: GameState): CachedResourceGrid {
     return navStepCached;
   }
   let cached = resourceGridCache.get(entities);
-  const steadyStep = inStep
+  const steadyTick = inStep
     && solidVersion >= 2
     && cached !== undefined
-    && !cached.resDirty
     && state.tick > 1
     && (state.tick === cached.lastStepTick || state.tick === cached.lastStepTick + 1);
-  if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion, !steadyStep)) {
-    cached = buildResourceGridCache(entities, width, height, solidVersion);
-    resourceGridCache.set(entities, cached);
+  if (cached && steadyTick && cached.resDirty && !cached.resDirtyFull && cached.dirtyResEntities.length > 0) {
+    if (applyDirtyResourceUpdates(cached, entities, width, height, solidVersion)
+      && validResourceGridCache(cached, entities, width, height, solidVersion, false)) {
+      cached.resDirty = false;
+    } else {
+      cached = buildResourceGridCache(entities, width, height, solidVersion);
+      resourceGridCache.set(entities, cached);
+    }
+  } else {
+    const steadyStep = steadyTick && !cached!.resDirty;
+    if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion, !steadyStep)) {
+      cached = buildResourceGridCache(entities, width, height, solidVersion);
+      resourceGridCache.set(entities, cached);
+    }
   }
   cached.resDirty = false;
+  cached.resDirtyFull = false;
+  cached.dirtyResEntities.length = 0;
   cached.lastStepTick = inStep ? state.tick : -2;
   if (!cached.buildingSnap || !validBuildingSnapshot(state, cached.nonResRefs, cached.buildingSnap)) {
-    cached.buildingSnap = buildBuildingSnapshot(state, cached.nonResRefs);
-    cached.obstacleEpoch = nextObstacleEpoch++;
-    cached.layerGrids.clear();
-    cached.routedGrids.clear();
+    const prevSnap = cached.buildingSnap;
+    const nextSnap = buildBuildingSnapshot(state, cached.nonResRefs);
+    cached.buildingSnap = nextSnap;
+    if (!prevSnap || !sameBuildingObstacles(prevSnap, nextSnap)) {
+      cached.obstacleEpoch = nextObstacleEpoch++;
+      cached.layerGrids.clear();
+      cached.routedGrids.clear();
+    }
   }
   if (inStep) {
     navStepCached = cached;
@@ -819,7 +1301,9 @@ function isSolidResourcePile(entity: Entity, solidVersion: number): boolean {
 }
 
 function validResourceAt(cached: CachedResourceGrid, entities: Entity[], k: number): boolean {
-  const e = entities[cached.resIndices[k]];
+  const idx = cached.resIndices[k];
+  if (idx === -1) return true;
+  const e = entities[idx];
   if (e !== cached.resRefs[k]) return false;
   if (e.dead) return cached.resState[k] === 1;
   const stateBits = cached.resSolidCandidate[k] && (e.amount ?? 0) > 0 ? 2 : 0;
@@ -837,13 +1321,16 @@ function validResourceGridCache(
     || cached.height !== height
     || cached.solidVersion !== solidVersion
     || entities.length < cached.entitiesLen
+    || cached.tombstoneCount > 256
   ) {
     return false;
   }
   const { resCount, resIndices, resRefs, resSolidCandidate, resState, resX, resY, nonResIndices, nonResRefs } = cached;
   if (fullResScan || resCount <= NAV_FULL_RES_SCAN_LIMIT) {
     for (let k = 0; k < resCount; k++) {
-      const e = entities[resIndices[k]];
+      const idx = resIndices[k];
+      if (idx === -1) continue;
+      const e = entities[idx];
       if (e !== resRefs[k]) return false;
       if (e.dead) {
         if (resState[k] !== 1) return false;
@@ -889,19 +1376,30 @@ function buildResourceGridCache(
 ): CachedResourceGrid {
   const len = entities.length;
   let resCount = 0;
+  let maxResId = -1;
   for (let i = 0; i < len; i++) {
-    if (entities[i].kind === 'resource') resCount++;
+    const e = entities[i];
+    if (e.kind === 'resource') {
+      resCount++;
+      const eid = e.id;
+      if (eid >= 0 && eid < PILE_DENSE_ID_LIMIT && (eid | 0) === eid && eid > maxResId) maxResId = eid;
+    }
   }
   const resIndices = new Int32Array(resCount);
   const resRefs = new Array<Entity>(resCount);
+  const resKById = new Int32Array(maxResId >= 0 ? maxResId + 1 : 0).fill(-1);
+  const resKOverflow = new Map<number, number>();
   const resSolidCandidate = new Uint8Array(resCount);
   const resState = new Uint8Array(resCount);
   const resX = new Float64Array(resCount);
   const resY = new Float64Array(resCount);
   const nonResIndices: number[] = [];
   const nonResRefs: Entity[] = [];
-  const resourceBlocked = new Uint8Array(width * height);
-  const resourceSolidMask = solidVersion ? new Uint8Array(width * height) : undefined;
+  const area = width * height;
+  const resourceBlocked = new Uint8Array(area);
+  const resourceSolidMask = solidVersion ? new Uint8Array(area) : undefined;
+  const resTileCount = new Uint16Array(area);
+  const resNonSolidCount = new Uint16Array(area);
 
   let k = 0;
   for (let i = 0; i < len; i++) {
@@ -913,6 +1411,9 @@ function buildResourceGridCache(
     }
     resIndices[k] = i;
     resRefs[k] = entity;
+    const eid = entity.id;
+    if (eid >= 0 && eid < resKById.length && (eid | 0) === eid) resKById[eid] = k;
+    else resKOverflow.set(eid, k);
     const candidate = isSolidCandidateResource(entity, solidVersion);
     if (candidate) resSolidCandidate[k] = 1;
     if (entity.dead) {
@@ -935,9 +1436,10 @@ function buildResourceGridCache(
     const maxY = Math.min(height - 1, Math.ceil(entity.position.y + hy - 1e-6) - 1);
     if (minX === maxX && minY === maxY) {
       const at = minY * width + minX;
+      resTileCount[at]++;
+      if (!solid) resNonSolidCount[at]++;
       if (resourceSolidMask) {
-        if (!solid) resourceSolidMask[at] = 0;
-        else if (!resourceBlocked[at] || resourceSolidMask[at] === 1) resourceSolidMask[at] = 1;
+        resourceSolidMask[at] = resNonSolidCount[at] === 0 ? 1 : 0;
       }
       resourceBlocked[at] = 1;
     } else {
@@ -945,9 +1447,10 @@ function buildResourceGridCache(
         const row = y * width;
         for (let x = minX; x <= maxX; x++) {
           const at = row + x;
+          resTileCount[at]++;
+          if (!solid) resNonSolidCount[at]++;
           if (resourceSolidMask) {
-            if (!solid) resourceSolidMask[at] = 0;
-            else if (!resourceBlocked[at] || resourceSolidMask[at] === 1) resourceSolidMask[at] = 1;
+            resourceSolidMask[at] = resNonSolidCount[at] === 0 ? 1 : 0;
           }
           resourceBlocked[at] = 1;
         }
@@ -963,6 +1466,8 @@ function buildResourceGridCache(
     resCount,
     resIndices,
     resRefs,
+    resKById,
+    resKOverflow,
     resSolidCandidate,
     resState,
     resX,
@@ -971,8 +1476,13 @@ function buildResourceGridCache(
     nonResRefs,
     resourceBlocked,
     resourceSolidMask,
+    resTileCount,
+    resNonSolidCount,
     obstacleEpoch: nextObstacleEpoch++,
     resDirty: false,
+    resDirtyFull: false,
+    dirtyResEntities: [],
+    tombstoneCount: 0,
     lastStepTick: -2,
     layerGrids: new Map(),
     routedGrids: new Map(),
@@ -1941,9 +2451,61 @@ interface Walker {
 
 const walkerPool: Walker[] = [];
 const activeWalkers: Walker[] = [];
+const walkerSortBuf: Walker[] = [];
 
-function compareWalkers(a: Walker, b: Walker): number {
-  return a.left - b.left || a.id - b.id;
+/** Stable in-JS hybrid insertion + bottom-up merge sort on `walkers[0..n-1]`,
+ * matching `a.left - b.left || a.id - b.id` without V8 ArrayTimSort -> JS
+ * comparator boundary overhead. */
+function sortWalkers(walkers: Walker[], n: number): void {
+  const RUN = 16;
+  for (let start = 0; start < n; start += RUN) {
+    const end = start + RUN < n ? start + RUN : n;
+    for (let i = start + 1; i < end; i++) {
+      const cur = walkers[i]!;
+      const curLeft = cur.left;
+      const curId = cur.id;
+      let j = i - 1;
+      while (j >= start) {
+        const prev = walkers[j]!;
+        if (prev.left < curLeft || (prev.left === curLeft && prev.id <= curId)) break;
+        walkers[j + 1] = prev;
+        j--;
+      }
+      walkers[j + 1] = cur;
+    }
+  }
+  if (n <= RUN) return;
+  let src = walkers;
+  let dst = walkerSortBuf;
+  for (let width = RUN; width < n; width <<= 1) {
+    const step = width << 1;
+    for (let left = 0; left < n; left += step) {
+      const mid = left + width < n ? left + width : n;
+      const right = left + step < n ? left + step : n;
+      let i = left;
+      let j = mid;
+      let k = left;
+      while (i < mid && j < right) {
+        const a = src[i]!;
+        const b = src[j]!;
+        if (a.left < b.left || (a.left === b.left && a.id <= b.id)) {
+          dst[k++] = a;
+          i++;
+        } else {
+          dst[k++] = b;
+          j++;
+        }
+      }
+      while (i < mid) dst[k++] = src[i++]!;
+      while (j < right) dst[k++] = src[j++]!;
+    }
+    const tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  if (src !== walkers) {
+    for (let i = 0; i < n; i++) walkers[i] = src[i]!;
+  }
 }
 
 function isSolidGathererUnit(
@@ -2254,6 +2816,8 @@ function tryAvoidVec(
  * displaced neighbours. A walker steers rather than taking an extra step;
  * idle units and gatherers may walk out of a pile after arrival. Strikes
  * stay anchored. Nothing here changes a path, a task or the RNG. */
+const steerSameSideMask = new Uint8Array(6);
+
 function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: StepStart[]): void {
   const holdGround = state.movingSeparationVersion === 2;
   const meleeSpacing = !!state.meleeSpacingVersion;
@@ -2380,7 +2944,18 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
     if (wLen < 2) return;
 
     // Sweep the proposed discs; distant pairs don't need a contact test.
-    walkers.sort(compareWalkers);
+    sortWalkers(walkers, wLen);
+    // Precompute 6-seat sameSide bitmask once per tick instead of calling sameSide per pair.
+    const sameSideMask = steerSameSideMask;
+    for (let a = 0; a <= 5; a++) {
+      let mask = 0;
+      for (let b = 0; b <= 5; b++) {
+        if (sameSide(state, a as Entity['owner'], b as Entity['owner'])) mask |= (1 << b);
+      }
+      sameSideMask[a] = mask;
+    }
+    const isSameSideFast = (a: number, b: number): boolean =>
+      a >= 0 && a <= 5 && b >= 0 && b <= 5 ? ((sameSideMask[a] & (1 << b)) !== 0) : sameSide(state, a as Entity['owner'], b as Entity['owner']);
     const sweepPad = generalAvoidance ? AVOID_OBS_PAD : 0;
     for (let i = 0; i < wLen; i++) {
       const a = walkers[i];
@@ -2405,13 +2980,13 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
         if (anchoredPair) {
           if (a.engaged && b.engaged) continue;
           const other = a.engaged ? b : a;
-          if (!other.traveling || !sameSide(state, a.owner, b.owner)) continue;
+          if (!other.traveling || !isSameSideFast(a.owner, b.owner)) continue;
           solo = other;
         } else if (generalAvoidance && (a.traveling !== b.traveling)) {
           // #439(b1/b2): moving unit passing a stationary ally or Gaia unit.
           const mover = a.traveling ? a : b;
           const obs = a.traveling ? b : a;
-          if (!sameSide(state, mover.owner, obs.owner) && obs.owner !== 0) continue;
+          if (!isSameSideFast(mover.owner, obs.owner) && obs.owner !== 0) continue;
           if (mover.targetId === obs.id) continue;
           if (obstacleAtMoveGoal(state, mover.unit, obs.unit, contact)) continue;
           // A solid gatherer navigating a tight resource cluster beside a
@@ -2423,7 +2998,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
         } else if (generalAvoidance && a.traveling && b.traveling
           && (a.dx * b.dx + a.dy * b.dy <= 0)) {
           // Friendly opposing/crossing traffic, or a mover passing a moving Gaia animal.
-          const friendly = sameSide(state, a.owner, b.owner);
+          const friendly = isSameSideFast(a.owner, b.owner);
           const aGaia = a.owner === 0, bGaia = b.owner === 0;
           if (!friendly && !aGaia && !bGaia) continue;
           if (a.targetId === b.id || b.targetId === a.id) continue;
@@ -2453,7 +3028,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
           } else {
             const worker = aWork ? a : b;
             const other = aWork ? b : a;
-            if (!sameSide(state, worker.owner, other.owner) && other.owner !== 0) continue;
+            if (!isSameSideFast(worker.owner, other.owner) && other.owner !== 0) continue;
             if (worker.targetId === other.id) continue;
             // Gaia animals and anchored gatherers stay put while the worker adjusts.
             if (other.owner === 0 || other.working || other.anchored) {
@@ -2469,7 +3044,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
           // Only steer co-travellers. Crossing traffic and an enemy chasing
           // a moving target must still be able to close to weapon contact.
           if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
-            && (!sameSide(state, a.owner, b.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+            && (!isSameSideFast(a.owner, b.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
         }
         const effContact = pairMode === 'obs' ? maxContact : contact;
         if (pairMode !== 'obs' && sweepPad !== 0 && squared >= contact * contact) continue;
@@ -3042,6 +3617,7 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
       w.from = undefined as unknown as StepStart;
     }
     walkers.length = 0;
+    if (walkerSortBuf.length > 0) walkerSortBuf.length = 0;
   }
 }
 

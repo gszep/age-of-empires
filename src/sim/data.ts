@@ -2290,19 +2290,35 @@ const UNIT_KINDS = new Set<string>([
   'longbowman', 'elite-longbowman',
   'battering-ram', 'capped-ram', 'mangonel', 'onager', 'scorpion', 'heavy-scorpion', 'monk', 'trebuchet', 'petard', 'siege-tower', 'king',
   'sheep', 'deer', 'boar',
+  ...Object.keys(NAVAL_RULES),
 ]);
 const BUILDING_KINDS = new Set<string>([
   'town-center', 'barracks', 'house', 'mill', 'lumber-camp', 'mining-camp', 'farm',
   'outpost', 'watch-tower', 'archery-range', 'blacksmith', 'market', 'stable',
   'monastery', 'siege-workshop', 'castle', 'university', 'wonder', 'dock',
-  'palisade-wall', 'palisade-gate', 'settlement',
+  'palisade-wall', 'palisade-gate', 'settlement', 'fish-trap',
   ...Object.keys(BUILDING_ROSTER),
 ]);
 
+const DAT_UNIT_KINDS = new Set<string>();
+function isDatUnitKind(kind: string): boolean {
+  if (DAT_UNIT_KINDS.has(kind)) return true;
+  const len = kind.length;
+  if (len <= 9 || kind.charCodeAt(0) !== 100 || !kind.startsWith('dat-unit-')) return false;
+  for (let i = 9; i < len; i++) {
+    const c = kind.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  if (DAT_UNIT_KINDS.size < 4096) DAT_UNIT_KINDS.add(kind);
+  return true;
+}
+
 // Resource nodes dominate surveyed boards and are neither actors nor buildings.
 // Reject that common case before probing general kind tables in hot loops.
-export const isUnit = (kind: EntityKind): kind is UnitKind => kind !== 'resource' && (UNIT_KINDS.has(kind) || kind in NAVAL_RULES || /^dat-unit-\d+$/.test(kind));
-export const isBuilding = (kind: EntityKind): kind is BuildingKind => kind !== 'resource' && (BUILDING_KINDS.has(kind) || kind === 'fish-trap');
+export const isUnit = (kind: EntityKind): kind is UnitKind =>
+  kind !== 'resource' && (UNIT_KINDS.has(kind) || isDatUnitKind(kind));
+export const isBuilding = (kind: EntityKind): kind is BuildingKind =>
+  kind !== 'resource' && BUILDING_KINDS.has(kind);
 const ANIMAL_KINDS = new Set<string>(['sheep', 'deer', 'boar']);
 /** Classify from this match's serialized rules, never from a process-global
  * import registry. Legacy named animals retain their open-content identity. */
