@@ -1035,27 +1035,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 .wonder-unit { font-size: calc(34px * var(--text-scale)); }
 .wonder-owner { font-size: calc(65px * var(--text-scale)); }
 .wonder-banner.open-banner { background-color: #241c10; clip-path: polygon(0 0,100% 0,100% 90%,50% 100%,0 90%); }
-/* Compact project map launcher: reference labels, existing dialog palette. */
-#map-setup {
-  margin: calc(32px * var(--ui-scale)) 0;
-  padding: calc(24px * var(--ui-scale)) 0;
-  border-block: calc(3px * var(--ui-scale)) solid #8a7340;
-  font-size: max(14px, calc(40px * var(--text-scale)));
-  text-align: left;
-}
-#map-setup h3 { color: #ffd966; text-align: center; margin-bottom: calc(24px * var(--ui-scale)); }
-#map-setup label { display: block; margin: calc(16px * var(--ui-scale)) 0; }
-#map-setup input, #map-setup select {
-  width: 100%; min-width: 0; padding: calc(18px * var(--ui-scale));
-  background: #241c10; color: #f3ead2;
-  border: calc(3px * var(--ui-scale)) solid #8a7340;
-  font: inherit;
-}
-#map-setup button { font-size: inherit; }
-#map-setup input { user-select: text; -webkit-user-select: text; }
-#map-setup .seed-row { display: flex; gap: calc(16px * var(--ui-scale)); }
-#map-setup .seed-row button { min-width: 0; margin: 0; }
-#map-host-note { text-align: center; }
+/* Compact AoE2:DE Unranked Game Lobby styles live under #lab-dialog below. */
 
 #selection-box {
   position: absolute; border: 1px solid #d9ffb0;
@@ -1317,82 +1297,959 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   text-align: center;
 }
 
-#lab-dialog { max-width: 94vw; max-height: 92vh; overflow-y: auto; color: #f3ead2; }
-#lab-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
-.lab-note { font-size: calc(28px * var(--text-scale)); color: #cfc39a; margin-bottom: calc(16px * var(--ui-scale)); }
-/* #349 stage 2: the setup groups after ScreenSinglePlayerCreate.xaml
-   (menu-evidence §4): a Players panel with per-player slots, Game Settings
-   and Map groups, then the native bottom bar Technology Tree | Reset |
-   Randomize | Start Game with unsupported entries greyed in place. */
-#map-setup .setup-columns { display: flex; flex-wrap: wrap; gap: calc(12px * var(--ui-scale)) calc(40px * var(--ui-scale)); }
-#map-setup .setup-panel { flex: 1 1 calc(560px * var(--ui-scale)); min-width: calc(400px * var(--ui-scale)); }
-#map-setup .setup-slots { display: flex; flex-direction: column; gap: calc(20px * var(--ui-scale)); }
-#map-setup .setup-slot { display: flex; flex-direction: column; gap: calc(8px * var(--ui-scale)); }
-#map-setup .setup-actions {
-  display: flex; flex-wrap: wrap; justify-content: center;
-  gap: calc(16px * var(--ui-scale)); margin-top: calc(8px * var(--ui-scale));
+/* #444 / #349: AoE2:DE Unranked Game Lobby (#lab-dialog) modeled after
+   ScreenSinglePlayerCreate.xaml, SystemResourcesCreatePlayerItem.xaml, and
+   tabsingleplayercreategamesettings.xaml. Fits 1280×720 and 1920×1080 with
+   zero outer vertical scrollbar while degrading gracefully to 480×360. */
+#hud #lab-dialog,
+#lab-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  transform: none;
+  width: min(1140px, 95vw);
+  min-width: 0;
+  height: fit-content;
+  max-height: 95vh;
+  overflow-y: auto;
+  padding: 0;
+  border: 2px solid #9f8344;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #251d13 0%, #19140e 44%, #120f0a 100%);
+  color: #f3ead2;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 229, 158, 0.24),
+    inset 0 0 0 1px rgba(159, 131, 68, 0.25),
+    0 20px 56px rgba(0, 0, 0, 0.88);
+  text-align: left;
+  color-scheme: dark;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-weight: 400;
+  font-size: 13.5px;
+  line-height: 1.35;
 }
-#map-setup .setup-actions button { display: inline-block; min-width: calc(360px * var(--ui-scale)); margin: 0; }
-#lab-dialog .setup-card-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(calc(240px * var(--ui-scale)), 1fr));
-  gap: calc(10px * var(--ui-scale)); margin-bottom: calc(14px * var(--ui-scale));
+#lab-dialog::backdrop {
+  background: rgba(6, 5, 3, 0.72);
+  backdrop-filter: blur(2px);
 }
-#lab-dialog .setup-card {
-  display: flex; flex-direction: column; align-items: flex-start; text-align: left;
-  gap: calc(4px * var(--ui-scale)); padding: calc(10px * var(--ui-scale)) calc(12px * var(--ui-scale));
-  margin: 0; min-width: 0; width: 100%;
-  background: rgba(24, 19, 12, 0.85); border: 1px solid #6b5835; color: #f3ead2;
-  font-size: calc(24px * var(--text-scale)); line-height: 1.25; cursor: pointer;
+#lab-dialog [hidden] { display: none !important; }
+#hud #lab-dialog button,
+#lab-dialog button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #f3ead2;
+  cursor: pointer;
 }
-#lab-dialog .setup-card[aria-pressed="true"] {
-  border-color: #ffd966; background: rgba(74, 56, 24, 0.92);
-  box-shadow: 0 0 0 1px rgba(255, 217, 102, 0.45);
+#hud #lab-dialog button:disabled,
+#lab-dialog button:disabled {
+  cursor: default;
 }
-#lab-dialog .setup-card:disabled { opacity: 0.48; cursor: not-allowed; }
-#lab-dialog .setup-card-head {
-  display: flex; align-items: center; justify-content: space-between; width: 100%; gap: calc(8px * var(--ui-scale));
+
+.lobby-shell {
+  display: flex;
+  flex-direction: column;
 }
-#lab-dialog .setup-card-tag {
-  font-size: calc(18px * var(--text-scale)); padding: calc(2px * var(--ui-scale)) calc(6px * var(--ui-scale));
-  border-radius: 3px; text-transform: uppercase; letter-spacing: 0.04em;
+
+/* Header bar: single compact row */
+.lobby-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: linear-gradient(180deg, rgba(64, 49, 25, 0.92) 0%, rgba(28, 22, 13, 0.96) 100%);
+  border-bottom: 1px solid rgba(159, 131, 68, 0.68);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.55);
 }
-#lab-dialog .setup-card-tag-historical { background: #5a3e1b; color: #ffd966; border: 1px solid #c99d4a; }
-#lab-dialog .setup-card-tag-skirmish { background: #2c3526; color: #cfe2be; border: 1px solid #5a724d; }
-#lab-dialog .setup-card-summary { font-size: calc(20px * var(--text-scale)); color: #cfc39a; }
-#map-setup .setup-map-summary {
-  font-size: calc(22px * var(--text-scale)); color: #dfd4b0;
-  margin: calc(6px * var(--ui-scale)) 0 calc(12px * var(--ui-scale));
+.lobby-header-left,
+.lobby-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
-.campaign-picker {
-  margin: calc(18px * var(--ui-scale)) 0; padding: calc(14px * var(--ui-scale));
-  border: 1px solid #6b5835; border-radius: 4px; background: rgba(18, 14, 9, 0.72);
+#lab-dialog #lab-title {
+  margin: 0;
+  font-family: 'AoE2 heading', 'AoE2 button', Georgia, serif;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #f7d97e;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  white-space: nowrap;
+}
+.lobby-status-badge {
+  padding: 2px 9px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid rgba(159, 131, 68, 0.55);
+  background: rgba(88, 69, 38, 0.38);
+  color: #eadbb9;
+}
+.lobby-status-badge[data-mode="host"] {
+  background: rgba(159, 131, 68, 0.25);
+  border-color: #d6b256;
+  color: #ffe8a3;
+}
+.lobby-status-badge[data-mode="guest"] {
+  background: rgba(105, 95, 80, 0.28);
+  border-color: rgba(196, 174, 130, 0.55);
+  color: #dfd4bc;
+}
+#hud #lab-dialog .lobby-util-btn,
+#lab-dialog .lobby-util-btn {
+  padding: 5px 12px;
+  height: 30px;
+  font-size: 12.5px;
+  border: 1px solid rgba(159, 131, 68, 0.62);
+  border-radius: 3px;
+  background: linear-gradient(180deg, #3c301c, #261e12);
+  color: #efe2c0;
+}
+#hud #lab-dialog .lobby-util-btn:hover,
+#lab-dialog .lobby-util-btn:hover {
+  border-color: #e4c166;
+  filter: brightness(1.14);
+}
+#hud #lab-dialog .lobby-close-btn,
+#lab-dialog .lobby-close-btn {
+  width: 30px;
+  height: 30px;
+  font-size: 18px;
+  line-height: 1;
+  border: 1px solid #9f8344;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #4f3c21, #2d2112);
+  color: #f7d97e;
+}
+#hud #lab-dialog .lobby-close-btn:hover,
+#lab-dialog .lobby-close-btn:hover {
+  border-color: #f0cc6c;
+  filter: brightness(1.18);
+}
+
+/* Form workspace: 2-column AoE2:DE Unranked Lobby */
+#map-setup {
+  margin: 0;
+  padding: 0;
+  border: 0;
   text-align: left;
 }
-.campaign-picker h3 { color: #ffd966; margin: 0 0 calc(10px * var(--ui-scale)); text-align: center; }
-.campaign-difficulty-row {
-  display: flex; align-items: center; gap: calc(10px * var(--ui-scale)); flex-wrap: wrap;
-  margin-bottom: calc(12px * var(--ui-scale));
+#map-setup input { user-select: text; -webkit-user-select: text; }
+#map-setup .setup-columns {
+  display: grid;
+  grid-template-columns: 1.28fr 1fr;
+  gap: 14px;
+  padding: 14px 18px 12px;
+  align-items: stretch;
 }
-.campaign-difficulty-label { color: #dfd4b0; font-size: calc(22px * var(--text-scale)); }
-#lab-dialog .campaign-diff-btn {
-  display: inline-block; margin: 0; min-width: 0; padding: calc(6px * var(--ui-scale)) calc(14px * var(--ui-scale));
-  font-size: calc(20px * var(--text-scale)); background: rgba(24, 19, 12, 0.85);
-  border: 1px solid #6b5835; color: #f3ead2; cursor: pointer;
+#map-setup .setup-panel {
+  min-width: 0;
+  background: rgba(13, 10, 7, 0.74);
+  border: 1px solid rgba(159, 131, 68, 0.5);
+  border-radius: 3px;
+  box-shadow: inset 0 1px 0 rgba(255, 229, 158, 0.08);
 }
-#lab-dialog .campaign-diff-btn[aria-pressed="true"] { border-color: #ffd966; background: rgba(74, 56, 24, 0.92); color: #ffd966; }
+
+/* Left column: Players Roster Table */
+.lobby-players-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 11px;
+}
+.lobby-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(159, 131, 68, 0.45);
+}
+#map-setup .lobby-panel-head h3 {
+  margin: 0;
+  font-family: 'AoE2 heading', Georgia, serif;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #f4d377;
+  text-align: left;
+}
+.lobby-active-count {
+  font-size: 11.5px;
+  color: #cbb88d;
+  font-variant-numeric: tabular-nums;
+}
+.lobby-roster-head,
+#map-setup .lobby-seat-row {
+  display: grid;
+  grid-template-columns: 42px 44px minmax(146px, 1.12fr) minmax(136px, 1.18fr) 72px;
+  align-items: center;
+  gap: 8px;
+}
+.lobby-roster-head {
+  padding: 5px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #d6b669;
+  border-bottom: 1px solid rgba(159, 131, 68, 0.35);
+}
+.lobby-roster-head .col-ready,
+.lobby-roster-head .col-color,
+.lobby-roster-head .col-team {
+  text-align: center;
+}
+#map-setup .setup-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+#map-setup .lobby-seat-row {
+  min-height: 46px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(159, 131, 68, 0.16);
+  background: rgba(255, 240, 200, 0.025);
+  transition: background-color 0.12s ease;
+}
+#map-setup .lobby-seat-row:nth-child(even) {
+  background: rgba(0, 0, 0, 0.25);
+}
+#map-setup .lobby-seat-row:hover {
+  background: rgba(186, 148, 68, 0.09);
+}
+#map-setup .lobby-seat-row[data-seat-state="closed"] {
+  opacity: 0.56;
+}
+.lobby-ready-cell {
+  justify-self: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.lobby-ready-cell.is-ready {
+  background: rgba(46, 152, 74, 0.22);
+  border: 1px solid #4ec762;
+  color: #70ea84;
+}
+.lobby-ready-cell.is-closed {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(159, 131, 68, 0.28);
+  color: #8c826e;
+}
+.lobby-color-badge {
+  justify-self: center;
+  width: 28px;
+  height: 26px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+.lobby-player-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.lobby-player-name {
+  font-weight: 600;
+  color: #f8eed4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lobby-role-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(159, 131, 68, 0.5);
+  background: rgba(159, 131, 68, 0.2);
+  color: #f5da8c;
+}
+.lobby-role-pill.lobby-role-human {
+  border-color: rgba(84, 178, 114, 0.6);
+  background: rgba(46, 132, 74, 0.24);
+  color: #9ff0b2;
+}
+.lobby-role-pill.lobby-role-ai {
+  border-color: rgba(154, 146, 128, 0.45);
+  background: rgba(120, 112, 96, 0.22);
+  color: #d6cbb0;
+}
+
+/* Shared lobby select/input styling */
+#map-setup select,
+#map-setup input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  height: 31px;
+  padding: 0 8px;
+  background: #1d170f;
+  color: #f5ebd4;
+  border: 1px solid rgba(159, 131, 68, 0.52);
+  border-radius: 3px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+}
+#map-setup select:hover:not(:disabled),
+#map-setup input[type="number"]:hover:not(:disabled) {
+  border-color: #cca750;
+}
+#map-setup select:focus-visible,
+#map-setup input[type="number"]:focus-visible {
+  outline: 1px solid #f0c95e;
+  border-color: #f0c95e;
+}
+#map-setup select:disabled,
+#map-setup input[type="number"]:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+#map-setup .lobby-team-select {
+  text-align: center;
+  padding-inline: 4px;
+}
+
+/* Quick Teams 1-line strip */
+.lobby-quick-teams {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid rgba(159, 131, 68, 0.3);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lobby-quick-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbb788;
+  margin-right: 2px;
+}
+#hud #lab-dialog .lobby-team-pill,
+#lab-dialog .lobby-team-pill {
+  padding: 4px 11px;
+  height: 27px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(159, 131, 68, 0.48);
+  border-radius: 3px;
+  background: rgba(34, 27, 17, 0.9);
+  color: #e4d6b4;
+}
+#hud #lab-dialog .lobby-team-pill:hover:not(:disabled),
+#lab-dialog .lobby-team-pill:hover:not(:disabled) {
+  border-color: #deb95e;
+  background: rgba(66, 51, 26, 0.9);
+}
+#hud #lab-dialog .lobby-team-pill[aria-pressed="true"],
+#lab-dialog .lobby-team-pill[aria-pressed="true"] {
+  background: linear-gradient(180deg, #745b28, #4d3b18);
+  border-color: #f0c95e;
+  color: #fff6db;
+  box-shadow: 0 0 0 1px rgba(240, 201, 94, 0.35);
+}
+
+/* Right column: Tabbed Settings & Scenarios */
+.lobby-right-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.lobby-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: rgba(9, 7, 5, 0.82);
+  border-bottom: 1px solid rgba(159, 131, 68, 0.55);
+}
+#hud #lab-dialog .lobby-tab,
+#lab-dialog .lobby-tab {
+  height: 36px;
+  padding: 0 12px;
+  font-family: 'AoE2 heading', Georgia, serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #a89772;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+#hud #lab-dialog .lobby-tab + .lobby-tab,
+#lab-dialog .lobby-tab + .lobby-tab {
+  border-left: 1px solid rgba(159, 131, 68, 0.28);
+}
+#hud #lab-dialog .lobby-tab:hover,
+#lab-dialog .lobby-tab:hover {
+  color: #ecd8a0;
+  background: rgba(114, 88, 38, 0.16);
+}
+#hud #lab-dialog .lobby-tab[aria-selected="true"],
+#lab-dialog .lobby-tab[aria-selected="true"] {
+  color: #ffd966;
+  background: linear-gradient(180deg, rgba(114, 88, 38, 0.36), rgba(32, 24, 14, 0.7));
+  border-bottom-color: #f0c95e;
+}
+
+.lobby-tabpanel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  padding: 12px 14px;
+  gap: 11px;
+  min-height: 0;
+}
+.lobby-settings-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 12px;
+}
+.lobby-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+#map-setup .lobby-field label {
+  display: block;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #d8c394;
+}
+.lobby-seed-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.lobby-current-seed {
+  font-size: 10.5px;
+  color: #a79670;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#map-setup .seed-row {
+  display: flex;
+  gap: 6px;
+}
+#map-setup .seed-row input {
+  flex: 1;
+}
+#hud #lab-dialog #random-map-seed,
+#lab-dialog #random-map-seed {
+  padding: 0 10px;
+  height: 31px;
+  font-size: 12px;
+  border: 1px solid rgba(159, 131, 68, 0.56);
+  border-radius: 3px;
+  background: linear-gradient(180deg, #4b3b20, #312513);
+  color: #f3e4bf;
+  white-space: nowrap;
+}
+#hud #lab-dialog #random-map-seed:hover:not(:disabled),
+#lab-dialog #random-map-seed:hover:not(:disabled) {
+  border-color: #e4c166;
+  filter: brightness(1.12);
+}
+
+/* Victory & Rules section */
+.lobby-rules-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.lobby-rules-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: #e3c26d;
+}
+.lobby-rules-heading::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(159, 131, 68, 0.7), rgba(159, 131, 68, 0.12));
+}
+.lobby-rules-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+}
+#map-setup .lobby-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  color: #efe3c6;
+  cursor: pointer;
+}
+#map-setup .lobby-check input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  flex: none;
+  border-radius: 3px;
+  border: 1px solid #9f8344;
+  background: #1d170f;
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+#map-setup .lobby-check input[type="checkbox"]::after {
+  content: '✓';
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  color: #1a1409;
+  opacity: 0;
+}
+#map-setup .lobby-check input[type="checkbox"]:hover:not(:disabled) {
+  border-color: #e4c166;
+}
+#map-setup .lobby-check input[type="checkbox"]:checked {
+  background: linear-gradient(180deg, #e2be62, #b8913a);
+  border-color: #f6d983;
+}
+#map-setup .lobby-check input[type="checkbox"]:checked::after {
+  opacity: 1;
+}
+#map-setup .lobby-check input[type="checkbox"]:focus-visible {
+  outline: 1px solid #f0c95e;
+  outline-offset: 1px;
+}
+#map-setup .lobby-check input[type="checkbox"]:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+/* Lower-right Summary Inset */
+.lobby-summary-inset {
+  margin-top: auto;
+  padding: 10px 12px;
+  background: rgba(24, 19, 12, 0.86);
+  border: 1px solid rgba(159, 131, 68, 0.42);
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lobby-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lobby-summary-headline {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f6d880;
+}
+.lobby-team-count-pill {
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(159, 131, 68, 0.16);
+  border: 1px solid rgba(159, 131, 68, 0.45);
+  color: #efe1bc;
+  white-space: nowrap;
+}
+.lobby-team-count-pill.is-invalid {
+  background: rgba(176, 48, 38, 0.28);
+  border-color: rgba(236, 114, 102, 0.72);
+  color: #ffc2ba;
+}
+#map-setup .setup-map-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: #c7ba97;
+}
+.lobby-scenario-banner {
+  margin-top: 2px;
+  padding: 7px 9px;
+  background: rgba(74, 54, 22, 0.38);
+  border: 1px solid rgba(214, 174, 78, 0.42);
+  border-left: 3px solid #f0c95e;
+  border-radius: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lobby-scenario-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lobby-scenario-banner-text strong {
+  font-size: 12px;
+  color: #ffe49c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lobby-scenario-banner-text span {
+  font-size: 11.5px;
+  color: #dcd0b0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#hud #lab-dialog .lobby-reset-skirmish-btn,
+#lab-dialog .lobby-reset-skirmish-btn {
+  flex: none;
+  padding: 4px 8px;
+  height: 26px;
+  font-size: 11px;
+  border: 1px solid rgba(196, 162, 86, 0.6);
+  border-radius: 3px;
+  background: rgba(34, 26, 15, 0.9);
+  color: #f3e2b8;
+  white-space: nowrap;
+}
+#hud #lab-dialog .lobby-reset-skirmish-btn:hover:not(:disabled),
+#lab-dialog .lobby-reset-skirmish-btn:hover:not(:disabled) {
+  border-color: #f4d275;
+  background: rgba(74, 56, 24, 0.9);
+}
+
+/* Tab 2: Scenarios picker (#campaign-picker) */
+#lobby-tab-scenarios {
+  padding: 10px 12px;
+}
+.campaign-picker {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.campaign-picker-sr-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.campaign-list-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+#hud #lab-dialog .campaign-card,
+#lab-dialog .campaign-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 3px;
+  padding: 7px 9px;
+  width: 100%;
+  background: rgba(24, 19, 12, 0.88);
+  border: 1px solid rgba(159, 131, 68, 0.42);
+  border-radius: 3px;
+  color: #f3ead2;
+  font-weight: 400;
+}
+#hud #lab-dialog .campaign-card:hover:not(:disabled),
+#lab-dialog .campaign-card:hover:not(:disabled) {
+  border-color: #d6b256;
+  background: rgba(46, 36, 20, 0.92);
+}
+#hud #lab-dialog .campaign-card[aria-pressed="true"],
+#lab-dialog .campaign-card[aria-pressed="true"] {
+  border-color: #ffd966;
+  background: rgba(74, 56, 24, 0.92);
+  box-shadow: 0 0 0 1px rgba(255, 217, 102, 0.4);
+}
+#lab-dialog .setup-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+.campaign-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8ecd0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#lab-dialog .setup-card-tag {
+  flex: none;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 2px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+#lab-dialog .setup-card-tag-historical {
+  background: #5a3e1b;
+  color: #ffd966;
+  border: 1px solid #c99d4a;
+}
+#lab-dialog .setup-card-summary {
+  font-size: 11px;
+  line-height: 1.25;
+  color: #c2b591;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .campaign-preview {
-  font-size: calc(20px * var(--text-scale)); color: #dfd4b0; margin-bottom: calc(12px * var(--ui-scale)); text-align: left;
+  padding: 8px 10px;
+  background: rgba(22, 17, 11, 0.88);
+  border: 1px solid rgba(159, 131, 68, 0.38);
+  border-radius: 3px;
+  font-size: 11.5px;
+  color: #dfd4b0;
+  max-height: 124px;
+  overflow-y: auto;
 }
-.campaign-preview-heading { color: #ffd966; margin: calc(6px * var(--ui-scale)) 0 calc(4px * var(--ui-scale)); font-weight: 600; }
-.campaign-preview-list { margin: 0 0 calc(6px * var(--ui-scale)); padding-left: calc(26px * var(--ui-scale)); text-align: left; }
+.campaign-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(159, 131, 68, 0.28);
+}
+.campaign-preview-title {
+  font-size: 12px;
+  color: #f7d97e;
+}
+.campaign-preview-meta {
+  font-size: 10.5px;
+  color: #bfb08a;
+  white-space: nowrap;
+}
+.campaign-preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.campaign-preview-list li {
+  line-height: 1.3;
+}
+.campaign-obj-badge {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.campaign-obj-primary {
+  background: rgba(182, 134, 42, 0.28);
+  border: 1px solid rgba(236, 194, 88, 0.6);
+  color: #ffe396;
+}
+.campaign-obj-bonus {
+  background: rgba(105, 95, 78, 0.25);
+  border: 1px solid rgba(176, 160, 126, 0.42);
+  color: #d7ccb2;
+}
 .campaign-actions-row {
-  display: flex; flex-wrap: wrap; justify-content: center; gap: calc(12px * var(--ui-scale));
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
-#lab-dialog .campaign-launch-btn { display: inline-block; margin: 0; min-width: calc(380px * var(--ui-scale)); color: #ffd966; }
-#lab-dialog .campaign-import-btn { display: inline-block; margin: 0; min-width: calc(300px * var(--ui-scale)); color: #f3ead2; }
+#hud #lab-dialog .campaign-import-btn,
+#lab-dialog .campaign-import-btn {
+  padding: 5px 10px;
+  height: 30px;
+  font-size: 11.5px;
+  border: 1px solid rgba(159, 131, 68, 0.55);
+  border-radius: 3px;
+  background: linear-gradient(180deg, #3c301c, #261e12);
+  color: #efe2c0;
+}
+#hud #lab-dialog .campaign-launch-btn,
+#lab-dialog .campaign-launch-btn {
+  padding: 5px 12px;
+  height: 30px;
+  font-size: 12px;
+  border: 1px solid #d4af52;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #5d4720, #3e2f14);
+  color: #ffe69a;
+}
+#hud #lab-dialog .campaign-import-btn:hover:not(:disabled),
+#hud #lab-dialog .campaign-launch-btn:hover:not(:disabled),
+#lab-dialog .campaign-import-btn:hover:not(:disabled),
+#lab-dialog .campaign-launch-btn:hover:not(:disabled) {
+  filter: brightness(1.14);
+}
 .campaign-import-error {
-  margin: calc(8px * var(--ui-scale)) 0 0; text-align: center;
-  color: #ff8c7a; font-size: calc(20px * var(--text-scale));
+  margin: 0;
+  color: #ff9c90;
+  font-size: 11.5px;
+}
+
+/* Bottom Action Bar (ScreenSinglePlayerCreate.xaml 4-button footer) */
+.lobby-footer {
+  padding: 10px 18px 13px;
+  border-top: 1px solid rgba(159, 131, 68, 0.55);
+  background: linear-gradient(180deg, rgba(24, 18, 11, 0.92), rgba(14, 11, 7, 0.98));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lobby-footer-notices:empty {
+  display: none;
+}
+#map-host-note {
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+  color: #d6c28e;
+}
+.setup-validation-error {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 3px;
+  background: rgba(138, 32, 26, 0.34);
+  border: 1px solid rgba(236, 114, 102, 0.72);
+  color: #ffd3cd;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+#map-setup .setup-actions {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+#hud #lab-dialog #map-setup .setup-actions button,
+#lab-dialog #map-setup .setup-actions button {
+  height: 38px;
+  padding: 0 12px;
+  font-family: 'AoE2 button', 'AoE2 heading', Georgia, serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  border-radius: 3px;
+  border: 1px solid rgba(159, 131, 68, 0.52);
+  background: linear-gradient(180deg, #3c301c, #241c11);
+  color: #c8bca0;
+}
+#hud #lab-dialog #map-setup .setup-actions button[data-unsupported],
+#lab-dialog #map-setup .setup-actions button[data-unsupported] {
+  opacity: 0.52;
+  color: #a49a84;
+  border-color: rgba(138, 115, 64, 0.38);
+}
+#hud #lab-dialog #map-setup .setup-actions button[type="submit"],
+#lab-dialog #map-setup .setup-actions button[type="submit"] {
+  background: linear-gradient(180deg, #376e3e 0%, #244e2a 55%, #19381e 100%);
+  border: 1px solid #ddb85a;
+  color: #fff6db;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+  box-shadow: inset 0 1px 0 rgba(255, 240, 188, 0.32), 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+#hud #lab-dialog #map-setup .setup-actions button[type="submit"]:hover:not(:disabled),
+#lab-dialog #map-setup .setup-actions button[type="submit"]:hover:not(:disabled) {
+  background: linear-gradient(180deg, #43834b 0%, #2c5f33 55%, #1f4525 100%);
+  border-color: #f4d275;
+}
+#hud #lab-dialog #map-setup .setup-actions button[type="submit"]:disabled,
+#lab-dialog #map-setup .setup-actions button[type="submit"]:disabled {
+  opacity: 0.45;
+  filter: grayscale(0.45);
+}
+
+@media (max-width: 900px) {
+  #hud #lab-dialog,
+  #lab-dialog {
+    width: 96vw;
+    max-height: 94vh;
+  }
+  #map-setup .setup-columns {
+    grid-template-columns: 1fr;
+    padding: 10px 12px;
+  }
+  .lobby-roster-head,
+  #map-setup .lobby-seat-row {
+    grid-template-columns: 32px 34px minmax(92px, 1fr) minmax(96px, 1fr) 56px;
+    gap: 6px;
+  }
+  .lobby-settings-grid,
+  .campaign-list-grid {
+    grid-template-columns: 1fr;
+  }
+  #map-setup .setup-actions {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 
 /* #349 stage 2: the start screen. Native-informed geometry from

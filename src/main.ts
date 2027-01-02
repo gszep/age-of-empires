@@ -10,8 +10,9 @@ import { createArmyGame } from './sim/army-scenario';
 import { buildCoopSeats, soloArmyAiCommands } from './view/setup-screen';
 import { launchBattleAccount, stepCampaignAiCommands } from './view/campaign-picker';
 import type { CoopAiRole } from './sim/ai-roles';
-import type { HistoricalScenarioId } from './sim/historical-scenarios';
+import type { CampaignDifficulty, HistoricalScenarioId } from './sim/historical-scenarios';
 import { connectSharedMatch } from './shared/client';
+import type { RestartCampaignMessage } from './shared/protocol';
 import { AGE_NAMES, FALLBACK_RULES, TICK_SECONDS, isAnimal, isBuilding, isUnit, rulesFromManifest, type ContentManifest, type Cost, type GameRules, type TechKey, type UnitRules } from './sim/data';
 import { isOpenWater, MAPS, TERRAIN_SHALLOWS } from './sim/mapgen';
 import { getSpatialEntities, isTileVisible, type RememberedEntity } from './sim/visibility';
@@ -19,7 +20,7 @@ import { checksumState } from './sim/checksum';
 import { createReplayGame, validRecordedMapgen } from './sim/replay';
 import type { MatchRecord } from './protocol/types';
 import type { BuildingKind, Entity, GameState, PlayerId, Point, ResourceKind, UnitKind } from './sim/types';
-import { hasSeat, hostileTarget, visibilityFor, playerFor } from './sim/army-teams';
+import { hasSeat, hostileTarget, occupiedSeats, playerFor, teamOfSeat, visibilityFor } from './sim/army-teams';
 import { isGateKind, isWallKind } from './sim/buildings';
 import { buildMenu, type BuildPage } from './view/build-menu';
 import { contextTargets, marqueeBoxStyle, marqueeSelectInScreenRect, pickTarget, rallyFlagPosition, spriteHitBoxes, type ClickTarget } from './view/selection';
@@ -1132,7 +1133,9 @@ function createHud(): Hud {
       }
     },
     onSound: alias => playSound(alias),
-    onLaunchCampaign: (entry, difficulty) => {
+    onLaunchCampaign: (entry, difficulty, options) => {
+      const usedSeed = options?.seed ?? entry.account.defaultSeed;
+      const populationLimit = options?.populationLimit;
       if (shared) {
         if (localPlayer !== 1 || shared.spectator) {
           hud.showMessage('Only Player 1 (host) can launch a shared co-op match');
@@ -1142,26 +1145,47 @@ function createHud(): Hud {
           hud.showMessage('Live-agent hosts stay 1v1; use the household host for multi-seat co-op matches');
           return false;
         }
-        if (!shared.send({ type: 'restart-campaign', account: entry.account, difficulty, seed: entry.account.defaultSeed })) {
+        const message: RestartCampaignMessage = {
+          type: 'restart-campaign',
+          account: entry.account,
+          difficulty,
+          seed: usedSeed,
+          ...(populationLimit !== undefined ? { populationLimit } : {}),
+        };
+        if (!shared.send(message)) {
           hud.showMessage('Disconnected from shared host');
           return false;
         }
-        activeCampaign = entry.scenarioId ? { scenarioId: entry.scenarioId, roles: new Map() } : undefined;
+        activeCampaign = entry.scenarioId ? { scenarioId: entry.scenarioId, roles: new Map(), difficulty } : undefined;
         hud.toggleMenu(false);
         startScreen.close();
         hud.showMessage(`Launching shared ${entry.account.title} (${difficulty})…`);
         return true;
       }
       try {
-        const launched = launchBattleAccount(entry.account, { difficulty, rules, scenarioId: entry.scenarioId });
+        const launched = launchBattleAccount(entry.account, {
+          difficulty,
+          rules,
+          scenarioId: entry.scenarioId,
+          seed: usedSeed,
+          ...(populationLimit !== undefined ? { populationLimit } : {}),
+        });
         replay = undefined;
         clearSession();
-        activeCampaign = { scenarioId: launched.scenarioId, roles: launched.roles };
-        activeSetup = { map: launched.account.map, seed: launched.account.defaultSeed };
+        activeCampaign = { scenarioId: launched.scenarioId, roles: launched.roles, difficulty };
+        activeSetup = {
+          map: launched.account.map,
+          seed: usedSeed,
+          ...(populationLimit !== undefined ? { populationLimit } : {}),
+        };
         setupKnown = true;
         matchEngaged = true;
         game = launched.state;
         paused = false;
+        const url = new URL(location.href);
+        url.searchParams.delete('map'); url.searchParams.delete('seed'); url.searchParams.delete('mode');
+        url.searchParams.delete('menu');
+        history.replaceState(null, '', url);
         resetMatchView();
         startScreen.close();
         return true;
@@ -1171,7 +1195,7 @@ function createHud(): Hud {
       }
     },
     onStartMatch: setup => {
-      if (!restart(setup)) return false;
+      if (!restart(setup, true)) return false;
       // The menu now owns setup. Keep solo/player flags, and let ordinary
       // reloads resume the saved match instead of re-dealing an old URL map.
       // Starting a game also leaves the startup flow, so a reload after it
@@ -1211,15 +1235,30 @@ function configureMapMenu(target: Hud): void {
   target.configureMapMenu(mapChoices(messages), { ...activeSetup, mode: game.mode ?? 'random-map',
     populationLimit: game.populationLimit ?? rules.populationLimit, wonderVictory: game.wonderVictory }, canConfigure, messages, setupKnown && matchEngaged, shared !== undefined);
   const profiles = [rules, ...Object.values(rules.civilizations ?? {}).filter(profile => profile.civilization.enabled !== false)];
-  // #374: an army roster deals its own sparse seats, so the two-slot
-  // civilization setup has no seat pair to read and must not invent one;
-  // the slots leave the menu while the HUD skin still applies. Legacy
-  // matches keep the existing two-seat selection.
+  const civChoices = profiles.map(profile => ({
+    id: profile.civilization.key,
+    label: profile.civilization.displayName ?? profile.civilization.name,
+  }));
+  // #374: an army roster deals its own sparse seats, so `civilizationSelection`
+  // intentionally returns `undefined` while the HUD skin still applies; the
+  // additive `configureLobbyRoster` call below populates the 5-seat Unranked
+  // Lobby table with the active match's exact occupied seats, teams, and civs.
   const selections = civilizationSelection(game);
-  target.configureCivilizations(profiles.map(profile => ({ id: profile.civilization.key,
-    label: profile.civilization.displayName ?? profile.civilization.name })),
-    selections, canConfigure,
+  target.configureCivilizations(civChoices, selections, canConfigure,
     messages.civilization ?? 'Civilization', playerRules().civilization.internalName, playerRules().civilization.hudStyle);
+  const activeSeats = occupiedSeats(game).map(seat => ({
+    id: seat,
+    team: (game.armies ? (teamOfSeat(game, seat) === 2 ? 2 : 1) : (seat === 2 ? 2 : 1)) as 1 | 2,
+    civ: playerFor(game, seat).civilization,
+  }));
+  target.configureLobbyRoster({
+    choices: civChoices,
+    seats: activeSeats,
+    enabled: canConfigure,
+    shared: shared !== undefined,
+    activeScenarioId: activeCampaign?.scenarioId,
+    activeDifficulty: activeCampaign?.difficulty,
+  });
   if (game.armies) target.setRestartUnavailable('army matches deal fixed rosters');
 }
 
@@ -1237,6 +1276,7 @@ const startBoot = startScreenBoot(pageParams, restored !== undefined, shared !==
 let matchEngaged = !startBoot.show || startBoot.liveMatch;
 if (matchEngaged && setupKnown && !shared && !restored) saveMapPreference(activeSetup);
 let ended = false;
+let activeCampaign: { scenarioId?: HistoricalScenarioId; roles: Map<PlayerId, CoopAiRole>; difficulty?: CampaignDifficulty } | undefined;
 /** Chat lines wear their sender's score-panel name and colour (#318), also
  * after a HUD rebuild. */
 function wireHudChat(): void {
@@ -1519,11 +1559,14 @@ async function installDevelopmentDebug(): Promise<void> {
   });
 }
 
-function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activeSetup) : undefined): boolean {
-  // #374: a restart re-deals exactly seats 1 and 2; an army roster keeps the
-  // seats its scenario dealt, so a two-slot re-deal would crash on absent
-  // seats or silently downgrade the match. The controls are greyed too.
-  if (game.armies) { hud.showMessage('Restart is unavailable for army matches'); return false; }
+function restart(
+  setup: MatchSetup | undefined = setupKnown ? restartSetup(activeSetup) : undefined,
+  explicitStart = false,
+): boolean {
+  // #374: an implicit pause-menu restart re-deals exactly seats 1 and 2; an
+  // army roster keeps the seats its scenario dealt, so keep implicit restart
+  // refused while allowing explicit new-match launches from the Unranked Lobby.
+  if (game.armies && !explicitStart) { hud.showMessage('Restart is unavailable for army matches'); return false; }
   if (!validMatchSetup(setup)) return false;
   if (setup.civilizations && ![1, 2].every(player => civilizationRules(rules, setup.civilizations![player as 1 | 2]))) return false;
   if (shared) {
@@ -1582,8 +1625,6 @@ function restart(setup: MatchSetup | undefined = setupKnown ? restartSetup(activ
   resetMatchView();
   return true;
 }
-
-let activeCampaign: { scenarioId?: HistoricalScenarioId; roles: Map<PlayerId, CoopAiRole> } | undefined;
 
 function resetMatchView(): void {
   resetFeedbackEffects();
