@@ -3194,6 +3194,7 @@ export function updateEntityView(
   // Cache settled living buildings and stationary same-frame units so unchanged
   // animation frames skip chooseAnimation / wallShape / applyFrame / updateDamage.
   if (!hasPending && !entity.dead && !packing && !packFallback
+    && !motion?.translating && !motion?.snapped
     && entity.kind !== 'resource' && !hasGarrison && !view.garrisonFlags?.length
     && (view.flameStage === undefined || view.flameStage < 0)
     && !hasAnimatedExtraLayers && !imported?.animationLayers && !leapAtlas && imported) {
@@ -3314,6 +3315,10 @@ export function updateEntityView(
         nextId: state.nextId,
         boundPieces,
       });
+    } else {
+      entityPoseCache.delete(view);
     }
+  } else {
+    entityPoseCache.delete(view);
   }
 }
