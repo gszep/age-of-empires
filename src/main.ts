@@ -180,6 +180,7 @@ import { buildPostGameSummary } from './view/post-game';
 import { attachScoreBreakdownTooltips } from './view/score-breakdown';
 import type { ChatDraft } from './view/chat';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
+import { PerfOverlay, PerfTelemetry, formatPerfReport, parseFpsUrlParam } from './view/perf-telemetry';
 
 /**
  * Mutable presentation bindings so Vite can hot-swap rendering, animation, and
@@ -218,6 +219,17 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.domElement.classList.add('battlefield');
 app.appendChild(renderer.domElement);
 await renderer.init();
+
+const perfTelemetry = new PerfTelemetry();
+const rendererBackend = (renderer.backend as { isWebGPUBackend?: boolean } | undefined)?.isWebGPUBackend === true
+  ? 'webgpu'
+  : 'webgl2';
+perfTelemetry.setBackend(rendererBackend, webgpuProbe.adapterDesc ?? '', Boolean(webgpuProbe.isFallbackAdapter));
+const perfOverlay = new PerfOverlay({ visible: parseFpsUrlParam(location.search) });
+Object.assign(globalThis, {
+  __empiresPerf: () => perfTelemetry.snapshot(),
+  __empiresPerfReport: () => formatPerfReport(perfTelemetry.snapshot()),
+});
 
 let [assets, uiAssets, audioAssets] = await Promise.all([
   loadContentAssets(renderer), loadUiAssets(), loadAudioAssets(),
@@ -983,7 +995,9 @@ function createHud(): Hud {
   const created = new view.Hud(app, uiAssets, {
     onOptions: () => hud.options.show({ preferences: { ...preferences, speed: speedIndex },
       speeds: GAME_SPEEDS.map(speed => speed.label), profiles: Object.keys(uiAssets?.hotkeyProfiles ?? { definitive: {} }),
-      palettes: ['default', ...Object.keys(uiAssets?.colorPalettes ?? {})] }),
+      palettes: ['default', ...Object.keys(uiAssets?.colorPalettes ?? {})],
+      showFps: perfOverlay.visible }),
+    onShowFps: show => { perfOverlay.setVisible(show, perfTelemetry, performance.now()); },
     onPreferences: applyPreferences,
     onCommand: (id, shift) => runUiCommand(id, shift),
     onSpectatorPerspective: perspective => setSpectatorPerspective(perspective),
@@ -1203,6 +1217,7 @@ function createHud(): Hud {
   created.setResignEnabled(!shared && !replay && !matchOver(game) && !ended,
     shared ? 'shared multiplayer resign is not yet available' : 'resign is unavailable in this mode');
   created.setExportReplayEnabled(!game.armies && !shared && !replay);
+  perfOverlay.attach(created.perfOverlayElement, perfTelemetry, performance.now());
   return created;
 }
 
@@ -1511,6 +1526,7 @@ async function installDevelopmentDebug(): Promise<void> {
     adapterInfo: webgpuProbe.adapterDesc !== undefined || webgpuProbe.isFallbackAdapter !== undefined
       ? { adapterDesc: webgpuProbe.adapterDesc, isFallbackAdapter: webgpuProbe.isFallbackAdapter }
       : undefined,
+    perf: () => perfTelemetry.snapshot(),
     scene,
     camera,
     views: debugViews,
@@ -2605,8 +2621,13 @@ addEventListener('keydown', event => {
   }
   if (key === 'F10') { hud.toggleMenu(); event.preventDefault(); return; }
   if (key === 'F11') {
-    hud.toggleClock();
-    syncClockAndPauseHud();
+    if (event.shiftKey) {
+      perfOverlay.toggle(perfTelemetry, performance.now());
+    } else {
+      const nextVisible = hud.toggleClock();
+      perfOverlay.setVisible(nextVisible, perfTelemetry, performance.now());
+      syncClockAndPauseHud();
+    }
     event.preventDefault();
     return;
   }
@@ -4293,11 +4314,34 @@ resize();
 // must not be saved as one (review finding 5).
 const snapshot = (): void => { if (!replay && !shared && matchEngaged) saveSession(game, setupKnown ? activeSetup : undefined); };
 addEventListener('pagehide', snapshot);
-addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') snapshot(); });
+addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    snapshot();
+    perfTelemetry.resetFrameAnchor();
+  }
+});
 
 let previous = performance.now();
 let accumulator = 0;
 let hudClock = 0;
+let prevSharedStepMs = shared?.stats.totalStepMs ?? 0;
+let prevSharedHashMs = shared?.stats.totalHashMs ?? 0;
+let cachedPerfUnitGame: GameState | undefined;
+let cachedPerfUnitTick = -1;
+let cachedPerfUnitCount = 0;
+function liveUnitCount(): number {
+  if (cachedPerfUnitGame === game && cachedPerfUnitTick === game.tick) return cachedPerfUnitCount;
+  const nonRes = getSpatialEntities(game).nonResRefs;
+  let count = 0;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const e = nonRes[i];
+    if (!e.dead && isUnit(e.kind)) count++;
+  }
+  cachedPerfUnitGame = game;
+  cachedPerfUnitTick = game.tick;
+  cachedPerfUnitCount = count;
+  return count;
+}
 let announcedDefeats = new Set(defeatedSeats(game));
 let shownAge = playerFor(game, localPlayer).age;
 
@@ -4332,6 +4376,7 @@ if (shared) {
 }
 
 renderer.setAnimationLoop(now => {
+  const rawFrameMs = perfTelemetry.stepRafDelta(now);
   shared?.beginRender(performance.now());
   const elapsed = Math.min(0.1, (now - previous) / 1000);
   previous = now;
@@ -4342,7 +4387,17 @@ renderer.setAnimationLoop(now => {
     hud.showMessage(`Advancing to the ${AGE_NAMES[shownAge]}`);
   }
 
-  if (!shared && !paused && !matchOver(game)) {
+  let frameSimMs = 0;
+  let frameHashMs = 0;
+  if (shared) {
+    const stepTotal = shared.stats.totalStepMs;
+    const hashTotal = shared.stats.totalHashMs;
+    frameSimMs = Math.max(0, stepTotal - prevSharedStepMs);
+    frameHashMs = Math.max(0, hashTotal - prevSharedHashMs);
+    prevSharedStepMs = stepTotal;
+    prevSharedHashMs = hashTotal;
+  } else if (!paused && !matchOver(game)) {
+    const simStart = performance.now();
     // `elapsed` is already capped at 0.1s, so a frame runs at most the fastest
     // setting's multiplier over `TICK_SECONDS` ticks: a machine that cannot
     // keep up falls behind real time rather than spiralling.
@@ -4386,8 +4441,10 @@ renderer.setAnimationLoop(now => {
       }
       accumulator -= TICK_SECONDS;
     }
+    frameSimMs = performance.now() - simStart;
   }
 
+  const viewsStart = performance.now();
   // A selection outlives its entity's death only while there is still food on
   // it: the carcass a player clicked stays selected until it is eaten or rots.
   if (selectedIds.length > 0 && (lastSelPruneGame !== game || lastSelPruneTick !== game.tick
@@ -4437,9 +4494,12 @@ renderer.setAnimationLoop(now => {
   camera.position.set(cameraCenter.x, cameraCenter.y, 10);
   camera.zoom = zoom;
   camera.updateProjectionMatrix();
+  const frameViewsMs = performance.now() - viewsStart;
 
+  let frameHudMs = 0;
   hudClock += elapsed;
   if (hudClock > 0.15) {
+    const hudStart = performance.now();
     hudClock = 0;
     hud.updateResources(game, localPlayer, resourceStatus());
     const rows = scoreRows();
@@ -4477,8 +4537,10 @@ renderer.setAnimationLoop(now => {
     }, assets, revealMap);
     syncReplayControls();
     presentMatchProgress(rows);
+    frameHudMs = performance.now() - hudStart;
   }
 
+  const renderStart = performance.now();
   assets?.spriteResidency?.sweep();
   syncGroundShadowGate();
   groundShadowGate?.beginOnScreenRender();
@@ -4487,6 +4549,24 @@ renderer.setAnimationLoop(now => {
   } finally {
     groundShadowGate?.endOnScreenRender();
   }
+  const frameRenderMs = performance.now() - renderStart;
+
+  const renderInfo = renderer.info?.render as { drawCalls?: number; calls?: number; triangles?: number } | undefined;
+  perfTelemetry.updateCounters(
+    renderInfo?.drawCalls ?? renderInfo?.calls ?? 0,
+    Math.round(renderInfo?.triangles ?? 0),
+    views.size,
+    liveUnitCount(),
+    game.projectiles.length,
+    shared?.pendingTicks ?? 0,
+    shared?.stats.resyncs ?? 0,
+    game.tick,
+  );
+  if (rawFrameMs !== null) {
+    perfTelemetry.recordFrame(now, rawFrameMs, frameSimMs, frameHashMs, frameViewsMs, frameRenderMs, frameHudMs);
+  }
+  perfOverlay.maybeUpdate(now, perfTelemetry);
+
   if (!startScreen.shown && !paused && !matchOver(game) && !document.hidden && elapsed < 0.04) {
     spritePrewarmer.step(assets, prewarmCivsForMatch(), true);
   }
@@ -4558,10 +4638,12 @@ function rebuildPresentation(): void {
 
   const menuWasOpen = hud.menuOpen;
   const endWasOpen = hud.endOpen;
+  const clockWasOpen = hud.clockVisible;
   hud.destroy();
   hud = createHud();
   wireHudChat();
   if (menuWasOpen) hud.toggleMenu(true);
+  if (clockWasOpen) { hud.toggleClock(true); syncClockAndPauseHud(); }
   hud.updateResources(game, localPlayer, resourceStatus());
   hud.updateProduction(productionItems());
   const rows = scoreRows();

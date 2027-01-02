@@ -25,6 +25,7 @@ import { TILE_W } from './view/iso';
 import { WALL_JOINT, WALL_POST, WALL_RUN_X, WALL_RUN_Y, wallShape } from './view/sprites';
 import { elevatedWorldToIso } from './view/world';
 import type { ContentAssets } from './view/assets';
+import type { PerfTelemetrySnapshot } from './view/perf-telemetry';
 
 export interface DebugContext {
   game(): GameState;
@@ -42,6 +43,7 @@ export interface DebugContext {
   lookAt(point: Point): void;
   renderer: THREE.WebGPURenderer;
   adapterInfo?: WebGpuAdapterTelemetry;
+  perf?(): PerfTelemetrySnapshot;
   scene: THREE.Scene;
   camera: THREE.Camera;
   views: Map<string, {
@@ -109,6 +111,37 @@ export function rendererPerfStats(
     viewsCount,
     ...(adapterInfo?.adapterDesc !== undefined ? { adapterDesc: adapterInfo.adapterDesc } : {}),
     ...(adapterInfo?.isFallbackAdapter !== undefined ? { isFallbackAdapter: adapterInfo.isFallbackAdapter } : {}),
+  };
+}
+
+/** Structured `/__debug` `{"type":"perf"}` response combining live renderer stats and rolling telemetry (#459). */
+export function buildDebugPerfPayload(
+  renderer: Pick<THREE.WebGPURenderer, 'backend' | 'info'> | undefined,
+  viewsCount: number,
+  adapterInfo?: WebGpuAdapterTelemetry,
+  telemetry?: PerfTelemetrySnapshot,
+): RendererPerfStats & { geometries: number; textures: number } & Partial<PerfTelemetrySnapshot> {
+  const memory = renderer?.info?.memory as { geometries?: number; textures?: number } | undefined;
+  return {
+    ...rendererPerfStats(renderer, viewsCount, adapterInfo),
+    geometries: memory?.geometries ?? 0,
+    textures: memory?.textures ?? 0,
+    ...(telemetry ? {
+      sampleCount: telemetry.sampleCount,
+      windowSize: telemetry.windowSize,
+      fps: telemetry.fps,
+      frameMs: telemetry.frameMs,
+      droppedFrames: telemetry.droppedFrames,
+      jankFrames: telemetry.jankFrames,
+      severeHitches: telemetry.severeHitches,
+      totals: telemetry.totals,
+      topPhase: telemetry.topPhase,
+      phases: telemetry.phases,
+      counters: telemetry.counters,
+      worstSecond: telemetry.worstSecond,
+      sessionPeak: telemetry.sessionPeak,
+      history: telemetry.history,
+    } : {}),
   };
 }
 
@@ -346,12 +379,12 @@ export function installDebug(context: DebugContext): void {
     if (query.type === 'resync') { context.resync?.(); return { ok: true }; }
     if (query.type === 'snapshot') return context.game();
     if (query.type === 'perf') {
-      const memory = context.renderer.info?.memory;
-      return {
-        ...rendererPerfStats(context.renderer, context.views.size, context.adapterInfo),
-        geometries: memory?.geometries ?? 0,
-        textures: memory?.textures ?? 0,
-      };
+      return buildDebugPerfPayload(
+        context.renderer,
+        context.views.size,
+        context.adapterInfo,
+        context.perf?.(),
+      );
     }
     const game = context.game();
     if (query.type === 'sim') {
