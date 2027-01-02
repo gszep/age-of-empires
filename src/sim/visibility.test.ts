@@ -291,4 +291,63 @@ describe('incremental refcount visibility edge cases (#438)', () => {
     expect(idx5).not.toBe(idx4);
     expect(idx5.resCount).toBe(idx4.resCount + 1);
   });
+
+  it('keeps incremental clean-Gaia refresh exact across JSON reload, amount decrements, fog toggles, and felling', () => {
+    const base = createGame(441);
+    updateVisibility(base);
+    // Simulate JSON reload (non-canonical initial RememberedEntity objects).
+    const state = JSON.parse(JSON.stringify({ ...base, rules: undefined })) as typeof base;
+    state.rules = base.rules;
+
+    const scout = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const trees = state.entities.filter(e => e.owner === 0 && e.kind === 'resource' && !e.dead);
+    const nearTree = trees.find(t => Math.hypot(t.position.x - scout.position.x, t.position.y - scout.position.y) < 3)
+      ?? trees[0]!;
+    scout.position = { x: nearTree.position.x, y: nearTree.position.y };
+
+    // Tick 1: prime cleanGaiaList on JSON-loaded memories.
+    state.tick = 1;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id]).toMatchObject({
+      id: nearTree.id, amount: Math.floor(nearTree.amount!), lastSeenAt: 1,
+    });
+
+    // Tick 2: decrement amount on JSON-loaded Gaia resource -> must update in-place & stay tracked.
+    nearTree.amount = (nearTree.amount ?? 100) - 7;
+    state.tick = 2;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id]).toMatchObject({
+      id: nearTree.id, amount: Math.floor(nearTree.amount!), lastSeenAt: 2,
+    });
+
+    // Tick 3: decrement amount again (now canonical fast path) -> must keep refreshing lastSeenAt & amount.
+    nearTree.amount! -= 3;
+    state.tick = 3;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id]).toMatchObject({
+      id: nearTree.id, amount: Math.floor(nearTree.amount!), lastSeenAt: 3,
+    });
+
+    // Tick 4: move all player-1 units far away -> nearTree enters fog; lastSeenAt must freeze at 3!
+    const p1Units = state.entities.filter(e => e.owner === 1 && !e.dead);
+    const saved = p1Units.map(u => ({ u, x: u.position.x, y: u.position.y }));
+    const farX = nearTree.position.x > state.width / 2 ? 2.5 : state.width - 2.5;
+    const farY = nearTree.position.y > state.height / 2 ? 2.5 : state.height - 2.5;
+    for (const { u } of saved) { u.position.x = farX; u.position.y = farY; }
+    state.tick = 4;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id].lastSeenAt).toBe(3);
+
+    // Tick 5: stay in fog -> lastSeenAt must still be frozen at 3 (no swapRemove aliasing leak).
+    state.tick = 5;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id].lastSeenAt).toBe(3);
+
+    // Tick 6: return to nearTree and fell it -> memory must be forgotten immediately!
+    for (const { u, x, y } of saved) { u.position.x = x; u.position.y = y; }
+    nearTree.dead = true;
+    state.tick = 6;
+    updateVisibility(state);
+    expect(visibilityFor(state, 1).memory[nearTree.id]).toBeUndefined();
+  });
 });

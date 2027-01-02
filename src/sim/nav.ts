@@ -70,7 +70,9 @@ export function setSeparationObserver(observer: SeparationObserver | undefined):
 
 /** A building's half-extents in tiles: square unless it says otherwise. */
 /** Euclidean distance between two points, in tiles. */
-export const distance = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y);
+export function distance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
 
 /** A living gold, stone, berries or tree resource (#413, #381): its disc is
  * solid ground to a v19 villager, which stands off from it while approaching,
@@ -86,14 +88,18 @@ const NO_SOLID_PILES: SolidPile[] = [];
 const NO_SOLID_PILE_IDS: ReadonlySet<number> = new Set<number>();
 interface CachedSolidPiles {
   tick: number;
+  lastStepTick: number;
+  dirty: boolean;
   version: number;
   entitiesRef: Entity[];
   entitiesLen: number;
   candidates: Entity[];
+  candPilePos: Int32Array;
   piles: SolidPile[];
   ids: Set<number>;
 }
 const solidPileCache = new WeakMap<GameState, CachedSolidPiles>();
+const NAV_FULL_RES_SCAN_LIMIT = 512;
 
 export interface PileIndex {
   byId: Map<number, SolidPile>;
@@ -104,47 +110,71 @@ export interface PileIndex {
   maxRadius: number;
   head?: Int32Array;
   next?: Int32Array;
+  px?: Float64Array;
+  py?: Float64Array;
+  pr?: Float64Array;
 }
 
 const pileIndexCache = new WeakMap<SolidPile[], PileIndex>();
+/** 1-slot MRU avoiding WeakMap hashing across thousands of solid-pile queries per tick. */
+let lastPilesRef: SolidPile[] | undefined;
+let lastPileIndex: PileIndex | undefined;
 
 export function indexForPiles(piles: SolidPile[]): PileIndex {
+  if (piles === lastPilesRef && lastPileIndex !== undefined) return lastPileIndex;
   let cached = pileIndexCache.get(piles);
-  if (cached) return cached;
+  if (cached) {
+    lastPilesRef = piles;
+    lastPileIndex = cached;
+    return cached;
+  }
   const byId = new Map<number, SolidPile>();
-  if (piles.length <= 32) {
+  const len = piles.length;
+  if (len <= 32) {
     let maxRadius = 0;
-    for (const pile of piles) {
+    for (let i = 0; i < len; i++) {
+      const pile = piles[i]!;
       byId.set(pile.id, pile);
       if (pile.radius > maxRadius) maxRadius = pile.radius;
     }
     cached = { byId, ox: 0, oy: 0, cols: 0, rows: 0, maxRadius };
     pileIndexCache.set(piles, cached);
+    lastPilesRef = piles;
+    lastPileIndex = cached;
     return cached;
   }
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, maxRadius = 0;
-  for (const pile of piles) {
+  const px = new Float64Array(len);
+  const py = new Float64Array(len);
+  const pr = new Float64Array(len);
+  for (let i = 0; i < len; i++) {
+    const pile = piles[i]!;
+    const x = pile.x, y = pile.y, r = pile.radius;
     byId.set(pile.id, pile);
-    if (pile.x < minX) minX = pile.x;
-    if (pile.x > maxX) maxX = pile.x;
-    if (pile.y < minY) minY = pile.y;
-    if (pile.y > maxY) maxY = pile.y;
-    if (pile.radius > maxRadius) maxRadius = pile.radius;
+    px[i] = x;
+    py[i] = y;
+    pr[i] = r;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (r > maxRadius) maxRadius = r;
   }
   const ox = Math.floor(minX) - 1;
   const oy = Math.floor(minY) - 1;
   const cols = Math.max(1, Math.ceil(maxX) - ox + 2);
   const rows = Math.max(1, Math.ceil(maxY) - oy + 2);
   const head = new Int32Array(cols * rows).fill(-1);
-  const next = new Int32Array(piles.length);
-  for (let i = 0; i < piles.length; i++) {
-    const pile = piles[i]!;
-    const cell = (Math.floor(pile.y) - oy) * cols + (Math.floor(pile.x) - ox);
+  const next = new Int32Array(len);
+  for (let i = 0; i < len; i++) {
+    const cell = (Math.floor(py[i]) - oy) * cols + (Math.floor(px[i]) - ox);
     next[i] = head[cell]!;
     head[cell] = i;
   }
-  cached = { byId, ox, oy, cols, rows, maxRadius, head, next };
+  cached = { byId, ox, oy, cols, rows, maxRadius, head, next, px, py, pr };
   pileIndexCache.set(piles, cached);
+  lastPilesRef = piles;
+  lastPileIndex = cached;
   return cached;
 }
 
@@ -158,21 +188,23 @@ export function someSolidPileInBox(
   piles: SolidPile[], minX: number, minY: number, maxX: number, maxY: number, extraRadius: number,
   test: (pile: SolidPile, index: number) => boolean,
 ): boolean {
-  if (piles.length <= 32) {
-    for (let i = 0; i < piles.length; i++) {
+  const len = piles.length;
+  if (len <= 32) {
+    for (let i = 0; i < len; i++) {
       if (test(piles[i]!, i)) return true;
     }
     return false;
   }
   const idx = indexForPiles(piles);
   const reach = idx.maxRadius + extraRadius;
-  const c0 = Math.max(0, Math.floor(minX - reach) - idx.ox);
-  const c1 = Math.min(idx.cols - 1, Math.floor(maxX + reach) - idx.ox);
-  const r0 = Math.max(0, Math.floor(minY - reach) - idx.oy);
-  const r1 = Math.min(idx.rows - 1, Math.floor(maxY + reach) - idx.oy);
+  const ox = idx.ox, oy = idx.oy, cols = idx.cols;
+  const c0 = Math.max(0, Math.floor(minX - reach) - ox);
+  const c1 = Math.min(cols - 1, Math.floor(maxX + reach) - ox);
+  const r0 = Math.max(0, Math.floor(minY - reach) - oy);
+  const r1 = Math.min(idx.rows - 1, Math.floor(maxY + reach) - oy);
   const head = idx.head!, next = idx.next!;
   for (let r = r0; r <= r1; r++) {
-    const rowBase = r * idx.cols;
+    const rowBase = r * cols;
     for (let c = c0; c <= c1; c++) {
       for (let i = head[rowBase + c]!; i !== -1; i = next[i]!) {
         if (test(piles[i]!, i)) return true;
@@ -185,8 +217,23 @@ export function someSolidPileInBox(
 /** Drop the current tick's solid-pile snapshot when a resource dies or depletes mid-tick. */
 export function invalidateSolidPiles(state: GameState): void {
   const cached = solidPileCache.get(state);
-  if (cached) cached.tick = -1;
+  if (cached) {
+    cached.tick = -1;
+    cached.dirty = true;
+  }
+  const rg = resourceGridCache.get(state.entities);
+  if (rg) rg.resDirty = true;
   invalidateNavStep(state);
+}
+
+function validSolidCandidateAt(cached: CachedSolidPiles, k: number): boolean {
+  const entity = cached.candidates[k];
+  const alive = !entity.dead && (entity.amount ?? 0) > 0;
+  const pIdx = cached.candPilePos[k];
+  if (!alive) return pIdx === -1;
+  if (pIdx === -1) return false;
+  const p = cached.piles[pIdx];
+  return p.id === entity.id && p.x === entity.position.x && p.y === entity.position.y && p.radius === entity.radius;
 }
 
 function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
@@ -194,7 +241,7 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
   if (!version) return undefined;
   const entities = state.entities;
   let cached = solidPileCache.get(state);
-  if (cached && cached.tick === state.tick && cached.version === version
+  if (cached && !cached.dirty && cached.tick === state.tick && cached.version === version
     && cached.entitiesRef === entities && cached.entitiesLen === entities.length) {
     return cached;
   }
@@ -220,12 +267,40 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
   }
   // Fast path (#423): if no candidate died, depleted, spawned, or moved since
   // the last tick, keep the exact same `piles` array reference so `indexForPiles`
-  // hits its WeakMap in O(1) instead of rebuilding a 392x392 grid every tick.
+  // hits its MRU/WeakMap in O(1) instead of rebuilding a 392x392 grid every tick.
+  // Under solidResourceVersion >= 2 on steady stepGame ticks (tick > 1) with >512
+  // candidates, every resource death/depletion/blast calls invalidateSolidPiles(),
+  // so O(1) 9-point sentinel verification replaces scanning 22k+ trees per tick.
+  const inStep = navStepState === state;
   if (cached && candidatesUnchanged) {
+    const cLen = candidates.length;
+    if (
+      inStep
+      && version >= 2
+      && !cached.dirty
+      && state.tick > 1
+      && state.tick === cached.lastStepTick + 1
+      && cLen > NAV_FULL_RES_SCAN_LIMIT
+      && cached.candPilePos.length === cLen
+      && validSolidCandidateAt(cached, 0)
+      && validSolidCandidateAt(cached, 1)
+      && validSolidCandidateAt(cached, 2)
+      && validSolidCandidateAt(cached, cLen >> 3)
+      && validSolidCandidateAt(cached, cLen >> 2)
+      && validSolidCandidateAt(cached, cLen >> 1)
+      && validSolidCandidateAt(cached, (cLen * 3) >> 2)
+      && validSolidCandidateAt(cached, cLen - 2)
+      && validSolidCandidateAt(cached, cLen - 1)
+    ) {
+      cached.tick = state.tick;
+      cached.lastStepTick = state.tick;
+      cached.entitiesLen = entities.length;
+      return cached;
+    }
     const prevPiles = cached.piles;
     let pIdx = 0;
     let same = true;
-    for (let i = 0, len = candidates.length; i < len; i++) {
+    for (let i = 0; i < cLen; i++) {
       const entity = candidates[i];
       if (entity.dead || (entity.amount ?? 0) <= 0) continue;
       if (pIdx >= prevPiles.length) { same = false; break; }
@@ -237,19 +312,38 @@ function ensureSolidPileCache(state: GameState): CachedSolidPiles | undefined {
     }
     if (same && pIdx === prevPiles.length) {
       cached.tick = state.tick;
+      cached.lastStepTick = inStep ? state.tick : -2;
+      cached.dirty = false;
       cached.entitiesLen = entities.length;
       return cached;
     }
   }
+  const cLen = candidates.length;
+  const candPilePos = new Int32Array(cLen);
   const piles: SolidPile[] = [];
   const ids = new Set<number>();
-  for (let i = 0, len = candidates.length; i < len; i++) {
+  for (let i = 0; i < cLen; i++) {
     const entity = candidates[i];
-    if (entity.dead || (entity.amount ?? 0) <= 0) continue;
+    if (entity.dead || (entity.amount ?? 0) <= 0) {
+      candPilePos[i] = -1;
+      continue;
+    }
+    candPilePos[i] = piles.length;
     piles.push({ id: entity.id, x: entity.position.x, y: entity.position.y, radius: entity.radius });
     ids.add(entity.id);
   }
-  cached = { tick: state.tick, version, entitiesRef: entities, entitiesLen: entities.length, candidates, piles, ids };
+  cached = {
+    tick: state.tick,
+    lastStepTick: inStep ? state.tick : -2,
+    dirty: false,
+    version,
+    entitiesRef: entities,
+    entitiesLen: entities.length,
+    candidates,
+    candPilePos,
+    piles,
+    ids,
+  };
   solidPileCache.set(state, cached);
   return cached;
 }
@@ -281,18 +375,19 @@ export function violatesSolidPile(piles: SolidPile[], x: number, y: number, radi
   }
   const idx = indexForPiles(piles);
   const reach = idx.maxRadius + radius;
-  const c0 = Math.max(0, Math.floor(x - reach) - idx.ox);
-  const c1 = Math.min(idx.cols - 1, Math.floor(x + reach) - idx.ox);
-  const r0 = Math.max(0, Math.floor(y - reach) - idx.oy);
-  const r1 = Math.min(idx.rows - 1, Math.floor(y + reach) - idx.oy);
+  const ox = idx.ox, oy = idx.oy, cols = idx.cols;
+  const c0 = Math.max(0, Math.floor(x - reach) - ox);
+  const c1 = Math.min(cols - 1, Math.floor(x + reach) - ox);
+  const r0 = Math.max(0, Math.floor(y - reach) - oy);
+  const r1 = Math.min(idx.rows - 1, Math.floor(y + reach) - oy);
   const head = idx.head!, next = idx.next!;
+  const px = idx.px!, py = idx.py!, pr = idx.pr!;
   for (let r = r0; r <= r1; r++) {
-    const rowBase = r * idx.cols;
+    const rowBase = r * cols;
     for (let c = c0; c <= c1; c++) {
       for (let i = head[rowBase + c]!; i !== -1; i = next[i]!) {
-        const pile = piles[i]!;
-        const dx = x - pile.x, dy = y - pile.y;
-        const need = pile.radius + radius - 1e-9;
+        const dx = x - px[i], dy = y - py[i];
+        const need = pr[i] + radius - 1e-9;
         if (dx * dx + dy * dy < need * need) return true;
       }
     }
@@ -300,8 +395,9 @@ export function violatesSolidPile(piles: SolidPile[], x: number, y: number, radi
   return false;
 }
 
-export const halfExtent = (entity: Entity): { x: number; y: number } =>
-  entity.footprint ?? { x: entity.radius, y: entity.radius };
+export function halfExtent(entity: Entity): { x: number; y: number } {
+  return entity.footprint ?? { x: entity.radius, y: entity.radius };
+}
 
 export interface NavGrid {
   /** Cells blocked solely by solid-resource rasterization, not terrain or
@@ -315,7 +411,6 @@ export interface NavGrid {
   routing?: NavGrid;
 }
 
-const index = (grid: NavGrid, x: number, y: number) => y * grid.width + x;
 export const tileOf = (p: Point) => ({ x: Math.floor(p.x), y: Math.floor(p.y) });
 
 /**
@@ -400,6 +495,10 @@ interface BuildingSnapshot {
   rulesRef: object;
   armiesRef: object | undefined;
   ownerRules: (object | undefined)[];
+  nonResLen: number;
+  nonResKinds: string[];
+  /** 0: non-building, 1: living building, 2: dead building */
+  nonResKindTag: Uint8Array;
   count: number;
   refs: Entity[];
   kinds: string[];
@@ -438,6 +537,8 @@ interface CachedResourceGrid {
   resourceBlocked: Uint8Array;
   resourceSolidMask?: Uint8Array;
   obstacleEpoch: number;
+  resDirty: boolean;
+  lastStepTick: number;
   buildingSnap?: BuildingSnapshot;
   layerGrids: Map<string, NavGrid>;
   routedGrids: Map<string, NavGrid>;
@@ -475,6 +576,10 @@ export function invalidateNavStep(state: GameState): void {
   if (navStepState === state) {
     navStepCached = undefined;
   }
+  if ((state.solidResourceVersion ?? 0) < 2) {
+    const rg = resourceGridCache.get(state.entities);
+    if (rg) rg.resDirty = true;
+  }
 }
 
 function validBuildingSnapshot(state: GameState, nonRes: Entity[], snap: BuildingSnapshot): boolean {
@@ -485,12 +590,24 @@ function validBuildingSnapshot(state: GameState, nonRes: Entity[], snap: Buildin
     if (expected !== undefined && rulesForPlayer(state, owner as Entity['owner']) !== expected) return false;
   }
   const {
+    nonResLen, nonResKinds, nonResKindTag,
     count, refs, kinds, owners, convertedRules, completed, gateLocked, gateStates, xs, ys, hxs, hys,
   } = snap;
+  const len = nonRes.length;
+  const prefix = len < nonResLen ? len : nonResLen;
   let k = 0;
-  for (let i = 0, len = nonRes.length; i < len; i++) {
+  for (let i = 0; i < prefix; i++) {
     const entity = nonRes[i];
-    if (entity.dead || !isBuilding(entity.kind)) continue;
+    const tag = nonResKindTag[i];
+    if (tag === 0) {
+      if (!entity.dead && entity.kind !== nonResKinds[i] && isBuilding(entity.kind)) return false;
+      continue;
+    }
+    if (tag === 2) {
+      if (!entity.dead && isBuilding(entity.kind)) return false;
+      continue;
+    }
+    if (entity.dead) return false;
     if (k >= count || refs[k] !== entity || kinds[k] !== entity.kind || owners[k] !== entity.owner) return false;
     if (entity.convertedBuildingRules !== convertedRules[k]) return false;
     if ((entity.buildProgress === undefined ? 1 : 0) !== completed[k]) return false;
@@ -504,14 +621,29 @@ function validBuildingSnapshot(state: GameState, nonRes: Entity[], snap: Buildin
     if (hx !== hxs[k] || hy !== hys[k]) return false;
     k++;
   }
+  for (let i = prefix; i < len; i++) {
+    const entity = nonRes[i];
+    if (!entity.dead && isBuilding(entity.kind)) return false;
+  }
   return k === count;
 }
 
 function buildBuildingSnapshot(state: GameState, nonRes: Entity[]): BuildingSnapshot {
+  const nLen = nonRes.length;
+  const nonResKinds = new Array<string>(nLen);
+  const nonResKindTag = new Uint8Array(nLen);
   let count = 0;
-  for (let i = 0, len = nonRes.length; i < len; i++) {
+  for (let i = 0; i < nLen; i++) {
     const entity = nonRes[i];
-    if (!entity.dead && isBuilding(entity.kind)) count++;
+    nonResKinds[i] = entity.kind;
+    if (isBuilding(entity.kind)) {
+      if (entity.dead) {
+        nonResKindTag[i] = 2;
+      } else {
+        nonResKindTag[i] = 1;
+        count++;
+      }
+    }
   }
   const ownerRules: (object | undefined)[] = [];
   const refs = new Array<Entity>(count);
@@ -527,9 +659,9 @@ function buildBuildingSnapshot(state: GameState, nonRes: Entity[]): BuildingSnap
   const hys = new Float64Array(count);
   let hasOpenableGate = false;
   let k = 0;
-  for (let i = 0, len = nonRes.length; i < len; i++) {
+  for (let i = 0; i < nLen; i++) {
+    if (nonResKindTag[i] !== 1) continue;
     const entity = nonRes[i];
-    if (entity.dead || !isBuilding(entity.kind)) continue;
     let pRules = ownerRules[entity.owner] as ReturnType<typeof rulesForPlayer> | undefined;
     if (!pRules) {
       pRules = rulesForPlayer(state, entity.owner);
@@ -556,6 +688,9 @@ function buildBuildingSnapshot(state: GameState, nonRes: Entity[]): BuildingSnap
     rulesRef: state.rules,
     armiesRef: state.armies,
     ownerRules,
+    nonResLen: nLen,
+    nonResKinds,
+    nonResKindTag,
     count,
     refs,
     kinds,
@@ -577,8 +712,9 @@ function ensureSyncedObstacleCache(state: GameState): CachedResourceGrid {
   const width = state.width;
   const height = state.height;
   const solidVersion = state.solidResourceVersion ?? 0;
+  const inStep = navStepState === state;
   if (
-    navStepState === state
+    inStep
     && navStepCached !== undefined
     && navStepEntitiesRef === entities
     && navStepEntitiesLen === entities.length
@@ -589,17 +725,25 @@ function ensureSyncedObstacleCache(state: GameState): CachedResourceGrid {
     return navStepCached;
   }
   let cached = resourceGridCache.get(entities);
-  if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion)) {
+  const steadyStep = inStep
+    && solidVersion >= 2
+    && cached !== undefined
+    && !cached.resDirty
+    && state.tick > 1
+    && state.tick === cached.lastStepTick + 1;
+  if (!cached || !validResourceGridCache(cached, entities, width, height, solidVersion, !steadyStep)) {
     cached = buildResourceGridCache(entities, width, height, solidVersion);
     resourceGridCache.set(entities, cached);
   }
+  cached.resDirty = false;
+  cached.lastStepTick = inStep ? state.tick : -2;
   if (!cached.buildingSnap || !validBuildingSnapshot(state, cached.nonResRefs, cached.buildingSnap)) {
     cached.buildingSnap = buildBuildingSnapshot(state, cached.nonResRefs);
     cached.obstacleEpoch = nextObstacleEpoch++;
     cached.layerGrids.clear();
     cached.routedGrids.clear();
   }
-  if (navStepState === state) {
+  if (inStep) {
     navStepCached = cached;
     navStepEntitiesRef = entities;
     navStepEntitiesLen = entities.length;
@@ -624,8 +768,19 @@ function isSolidResourcePile(entity: Entity, solidVersion: number): boolean {
   return (entity.amount ?? 0) > 0 && isSolidCandidateResource(entity, solidVersion);
 }
 
+function validResourceAt(cached: CachedResourceGrid, entities: Entity[], k: number): boolean {
+  const e = entities[cached.resIndices[k]];
+  if (e !== cached.resRefs[k]) return false;
+  if (e.dead) return cached.resState[k] === 1;
+  const stateBits = cached.resSolidCandidate[k] && (e.amount ?? 0) > 0 ? 2 : 0;
+  if (stateBits !== cached.resState[k]) return false;
+  const pos = e.position;
+  return pos.x === cached.resX[k] && pos.y === cached.resY[k];
+}
+
 function validResourceGridCache(
   cached: CachedResourceGrid, entities: Entity[], width: number, height: number, solidVersion: number,
+  fullResScan = true,
 ): boolean {
   if (
     cached.width !== width
@@ -636,17 +791,31 @@ function validResourceGridCache(
     return false;
   }
   const { resCount, resIndices, resRefs, resSolidCandidate, resState, resX, resY, nonResIndices, nonResRefs } = cached;
-  for (let k = 0; k < resCount; k++) {
-    const e = entities[resIndices[k]];
-    if (e !== resRefs[k]) return false;
-    if (e.dead) {
-      if (resState[k] !== 1) return false;
-      continue;
+  if (fullResScan || resCount <= NAV_FULL_RES_SCAN_LIMIT) {
+    for (let k = 0; k < resCount; k++) {
+      const e = entities[resIndices[k]];
+      if (e !== resRefs[k]) return false;
+      if (e.dead) {
+        if (resState[k] !== 1) return false;
+        continue;
+      }
+      const stateBits = resSolidCandidate[k] && (e.amount ?? 0) > 0 ? 2 : 0;
+      if (stateBits !== resState[k]) return false;
+      const pos = e.position;
+      if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
     }
-    const stateBits = resSolidCandidate[k] && (e.amount ?? 0) > 0 ? 2 : 0;
-    if (stateBits !== resState[k]) return false;
-    const pos = e.position;
-    if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
+  } else {
+    if (!validResourceAt(cached, entities, 0)
+      || !validResourceAt(cached, entities, 1)
+      || !validResourceAt(cached, entities, 2)
+      || !validResourceAt(cached, entities, resCount >> 3)
+      || !validResourceAt(cached, entities, resCount >> 2)
+      || !validResourceAt(cached, entities, resCount >> 1)
+      || !validResourceAt(cached, entities, (resCount * 3) >> 2)
+      || !validResourceAt(cached, entities, resCount - 2)
+      || !validResourceAt(cached, entities, resCount - 1)) {
+      return false;
+    }
   }
   for (let m = 0, mLen = nonResIndices.length; m < mLen; m++) {
     const e = entities[nonResIndices[m]];
@@ -753,6 +922,8 @@ function buildResourceGridCache(
     resourceBlocked,
     resourceSolidMask,
     obstacleEpoch: nextObstacleEpoch++,
+    resDirty: false,
+    lastStepTick: -2,
     layerGrids: new Map(),
     routedGrids: new Map(),
   };
@@ -967,34 +1138,34 @@ export function entityGrid(
   return grid;
 }
 
-export const isBlocked = (grid: NavGrid, x: number, y: number): boolean =>
-  x < 0 || y < 0 || x >= grid.width || y >= grid.height || grid.blocked[index(grid, x, y)] === 1;
+export function isBlocked(grid: NavGrid, x: number, y: number): boolean {
+  return x < 0 || y < 0 || x >= grid.width || y >= grid.height || grid.blocked[y * grid.width + x] === 1;
+}
 
 /** For full-disc resource movement only; ordinary grid routing is unchanged. */
-export const isSolidCellBlocked = (grid: NavGrid, x: number, y: number): boolean => {
-  if (x < 0 || y < 0 || x >= grid.width || y >= grid.height) return true;
-  const at = index(grid, x, y);
+export function isSolidCellBlocked(grid: NavGrid, x: number, y: number): boolean {
+  const width = grid.width;
+  if (x < 0 || y < 0 || x >= width || y >= grid.height) return true;
+  const at = y * width + x;
   if (grid.blocked[at] !== 1) return false;
   const only = grid.solidOnly;
-  return only instanceof Uint8Array ? only[at] !== 1 : !only?.has(at);
-};
+  if (only === undefined) return true;
+  return only instanceof Uint8Array ? only[at] !== 1 : !only.has(at);
+}
 
-/** Nearest free tile to a target, by ring search with deterministic ordering. */
-export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: number } | undefined {
-  const startX = Math.floor(target.x);
-  const startY = Math.floor(target.y);
+function nearestFreeTileIndex(grid: NavGrid, tx: number, ty: number): number {
+  const startX = Math.floor(tx);
+  const startY = Math.floor(ty);
   const width = grid.width;
   const height = grid.height;
   const blocked = grid.blocked;
-  if (startX >= 0 && startY >= 0 && startX < width && startY < height && blocked[startY * width + startX] === 0) {
-    return { x: startX, y: startY };
+  if (startX >= 0 && startY >= 0 && startX < width && startY < height) {
+    const startIdx = startY * width + startX;
+    if (blocked[startIdx] === 0) return startIdx;
   }
   const maxRadius = width >= height ? width : height;
-  const tx = target.x;
-  const ty = target.y;
   for (let radius = 1; radius <= maxRadius; radius++) {
-    let bestX = -1;
-    let bestY = -1;
+    let bestIdx = -1;
     let bestDistance = Infinity;
     const minX = startX - radius < 0 ? 0 : startX - radius;
     const maxX = startX + radius >= width ? width - 1 : startX + radius;
@@ -1003,11 +1174,13 @@ export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: n
     const topY = startY - radius;
     if (topY >= 0 && topY < height) {
       const row = topY * width;
-      const dySq = (topY + 0.5 - ty) ** 2;
+      const dyTop = topY + 0.5 - ty;
+      const dySq = dyTop * dyTop;
       for (let x = minX; x <= maxX; x++) {
         if (blocked[row + x] === 1) continue;
-        const d = (x + 0.5 - tx) ** 2 + dySq;
-        if (d < bestDistance) { bestDistance = d; bestX = x; bestY = topY; }
+        const dx = x + 0.5 - tx;
+        const d = dx * dx + dySq;
+        if (d < bestDistance) { bestDistance = d; bestIdx = row + x; }
       }
     }
 
@@ -1019,18 +1192,21 @@ export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: n
     if (leftIn || rightIn) {
       const minMidY = startY - radius + 1 < 0 ? 0 : startY - radius + 1;
       const maxMidY = startY + radius - 1 >= height ? height - 1 : startY + radius - 1;
-      const leftDxSq = leftIn ? (leftX + 0.5 - tx) ** 2 : 0;
-      const rightDxSq = rightIn ? (rightX + 0.5 - tx) ** 2 : 0;
+      const leftDx = leftX + 0.5 - tx;
+      const rightDx = rightX + 0.5 - tx;
+      const leftDxSq = leftIn ? leftDx * leftDx : 0;
+      const rightDxSq = rightIn ? rightDx * rightDx : 0;
       for (let y = minMidY; y <= maxMidY; y++) {
         const row = y * width;
-        const dySq = (y + 0.5 - ty) ** 2;
+        const dyMid = y + 0.5 - ty;
+        const dySq = dyMid * dyMid;
         if (leftIn && blocked[row + leftX] === 0) {
           const d = leftDxSq + dySq;
-          if (d < bestDistance) { bestDistance = d; bestX = leftX; bestY = y; }
+          if (d < bestDistance) { bestDistance = d; bestIdx = row + leftX; }
         }
         if (rightIn && blocked[row + rightX] === 0) {
           const d = rightDxSq + dySq;
-          if (d < bestDistance) { bestDistance = d; bestX = rightX; bestY = y; }
+          if (d < bestDistance) { bestDistance = d; bestIdx = row + rightX; }
         }
       }
     }
@@ -1039,29 +1215,32 @@ export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: n
     const botY = startY + radius;
     if (botY >= 0 && botY < height) {
       const row = botY * width;
-      const dySq = (botY + 0.5 - ty) ** 2;
+      const dyBot = botY + 0.5 - ty;
+      const dySq = dyBot * dyBot;
       for (let x = minX; x <= maxX; x++) {
         if (blocked[row + x] === 1) continue;
-        const d = (x + 0.5 - tx) ** 2 + dySq;
-        if (d < bestDistance) { bestDistance = d; bestX = x; bestY = botY; }
+        const dx = x + 0.5 - tx;
+        const d = dx * dx + dySq;
+        if (d < bestDistance) { bestDistance = d; bestIdx = row + x; }
       }
     }
 
-    if (bestDistance < Infinity) return { x: bestX, y: bestY };
+    if (bestIdx !== -1) return bestIdx;
   }
-  return undefined;
+  return -1;
+}
+
+/** Nearest free tile to a target, by ring search with deterministic ordering. */
+export function nearestFreeTile(grid: NavGrid, target: Point): { x: number; y: number } | undefined {
+  const idx = nearestFreeTileIndex(grid, target.x, target.y);
+  if (idx === -1) return undefined;
+  const width = grid.width;
+  const y = (idx / width) | 0;
+  return { x: idx - y * width, y };
 }
 
 const SQRT2 = Math.SQRT2;
 const OCTILE_DIAG = SQRT2 - 1;
-
-const heapBefore = (an: number, af: number, ah: number, bn: number, bf: number, bh: number): boolean => {
-  if (af < bf - 1e-9) return true;
-  if (af > bf + 1e-9) return false;
-  if (ah < bh - 1e-9) return true;
-  if (ah > bh + 1e-9) return false;
-  return an < bn;
-};
 
 /**
  * Minimum-first binary heap of (tile, f, h), ordered by f then h then tile.
@@ -1096,10 +1275,17 @@ class Heap {
     // Compare the same entries in the same order, including the old epsilon.
     while (at > 0) {
       const parent = (at - 1) >> 1;
-      if (!heapBefore(node, f, h, nodes[parent], fs[parent], hs[parent])) break;
-      nodes[at] = nodes[parent];
-      fs[at] = fs[parent];
-      hs[at] = hs[parent];
+      const pf = fs[parent];
+      if (f > pf + 1e-9) break;
+      const ph = hs[parent];
+      const pn = nodes[parent];
+      if (f >= pf - 1e-9) {
+        if (h > ph + 1e-9) break;
+        if (h >= ph - 1e-9 && node >= pn) break;
+      }
+      nodes[at] = pn;
+      fs[at] = pf;
+      hs[at] = ph;
       at = parent;
     }
     nodes[at] = node;
@@ -1116,16 +1302,32 @@ class Heap {
     const node = nodes[last], f = fs[last], h = hs[last];
     let at = 0;
     for (;;) {
-      const left = at * 2 + 1;
+      const left = (at << 1) + 1;
       if (left >= last) break;
+      let child = left;
+      let cf = fs[left];
+      let ch = hs[left];
+      let cn = nodes[left];
       const right = left + 1;
-      const child = right < last && heapBefore(
-        nodes[right], fs[right], hs[right], nodes[left], fs[left], hs[left],
-      ) ? right : left;
-      if (!heapBefore(nodes[child], fs[child], hs[child], node, f, h)) break;
-      nodes[at] = nodes[child];
-      fs[at] = fs[child];
-      hs[at] = hs[child];
+      if (right < last) {
+        const rf = fs[right];
+        if (rf < cf - 1e-9) {
+          child = right; cf = rf; ch = hs[right]; cn = nodes[right];
+        } else if (rf <= cf + 1e-9) {
+          const rh = hs[right];
+          if (rh < ch - 1e-9 || (rh <= ch + 1e-9 && nodes[right] < cn)) {
+            child = right; cf = rf; ch = rh; cn = nodes[right];
+          }
+        }
+      }
+      if (cf > f + 1e-9) break;
+      if (cf >= f - 1e-9) {
+        if (ch > h + 1e-9) break;
+        if (ch >= h - 1e-9 && cn >= node) break;
+      }
+      nodes[at] = cn;
+      fs[at] = cf;
+      hs[at] = ch;
       at = child;
     }
     nodes[at] = node;
@@ -1177,17 +1379,16 @@ function copyPath(path: Point[] | undefined): Point[] | undefined {
 }
 
 export function findPath(grid: NavGrid, from: Point, to: Point): Point[] | undefined {
-  const goalTile = nearestFreeTile(grid, to);
-  if (!goalTile) return undefined;
-  const startTile = nearestFreeTile(grid, from);
-  if (!startTile) return undefined;
+  const goalIndex = nearestFreeTileIndex(grid, to.x, to.y);
+  if (goalIndex === -1) return undefined;
+  const startIndex = nearestFreeTileIndex(grid, from.x, from.y);
+  if (startIndex === -1 || startIndex === goalIndex) return undefined;
   let cache = pathCache.get(grid);
   if (!cache) { cache = new Map(); pathCache.set(grid, cache); }
-  const width = grid.width;
-  const size = width * grid.height;
-  const key = (startTile.y * width + startTile.x) * size + (goalTile.y * width + goalTile.x);
+  const size = grid.width * grid.height;
+  const key = startIndex * size + goalIndex;
   if (cache.has(key)) return copyPath(cache.get(key));
-  const path = searchPath(grid, startTile, goalTile);
+  const path = searchPath(grid, startIndex, goalIndex);
   if (cache.size >= 4096) cache.clear();
   cache.set(key, path);
   return copyPath(path);
@@ -1207,25 +1408,33 @@ export function findPathWithinRange(
   destination: Point,
   maxRange: number,
 ): Point[] | undefined {
-  const startTile = nearestFreeTile(grid, from);
-  if (!startTile) return undefined;
-  const startIndex = index(grid, startTile.x, startTile.y);
+  const startIndex = nearestFreeTileIndex(grid, from.x, from.y);
+  if (startIndex === -1) return undefined;
+  const width = grid.width;
+  const height = grid.height;
+  const startY = (startIndex / width) | 0;
+  const startX = startIndex - startY * width;
   let cache = rangePathCache.get(grid);
   if (!cache) { cache = new Map(); rangePathCache.set(grid, cache); }
-  const key = `${startTile.x},${startTile.y}|${Math.round(destination.x * 10)},${Math.round(destination.y * 10)}|${Math.round(maxRange * 10)}`;
+  const destX = destination.x;
+  const destY = destination.y;
+  const key = `${startX},${startY}|${Math.round(destX * 10)},${Math.round(destY * 10)}|${Math.round(maxRange * 10)}`;
   if (cache.has(key)) return copyPath(cache.get(key));
 
+  const blocked = grid.blocked;
   const r = Math.ceil(maxRange);
-  const minX = Math.max(0, Math.floor(destination.x - r));
-  const maxX = Math.min(grid.width - 1, Math.floor(destination.x + r));
-  const minY = Math.max(0, Math.floor(destination.y - r));
-  const maxY = Math.min(grid.height - 1, Math.floor(destination.y + r));
+  const minX = Math.max(0, Math.floor(destX - r));
+  const maxX = Math.min(width - 1, Math.floor(destX + r));
+  const minY = Math.max(0, Math.floor(destY - r));
+  const maxY = Math.min(height - 1, Math.floor(destY + r));
   const goals = new Set<number>();
   for (let y = minY; y <= maxY; y++) {
+    const row = y * width;
+    const dy = y + 0.5 - destY;
     for (let x = minX; x <= maxX; x++) {
-      if (isBlocked(grid, x, y)) continue;
-      if (Math.hypot(x + 0.5 - destination.x, y + 0.5 - destination.y) <= maxRange) {
-        goals.add(index(grid, x, y));
+      if (blocked[row + x] === 1) continue;
+      if (Math.hypot(x + 0.5 - destX, dy) <= maxRange) {
+        goals.add(row + x);
       }
     }
   }
@@ -1234,24 +1443,16 @@ export function findPathWithinRange(
     return undefined;
   }
 
-  const width = grid.width;
-  const size = width * grid.height;
+  const size = width * height;
   const scratch = prepareSearch(size);
   const { gScore, parent, seen, closed, stamp } = scratch;
   const open = searchHeap;
   open.clear();
-  const heuristic = (i: number) => {
-    const iy = (i / width) | 0;
-    const ix = i - iy * width;
-    const dx = Math.abs(ix + 0.5 - destination.x);
-    const dy = Math.abs(iy + 0.5 - destination.y);
-    return Math.max(0, Math.hypot(dx, dy) - maxRange);
-  };
 
   seen[startIndex] = stamp;
   gScore[startIndex] = 0;
   parent[startIndex] = -1;
-  const startH = heuristic(startIndex);
+  const startH = Math.max(0, Math.hypot(Math.abs(startX + 0.5 - destX), Math.abs(startY + 0.5 - destY)) - maxRange);
   open.push(startIndex, startH, startH);
 
   let reached = -1;
@@ -1262,22 +1463,25 @@ export function findPathWithinRange(
     closed[current] = stamp;
     const cy = (current / width) | 0;
     const cx = current - cy * width;
+    const baseG = gScore[current];
     for (let dy = -1; dy <= 1; dy++) {
+      const ny = cy + dy;
+      if (ny < 0 || ny >= height) continue;
+      const nRow = ny * width;
       for (let dx = -1; dx <= 1; dx++) {
         if (dx === 0 && dy === 0) continue;
         const nx = cx + dx;
-        const ny = cy + dy;
-        if (isBlocked(grid, nx, ny)) continue;
-        if (dx !== 0 && dy !== 0 && (isBlocked(grid, cx + dx, cy) || isBlocked(grid, cx, cy + dy))) continue;
-        const neighbor = ny * width + nx;
+        if (nx < 0 || nx >= width) continue;
+        const neighbor = nRow + nx;
+        if (blocked[neighbor] === 1) continue;
+        if (dx !== 0 && dy !== 0 && (blocked[cy * width + nx] === 1 || blocked[nRow + cx] === 1)) continue;
         if (closed[neighbor] === stamp) continue;
-        const cost = gScore[current] + (dx !== 0 && dy !== 0 ? SQRT2 : 1);
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (cost < prevG - 1e-9) {
+        const cost = baseG + (dx !== 0 && dy !== 0 ? SQRT2 : 1);
+        if (seen[neighbor] !== stamp || cost < gScore[neighbor] - 1e-9) {
           seen[neighbor] = stamp;
           gScore[neighbor] = cost;
           parent[neighbor] = current;
-          const h = heuristic(neighbor);
+          const h = Math.max(0, Math.hypot(Math.abs(nx + 0.5 - destX), Math.abs(ny + 0.5 - destY)) - maxRange);
           open.push(neighbor, cost + h, h);
         }
       }
@@ -1286,14 +1490,18 @@ export function findPathWithinRange(
 
   let path: Point[] | undefined;
   if (reached !== -1) {
-    const tiles: number[] = [];
-    for (let node = reached; node !== -1; node = parent[node]) tiles.push(node);
-    tiles.reverse();
-    path = tiles.map(node => ({
-      x: (node % width) + 0.5,
-      y: ((node / width) | 0) + 0.5,
-    }));
-    if (path.length > 1) path.shift();
+    let count = 0;
+    for (let node = reached; node !== -1; node = parent[node]) count++;
+    if (count > 1) {
+      path = new Array<Point>(count - 1);
+      for (let node = reached, idx = count - 2; idx >= 0; node = parent[node], idx--) {
+        const ny = (node / width) | 0;
+        path[idx] = { x: (node - ny * width) + 0.5, y: ny + 0.5 };
+      }
+    } else {
+      const ny = (reached / width) | 0;
+      path = [{ x: (reached - ny * width) + 0.5, y: ny + 0.5 }];
+    }
   }
   if (cache.size >= 2048) cache.clear();
   cache.set(key, path);
@@ -1335,19 +1543,17 @@ function prepareSearch(size: number): SearchWorkspace {
   return workspace;
 }
 
-function searchPath(grid: NavGrid, startTile: Point, goal: Point): Point[] | undefined {
+function searchPath(grid: NavGrid, startIndex: number, goalIndex: number): Point[] | undefined {
   const width = grid.width;
   const height = grid.height;
   const size = width * height;
   const blocked = grid.blocked;
   const scratch = prepareSearch(size);
   const { gScore, parent, seen, closed, stamp } = scratch;
-  const startX = startTile.x;
-  const startY = startTile.y;
-  const goalX = goal.x;
-  const goalY = goal.y;
-  const startIndex = startY * width + startX;
-  const goalIndex = goalY * width + goalX;
+  const startY = (startIndex / width) | 0;
+  const startX = startIndex - startY * width;
+  const goalY = (goalIndex / width) | 0;
+  const goalX = goalIndex - goalY * width;
 
   const sdx = startX >= goalX ? startX - goalX : goalX - startX;
   const sdy = startY >= goalY ? startY - goalY : goalY - startY;
@@ -1394,129 +1600,113 @@ function searchPath(grid: NavGrid, startTile: Point, goal: Point): Point[] | und
     // 1. NW (-1, -1)
     if (!bN && !bW) {
       const neighbor = current - width - 1;
-      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (diagCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = diagCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx - 1 - goalX);
-          const dy = Math.abs(cy - 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, diagCost + h, h);
-        }
+      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || diagCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = diagCost;
+        parent[neighbor] = current;
+        const dx = cx - 1 >= goalX ? cx - 1 - goalX : goalX - (cx - 1);
+        const dy = cy - 1 >= goalY ? cy - 1 - goalY : goalY - (cy - 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, diagCost + h, h);
       }
     }
     // 2. N (0, -1)
     if (!bN) {
       const neighbor = current - width;
-      if (closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (orthoCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = orthoCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx - goalX);
-          const dy = Math.abs(cy - 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, orthoCost + h, h);
-        }
+      if (closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || orthoCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = orthoCost;
+        parent[neighbor] = current;
+        const dx = cx >= goalX ? cx - goalX : goalX - cx;
+        const dy = cy - 1 >= goalY ? cy - 1 - goalY : goalY - (cy - 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, orthoCost + h, h);
       }
     }
     // 3. NE (+1, -1)
     if (!bN && !bE) {
       const neighbor = current - width + 1;
-      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (diagCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = diagCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx + 1 - goalX);
-          const dy = Math.abs(cy - 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, diagCost + h, h);
-        }
+      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || diagCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = diagCost;
+        parent[neighbor] = current;
+        const dx = cx + 1 >= goalX ? cx + 1 - goalX : goalX - (cx + 1);
+        const dy = cy - 1 >= goalY ? cy - 1 - goalY : goalY - (cy - 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, diagCost + h, h);
       }
     }
     // 4. W (-1, 0)
     if (!bW) {
       const neighbor = current - 1;
-      if (closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (orthoCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = orthoCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx - 1 - goalX);
-          const dy = Math.abs(cy - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, orthoCost + h, h);
-        }
+      if (closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || orthoCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = orthoCost;
+        parent[neighbor] = current;
+        const dx = cx - 1 >= goalX ? cx - 1 - goalX : goalX - (cx - 1);
+        const dy = cy >= goalY ? cy - goalY : goalY - cy;
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, orthoCost + h, h);
       }
     }
     // 5. E (+1, 0)
     if (!bE) {
       const neighbor = current + 1;
-      if (closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (orthoCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = orthoCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx + 1 - goalX);
-          const dy = Math.abs(cy - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, orthoCost + h, h);
-        }
+      if (closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || orthoCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = orthoCost;
+        parent[neighbor] = current;
+        const dx = cx + 1 >= goalX ? cx + 1 - goalX : goalX - (cx + 1);
+        const dy = cy >= goalY ? cy - goalY : goalY - cy;
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, orthoCost + h, h);
       }
     }
     // 6. SW (-1, +1)
     if (!bS && !bW) {
       const neighbor = current + width - 1;
-      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (diagCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = diagCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx - 1 - goalX);
-          const dy = Math.abs(cy + 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, diagCost + h, h);
-        }
+      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || diagCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = diagCost;
+        parent[neighbor] = current;
+        const dx = cx - 1 >= goalX ? cx - 1 - goalX : goalX - (cx - 1);
+        const dy = cy + 1 >= goalY ? cy + 1 - goalY : goalY - (cy + 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, diagCost + h, h);
       }
     }
     // 7. S (0, +1)
     if (!bS) {
       const neighbor = current + width;
-      if (closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (orthoCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = orthoCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx - goalX);
-          const dy = Math.abs(cy + 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, orthoCost + h, h);
-        }
+      if (closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || orthoCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = orthoCost;
+        parent[neighbor] = current;
+        const dx = cx >= goalX ? cx - goalX : goalX - cx;
+        const dy = cy + 1 >= goalY ? cy + 1 - goalY : goalY - (cy + 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, orthoCost + h, h);
       }
     }
     // 8. SE (+1, +1)
     if (!bS && !bE) {
       const neighbor = current + width + 1;
-      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp) {
-        const prevG = seen[neighbor] === stamp ? gScore[neighbor] : Infinity;
-        if (diagCost < prevG - 1e-9) {
-          seen[neighbor] = stamp;
-          gScore[neighbor] = diagCost;
-          parent[neighbor] = current;
-          const dx = Math.abs(cx + 1 - goalX);
-          const dy = Math.abs(cy + 1 - goalY);
-          const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
-          open.push(neighbor, diagCost + h, h);
-        }
+      if (blocked[neighbor] === 0 && closed[neighbor] !== stamp
+        && (seen[neighbor] !== stamp || diagCost < gScore[neighbor] - 1e-9)) {
+        seen[neighbor] = stamp;
+        gScore[neighbor] = diagCost;
+        parent[neighbor] = current;
+        const dx = cx + 1 >= goalX ? cx + 1 - goalX : goalX - (cx + 1);
+        const dy = cy + 1 >= goalY ? cy + 1 - goalY : goalY - (cy + 1);
+        const h = dx >= dy ? dx + OCTILE_DIAG * dy : dy + OCTILE_DIAG * dx;
+        open.push(neighbor, diagCost + h, h);
       }
     }
   }
@@ -1534,15 +1724,18 @@ function searchPath(grid: NavGrid, startTile: Point, goal: Point): Point[] | und
   return waypoints;
 }
 
-const isTraveling = (entity: { activity?: Entity['activity'] }): boolean =>
-  entity.activity === 'moving' || entity.activity === 'carrying';
+function isTraveling(entity: { activity?: Entity['activity'] }): boolean {
+  return entity.activity === 'moving' || entity.activity === 'carrying';
+}
 
 /**
  * A unit that has reached its target and started swinging holds its ground.
  * Nudging it outward crosses the attack range margin, which discards the swing
  * in progress, so a tight group would trade hits for shoving.
  */
-const isEngaged = (entity: Entity): boolean => entity.activity === 'attacking';
+function isEngaged(entity: Entity): boolean {
+  return entity.activity === 'attacking';
+}
 
 const GOLDEN_ANGLE = 2.399963229728653;
 const MAX_CACHED_PHASE_ID = 262144;
@@ -1580,24 +1773,6 @@ function unitPhaseSin(id: number): number {
   return Math.sin(id * GOLDEN_ANGLE);
 }
 
-/** Check whether `unit` is still in `entities`, probing the tail and starter
- * slots before scanning tens of thousands of middle forest entities. */
-function entityStillPresent(entities: Entity[], unit: Entity): boolean {
-  const len = entities.length;
-  const tailFloor = len > 512 ? len - 512 : 0;
-  for (let i = len - 1; i >= tailFloor; i--) {
-    if (entities[i] === unit) return true;
-  }
-  const headCeil = tailFloor < 64 ? tailFloor : 64;
-  for (let i = 0; i < headCeil; i++) {
-    if (entities[i] === unit) return true;
-  }
-  for (let i = headCeil; i < tailFloor; i++) {
-    if (entities[i] === unit) return true;
-  }
-  return false;
-}
-
 type UnitGrid = NavGrid | ((entity: Entity) => NavGrid);
 type StepStart = Point & { activity?: Entity['activity'] };
 
@@ -1620,8 +1795,9 @@ function clampSeparationArc(from: Point, proposed: Point, px: number, py: number
   };
 }
 
-const isTaskWorking = (activity: Entity['activity']): boolean =>
-  activity === 'building' || activity === 'repairing' || activity === 'healing' || activity === 'converting';
+function isTaskWorking(activity: Entity['activity']): boolean {
+  return activity === 'building' || activity === 'repairing' || activity === 'healing' || activity === 'converting';
+}
 
 function orderTargetId(order: Entity['order']): number | undefined {
   switch (order.kind) {
@@ -1673,6 +1849,168 @@ const AVOID_STEEP_FWD = 0.12;
 const AVOID_STEEP_LAT = 0.46;
 const AVOID_OBS_PAD = 0.08;
 
+interface Walker {
+  unit: Entity;
+  from: StepStart;
+  id: number;
+  owner: Entity['owner'];
+  posX: number;
+  posY: number;
+  radius: number;
+  left: number;
+  solidGath: boolean;
+  targetId: number;
+  settling: boolean;
+  working: boolean;
+  taskWorking: boolean;
+  anchored: boolean;
+  resting: boolean;
+  traveling: boolean;
+  engaged: boolean;
+  evasive: boolean;
+  severe: boolean;
+  dx: number;
+  dy: number;
+  x: number;
+  y: number;
+  obsX: number;
+  obsY: number;
+  obsCount: number;
+  obsTieId: number;
+  obsSkipPath: boolean;
+  passX: number;
+  passY: number;
+  passSign: number;
+  passCount: number;
+  passNeedSin: number;
+}
+
+const walkerPool: Walker[] = [];
+const activeWalkers: Walker[] = [];
+
+function compareWalkers(a: Walker, b: Walker): number {
+  return a.left - b.left || a.id - b.id;
+}
+
+function isSolidGathererUnit(
+  unit: Entity, solidPileIds: ReadonlySet<number> | undefined, includeTrees: boolean,
+): boolean {
+  if (unit.kind !== 'villager') return false;
+  const order = unit.order;
+  if (order.kind === 'gather' && solidPileIds !== undefined && solidPileIds.has(order.targetId)) return true;
+  const load = unit.carrying?.node;
+  return load === 'gold' || load === 'stone' || load === 'berries' || (includeTrees && load === 'tree');
+}
+
+function refusesSolidPileCheck(
+  solidPiles: SolidPile[], includeTrees: boolean, isSolidGath: boolean,
+  fromX: number, fromY: number, radius: number, px: number, py: number,
+): boolean {
+  if (solidPiles.length === 0) return false;
+  return (isSolidGath || (includeTrees && !violatesSolidPile(solidPiles, fromX, fromY, radius)))
+    && violatesSolidPile(solidPiles, px, py, radius);
+}
+
+function arrivingAtSolidSlotCheck(w: Walker): boolean {
+  if (!w.solidGath) return false;
+  const goal = w.unit.pathGoal;
+  if (!goal) return false;
+  const gdx = w.posX - goal.x;
+  const gdy = w.posY - goal.y;
+  return gdx * gdx + gdy * gdy <= 0.45 * 0.45;
+}
+
+function addPassContribution(
+  w: Walker, other: Walker, ox: number, oy: number, sx: number, sy: number, share: number,
+  bothSolidGath: boolean, latNeed: number, contact: number,
+): void {
+  const wLen = Math.hypot(w.dx, w.dy) || 1;
+  const hx = w.dx / wLen, hy = w.dy / wLen;
+  const lat = hx * sy - hy * sx;
+  const side = bothSolidGath
+    ? (Math.abs(lat) > 1e-4 ? (lat > 0 ? 1 : -1) : 1)
+    : (Math.abs(lat) > 0.05 ? (lat > 0 ? 1 : -1) : 1);
+  w.passX += ox * share;
+  w.passY += oy * share;
+  w.passSign += side * share;
+  w.passCount++;
+  if (bothSolidGath) {
+    const sinReq = Math.min(1, latNeed / wLen);
+    if (sinReq > w.passNeedSin) w.passNeedSin = sinReq;
+  }
+  const wp0 = w.unit.order.kind === 'move' && other.unit.order.kind === 'move'
+    && w.unit.path && w.unit.path.length > 1 ? w.unit.path[0] : undefined;
+  if (wp0) {
+    const wdx = other.posX - wp0.x, wdy = other.posY - wp0.y;
+    const cover = contact + 0.15;
+    if (wdx * wdx + wdy * wdy <= cover * cover) w.obsSkipPath = true;
+  }
+}
+
+function computeSidePenalty(
+  state: GameState, walkers: Walker[], wLen: number, wIdx: number,
+  px: number, py: number, mover: Entity, g: NavGrid,
+): number {
+  let penalty = 0;
+  if (isBlocked(g, Math.floor(px), Math.floor(py))) penalty += 1.5;
+  const mOwner = mover.owner;
+  const mRad = mover.radius;
+  for (let k = wIdx - 1; k >= 0; k--) {
+    const o = walkers[k]!;
+    const oPos = o.unit.position;
+    if (px - (oPos.x + o.radius) > 1.3) break;
+    if (o.traveling) continue;
+    if (!sameSide(state, mOwner, o.owner) && o.owner !== 0) continue;
+    const d = Math.hypot(px - oPos.x, py - oPos.y);
+    const margin = mRad + o.radius + 0.65;
+    if (d < margin) penalty += margin - d;
+  }
+  for (let k = wIdx + 1; k < wLen; k++) {
+    const o = walkers[k]!;
+    if (o.left - px > 1.3) break;
+    if (o.traveling) continue;
+    if (!sameSide(state, mOwner, o.owner) && o.owner !== 0) continue;
+    const oPos = o.unit.position;
+    const d = Math.hypot(px - oPos.x, py - oPos.y);
+    const margin = mRad + o.radius + 0.65;
+    if (d < margin) penalty += margin - d;
+  }
+  return penalty;
+}
+
+function isValidTaskPosition(
+  solidPiles: SolidPile[], includeTrees: boolean, isSolidGath: boolean,
+  fromX: number, fromY: number, fromTx: number, fromTy: number,
+  radius: number, step: number, tx0: number, ty0: number, maxReach: number,
+  g: NavGrid, cx: number, cy: number,
+): boolean {
+  if (Math.hypot(cx - fromX, cy - fromY) > step + 1e-9) return false;
+  if (Math.hypot(cx - tx0, cy - ty0) > maxReach + 1e-9) return false;
+  if (refusesSolidPileCheck(solidPiles, includeTrees, isSolidGath, fromX, fromY, radius, cx, cy)) return false;
+  const gx = Math.floor(cx), gy = Math.floor(cy);
+  if ((gx !== fromTx || gy !== fromTy) && isBlocked(g, gx, gy)) return false;
+  return true;
+}
+
+let avoidChosenX = 0;
+let avoidChosenY = 0;
+
+function tryAvoidVec(
+  solidPiles: SolidPile[], includeTrees: boolean, isSolidGath: boolean,
+  fromX: number, fromY: number, fromTx: number, fromTy: number, uRad: number,
+  hx: number, hy: number, walked: number, g: NavGrid,
+  fwdC: number, latC: number, sign: number,
+): boolean {
+  const px = fromX + (hx * fwdC - hy * sign * latC) * walked;
+  const py = fromY + (hy * fwdC + hx * sign * latC) * walked;
+  if (refusesSolidPileCheck(solidPiles, includeTrees, isSolidGath, fromX, fromY, uRad, px, py)) return false;
+  const tx = Math.floor(px), ty = Math.floor(py);
+  if ((tx !== fromTx || ty !== fromTy) && isBlocked(g, tx, ty)) return false;
+  avoidChosenX = px;
+  avoidChosenY = py;
+  return true;
+}
+
 /** v16. Resolve from the proposed steps, not from a sequence of already
  * displaced neighbours. A walker steers rather than taking an extra step;
  * idle units and gatherers may walk out of a pile after arrival. Strikes
@@ -1702,657 +2040,665 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
   // around stationary allies and Gaia animals (sheep/deer/etc.); and gently
   // pass opposing friendly traffic without deadlocking in narrow corridors.
   const generalAvoidance = severeUnstack;
-  const solidGatherer = (unit: Entity): boolean => {
-    if (unit.kind !== 'villager') return false;
-    const order = unit.order;
-    if (order.kind === 'gather' && solidPileIds?.has(order.targetId)) return true;
-    const load = unit.carrying?.node;
-    return load === 'gold' || load === 'stone' || load === 'berries' || (includeTrees && load === 'tree');
-  };
-  const refusesSolidPile = (unit: Entity, from: Point, px: number, py: number): boolean =>
-    (solidGatherer(unit) || (includeTrees && !violatesSolidPile(solidPiles, from.x, from.y, unit.radius)))
-    && violatesSolidPile(solidPiles, px, py, unit.radius);
-  interface Walker {
-    unit: Entity; from: StepStart; settling: boolean; working: boolean; taskWorking: boolean;
-    anchored: boolean; resting: boolean; traveling: boolean; engaged: boolean; evasive: boolean;
-    severe: boolean; dx: number; dy: number; left: number; x: number; y: number;
-    obsX: number; obsY: number; obsCount: number; obsTieId: number; obsSkipPath: boolean;
-    passX: number; passY: number; passSign: number; passCount: number; passNeedSin: number;
-  }
-  const arrivingAtSolidSlot = (unit: Entity): boolean => {
-    if (!solidGatherer(unit) || !unit.pathGoal) return false;
-    const gdx = unit.position.x - unit.pathGoal.x;
-    const gdy = unit.position.y - unit.pathGoal.y;
-    return gdx * gdx + gdy * gdy <= 0.45 * 0.45;
-  };
-  const walkers: Walker[] = [];
-  for (let i = 0; i < units.length; i++) {
-    const unit = units[i], from = starts[i];
-    if (unit.dead || unit.unpacked || unit.packingTicks !== undefined) continue;
-    const engaged = meleeSpacing && unit.activity === 'attacking';
-    const taskWorking = generalAvoidance && isTaskWorking(unit.activity);
-    const waitingIdle = generalAvoidance && !engaged && !taskWorking
-      && unit.activity === 'idle' && unit.order.kind !== 'idle';
-    const settling = (unit.order.kind === 'idle' && unit.activity === 'idle')
-      || unit.activity === 'gathering' || taskWorking;
-    const traveling = isTraveling(unit);
-    if (!settling && !traveling && !engaged && !waitingIdle) continue;
-    const dx = unit.position.x - from.x, dy = unit.position.y - from.y;
-    if (!settling && !engaged && !waitingIdle && !dx && !dy) continue;
-    if (settling && (dx || dy)) {
-      // A final short step still walks. Boarding is a transfer, not a step.
-      if (!entityStillPresent(state.entities, unit)) continue;
-      unit.activity = 'moving';
-    }
-    const working = unit.activity === 'gathering';
-    // Allow arriving gatherers to finish spreading out, but never restart
-    // travel for a worker at rest or keep pushing a loaded worker out of
-    // reach. Their discs still give incoming workers something to steer by.
-    const resting = holdGround && settling && !taskWorking && !dx && !dy && !isTraveling(from);
-    const anchored = (holdGround && working && (resting || !!unit.carrying)) || engaged || waitingIdle;
-    walkers.push({
-      unit, from, settling, working, taskWorking, anchored, resting, traveling, engaged,
-      evasive: false, severe: false, dx, dy, left: unit.position.x - unit.radius, x: 0, y: 0,
-      obsX: 0, obsY: 0, obsCount: 0, obsTieId: 0, obsSkipPath: false,
-      passX: 0, passY: 0, passSign: 0, passCount: 0, passNeedSin: 0,
-    });
-  }
-  // Sweep the proposed discs; distant pairs don't need a contact test.
-  walkers.sort((a, b) => a.left - b.left || a.unit.id - b.unit.id);
-  const sweepPad = generalAvoidance ? AVOID_OBS_PAD : 0;
-  for (let i = 0; i < walkers.length; i++) {
-    const a = walkers[i], right = a.unit.position.x + a.unit.radius + sweepPad;
-    for (let j = i + 1; j < walkers.length; j++) {
-      const b = walkers[j];
-      if (b.left >= right) break;
-      // v18: an engaged allied strike anchors its ground while incoming
-      // same-side walkers steer around it instead of stacking on the target.
-      const anchoredPair = a.engaged || b.engaged;
-      let solo: Walker | undefined;
-      let pairMode: 'legacy' | 'obs' | 'pass' | 'task' = 'legacy';
-      if (anchoredPair) {
-        if (a.engaged && b.engaged) continue;
-        const other = a.engaged ? b : a;
-        if (!other.traveling || !sameSide(state, a.unit.owner, b.unit.owner)) continue;
-        solo = other;
-      } else if (generalAvoidance && (a.traveling !== b.traveling)) {
-        // #439(b1/b2): moving unit passing a stationary ally or Gaia unit.
-        const mover = a.traveling ? a : b;
-        const obs = a.traveling ? b : a;
-        if (!sameSide(state, mover.unit.owner, obs.unit.owner) && obs.unit.owner !== 0) continue;
-        if (orderTargetId(mover.unit.order) === obs.unit.id) continue;
-        if (obstacleAtMoveGoal(state, mover.unit, obs.unit, a.unit.radius + b.unit.radius)) continue;
-        // A solid gatherer navigating a tight resource cluster beside a
-        // stationary co-gatherer already respects solidWorkSlot / solidWorkLegal
-        // spacing; avoid deflecting it off the cluster rim or drop-off path.
-        if (obs.working && solidGatherer(mover.unit) && solidGatherer(obs.unit)) continue;
-        solo = mover;
-        pairMode = 'obs';
-      } else if (generalAvoidance && a.traveling && b.traveling
-        && (a.dx * b.dx + a.dy * b.dy <= 0)) {
-        // Friendly opposing/crossing traffic, or a mover passing a moving Gaia animal.
-        const friendly = sameSide(state, a.unit.owner, b.unit.owner);
-        const aGaia = a.unit.owner === 0, bGaia = b.unit.owner === 0;
-        if (!friendly && !aGaia && !bGaia) continue;
-        if (orderTargetId(a.unit.order) === b.unit.id || orderTargetId(b.unit.order) === a.unit.id) continue;
-        if (friendly && (arrivingAtSolidSlot(a.unit) || arrivingAtSolidSlot(b.unit))) continue;
-        if (friendly && solidGatherer(a.unit) && solidGatherer(b.unit)) {
-          // Two solid gatherers curving around the same resource cluster at ~90 deg
-          // are not counter-flowing traffic; only sidestep genuinely opposing paths.
-          const lenA = Math.hypot(a.dx, a.dy), lenB = Math.hypot(b.dx, b.dy);
-          if (a.dx * b.dx + a.dy * b.dy > -0.25 * lenA * lenB) continue;
-        }
-        if (!friendly) {
-          if (aGaia && bGaia) continue;
-          solo = aGaia ? b : a;
-        }
-        pairMode = 'pass';
-      } else if (generalAvoidance && (a.taskWorking || b.taskWorking)) {
-        // #439(a): co-builders/repairers/healers/converters separating around
-        // their work site, and clearing stationary neighbours / Gaia sheep.
-        if (a.taskWorking && b.taskWorking) {
-          // Always resolve co-worker pairs mutually so already-arrived builders
-          // sitting near maxReach yield inward/tangentially when another
-          // builder arrives rather than pinning newcomers at the outer rim.
-          pairMode = 'task';
-        } else {
-          const worker = a.taskWorking ? a : b;
-          const other = a.taskWorking ? b : a;
-          if (!sameSide(state, worker.unit.owner, other.unit.owner) && other.unit.owner !== 0) continue;
-          if (orderTargetId(worker.unit.order) === other.unit.id) continue;
-          // Gaia animals and anchored gatherers stay put while the builder adjusts.
-          if (other.unit.owner === 0 || other.working || other.anchored) {
-            solo = worker;
-          } else if (!isTraveling(worker.from) && isTraveling(other.from)) {
-            solo = other;
+
+  const walkers = activeWalkers;
+  let wLen = 0;
+  let nonResRefsCache: Entity[] | undefined;
+  let nonResPresentSet: Set<Entity> | undefined;
+  let presenceChecks = 0;
+
+  try {
+    for (let i = 0, uLen = units.length; i < uLen; i++) {
+      const unit = units[i], from = starts[i];
+      if (unit.dead || unit.unpacked || unit.packingTicks !== undefined) continue;
+      const act = unit.activity;
+      const engaged = meleeSpacing && act === 'attacking';
+      const taskWorking = generalAvoidance && isTaskWorking(act);
+      const orderKind = unit.order.kind;
+      const waitingIdle = generalAvoidance && !engaged && !taskWorking
+        && act === 'idle' && orderKind !== 'idle';
+      const settling = (orderKind === 'idle' && act === 'idle')
+        || act === 'gathering' || taskWorking;
+      const traveling = act === 'moving' || act === 'carrying';
+      if (!settling && !traveling && !engaged && !waitingIdle) continue;
+      const posX = unit.position.x, posY = unit.position.y;
+      const dx = posX - from.x, dy = posY - from.y;
+      if (!settling && !engaged && !waitingIdle && !dx && !dy) continue;
+      if (settling && (dx || dy)) {
+        // A final short step still walks. Boarding is a transfer, not a step.
+        if (nonResRefsCache === undefined) {
+          if (navStepState === state && navStepCached !== undefined
+            && navStepEntitiesRef === state.entities && navStepEntitiesLen === state.entities.length) {
+            nonResRefsCache = navStepCached.nonResRefs;
           } else {
-            solo = worker;
+            nonResRefsCache = state.entities;
           }
-          pairMode = 'task';
         }
-      } else {
-        // Only steer co-travellers. Crossing traffic and an enemy chasing
-        // a moving target must still be able to close to weapon contact.
-        if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
-          && (!sameSide(state, a.unit.owner, b.unit.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+        presenceChecks++;
+        let present: boolean;
+        if (nonResPresentSet !== undefined) {
+          present = nonResPresentSet.has(unit);
+        } else if (presenceChecks >= 4 && nonResRefsCache.length <= 2048) {
+          nonResPresentSet = new Set(nonResRefsCache);
+          present = nonResPresentSet.has(unit);
+        } else {
+          const len = nonResRefsCache.length;
+          const tailFloor = len > 512 ? len - 512 : 0;
+          present = false;
+          for (let k = len - 1; k >= tailFloor; k--) {
+            if (nonResRefsCache[k] === unit) { present = true; break; }
+          }
+          if (!present && tailFloor > 0) {
+            const headCeil = tailFloor < 64 ? tailFloor : 64;
+            for (let k = 0; k < headCeil; k++) {
+              if (nonResRefsCache[k] === unit) { present = true; break; }
+            }
+            if (!present) {
+              for (let k = headCeil; k < tailFloor; k++) {
+                if (nonResRefsCache[k] === unit) { present = true; break; }
+              }
+            }
+          }
+        }
+        if (!present) continue;
+        unit.activity = 'moving';
       }
-      const dx = b.unit.position.x - a.unit.position.x;
-      const dy = b.unit.position.y - a.unit.position.y;
-      const contact = a.unit.radius + b.unit.radius;
-      const effContact = pairMode === 'obs' ? contact + AVOID_OBS_PAD : contact;
-      const squared = dx * dx + dy * dy;
-      if (squared >= effContact * effContact) continue;
-      const gap = effContact - Math.sqrt(squared);
-      if (gap < (solo ? 1e-5 : 2e-5)) continue;
-      // Retain the #83 symmetry breaker, without choosing a fixed axis.
-      const bias = 1e-6;
-      const idA = a.unit.id;
-      const idB = b.unit.id;
-      const nx = dx + (unitPhaseCos(idB) - unitPhaseCos(idA)) * bias;
-      const ny = dy + (unitPhaseSin(idB) - unitPhaseSin(idA)) * bias;
-      const normal = Math.hypot(nx, ny) || 1;
-      if (pairMode === 'obs') {
-        const mover = solo!;
-        const obs = mover === a ? b : a;
-        // If a plain move-ordered unit started this tick already adjacent to an
-        // idle stationary neighbour and its ordered step strictly increases
-        // separation (perpendicular or moving away), let it depart cleanly
-        // along its ordered heading without a sideways deflection kick.
-        if (mover.unit.order.kind === 'move' && !obs.taskWorking && !obs.working) {
-          const toObsX = obs.unit.position.x - mover.from.x;
-          const toObsY = obs.unit.position.y - mover.from.y;
-          const fromDistSq = toObsX * toObsX + toObsY * toObsY;
-          const departFloor = contact * 0.85;
-          if (fromDistSq >= departFloor * departFloor && fromDistSq < contact * contact
-            && squared > fromDistSq && toObsX * mover.dx + toObsY * mover.dy <= 0) {
-            continue;
-          }
-        }
-        const sign = mover === a ? -1 : 1;
-        const scale = gap / normal;
-        mover.obsX += sign * nx * scale;
-        mover.obsY += sign * ny * scale;
-        mover.obsCount++;
-        mover.obsTieId ^= obs.unit.id;
-        // If this stationary unit sits on top of mover's next intermediate A*
-        // tile-center waypoint, mark it so mover skips straight to path[1]
-        // instead of diving back into obs just to tag the obstructed center.
-        const wp0 = mover.unit.path && mover.unit.path.length > 1 ? mover.unit.path[0] : undefined;
-        if (wp0) {
-          const wdx = obs.unit.position.x - wp0.x, wdy = obs.unit.position.y - wp0.y;
-          const cover = contact + 0.15;
-          if (wdx * wdx + wdy * wdy <= cover * cover) mover.obsSkipPath = true;
-        }
-        continue;
-      }
-      if (pairMode === 'pass') {
-        const bothSolidGath = solidGatherer(a.unit) && solidGatherer(b.unit);
-        let latNeed = 0;
-        let steerX = nx / normal, steerY = ny / normal; // a -> b
-        if (bothSolidGath) {
-          // Velocity-obstacle (CPA) check for counter-flowing solid-gatherer
-          // streams: skip once past closest approach or already clearing target
-          // lane spacing, and steer away from the predicted CPA vector so
-          // off-axis passes keep 94-99% forward speed.
-          const rvx = b.dx - a.dx, rvy = b.dy - a.dy;
-          const dotRV = dx * rvx + dy * rvy;
-          if (dotRV >= 0) continue;
-          const rv2 = rvx * rvx + rvy * rvy;
-          latNeed = gap * 0.5;
-          if (rv2 > 1e-12) {
-            const rv = Math.sqrt(rv2);
-            const cpa = Math.abs(dx * rvy - dy * rvx) / rv;
-            const cpaClear = contact * 0.76;
-            if (cpa >= cpaClear) continue;
-            const tRaw = -dotRV / rv2;
-            const tCpa = Math.max(1, tRaw);
-            latNeed = ((cpaClear - cpa) * 0.5) / tCpa;
-            const cx = dx + rvx * tRaw, cy = dy + rvy * tRaw;
-            const cLen = Math.hypot(cx, cy);
-            if (cLen > 1e-5) { steerX = cx / cLen; steerY = cy / cLen; }
-          }
-        }
-        const rx = nx / normal, ry = ny / normal; // points from a to b
-        const addPass = (w: Walker, other: Walker, ox: number, oy: number, sx: number, sy: number, share: number) => {
-          const wLen = Math.hypot(w.dx, w.dy) || 1;
-          const hx = w.dx / wLen, hy = w.dy / wLen;
-          const lat = hx * sy - hy * sx;
-          const side = bothSolidGath
-            ? (Math.abs(lat) > 1e-4 ? (lat > 0 ? 1 : -1) : 1)
-            : (Math.abs(lat) > 0.05 ? (lat > 0 ? 1 : -1) : 1);
-          w.passX += ox * share;
-          w.passY += oy * share;
-          w.passSign += side * share;
-          w.passCount++;
-          if (bothSolidGath) {
-            const sinReq = Math.min(1, latNeed / wLen);
-            if (sinReq > w.passNeedSin) w.passNeedSin = sinReq;
-          }
-          const wp0 = w.unit.order.kind === 'move' && other.unit.order.kind === 'move'
-            && w.unit.path && w.unit.path.length > 1 ? w.unit.path[0] : undefined;
-          if (wp0) {
-            const wdx = other.unit.position.x - wp0.x, wdy = other.unit.position.y - wp0.y;
-            const cover = contact + 0.15;
-            if (wdx * wdx + wdy * wdy <= cover * cover) w.obsSkipPath = true;
-          }
+      const working = unit.activity === 'gathering';
+      // Allow arriving gatherers to finish spreading out, but never restart
+      // travel for a worker at rest or keep pushing a loaded worker out of
+      // reach. Their discs still give incoming workers something to steer by.
+      const resting = holdGround && settling && !taskWorking && !dx && !dy && !isTraveling(from);
+      const anchored = (holdGround && working && (resting || !!unit.carrying)) || engaged || waitingIdle;
+      const radius = unit.radius;
+      const left = posX - radius;
+      const solidGath = isSolidGathererUnit(unit, solidPileIds, includeTrees);
+      const targetId = generalAvoidance ? (orderTargetId(unit.order) ?? -1) : -1;
+      let w = walkerPool[wLen];
+      if (w === undefined) {
+        w = {
+          unit, from, id: unit.id, owner: unit.owner, posX, posY, radius, left, solidGath, targetId,
+          settling, working, taskWorking, anchored, resting, traveling, engaged,
+          evasive: false, severe: false, dx, dy, x: 0, y: 0,
+          obsX: 0, obsY: 0, obsCount: 0, obsTieId: 0, obsSkipPath: false,
+          passX: 0, passY: 0, passSign: 0, passCount: 0, passNeedSin: 0,
         };
-        if (solo === a) addPass(a, b, -rx, -ry, -steerX, -steerY, gap);
-        else if (solo === b) addPass(b, a, rx, ry, steerX, steerY, gap);
-        else {
-          addPass(a, b, -rx, -ry, -steerX, -steerY, gap / 2);
-          addPass(b, a, rx, ry, steerX, steerY, gap / 2);
-        }
-        continue;
+        walkerPool[wLen] = w;
+      } else {
+        w.unit = unit; w.from = from; w.id = unit.id; w.owner = unit.owner;
+        w.posX = posX; w.posY = posY; w.radius = radius; w.left = left;
+        w.solidGath = solidGath; w.targetId = targetId;
+        w.settling = settling; w.working = working; w.taskWorking = taskWorking;
+        w.anchored = anchored; w.resting = resting; w.traveling = traveling; w.engaged = engaged;
+        w.evasive = false; w.severe = false; w.dx = dx; w.dy = dy; w.x = 0; w.y = 0;
+        w.obsX = 0; w.obsY = 0; w.obsCount = 0; w.obsTieId = 0; w.obsSkipPath = false;
+        w.passX = 0; w.passY = 0; w.passSign = 0; w.passCount = 0; w.passNeedSin = 0;
       }
-      if (pairMode === 'task') {
-        // Use half-gap damping even for solo task-worker pushes so a worker
-        // wedged between a fixed obstacle (sheep/gatherer) and a co-builder
-        // converges monotonically instead of bouncing with period 2.
-        const scale = (gap / 2) / normal;
-        if (solo === a) { a.x -= nx * scale; a.y -= ny * scale; }
-        else if (solo === b) { b.x += nx * scale; b.y += ny * scale; }
-        else {
+      walkers[wLen++] = w;
+    }
+    walkers.length = wLen;
+    if (wLen < 2) return;
+
+    // Sweep the proposed discs; distant pairs don't need a contact test.
+    walkers.sort(compareWalkers);
+    const sweepPad = generalAvoidance ? AVOID_OBS_PAD : 0;
+    for (let i = 0; i < wLen; i++) {
+      const a = walkers[i];
+      const aPosX = a.posX, aPosY = a.posY, aRad = a.radius;
+      const right = aPosX + aRad + sweepPad;
+      for (let j = i + 1; j < wLen; j++) {
+        const b = walkers[j];
+        if (b.left >= right) break;
+        const dy = b.posY - aPosY;
+        const contact = aRad + b.radius;
+        const maxContact = contact + sweepPad;
+        if (dy >= maxContact || dy <= -maxContact) continue;
+        const dx = b.posX - aPosX;
+        const squared = dx * dx + dy * dy;
+        if (squared >= maxContact * maxContact) continue;
+
+        // v18: an engaged allied strike anchors its ground while incoming
+        // same-side walkers steer around it instead of stacking on the target.
+        const anchoredPair = a.engaged || b.engaged;
+        let solo: Walker | undefined;
+        let pairMode: 'legacy' | 'obs' | 'pass' | 'task' = 'legacy';
+        if (anchoredPair) {
+          if (a.engaged && b.engaged) continue;
+          const other = a.engaged ? b : a;
+          if (!other.traveling || !sameSide(state, a.owner, b.owner)) continue;
+          solo = other;
+        } else if (generalAvoidance && (a.traveling !== b.traveling)) {
+          // #439(b1/b2): moving unit passing a stationary ally or Gaia unit.
+          const mover = a.traveling ? a : b;
+          const obs = a.traveling ? b : a;
+          if (!sameSide(state, mover.owner, obs.owner) && obs.owner !== 0) continue;
+          if (mover.targetId === obs.id) continue;
+          if (obstacleAtMoveGoal(state, mover.unit, obs.unit, contact)) continue;
+          // A solid gatherer navigating a tight resource cluster beside a
+          // stationary co-gatherer already respects solidWorkSlot / solidWorkLegal
+          // spacing; avoid deflecting it off the cluster rim or drop-off path.
+          if (obs.working && mover.solidGath && obs.solidGath) continue;
+          solo = mover;
+          pairMode = 'obs';
+        } else if (generalAvoidance && a.traveling && b.traveling
+          && (a.dx * b.dx + a.dy * b.dy <= 0)) {
+          // Friendly opposing/crossing traffic, or a mover passing a moving Gaia animal.
+          const friendly = sameSide(state, a.owner, b.owner);
+          const aGaia = a.owner === 0, bGaia = b.owner === 0;
+          if (!friendly && !aGaia && !bGaia) continue;
+          if (a.targetId === b.id || b.targetId === a.id) continue;
+          if (friendly && (arrivingAtSolidSlotCheck(a) || arrivingAtSolidSlotCheck(b))) continue;
+          if (friendly && a.solidGath && b.solidGath) {
+            // Two solid gatherers curving around the same resource cluster at ~90 deg
+            // are not counter-flowing traffic; only sidestep genuinely opposing paths.
+            const lenA = Math.hypot(a.dx, a.dy), lenB = Math.hypot(b.dx, b.dy);
+            if (a.dx * b.dx + a.dy * b.dy > -0.25 * lenA * lenB) continue;
+          }
+          if (!friendly) {
+            if (aGaia && bGaia) continue;
+            solo = aGaia ? b : a;
+          }
+          pairMode = 'pass';
+        } else if (generalAvoidance && (a.taskWorking || b.taskWorking)) {
+          // #439(a): co-builders/repairers/healers/converters separating around
+          // their work site, and clearing stationary neighbours / Gaia sheep.
+          if (a.taskWorking && b.taskWorking) {
+            // Always resolve co-worker pairs mutually so already-arrived builders
+            // sitting near maxReach yield inward/tangentially when another
+            // builder arrives rather than pinning newcomers at the outer rim.
+            pairMode = 'task';
+          } else {
+            const worker = a.taskWorking ? a : b;
+            const other = a.taskWorking ? b : a;
+            if (!sameSide(state, worker.owner, other.owner) && other.owner !== 0) continue;
+            if (worker.targetId === other.id) continue;
+            // Gaia animals and anchored gatherers stay put while the builder adjusts.
+            if (other.owner === 0 || other.working || other.anchored) {
+              solo = worker;
+            } else if (!isTraveling(worker.from) && isTraveling(other.from)) {
+              solo = other;
+            } else {
+              solo = worker;
+            }
+            pairMode = 'task';
+          }
+        } else {
+          // Only steer co-travellers. Crossing traffic and an enemy chasing
+          // a moving target must still be able to close to weapon contact.
+          if (a.settling !== b.settling || (holdGround && a.working !== b.working) || (!a.settling
+            && (!sameSide(state, a.owner, b.owner) || a.dx * b.dx + a.dy * b.dy <= 0))) continue;
+        }
+        const effContact = pairMode === 'obs' ? maxContact : contact;
+        if (pairMode !== 'obs' && sweepPad !== 0 && squared >= contact * contact) continue;
+        const gap = effContact - Math.sqrt(squared);
+        if (gap < (solo ? 1e-5 : 2e-5)) continue;
+        // Retain the #83 symmetry breaker, without choosing a fixed axis.
+        const bias = 1e-6;
+        const idA = a.id;
+        const idB = b.id;
+        const nx = dx + (unitPhaseCos(idB) - unitPhaseCos(idA)) * bias;
+        const ny = dy + (unitPhaseSin(idB) - unitPhaseSin(idA)) * bias;
+        const normal = Math.hypot(nx, ny) || 1;
+        if (pairMode === 'obs') {
+          const mover = solo!;
+          const obs = mover === a ? b : a;
+          // If a plain move-ordered unit started this tick already adjacent to an
+          // idle stationary neighbour and its ordered step strictly increases
+          // separation (perpendicular or moving away), let it depart cleanly
+          // along its ordered heading without a sideways deflection kick.
+          if (mover.unit.order.kind === 'move' && !obs.taskWorking && !obs.working) {
+            const toObsX = obs.posX - mover.from.x;
+            const toObsY = obs.posY - mover.from.y;
+            const fromDistSq = toObsX * toObsX + toObsY * toObsY;
+            const departFloor = contact * 0.85;
+            if (fromDistSq >= departFloor * departFloor && fromDistSq < contact * contact
+              && squared > fromDistSq && toObsX * mover.dx + toObsY * mover.dy <= 0) {
+              continue;
+            }
+          }
+          const sign = mover === a ? -1 : 1;
+          const scale = gap / normal;
+          mover.obsX += sign * nx * scale;
+          mover.obsY += sign * ny * scale;
+          mover.obsCount++;
+          mover.obsTieId ^= obs.id;
+          // If this stationary unit sits on top of mover's next intermediate A*
+          // tile-center waypoint, mark it so mover skips straight to path[1]
+          // instead of diving back into obs just to tag the obstructed center.
+          const wp0 = mover.unit.path && mover.unit.path.length > 1 ? mover.unit.path[0] : undefined;
+          if (wp0) {
+            const wdx = obs.posX - wp0.x, wdy = obs.posY - wp0.y;
+            const cover = contact + 0.15;
+            if (wdx * wdx + wdy * wdy <= cover * cover) mover.obsSkipPath = true;
+          }
+          continue;
+        }
+        if (pairMode === 'pass') {
+          const bothSolidGath = a.solidGath && b.solidGath;
+          let latNeed = 0;
+          let steerX = nx / normal, steerY = ny / normal; // a -> b
+          if (bothSolidGath) {
+            // Velocity-obstacle (CPA) check for counter-flowing solid-gatherer
+            // streams: skip once past closest approach or already clearing target
+            // lane spacing, and steer away from the predicted CPA vector so
+            // off-axis passes keep 94-99% forward speed.
+            const rvx = b.dx - a.dx, rvy = b.dy - a.dy;
+            const dotRV = dx * rvx + dy * rvy;
+            if (dotRV >= 0) continue;
+            const rv2 = rvx * rvx + rvy * rvy;
+            latNeed = gap * 0.5;
+            if (rv2 > 1e-12) {
+              const rv = Math.sqrt(rv2);
+              const cpa = Math.abs(dx * rvy - dy * rvx) / rv;
+              const cpaClear = contact * 0.76;
+              if (cpa >= cpaClear) continue;
+              const tRaw = -dotRV / rv2;
+              const tCpa = Math.max(1, tRaw);
+              latNeed = ((cpaClear - cpa) * 0.5) / tCpa;
+              const cx = dx + rvx * tRaw, cy = dy + rvy * tRaw;
+              const cLen = Math.hypot(cx, cy);
+              if (cLen > 1e-5) { steerX = cx / cLen; steerY = cy / cLen; }
+            }
+          }
+          const rx = nx / normal, ry = ny / normal; // points from a to b
+          if (solo === a) addPassContribution(a, b, -rx, -ry, -steerX, -steerY, gap, bothSolidGath, latNeed, contact);
+          else if (solo === b) addPassContribution(b, a, rx, ry, steerX, steerY, gap, bothSolidGath, latNeed, contact);
+          else {
+            const halfGap = gap / 2;
+            addPassContribution(a, b, -rx, -ry, -steerX, -steerY, halfGap, bothSolidGath, latNeed, contact);
+            addPassContribution(b, a, rx, ry, steerX, steerY, halfGap, bothSolidGath, latNeed, contact);
+          }
+          continue;
+        }
+        if (pairMode === 'task') {
+          // Use half-gap damping even for solo task-worker pushes so a worker
+          // wedged between a fixed obstacle (sheep/gatherer) and a co-builder
+          // converges monotonically instead of bouncing with period 2.
+          const scale = (gap / 2) / normal;
+          if (solo === a) { a.x -= nx * scale; a.y -= ny * scale; }
+          else if (solo === b) { b.x += nx * scale; b.y += ny * scale; }
+          else {
+            a.x -= nx * scale; a.y -= ny * scale;
+            b.x += nx * scale; b.y += ny * scale;
+          }
+          continue;
+        }
+        // A pair of solid gatherers overlapped past half the contact
+        // distance is bodies stacked on top of each other (#365), not a
+        // passing stride: remember it so the commit below makes these
+        // co-travellers yield apart in v20 matches. The evasive sidestep
+        // already commits at full strength, and non-gatherer traffic keeps
+        // the recorded quarter-stride steering.
+        if (severeUnstack && !solo && gap + gap > contact
+          && a.solidGath && b.solidGath) { a.severe = true; b.severe = true; }
+        const scale = (solo ? gap : gap / 2) / normal;
+        if (solo === a) {
+          a.x -= nx * scale; a.y -= ny * scale;
+          a.evasive = true;
+        } else if (solo === b) {
+          b.x += nx * scale; b.y += ny * scale;
+          b.evasive = true;
+        } else {
           a.x -= nx * scale; a.y -= ny * scale;
           b.x += nx * scale; b.y += ny * scale;
         }
-        continue;
-      }
-      // A pair of solid gatherers overlapped past half the contact
-      // distance is bodies stacked on top of each other (#365), not a
-      // passing stride: remember it so the commit below makes these
-      // co-travellers yield apart in v20 matches. The evasive sidestep
-      // already commits at full strength, and non-gatherer traffic keeps
-      // the recorded quarter-stride steering.
-      if (severeUnstack && !solo && gap + gap > contact
-        && solidGatherer(a.unit) && solidGatherer(b.unit)) { a.severe = true; b.severe = true; }
-      const scale = (solo ? gap : gap / 2) / normal;
-      if (solo === a) {
-        a.x -= nx * scale; a.y -= ny * scale;
-        a.evasive = true;
-      } else if (solo === b) {
-        b.x += nx * scale; b.y += ny * scale;
-        b.evasive = true;
-      } else {
-        a.x -= nx * scale; a.y -= ny * scale;
-        b.x += nx * scale; b.y += ny * scale;
       }
     }
-  }
-  const v20ArcCap = !!state.controlFeelVersion && includeTrees;
-  let nonResById: Map<number, Entity> | undefined;
-  const findTarget = (id: number): Entity | undefined => {
-    if (!nonResById) {
-      nonResById = new Map();
-      const nonRes = ensureSyncedObstacleCache(state).nonResRefs;
-      for (let i = 0, len = nonRes.length; i < len; i++) {
-        const e = nonRes[i]!;
-        nonResById.set(e.id, e);
-      }
-    }
-    return nonResById.get(id);
-  };
-  let siteCompleting: Map<number, boolean> | undefined;
-  const completesThisTick = (site: Entity): boolean => {
-    if (site.buildProgress === undefined) return false;
-    if (!siteCompleting) siteCompleting = new Map();
-    const cached = siteCompleting.get(site.id);
-    if (cached !== undefined) return cached;
-    let builders = 0;
-    for (let k = 0; k < walkers.length; k++) {
-      const o = walkers[k]!;
-      if (o.taskWorking && o.unit.order.kind === 'build' && o.unit.order.targetId === site.id) builders++;
-    }
-    const seconds = buildingRulesFor(state, site.owner, site.kind as BuildingKind).buildSeconds;
-    const delta = builders > 0 && seconds > 0 ? TICK_SECONDS * (builders + 2) / (3 * seconds) : 0;
-    const done = site.buildProgress + delta >= 1 - 1e-12;
-    siteCompleting.set(site.id, done);
-    return done;
-  };
-  const sidePenalty = (wIdx: number, px: number, py: number, mover: Entity, g: NavGrid): number => {
-    let penalty = 0;
-    if (isBlocked(g, Math.floor(px), Math.floor(py))) penalty += 1.5;
-    for (let k = wIdx - 1; k >= 0; k--) {
-      const o = walkers[k]!;
-      if (px - (o.unit.position.x + o.unit.radius) > 1.3) break;
-      if (o.traveling) continue;
-      if (!sameSide(state, mover.owner, o.unit.owner) && o.unit.owner !== 0) continue;
-      const d = Math.hypot(px - o.unit.position.x, py - o.unit.position.y);
-      const margin = mover.radius + o.unit.radius + 0.65;
-      if (d < margin) penalty += margin - d;
-    }
-    for (let k = wIdx + 1; k < walkers.length; k++) {
-      const o = walkers[k]!;
-      if (o.left - px > 1.3) break;
-      if (o.traveling) continue;
-      if (!sameSide(state, mover.owner, o.unit.owner) && o.unit.owner !== 0) continue;
-      const d = Math.hypot(px - o.unit.position.x, py - o.unit.position.y);
-      const margin = mover.radius + o.unit.radius + 0.65;
-      if (d < margin) penalty += margin - d;
-    }
-    return penalty;
-  };
-  for (let wi = 0; wi < walkers.length; wi++) {
-    const w = walkers[wi]!;
-    const {
-      unit, from, settling, taskWorking, anchored, resting, engaged, evasive, severe,
-      dx, dy, x, y, obsX, obsY, obsCount, obsTieId, obsSkipPath, passX, passY, passSign, passCount, passNeedSin,
-    } = w;
-    if (anchored || (!x && !y && !obsCount && !passCount)) continue;
-    const walked = Math.hypot(dx, dy);
-    const step = settling
-      ? (v20ArcCap ? Math.max(unitRulesForEntity(state, unit).speed * TICK_SECONDS, walked)
-        : unitRulesForEntity(state, unit).speed * TICK_SECONDS)
-      : walked;
-    if (!step) continue;
-    if (taskWorking) {
-      // #439(a): spread co-builders/repairers/healers/converters cleanly to
-      // full disc contact without pushing them out of work reach or into walls.
-      // Hysteresis prevents sub-millitile Zeno micro-nudges from flickering a
-      // settled worker between build and walk poses: a worker already settled
-      // wakes only for meaningful overlap (>= 0.004t push), while an actively
-      // spreading worker finishes cleanly down to < 0.0015t (~0.397t spacing).
-      const pushLen = Math.hypot(x, y);
-      const minPush = isTraveling(from) ? 1.5e-3 : 4e-3;
-      if (pushLen < minPush) continue;
-      const targetId = orderTargetId(unit.order);
-      const target = targetId !== undefined ? findTarget(targetId) : undefined;
-      if (!target || target.dead) continue;
-      // Do not flip `activity` from `building` to `moving` on the exact tick a
-      // foundation completes, or post-separation farm-claim and #79/#430
-      // `workAfterBuilding()` handoffs will skip participating builders.
-      if (unit.order.kind === 'build' && completesThisTick(target)) continue;
-      const tx0 = target.position.x, ty0 = target.position.y;
-      const rFrom = Math.hypot(from.x - tx0, from.y - ty0);
-      const orderKind = unit.order.kind;
-      const maxReach = orderKind === 'build' || orderKind === 'repair'
-        ? unit.radius + target.radius + 0.4 - 1e-4
-        : orderKind === 'heal'
-          ? Math.max(rFrom, unit.radius + target.radius + (unitRulesForEntity(state, unit).heal?.range ?? 0) + target.radius - 1e-4)
-          : rFrom; // converting: never increase distance beyond current in-range distance
-      const g = typeof grid === 'function' ? grid(unit) : grid;
-      const fromTx = Math.floor(from.x), fromTy = Math.floor(from.y);
-      const validTaskPos = (cx: number, cy: number): boolean => {
-        if (Math.hypot(cx - from.x, cy - from.y) > step + 1e-9) return false;
-        if (Math.hypot(cx - tx0, cy - ty0) > maxReach + 1e-9) return false;
-        if (refusesSolidPile(unit, from, cx, cy)) return false;
-        const gx = Math.floor(cx), gy = Math.floor(cy);
-        if ((gx !== fromTx || gy !== fromTy) && isBlocked(g, gx, gy)) return false;
-        return true;
-      };
-      const moveLen = Math.min(step, pushLen);
-      let chosenX: number | undefined, chosenY: number | undefined;
-      const directX = from.x + (x / pushLen) * moveLen;
-      const directY = from.y + (y / pushLen) * moveLen;
-      if (validTaskPos(directX, directY)) {
-        chosenX = directX; chosenY = directY;
-      } else {
-        // First try radial projection onto the reach boundary if the direct
-        // step only spilled outside maxReach.
-        const pdx = directX - tx0, pdy = directY - ty0;
-        const pd = Math.hypot(pdx, pdy);
-        if (pd > maxReach && pd > 1e-9) {
-          let cx = tx0 + pdx * (maxReach / pd);
-          let cy = ty0 + pdy * (maxReach / pd);
-          const sLen = Math.hypot(cx - from.x, cy - from.y);
-          if (sLen > step) {
-            cx = from.x + (cx - from.x) * (step / sLen);
-            cy = from.y + (cy - from.y) * (step / sLen);
+
+    const v20ArcCap = !!state.controlFeelVersion && includeTrees;
+    const gridIsFn = typeof grid === 'function';
+    let nonResById: Map<number, Entity> | undefined;
+    let siteCompleting: Map<number, boolean> | undefined;
+
+    for (let wi = 0; wi < wLen; wi++) {
+      const w = walkers[wi]!;
+      const x = w.x, y = w.y, obsCount = w.obsCount, passCount = w.passCount;
+      if (w.anchored || (!x && !y && !obsCount && !passCount)) continue;
+      const unit = w.unit, from = w.from;
+      const dx = w.dx, dy = w.dy;
+      const settling = w.settling, taskWorking = w.taskWorking;
+      const walked = Math.hypot(dx, dy);
+      const step = settling
+        ? (v20ArcCap ? Math.max(unitRulesForEntity(state, unit).speed * TICK_SECONDS, walked)
+          : unitRulesForEntity(state, unit).speed * TICK_SECONDS)
+        : walked;
+      if (!step) continue;
+      if (taskWorking) {
+        // #439(a): spread co-builders/repairers/healers/converters cleanly to
+        // full disc contact without pushing them out of work reach or into walls.
+        // Hysteresis prevents sub-millitile Zeno micro-nudges from flickering a
+        // settled worker between build and walk poses: a worker already settled
+        // wakes only for meaningful overlap (>= 0.004t push), while an actively
+        // spreading worker finishes cleanly down to < 0.0015t (~0.397t spacing).
+        const pushLen = Math.hypot(x, y);
+        const minPush = isTraveling(from) ? 1.5e-3 : 4e-3;
+        if (pushLen < minPush) continue;
+        const targetId = w.targetId;
+        if (targetId < 0) continue;
+        if (nonResById === undefined) {
+          nonResById = new Map();
+          const nonRes = nonResRefsCache ?? ensureSyncedObstacleCache(state).nonResRefs;
+          for (let i = 0, len = nonRes.length; i < len; i++) {
+            const e = nonRes[i]!;
+            nonResById.set(e.id, e);
           }
-          if (sLen > 1e-4 && validTaskPos(cx, cy)) { chosenX = cx; chosenY = cy; }
         }
-        // Otherwise slide tangentially around the foundation/target perimeter.
-        if (chosenX === undefined && rFrom > 1e-6) {
-          const rx = (from.x - tx0) / rFrom, ry = (from.y - ty0) / rFrom;
-          const txv = -ry, tyv = rx;
-          const pTan = x * txv + y * tyv;
-          const prefSign = Math.abs(pTan) > 1e-5 ? (pTan > 0 ? 1 : -1) : ((unit.id & 1) ? 1 : -1);
-          const targetR = Math.min(rFrom, maxReach);
-          for (const sign of [prefSign, -prefSign]) {
-            let cx = from.x + txv * sign * moveLen;
-            let cy = from.y + tyv * sign * moveLen;
-            const cd = Math.hypot(cx - tx0, cy - ty0);
-            if (cd > targetR && cd > 1e-9) {
-              cx = tx0 + (cx - tx0) * (targetR / cd);
-              cy = ty0 + (cy - ty0) * (targetR / cd);
+        const target = nonResById.get(targetId);
+        if (!target || target.dead) continue;
+        // Do not flip `activity` from `building` to `moving` on the exact tick a
+        // foundation completes, or post-separation farm-claim and #79/#430
+        // `workAfterBuilding()` handoffs will skip participating builders.
+        if (unit.order.kind === 'build' && target.buildProgress !== undefined) {
+          if (siteCompleting === undefined) siteCompleting = new Map();
+          let done = siteCompleting.get(target.id);
+          if (done === undefined) {
+            let builders = 0;
+            for (let k = 0; k < wLen; k++) {
+              const o = walkers[k]!;
+              if (o.taskWorking && o.unit.order.kind === 'build' && o.targetId === target.id) builders++;
             }
-            const sLen = Math.hypot(cx - from.x, cy - from.y);
+            const seconds = buildingRulesFor(state, target.owner, target.kind as BuildingKind).buildSeconds;
+            const delta = builders > 0 && seconds > 0 ? TICK_SECONDS * (builders + 2) / (3 * seconds) : 0;
+            done = target.buildProgress + delta >= 1 - 1e-12;
+            siteCompleting.set(target.id, done);
+          }
+          if (done) continue;
+        }
+        const tx0 = target.position.x, ty0 = target.position.y;
+        const rFrom = Math.hypot(from.x - tx0, from.y - ty0);
+        const orderKind = unit.order.kind;
+        const maxReach = orderKind === 'build' || orderKind === 'repair'
+          ? w.radius + target.radius + 0.4 - 1e-4
+          : orderKind === 'heal'
+            ? Math.max(rFrom, w.radius + target.radius + (unitRulesForEntity(state, unit).heal?.range ?? 0) + target.radius - 1e-4)
+            : rFrom; // converting: never increase distance beyond current in-range distance
+        const g = gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid);
+        const fromX = from.x, fromY = from.y;
+        const fromTx = Math.floor(fromX), fromTy = Math.floor(fromY);
+        const uRad = w.radius, uSolidGath = w.solidGath;
+        const moveLen = Math.min(step, pushLen);
+        let chosenX: number | undefined, chosenY: number | undefined;
+        const directX = fromX + (x / pushLen) * moveLen;
+        const directY = fromY + (y / pushLen) * moveLen;
+        if (isValidTaskPosition(solidPiles, includeTrees, uSolidGath, fromX, fromY, fromTx, fromTy, uRad, step, tx0, ty0, maxReach, g, directX, directY)) {
+          chosenX = directX; chosenY = directY;
+        } else {
+          // First try radial projection onto the reach boundary if the direct
+          // step only spilled outside maxReach.
+          const pdx = directX - tx0, pdy = directY - ty0;
+          const pd = Math.hypot(pdx, pdy);
+          if (pd > maxReach && pd > 1e-9) {
+            let cx = tx0 + pdx * (maxReach / pd);
+            let cy = ty0 + pdy * (maxReach / pd);
+            const sLen = Math.hypot(cx - fromX, cy - fromY);
             if (sLen > step) {
-              cx = from.x + (cx - from.x) * (step / sLen);
-              cy = from.y + (cy - from.y) * (step / sLen);
+              cx = fromX + (cx - fromX) * (step / sLen);
+              cy = fromY + (cy - fromY) * (step / sLen);
             }
-            if (sLen > 1e-4 && validTaskPos(cx, cy)) { chosenX = cx; chosenY = cy; break; }
-            // Also try angling slightly outward along the corner if hugging the footprint edge.
-            const ox = txv * sign * 0.8 + rx * 0.6;
-            const oy = tyv * sign * 0.8 + ry * 0.6;
-            let bx = from.x + ox * moveLen;
-            let by = from.y + oy * moveLen;
-            const bd = Math.hypot(bx - tx0, by - ty0);
-            if (bd > maxReach && bd > 1e-9) {
-              bx = tx0 + (bx - tx0) * (maxReach / bd);
-              by = ty0 + (by - ty0) * (maxReach / bd);
+            if (sLen > 1e-4 && isValidTaskPosition(solidPiles, includeTrees, uSolidGath, fromX, fromY, fromTx, fromTy, uRad, step, tx0, ty0, maxReach, g, cx, cy)) {
+              chosenX = cx; chosenY = cy;
             }
-            const bLen = Math.hypot(bx - from.x, by - from.y);
-            if (bLen > step) {
-              bx = from.x + (bx - from.x) * (step / bLen);
-              by = from.y + (by - from.y) * (step / bLen);
+          }
+          // Otherwise slide tangentially around the foundation/target perimeter.
+          if (chosenX === undefined && rFrom > 1e-6) {
+            const rx = (fromX - tx0) / rFrom, ry = (fromY - ty0) / rFrom;
+            const txv = -ry, tyv = rx;
+            const pTan = x * txv + y * tyv;
+            const prefSign = Math.abs(pTan) > 1e-5 ? (pTan > 0 ? 1 : -1) : ((w.id & 1) ? 1 : -1);
+            const targetR = Math.min(rFrom, maxReach);
+            for (let si = 0; si < 2; si++) {
+              const sign = si === 0 ? prefSign : -prefSign;
+              let cx = fromX + txv * sign * moveLen;
+              let cy = fromY + tyv * sign * moveLen;
+              const cd = Math.hypot(cx - tx0, cy - ty0);
+              if (cd > targetR && cd > 1e-9) {
+                cx = tx0 + (cx - tx0) * (targetR / cd);
+                cy = ty0 + (cy - ty0) * (targetR / cd);
+              }
+              const sLen = Math.hypot(cx - fromX, cy - fromY);
+              if (sLen > step) {
+                cx = fromX + (cx - fromX) * (step / sLen);
+                cy = fromY + (cy - fromY) * (step / sLen);
+              }
+              if (sLen > 1e-4 && isValidTaskPosition(solidPiles, includeTrees, uSolidGath, fromX, fromY, fromTx, fromTy, uRad, step, tx0, ty0, maxReach, g, cx, cy)) {
+                chosenX = cx; chosenY = cy; break;
+              }
+              // Also try angling slightly outward along the corner if hugging the footprint edge.
+              const ox = txv * sign * 0.8 + rx * 0.6;
+              const oy = tyv * sign * 0.8 + ry * 0.6;
+              let bx = fromX + ox * moveLen;
+              let by = fromY + oy * moveLen;
+              const bd = Math.hypot(bx - tx0, by - ty0);
+              if (bd > maxReach && bd > 1e-9) {
+                bx = tx0 + (bx - tx0) * (maxReach / bd);
+                by = ty0 + (by - ty0) * (maxReach / bd);
+              }
+              const bLen = Math.hypot(bx - fromX, by - fromY);
+              if (bLen > step) {
+                bx = fromX + (bx - fromX) * (step / bLen);
+                by = fromY + (by - fromY) * (step / bLen);
+              }
+              if (bLen > 1e-4 && isValidTaskPosition(solidPiles, includeTrees, uSolidGath, fromX, fromY, fromTx, fromTy, uRad, step, tx0, ty0, maxReach, g, bx, by)) {
+                chosenX = bx; chosenY = by; break;
+              }
             }
-            if (bLen > 1e-4 && validTaskPos(bx, by)) { chosenX = bx; chosenY = by; break; }
           }
         }
-      }
-      if (chosenX === undefined || chosenY === undefined) continue;
-      const proposed = separationObserver ? { ...unit.position } : undefined;
-      unit.position.x = chosenX;
-      unit.position.y = chosenY;
-      unit.activity = 'moving';
-      if (proposed) notifyMotionObserver(separationObserver!, state, {
-        entityId: unit.id, from: proposed, to: { x: chosenX, y: chosenY },
-      });
-      continue;
-    }
-    if (evasive) {
-      // Resolve a contact with an anchored strike from the proposed endpoint,
-      // capped to one walking step. This slides around the ally without the
-      // forced full-stride jitter that would keep guard-blocking the swing.
-      let px = unit.position.x + x, py = unit.position.y + y;
-      const ox = px - from.x, oy = py - from.y;
-      const length = Math.hypot(ox, oy);
-      if (length > step) { px = from.x + ox * step / length; py = from.y + oy * step / length; }
-      if (v20ArcCap) {
-        ({ x: px, y: py } = clampSeparationArc(from, unit.position, px, py, step));
-      }
-      // This v18 sidestep commits before ordinary steering's pile guard.
-      if (refusesSolidPile(unit, from, px, py)) continue;
-      const tx = Math.floor(px), ty = Math.floor(py);
-      if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
-        && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty)) continue;
-      const proposed = separationObserver ? { ...unit.position } : undefined;
-      unit.position.x = px;
-      unit.position.y = py;
-      if (proposed) notifyMotionObserver(separationObserver!, state, {
-        entityId: unit.id, from: proposed, to: { x: px, y: py },
-      });
-      continue;
-    }
-    if ((obsCount > 0 || passCount > 0) && walked > 1e-12) {
-      // #439(b1/b2) & #427 moving-pairs: steer smoothly around stationary
-      // units/Gaia and opposing friendly movers while maintaining forward
-      // progress and strictly obeying both net-step and separation-chord caps.
-      const hx = dx / walked, hy = dy / walked;
-      const g = typeof grid === 'function' ? grid(unit) : grid;
-      const fromTx = Math.floor(from.x), fromTy = Math.floor(from.y);
-      const canStep = (px: number, py: number): boolean => {
-        if (refusesSolidPile(unit, from, px, py)) return false;
-        const tx = Math.floor(px), ty = Math.floor(py);
-        return (tx === fromTx && ty === fromTy) || !isBlocked(g, tx, ty);
-      };
-      const ox = obsX + passX + x * 0.25;
-      const oy = obsY + passY + y * 0.25;
-      const olen = Math.hypot(ox, oy);
-      let chosenX: number | undefined, chosenY: number | undefined;
-      if (olen > 1e-12) {
-        const rnX = ox / olen, rnY = oy / olen;
-        const dotHO = hx * rnX + hy * rnY;
-        const lat = hx * rnY - hy * rnX;
-        const isSolidGath = solidGatherer(unit);
-        // Exact tangent-plus-recovery deflection angle for stationary obstacles
-        // (capped at ~60 deg so the separation chord stays <= `walked <= step`),
-        // and exact CPA lateral deflection (`passNeedSin`) for passing movers so
-        // off-axis passes keep 94-99% forward speed while head-on passes turn 45 deg.
-        const needSin = obsCount === 0 && passNeedSin > 0
-          ? passNeedSin
-          : Math.max(passNeedSin, Math.max(0, -dotHO + Math.min(1, olen / walked)));
-        if (needSin > 1e-4) {
-          // Solid gatherers keep full 60 deg avoidance around stationary
-          // obstacles (sheep/builders/idle) and cap opposing gatherer passes at
-          // 45 deg so dense resource streams keep moving cleanly.
-          const maxSin = isSolidGath && obsCount === 0 ? Math.SQRT1_2 : AVOID_SIN60;
-          const minCos = isSolidGath && obsCount === 0 ? Math.SQRT1_2 : AVOID_COS60;
-          const sinA = Math.min(maxSin, needSin);
-          const cosA = Math.sqrt(Math.max(minCos * minCos, 1 - sinA * sinA));
-          let prefSign: number;
-          if (obsCount > 0) {
-            // Never override a clear lateral side (`|lat| >= 0.12`) — turning
-            // the opposite way cuts back across the obstacle's center and can
-            // sawtooth between adjacent obstacles. Use sidePenalty only to break
-            // true near-head-on ties (`|lat| < 0.12`).
-            if (Math.abs(lat) >= 0.12) {
-              prefSign = lat > 0 ? 1 : -1;
-            } else {
-              const lx = -hy, ly = hx;
-              const aheadX = from.x + hx * 0.4, aheadY = from.y + hy * 0.4;
-              const leftPen = sidePenalty(wi, aheadX + lx * 0.55, aheadY + ly * 0.55, unit, g);
-              const rightPen = sidePenalty(wi, aheadX - lx * 0.55, aheadY - ly * 0.55, unit, g);
-              if (Math.abs(leftPen - rightPen) > 0.05) prefSign = leftPen < rightPen ? 1 : -1;
-              else if (Math.abs(lat) > 0.02) prefSign = lat > 0 ? 1 : -1;
-              else prefSign = ((unit.id ^ obsTieId) & 1) ? 1 : -1;
-            }
-          } else {
-            prefSign = passSign !== 0 ? (passSign > 0 ? 1 : -1) : 1;
-          }
-          const tryStepVec = (fwdC: number, latC: number, sign: number): boolean => {
-            const px = from.x + (hx * fwdC - hy * sign * latC) * walked;
-            const py = from.y + (hy * fwdC + hx * sign * latC) * walked;
-            if (!canStep(px, py)) return false;
-            chosenX = px; chosenY = py;
-            return true;
-          };
-          const steep = obsCount > 0 && !isSolidGath && dotHO < -0.60 && olen > AVOID_OBS_PAD;
-          if (steep) {
-            if (!tryStepVec(AVOID_STEEP_FWD, AVOID_STEEP_LAT, prefSign)
-              && !tryStepVec(AVOID_STEEP_FWD, AVOID_STEEP_LAT, -prefSign)
-              && !tryStepVec(cosA, sinA, prefSign)
-              && !tryStepVec(cosA, sinA, -prefSign)
-              && !tryStepVec(AVOID_COS30, AVOID_SIN30, prefSign)) {
-              tryStepVec(AVOID_COS30, AVOID_SIN30, -prefSign);
-            }
-          } else if (!tryStepVec(cosA, sinA, prefSign)
-            && !tryStepVec(cosA, sinA, -prefSign)
-            && (sinA > AVOID_SIN30
-              ? !tryStepVec(AVOID_COS30, AVOID_SIN30, prefSign) && !tryStepVec(AVOID_COS30, AVOID_SIN30, -prefSign)
-              : true)) {
-            // Narrow 1-tile corridor completely blocked on both sides: let the
-            // walker finish its unblocked forward step instead of stalling.
-          }
-        }
-      }
-      if (chosenX !== undefined && chosenY !== undefined) {
-        // Advance past an obstructed intermediate A* tile-center waypoint when
-        // path[1] is directly reachable without corner-cutting, so the mover
-        // glides past the stationary unit instead of turning back into it.
-        if (obsSkipPath && unit.path && unit.path.length > 1) {
-          const wp1 = unit.path[1]!;
-          const cx0 = Math.floor(chosenX), cy0 = Math.floor(chosenY);
-          const cx1 = Math.floor(wp1.x), cy1 = Math.floor(wp1.y);
-          if (Math.abs(cx1 - cx0) <= 2 && Math.abs(cy1 - cy0) <= 2
-            && !isBlocked(g, cx1, cy1)
-            && !isBlocked(g, cx0, cy1) && !isBlocked(g, cx1, cy0)) {
-            unit.path.shift();
-          }
-        }
+        if (chosenX === undefined || chosenY === undefined) continue;
         const proposed = separationObserver ? { ...unit.position } : undefined;
         unit.position.x = chosenX;
         unit.position.y = chosenY;
+        unit.activity = 'moving';
         if (proposed) notifyMotionObserver(separationObserver!, state, {
-          entityId: unit.id, from: proposed, to: { x: chosenX, y: chosenY },
+          entityId: w.id, from: proposed, to: { x: chosenX, y: chosenY },
         });
         continue;
       }
-      if (!x && !y) continue;
-    }
-    // A stacked v20 gatherer unstacks by yielding from its proposed walking
-    // endpoint, never by a budget-breaking stride: the correction rides the
-    // accumulated push direction, capped both to one walking step of
-    // separation from the proposed endpoint and to one stride of net
-    // displacement from the tick start (#371), so a solid-disc rim funnel
-    // cannot hold the pair overlapped while both keep walking (#365, #413).
-    // A push with no room left (a full stride sideways) falls through to
-    // the ordinary gentle steering below; settling keeps its own commit.
-    if (severeUnstack && severe && !settling) {
-      const push = Math.hypot(x, y);
-      const stride = unitRulesForEntity(state, unit).speed * TICK_SECONDS;
-      if (push > 1e-12 && walked < stride + 1e-12) {
-        const ux = x / push, uy = y / push;
-        const along = dx * ux + dy * uy;
-        const room = Math.max(0, along * along + stride * stride - walked * walked);
-        const give = Math.min(push, stride, -along + Math.sqrt(room));
-        if (give > 1e-12) {
-          const px = unit.position.x + ux * give, py = unit.position.y + uy * give;
-          const tx = Math.floor(px), ty = Math.floor(py);
-          const blockedTile = (tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
-            && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty);
-          if (!blockedTile && !refusesSolidPile(unit, from, px, py)) {
-            const proposed = separationObserver ? { ...unit.position } : undefined;
-            unit.position.x = px;
-            unit.position.y = py;
-            if (proposed) notifyMotionObserver(separationObserver!, state, {
-              entityId: unit.id, from: proposed, to: { x: px, y: py },
-            });
-            continue;
+      if (w.evasive) {
+        // Resolve a contact with an anchored strike from the proposed endpoint,
+        // capped to one walking step. This slides around the ally without the
+        // forced full-stride jitter that would keep guard-blocking the swing.
+        let px = unit.position.x + x, py = unit.position.y + y;
+        const ox = px - from.x, oy = py - from.y;
+        const length = Math.hypot(ox, oy);
+        if (length > step) { px = from.x + ox * step / length; py = from.y + oy * step / length; }
+        if (v20ArcCap) {
+          ({ x: px, y: py } = clampSeparationArc(from, unit.position, px, py, step));
+        }
+        // This v18 sidestep commits before ordinary steering's pile guard.
+        if (refusesSolidPileCheck(solidPiles, includeTrees, w.solidGath, from.x, from.y, w.radius, px, py)) continue;
+        const tx = Math.floor(px), ty = Math.floor(py);
+        if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+          && isBlocked(gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid), tx, ty)) continue;
+        const proposed = separationObserver ? { ...unit.position } : undefined;
+        unit.position.x = px;
+        unit.position.y = py;
+        if (proposed) notifyMotionObserver(separationObserver!, state, {
+          entityId: w.id, from: proposed, to: { x: px, y: py },
+        });
+        continue;
+      }
+      if ((obsCount > 0 || passCount > 0) && walked > 1e-12) {
+        // #439(b1/b2) & #427 moving-pairs: steer smoothly around stationary
+        // units/Gaia and opposing friendly movers while maintaining forward
+        // progress and strictly obeying both net-step and separation-chord caps.
+        const hx = dx / walked, hy = dy / walked;
+        const g = gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid);
+        const fromX = from.x, fromY = from.y;
+        const fromTx = Math.floor(fromX), fromTy = Math.floor(fromY);
+        const uRad = w.radius, isSolidGath = w.solidGath;
+        const ox = w.obsX + w.passX + x * 0.25;
+        const oy = w.obsY + w.passY + y * 0.25;
+        const olen = Math.hypot(ox, oy);
+        let chosenX: number | undefined, chosenY: number | undefined;
+        if (olen > 1e-12) {
+          const rnX = ox / olen, rnY = oy / olen;
+          const dotHO = hx * rnX + hy * rnY;
+          const lat = hx * rnY - hy * rnX;
+          const passNeedSin = w.passNeedSin;
+          // Exact tangent-plus-recovery deflection angle for stationary obstacles
+          // (capped at ~60 deg so the separation chord stays <= `walked <= step`),
+          // and exact CPA lateral deflection (`passNeedSin`) for passing movers so
+          // off-axis passes keep 94-99% forward speed while head-on passes turn 45 deg.
+          const needSin = obsCount === 0 && passNeedSin > 0
+            ? passNeedSin
+            : Math.max(passNeedSin, Math.max(0, -dotHO + Math.min(1, olen / walked)));
+          if (needSin > 1e-4) {
+            // Solid gatherers keep full 60 deg avoidance around stationary
+            // obstacles (sheep/builders/idle) and cap opposing gatherer passes at
+            // 45 deg so dense resource streams keep moving cleanly.
+            const maxSin = isSolidGath && obsCount === 0 ? Math.SQRT1_2 : AVOID_SIN60;
+            const minCos = isSolidGath && obsCount === 0 ? Math.SQRT1_2 : AVOID_COS60;
+            const sinA = Math.min(maxSin, needSin);
+            const cosA = Math.sqrt(Math.max(minCos * minCos, 1 - sinA * sinA));
+            let prefSign: number;
+            if (obsCount > 0) {
+              // Never override a clear lateral side (`|lat| >= 0.12`) — turning
+              // the opposite way cuts back across the obstacle's center and can
+              // sawtooth between adjacent obstacles. Use sidePenalty only to break
+              // true near-head-on ties (`|lat| < 0.12`).
+              if (Math.abs(lat) >= 0.12) {
+                prefSign = lat > 0 ? 1 : -1;
+              } else {
+                const lx = -hy, ly = hx;
+                const aheadX = fromX + hx * 0.4, aheadY = fromY + hy * 0.4;
+                const leftPen = computeSidePenalty(state, walkers, wLen, wi, aheadX + lx * 0.55, aheadY + ly * 0.55, unit, g);
+                const rightPen = computeSidePenalty(state, walkers, wLen, wi, aheadX - lx * 0.55, aheadY - ly * 0.55, unit, g);
+                if (Math.abs(leftPen - rightPen) > 0.05) prefSign = leftPen < rightPen ? 1 : -1;
+                else if (Math.abs(lat) > 0.02) prefSign = lat > 0 ? 1 : -1;
+                else prefSign = ((w.id ^ w.obsTieId) & 1) ? 1 : -1;
+              }
+            } else {
+              prefSign = w.passSign !== 0 ? (w.passSign > 0 ? 1 : -1) : 1;
+            }
+            let picked = false;
+            const steep = obsCount > 0 && !isSolidGath && dotHO < -0.60 && olen > AVOID_OBS_PAD;
+            if (steep) {
+              picked = tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_STEEP_FWD, AVOID_STEEP_LAT, prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_STEEP_FWD, AVOID_STEEP_LAT, -prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, cosA, sinA, prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, cosA, sinA, -prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_COS30, AVOID_SIN30, prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_COS30, AVOID_SIN30, -prefSign);
+            } else {
+              picked = tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, cosA, sinA, prefSign)
+                || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, cosA, sinA, -prefSign)
+                || (sinA > AVOID_SIN30 && (
+                  tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_COS30, AVOID_SIN30, prefSign)
+                  || tryAvoidVec(solidPiles, includeTrees, isSolidGath, fromX, fromY, fromTx, fromTy, uRad, hx, hy, walked, g, AVOID_COS30, AVOID_SIN30, -prefSign)
+                ));
+            }
+            if (picked) {
+              chosenX = avoidChosenX;
+              chosenY = avoidChosenY;
+            }
+          }
+        }
+        if (chosenX !== undefined && chosenY !== undefined) {
+          // Advance past an obstructed intermediate A* tile-center waypoint when
+          // path[1] is directly reachable without corner-cutting, so the mover
+          // glides past the stationary unit instead of turning back into it.
+          if (w.obsSkipPath && unit.path && unit.path.length > 1) {
+            const wp1 = unit.path[1]!;
+            const cx0 = Math.floor(chosenX), cy0 = Math.floor(chosenY);
+            const cx1 = Math.floor(wp1.x), cy1 = Math.floor(wp1.y);
+            if (Math.abs(cx1 - cx0) <= 2 && Math.abs(cy1 - cy0) <= 2
+              && !isBlocked(g, cx1, cy1)
+              && !isBlocked(g, cx0, cy1) && !isBlocked(g, cx1, cy0)) {
+              unit.path.shift();
+            }
+          }
+          const proposed = separationObserver ? { ...unit.position } : undefined;
+          unit.position.x = chosenX;
+          unit.position.y = chosenY;
+          if (proposed) notifyMotionObserver(separationObserver!, state, {
+            entityId: w.id, from: proposed, to: { x: chosenX, y: chosenY },
+          });
+          continue;
+        }
+        if (!x && !y) continue;
+      }
+      // A stacked v20 gatherer unstacks by yielding from its proposed walking
+      // endpoint, never by a budget-breaking stride: the correction rides the
+      // accumulated push direction, capped both to one walking step of
+      // separation from the proposed endpoint and to one stride of net
+      // displacement from the tick start (#371), so a solid-disc rim funnel
+      // cannot hold the pair overlapped while both keep walking (#365, #413).
+      // A push with no room left (a full stride sideways) falls through to
+      // the ordinary gentle steering below; settling keeps its own commit.
+      if (severeUnstack && w.severe && !settling) {
+        const push = Math.hypot(x, y);
+        const stride = unitRulesForEntity(state, unit).speed * TICK_SECONDS;
+        if (push > 1e-12 && walked < stride + 1e-12) {
+          const ux = x / push, uy = y / push;
+          const along = dx * ux + dy * uy;
+          const room = Math.max(0, along * along + stride * stride - walked * walked);
+          const give = Math.min(push, stride, -along + Math.sqrt(room));
+          if (give > 1e-12) {
+            const px = unit.position.x + ux * give, py = unit.position.y + uy * give;
+            const tx = Math.floor(px), ty = Math.floor(py);
+            const blockedTile = (tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+              && isBlocked(gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid), tx, ty);
+            if (!blockedTile && !refusesSolidPileCheck(solidPiles, includeTrees, w.solidGath, from.x, from.y, w.radius, px, py)) {
+              const proposed = separationObserver ? { ...unit.position } : undefined;
+              unit.position.x = px;
+              unit.position.y = py;
+              if (proposed) notifyMotionObserver(separationObserver!, state, {
+                entityId: w.id, from: proposed, to: { x: px, y: py },
+              });
+              continue;
+            }
           }
         }
       }
-    }
-    // Turn by at most a quarter-step and lose at most 5% of the stride.
-    const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));
-    const vx = dx + x * weight, vy = dy + y * weight;
-    const length = Math.hypot(vx, vy);
-    if (v20ArcCap && settling && !dx && !dy && length < 1e-4) continue;
-    // Don't start a new idle walk for a sub-step correction. Against a
-    // wall, pressure can change direction each tick as neighbours settle
-    // (notably a herd at a TC). Only restart there for deep overlap: half
-    // a radius of push means equal discs overlap by a radius. Walks in
-    // progress still finish normally, including a short final step.
-    if (resting) {
-      if (length < step) continue;
-      const r = unit.radius;
-      if (length < r / 2) {
-        const g = typeof grid === 'function' ? grid(unit) : grid;
-        const tx = Math.floor(from.x), ty = Math.floor(from.y);
-        if (isBlocked(g, Math.floor(from.x - r), ty) || isBlocked(g, Math.floor(from.x + r), ty)
-          || isBlocked(g, tx, Math.floor(from.y - r)) || isBlocked(g, tx, Math.floor(from.y + r))) continue;
+      // Turn by at most a quarter-step and lose at most 5% of the stride.
+      const weight = settling ? 1 : Math.min(1, step / 4 / Math.hypot(x, y));
+      const vx = dx + x * weight, vy = dy + y * weight;
+      const length = Math.hypot(vx, vy);
+      if (v20ArcCap && settling && !dx && !dy && length < 1e-4) continue;
+      // Don't start a new idle walk for a sub-step correction. Against a
+      // wall, pressure can change direction each tick as neighbours settle
+      // (notably a herd at a TC). Only restart there for deep overlap: half
+      // a radius of push means equal discs overlap by a radius. Walks in
+      // progress still finish normally, including a short final step.
+      if (w.resting) {
+        if (length < step) continue;
+        const r = w.radius;
+        if (length < r / 2) {
+          const g = gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid);
+          const tx = Math.floor(from.x), ty = Math.floor(from.y);
+          if (isBlocked(g, Math.floor(from.x - r), ty) || isBlocked(g, Math.floor(from.x + r), ty)
+            || isBlocked(g, tx, Math.floor(from.y - r)) || isBlocked(g, tx, Math.floor(from.y + r))) continue;
+        }
       }
+      const scale = settling ? Math.min(1, step / length) : Math.max(step * .95, Math.min(step, length)) / length;
+      let px = from.x + vx * scale, py = from.y + vy * scale;
+      if (v20ArcCap && settling && (dx || dy)) {
+        ({ x: px, y: py } = clampSeparationArc(from, unit.position, px, py, step));
+      }
+      // Never steer a solid gatherer (or, in v20+, any unit outside a pile) into
+      // a pile's stand-off (#413, #381).
+      if (refusesSolidPileCheck(solidPiles, includeTrees, w.solidGath, from.x, from.y, w.radius, px, py)) continue;
+      // A spawn can be outside a footprint yet inside its rasterized tile.
+      // As in moveDirect, allow motion within that tile, not into a new one.
+      const tx = Math.floor(px), ty = Math.floor(py);
+      if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
+        && isBlocked(gridIsFn ? (grid as (entity: Entity) => NavGrid)(unit) : (grid as NavGrid), tx, ty)) continue;
+      const proposed = separationObserver ? { ...unit.position } : undefined;
+      unit.position.x = px;
+      unit.position.y = py;
+      if (settling && !w.engaged) unit.activity = 'moving';
+      if (proposed) notifyMotionObserver(separationObserver!, state, {
+        entityId: w.id, from: proposed, to: { x: px, y: py },
+      });
     }
-    const scale = settling ? Math.min(1, step / length) : Math.max(step * .95, Math.min(step, length)) / length;
-    let px = from.x + vx * scale, py = from.y + vy * scale;
-    if (v20ArcCap && settling && (dx || dy)) {
-      ({ x: px, y: py } = clampSeparationArc(from, unit.position, px, py, step));
+  } finally {
+    // Release entity/start references so the module-level pool never retains dead GameStates.
+    for (let i = 0; i < wLen; i++) {
+      const w = walkers[i]!;
+      w.unit = undefined as unknown as Entity;
+      w.from = undefined as unknown as StepStart;
     }
-    // Never steer a solid gatherer (or, in v20+, any unit outside a pile) into
-    // a pile's stand-off (#413, #381).
-    if (refusesSolidPile(unit, from, px, py)) continue;
-    // A spawn can be outside a footprint yet inside its rasterized tile.
-    // As in moveDirect, allow motion within that tile, not into a new one.
-    const tx = Math.floor(px), ty = Math.floor(py);
-    if ((tx !== Math.floor(from.x) || ty !== Math.floor(from.y))
-      && isBlocked(typeof grid === 'function' ? grid(unit) : grid, tx, ty)) continue;
-    const proposed = separationObserver ? { ...unit.position } : undefined;
-    unit.position.x = px;
-    unit.position.y = py;
-    if (settling && !engaged) unit.activity = 'moving';
-    if (proposed) notifyMotionObserver(separationObserver!, state, {
-      entityId: unit.id, from: proposed, to: { x: px, y: py },
-    });
+    walkers.length = 0;
   }
 }
 

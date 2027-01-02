@@ -10,20 +10,29 @@ import { PLAYER_IDS, type ArmyMatch, type GameState, type PlayerId, type Readonl
 export const SEAT_MAX = PLAYER_IDS[PLAYER_IDS.length - 1];
 export const ARMY_TEAM_MAX = 5;
 
+const OBJ_PROTO = Object.prototype;
+
 export function isSeat(id: unknown): id is PlayerId {
-  return id === 1 || id === 2 || id === 3 || id === 4 || id === 5;
+  return typeof id === 'number' && id >= 1 && id <= 5 && (id | 0) === id;
 }
 
 /** Own properties only: inherited/undefined entries never authorize a seat. */
 export function hasSeat<V>(records: Readonly<SeatMap<V>>, seat: unknown): seat is PlayerId {
-  return isSeat(seat) && Object.hasOwn(records, seat) && records[seat] != null;
+  if (typeof seat !== 'number' || seat < 1 || seat > 5 || (seat | 0) !== seat) return false;
+  const value = records[seat as PlayerId];
+  if (value == null) return false;
+  const proto = Object.getPrototypeOf(records);
+  return proto === OBJ_PROTO || proto === null || Object.hasOwn(records, seat);
 }
 
 /** Checked public lookup, including readonly snapshots and sparse UI maps. */
 export function seatValue<V>(records: Readonly<SeatMap<V>>, seat: PlayerId): V {
-  if (isSeat(seat) && Object.hasOwn(records, seat)) {
+  if (typeof seat === 'number' && seat >= 1 && seat <= 5 && (seat | 0) === seat) {
     const value = records[seat];
-    if (value != null) return value;
+    if (value != null) {
+      const proto = Object.getPrototypeOf(records);
+      if (proto === OBJ_PROTO || proto === null || Object.hasOwn(records, seat)) return value;
+    }
   }
   throw new Error(`unknown player ${seat}`);
 }
@@ -32,7 +41,16 @@ type SeatState = Pick<ReadonlyGameState, 'players' | 'visibility'>;
 
 /** For live inputs, require both halves of the seat before admitting an id. */
 export function isOccupied(state: SeatState, id: unknown): id is PlayerId {
-  return hasSeat(state.players, id) && state.players[id]?.id === id && hasSeat(state.visibility, id);
+  if (typeof id !== 'number' || id < 1 || id > 5 || (id | 0) !== id) return false;
+  const players = state.players;
+  const player = players[id as PlayerId];
+  if (player == null || player.id !== id) return false;
+  const visibility = state.visibility;
+  if (visibility[id as PlayerId] == null) return false;
+  const pProto = Object.getPrototypeOf(players);
+  if (pProto !== OBJ_PROTO && pProto !== null && !Object.hasOwn(players, id)) return false;
+  const vProto = Object.getPrototypeOf(visibility);
+  return vProto === OBJ_PROTO || vProto === null || Object.hasOwn(visibility, id);
 }
 
 /** Checked player lookup on both mutable GameState and ReadonlyGameState (#382). */
@@ -40,7 +58,37 @@ export function playerFor<S extends Pick<ReadonlyGameState, 'players'>>(
   state: S,
   id: PlayerId,
 ): NonNullable<S['players'][PlayerId]> {
-  return seatValue(state.players, id) as NonNullable<S['players'][PlayerId]>;
+  if (typeof id === 'number' && id >= 1 && id <= 5 && (id | 0) === id) {
+    const players = state.players;
+    const value = players[id];
+    if (value != null) {
+      const proto = Object.getPrototypeOf(players);
+      if (proto === OBJ_PROTO || proto === null || Object.hasOwn(players, id)) {
+        return value as NonNullable<S['players'][PlayerId]>;
+      }
+    }
+  }
+  throw new Error(`unknown player ${id}`);
+}
+
+/** Combined occupancy check + visibility lookup, returning undefined when absent.
+ * Avoids running `isOccupied` twice in `isTileVisible`/`isTileExplored`/`isEntityVisible`. */
+export function occupiedVisibility<S extends SeatState>(
+  state: S,
+  id: PlayerId,
+): NonNullable<S['visibility'][PlayerId]> | undefined {
+  if (typeof id !== 'number' || id < 1 || id > 5 || (id | 0) !== id) return undefined;
+  const players = state.players;
+  const player = players[id];
+  if (player == null || player.id !== id) return undefined;
+  const visibility = state.visibility;
+  const vis = visibility[id];
+  if (vis == null) return undefined;
+  const pProto = Object.getPrototypeOf(players);
+  if (pProto !== OBJ_PROTO && pProto !== null && !Object.hasOwn(players, id)) return undefined;
+  const vProto = Object.getPrototypeOf(visibility);
+  if (vProto !== OBJ_PROTO && vProto !== null && !Object.hasOwn(visibility, id)) return undefined;
+  return vis as NonNullable<S['visibility'][PlayerId]>;
 }
 
 /** Bind the viewer before accessing a seat, including reveal-map mode. */
@@ -48,8 +96,42 @@ export function visibilityFor<S extends SeatState>(
   state: S,
   id: PlayerId,
 ): NonNullable<S['visibility'][PlayerId]> {
-  if (!isOccupied(state, id)) throw new Error(`unknown player ${id}`);
-  return state.visibility[id] as NonNullable<S['visibility'][PlayerId]>;
+  const vis = occupiedVisibility(state, id);
+  if (vis === undefined) throw new Error(`unknown player ${id}`);
+  return vis;
+}
+
+const SEATS_BY_MASK: readonly (readonly PlayerId[])[] = Array.from({ length: 32 }, (_, mask) => {
+  const out: PlayerId[] = [];
+  for (let i = 0; i < PLAYER_IDS.length; i++) {
+    if (mask & (1 << i)) out.push(PLAYER_IDS[i]);
+  }
+  return Object.freeze(out);
+});
+
+function seatMaskOf(players: Readonly<SeatMap<unknown>>): number {
+  const proto = Object.getPrototypeOf(players);
+  if (proto === OBJ_PROTO || proto === null) {
+    let mask = 0;
+    if (players[1] != null) mask |= 1;
+    if (players[2] != null) mask |= 2;
+    if (players[3] != null) mask |= 4;
+    if (players[4] != null) mask |= 8;
+    if (players[5] != null) mask |= 16;
+    return mask;
+  }
+  let mask = 0;
+  if (Object.hasOwn(players, 1) && players[1] != null) mask |= 1;
+  if (Object.hasOwn(players, 2) && players[2] != null) mask |= 2;
+  if (Object.hasOwn(players, 3) && players[3] != null) mask |= 4;
+  if (Object.hasOwn(players, 4) && players[4] != null) mask |= 8;
+  if (Object.hasOwn(players, 5) && players[5] != null) mask |= 16;
+  return mask;
+}
+
+/** Zero-allocation readonly view of occupied seats, ascending. */
+export function occupiedSeatsReadonly(state: { players: Readonly<SeatMap<unknown>> }): readonly PlayerId[] {
+  return SEATS_BY_MASK[seatMaskOf(state.players)];
 }
 
 /**
@@ -59,13 +141,10 @@ export function visibilityFor<S extends SeatState>(
  * roster seats, and every other number is filtered out.
  */
 export function occupiedSeats(state: { players: Readonly<SeatMap<unknown>> }): PlayerId[] {
-  const seats: PlayerId[] = [];
-  const players = state.players;
-  for (let i = 0; i < PLAYER_IDS.length; i++) {
-    const seat = PLAYER_IDS[i];
-    if (Object.hasOwn(players, seat) && players[seat] != null) seats.push(seat);
-  }
-  return seats;
+  const mask = seatMaskOf(state.players);
+  if (mask === 3) return [1, 2];
+  if (mask === 31) return [1, 2, 3, 4, 5];
+  return SEATS_BY_MASK[mask].slice();
 }
 
 /** Validate external snapshots once, before publishing or stepping them. This
@@ -158,37 +237,69 @@ type ArmySeatRecord = ArmyMatch['seats'][number];
  * roster array and build their own index. First roster match wins, exactly
  * as the linear scan answered.
  */
-const seatIndexByRoster = new WeakMap<readonly ArmySeatRecord[], readonly (ArmySeatRecord | undefined)[]>();
+interface RosterIndex {
+  readonly bySeat: readonly (ArmySeatRecord | undefined)[];
+  readonly teams: Float64Array;
+}
 
-/** Build or fetch the roster's seat→entry index, first match winning. */
-function seatIndex(state: Teams): readonly (ArmySeatRecord | undefined)[] | undefined {
+const rosterIndexByRoster = new WeakMap<readonly ArmySeatRecord[], RosterIndex>();
+/** 1-slot MRU cache avoiding WeakMap hashing across steady-state ticks on one match. */
+let lastRosterSeats: readonly ArmySeatRecord[] | undefined;
+let lastRosterEntry: RosterIndex | undefined;
+
+/** Build or fetch the roster's seat→entry and seat→team index, first match winning. */
+function rosterIndex(state: Teams): RosterIndex | undefined {
   const seats = state.armies?.seats;
+  if (seats === undefined) return undefined;
+  if (seats === lastRosterSeats) return lastRosterEntry;
   if (!Array.isArray(seats)) return undefined;
-  let index = seatIndexByRoster.get(seats);
-  if (!index) {
-    const built: (ArmySeatRecord | undefined)[] = [];
-    for (const seat of seats) if (seat && built[seat.id] === undefined) built[seat.id] = seat;
-    index = built;
-    seatIndexByRoster.set(seats, built);
+  let entry = rosterIndexByRoster.get(seats);
+  if (entry === undefined) {
+    const bySeat: (ArmySeatRecord | undefined)[] = [];
+    let maxId = SEAT_MAX;
+    for (let i = 0, len = seats.length; i < len; i++) {
+      const seat = seats[i];
+      if (seat && bySeat[seat.id] === undefined) {
+        bySeat[seat.id] = seat;
+        if (seat.id > maxId) maxId = seat.id;
+      }
+    }
+    const teams = new Float64Array(maxId + 1);
+    teams.fill(NaN);
+    for (let id = 0; id < bySeat.length; id++) {
+      const rec = bySeat[id];
+      if (rec !== undefined && rec.team !== undefined) teams[id] = rec.team;
+    }
+    entry = { bySeat, teams };
+    rosterIndexByRoster.set(seats, entry);
   }
-  return index;
+  lastRosterSeats = seats;
+  lastRosterEntry = entry;
+  return entry;
 }
 
 /** Internal lookup on the validated, sorted roster. No closures, sets or
  * transient arrays in target, projectile or movement loops. */
 export function armySeat(state: Teams, id: PlayerId) {
-  return seatIndex(state)?.[id];
+  return rosterIndex(state)?.bySeat[id];
 }
 
 /** Combat/assistance, NOT command authority. Gaia equals only itself; callers
  * that permit hunting or neutral splash must not require an enemy seat. */
 export function sameSide(state: Teams, a: PlayerId | 0, b: PlayerId | 0): boolean {
   if (a === b) return true;
-  if (!state.armies || !a || !b) return false;
-  const index = seatIndex(state);
-  if (!index) return false;
-  const team = index[a]?.team;
-  return team !== undefined && team === index[b]?.team;
+  const armies = state.armies;
+  if (!armies || !a || !b) return false;
+  const seats = armies.seats;
+  let teams: Float64Array | undefined;
+  if (seats === lastRosterSeats && lastRosterEntry !== undefined) {
+    teams = lastRosterEntry.teams;
+  } else {
+    teams = rosterIndex(state)?.teams;
+  }
+  if (teams === undefined) return false;
+  const ta = teams[a];
+  return ta !== undefined && ta === teams[b];
 }
 
 export function hostileTarget(state: Teams, actor: PlayerId | 0, target: PlayerId | 0): boolean {
@@ -198,13 +309,16 @@ export function hostileTarget(state: Teams, actor: PlayerId | 0, target: PlayerI
 /** The team a seat plays on, or nothing when the match has no army marker. */
 export function teamOfSeat(state: Pick<GameState, 'armies' | 'players'>, seat: PlayerId): number | undefined {
   if (!hasSeat(state.players, seat)) return undefined;
-  return armySeat(state, seat)?.team;
+  return rosterIndex(state)?.bySeat[seat]?.team;
 }
 
 /** Whether two seats play on the same team of an army match. */
 export function seatsAllied(state: Pick<GameState, 'armies' | 'players'>, a: PlayerId, b: PlayerId): boolean {
-  const team = teamOfSeat(state, a);
-  return team !== undefined && team === teamOfSeat(state, b);
+  if (!hasSeat(state.players, a) || !hasSeat(state.players, b)) return false;
+  const teams = rosterIndex(state)?.teams;
+  if (teams === undefined) return false;
+  const ta = teams[a];
+  return ta !== undefined && ta === teams[b];
 }
 
 /**
@@ -213,7 +327,18 @@ export function seatsAllied(state: Pick<GameState, 'armies' | 'players'>, a: Pla
  * behaviour is untouched.
  */
 export function alliedSeats(state: Pick<GameState, 'players' | 'armies'>, player: PlayerId): PlayerId[] {
-  return occupiedSeats(state).filter(seat => seat !== player && seatsAllied(state, seat, player));
+  if (!state.armies || !hasSeat(state.players, player)) return [];
+  const teams = rosterIndex(state)?.teams;
+  if (teams === undefined) return [];
+  const team = teams[player];
+  if (team === undefined || Number.isNaN(team)) return [];
+  const seats = occupiedSeatsReadonly(state);
+  const out: PlayerId[] = [];
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i];
+    if (seat !== player && teams[seat] === team) out.push(seat);
+  }
+  return out;
 }
 
 /**
