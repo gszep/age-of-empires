@@ -1,5 +1,5 @@
 import {
-  BUILDING_RESTRICTION, DEFAULT_BUILDING_PREREQUISITES, GARRISON_CATEGORY, FALLBACK_RULES, LAND_RESTRICTION, TICK_SECONDS, TICKS_PER_SECOND,
+  BUILDING_RESTRICTION, DEFAULT_BUILDING_PREREQUISITES, DEFAULT_BULK_VOLLEY, GARRISON_CATEGORY, FALLBACK_RULES, LAND_RESTRICTION, TICK_SECONDS, TICKS_PER_SECOND,
   OPEN_WATER_TERRAINS, groundAllows, isAnimal, isBuilding, isUnit, restrictionOf, rowAdmitsWater,
   terrainAllows, NODE_OF_RESOURCE, isFishKind,
 } from './data';
@@ -2474,6 +2474,27 @@ function combatOf(state: GameState, entity: Entity, target?: Entity): {
         reloadSeconds: rules.attackReloadSeconds, releaseSeconds: rules.attackReleaseSeconds,
       };
   }
+  let volley = rules.volley;
+  if (!volley && state.rules.origin === 'fallback') {
+    const bulkDefaults = DEFAULT_BULK_VOLLEY[entity.kind];
+    if (bulkDefaults) {
+      volley = {
+        count: bulkDefaults.count,
+        intervalSeconds: bulkDefaults.intervalSeconds,
+        bulk: bulkDefaults.bulk,
+        spawnArea: bulkDefaults.spawnArea,
+        secondary: {
+          key: rules.projectileArt ?? 'mangonel-stone',
+          speed: rules.projectileSpeed ?? 3.5,
+          attacks: [],
+          blastRadius: 0,
+          blastAttackLevel: 3,
+          accuracyPercent: 100,
+          accuracyDispersion: 0,
+        },
+      };
+    }
+  }
   return {
     attacks: rules.infantryCrew ? rules.attacks.map(attack => attack.class === 11
       ? { ...attack, amount: attack.amount + infantryCrewCount(state, entity) * rules.infantryCrew!.buildingAttack }
@@ -2494,7 +2515,7 @@ function combatOf(state: GameState, entity: Entity, target?: Entity): {
     blastAttackLevel: rules.blastAttackLevel,
     accuracyPercent: rules.accuracyPercent,
     accuracyDispersion: rules.accuracyDispersion,
-    volley: rules.volley,
+    volley,
   };
 }
 
@@ -2562,6 +2583,10 @@ interface Shot {
   blastAttackLevel?: number;
   accuracyPercent?: number;
   accuracyDispersion?: number;
+  /** Optional launch-origin override for fanned/scattered simultaneous salvos (#467). */
+  origin?: Point;
+  /** Optional aim override for scattered bulk secondary projectiles (#467). */
+  aim?: Point;
 }
 
 /** Melee units close to contact; ranged ones stop at their weapon range. */
@@ -3705,6 +3730,7 @@ function queuedPlanWaiting(state: GameState, entity: Entity): boolean {
 
 /** AoE2 damage: bonus per shared armor class, then a minimum of 1. */
 export function computeDamage(attacks: AttackValue[], armors: AttackValue[]): number {
+  if (attacks.length === 0) return 0;
   let total = 0;
   for (const attack of attacks) {
     const armor = armors.find(a => a.class === attack.class);
@@ -5003,17 +5029,26 @@ function updateAttacker(
       }
       return;
     }
-    for (let shot = 0; shot < (rules.projectilesPerAttack ?? 1); shot++) {
-      releaseAttack(state, entity, target, combat.attacks, profile.projectileSpeed, profile.launchHeight, combat);
+    const primaryCount = rules.projectilesPerAttack ?? 1;
+    const primaryHalfSpan = primaryCount > 1 ? Math.min(0.42, Math.max(0.28, entity.radius * 0.76)) : 0;
+    const primaryAxes = primaryCount > 1 ? firingAxes(entity.position, target.position) : undefined;
+    const primaryStartIdx = state.projectiles.length;
+    for (let shot = 0; shot < primaryCount; shot++) {
+      const lateral = primaryAxes ? volleyLateralOffset(shot, primaryCount, primaryHalfSpan) : 0;
+      const origin = lateral !== 0
+        ? clampMapPoint(state, entity.position.x + primaryAxes!.nx * lateral, entity.position.y + primaryAxes!.ny * lateral)
+        : undefined;
+      releaseAttack(state, entity, target, combat.attacks, profile.projectileSpeed, profile.launchHeight,
+        origin ? { ...combat, origin } : combat);
     }
     if (combat.alternate) entity.charge = 0;
     if (combat.volley && combat.volley.count > 1) {
       const secondary = combat.volley.secondary;
-      const intervalTicks = Math.max(1, Math.round(combat.volley.intervalSeconds * TICKS_PER_SECOND));
-      entity.attackVolley = { targetId: target.id, remaining: combat.volley.count - 1,
-        nextTicks: intervalTicks, intervalTicks,
-        attacks: (secondary?.attacks ?? combat.attacks).map(a => ({ ...a })),
-        speed: secondary?.speed ?? profile.projectileSpeed!, launchHeight: profile.launchHeight ?? 0,
+      const secondaryCount = combat.volley.count - 1;
+      const secondaryAttacks = (secondary?.attacks ?? combat.attacks).map(a => ({ ...a }));
+      const secondarySpeed = secondary?.speed ?? profile.projectileSpeed!;
+      const secondaryLaunchHeight = profile.launchHeight ?? 0;
+      const secondaryShot: Shot = {
         art: secondary?.key ?? combat.art ?? rules.projectileArt,
         blastRadius: secondary?.blastRadius ?? combat.blastRadius,
         blastAttackLevel: secondary?.blastAttackLevel ?? combat.blastAttackLevel,
@@ -5022,11 +5057,55 @@ function updateAttacker(
         interceptRadius: secondary?.interceptRadius ?? combat.interceptRadius,
         ignoresArmor: secondary?.ignoresArmor ?? combat.ignoresArmor,
         piercing: secondary?.piercing ?? combat.piercing,
-        piercingRange: (secondary?.piercing || combat.piercing) ? combat.range : undefined };
-      if (combat.alternate && rules.alternateAttack?.bulk) {
-        const volley = entity.attackVolley;
-        for (let i = 0; i < volley.remaining; i++) releaseAttack(state, entity, target, volley.attacks, volley.speed, volley.launchHeight, volley);
+        piercingRange: (secondary?.piercing || combat.piercing) ? combat.range : undefined,
+      };
+      const isBulk = Boolean((combat.alternate && rules.alternateAttack?.bulk) || combat.volley.bulk);
+      if (isBulk) {
+        const spawnArea = combat.volley.spawnArea;
+        const primaryProj = state.projectiles[primaryStartIdx];
+        const primaryAim = primaryProj ? primaryProj.aim : target.position;
+        const areaWidth = spawnArea?.[0] ?? 0;
+        const areaLength = spawnArea?.[1] ?? 0;
+        const areaRandomness = spawnArea?.[2] ?? 0;
+        const scatterScale = areaRandomness > 0 ? Math.min(1, areaRandomness) : 0;
+        const axes = (areaWidth > 0 || areaLength > 0) ? firingAxes(entity.position, primaryAim) : undefined;
+        for (let i = 0; i < secondaryCount; i++) {
+          if (axes && scatterScale > 0) {
+            const sector = (Math.PI * 2) / secondaryCount;
+            const angle = (i + random01(state)) * sector;
+            const radial = 0.25 + 0.75 * Math.sqrt(random01(state));
+            const across = Math.cos(angle) * radial * (areaWidth * 0.5) * scatterScale;
+            const along = Math.sin(angle) * radial * (areaLength * 0.5) * scatterScale;
+            const scatteredAim = clampMapPoint(
+              state,
+              primaryAim.x + axes.nx * across + axes.ux * along,
+              primaryAim.y + axes.ny * across + axes.uy * along,
+            );
+            const originAcross = Math.max(-0.25, Math.min(0.25, across * 0.28));
+            const originAlong = Math.max(-0.12, Math.min(0.12, along * 0.12));
+            const scatteredOrigin = clampMapPoint(
+              state,
+              entity.position.x + axes.nx * originAcross + axes.ux * originAlong,
+              entity.position.y + axes.ny * originAcross + axes.uy * originAlong,
+            );
+            releaseAttack(state, entity, target, secondaryAttacks, secondarySpeed, secondaryLaunchHeight, {
+              ...secondaryShot,
+              origin: scatteredOrigin,
+              aim: scatteredAim,
+            });
+          } else {
+            releaseAttack(state, entity, target, secondaryAttacks, secondarySpeed, secondaryLaunchHeight, secondaryShot);
+          }
+        }
         entity.attackVolley = undefined;
+      } else {
+        const intervalTicks = Math.max(1, Math.round(combat.volley.intervalSeconds * TICKS_PER_SECOND));
+        entity.attackVolley = {
+          targetId: target.id, remaining: secondaryCount,
+          nextTicks: intervalTicks, intervalTicks,
+          attacks: secondaryAttacks, speed: secondarySpeed, launchHeight: secondaryLaunchHeight,
+          ...secondaryShot,
+        };
       }
     }
     const charge = fireChargeOf(state, entity);
@@ -5593,6 +5672,40 @@ function velocityOf(state: GameState, entity: Entity): Point {
   return { x: dx / gap * speed, y: dy / gap * speed };
 }
 
+/** Clamp a tile-space coordinate inside the map bounds so spread shots stay valid. */
+function clampMapPoint(state: GameState, x: number, y: number): Point {
+  return {
+    x: state.width > 0 ? Math.max(0, Math.min(state.width - 1e-3, x)) : x,
+    y: state.height > 0 ? Math.max(0, Math.min(state.height - 1e-3, y)) : y,
+  };
+}
+
+/**
+ * Symmetric lateral origin offset (in tiles, perpendicular to firing axis)
+ * for projectile `shotIndex` in a same-tick multi-projectile salvo of size
+ * `total`. Index 0 stays at exact center (`0`), while subsequent shots fan
+ * symmetrically (`+1, -1, +2, -2, ...`) across `[-halfSpan, +halfSpan]`.
+ */
+function volleyLateralOffset(shotIndex: number, total: number, halfSpan: number): number {
+  if (shotIndex <= 0 || total <= 1 || !(halfSpan > 0)) return 0;
+  const pair = (shotIndex + 1) >> 1;
+  const maxPair = Math.max(1, total >> 1);
+  const sign = (shotIndex & 1) === 1 ? 1 : -1;
+  return sign * (pair / maxPair) * halfSpan;
+}
+
+/** Unit forward (`ux, uy`) and perpendicular (`nx, ny`) frame from `from` to `to`. */
+function firingAxes(from: Point, to: Point): { ux: number; uy: number; nx: number; ny: number } {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len > 1e-6) {
+    const ux = dx / len, uy = dy / len;
+    return { ux, uy, nx: -uy, ny: ux };
+  }
+  return { ux: 1, uy: 0, nx: 0, ny: 1 };
+}
+
 function releaseAttack(
   state: GameState, shooter: Entity, target: Entity,
   attacks: AttackValue[], projectileSpeed: number | undefined, launchHeight = 0,
@@ -5605,37 +5718,43 @@ function releaseAttack(
     return;
   }
   if (shooter.owner !== 0) seatValue(state.players, shooter.owner);
-  // A shot is aimed once and then flies. Without Ballistics it goes to where
-  // the target stands at the moment of release, which is why a unit that keeps
-  // walking is missed; with it, to where the target will be.
-  const leads = shooterLeadsTarget(state, shooter);
-  const aim = leads
-    ? leadPoint(state, shooter, target, projectileSpeed)
-    : { ...target.position };
-  // ...and whether it was aimed true at all is the DAT's own accuracy, read
-  // through the owner's research because Thumb Ring is exactly a change to
-  // it. A miss lands the shooter's own dispersion away, in a random direction.
-  const accuracy = shot.accuracyPercent ?? 100;
-  if (accuracy < 100 && random01(state) * 100 >= accuracy) {
-    const angle = random01(state) * Math.PI * 2;
-    const scatter = shot.accuracyDispersion ?? MISS_TILES;
-    aim.x += Math.cos(angle) * scatter;
-    aim.y += Math.sin(angle) * scatter;
-  }
-  if (shot.piercing && shot.piercingRange) {
-    const dx = aim.x - shooter.position.x;
-    const dy = aim.y - shooter.position.y;
-    const length = Math.hypot(dx, dy);
-    if (length > 1e-6) {
-      aim.x = shooter.position.x + dx / length * shot.piercingRange;
-      aim.y = shooter.position.y + dy / length * shot.piercingRange;
+  const origin = shot.origin ? { ...shot.origin } : { ...shooter.position };
+  let aim: Point;
+  if (shot.aim) {
+    aim = { ...shot.aim };
+  } else {
+    // A shot is aimed once and then flies. Without Ballistics it goes to where
+    // the target stands at the moment of release, which is why a unit that keeps
+    // walking is missed; with it, to where the target will be.
+    const leads = shooterLeadsTarget(state, shooter);
+    aim = leads
+      ? leadPoint(state, shooter, target, projectileSpeed)
+      : { ...target.position };
+    // ...and whether it was aimed true at all is the DAT's own accuracy, read
+    // through the owner's research because Thumb Ring is exactly a change to
+    // it. A miss lands the shooter's own dispersion away, in a random direction.
+    const accuracy = shot.accuracyPercent ?? 100;
+    if (accuracy < 100 && random01(state) * 100 >= accuracy) {
+      const angle = random01(state) * Math.PI * 2;
+      const scatter = shot.accuracyDispersion ?? MISS_TILES;
+      aim.x += Math.cos(angle) * scatter;
+      aim.y += Math.sin(angle) * scatter;
+    }
+    if (shot.piercing && shot.piercingRange) {
+      const dx = aim.x - shooter.position.x;
+      const dy = aim.y - shooter.position.y;
+      const length = Math.hypot(dx, dy);
+      if (length > 1e-6) {
+        aim.x = shooter.position.x + dx / length * shot.piercingRange;
+        aim.y = shooter.position.y + dy / length * shot.piercingRange;
+      }
     }
   }
   state.projectiles.push({
     id: state.nextId++,
     owner: shooter.owner,
-    position: { ...shooter.position },
-    origin: { ...shooter.position },
+    position: { ...origin },
+    origin,
     targetId: target.id,
     shooterId: shooter.id,
     art: shot?.art ?? (isUnit(shooter.kind) ? (shooter.unpacked ? unitRulesForEntity(state, shooter).unpacked?.projectileArt
@@ -6271,21 +6390,34 @@ function updateTower(state: GameState, entity: Entity): void {
   entity.attackWindup -= 1;
   if (entity.attackWindup <= 0) {
     const volley = buildingRulesForEntity(state, entity).garrison?.volley;
+    const totalShots = volley ? volleyArrows(state, entity) : 1;
+    const halfSpan = totalShots > 1 ? (entity.radius >= 1.5 ? 0.44 : 0.34) : 0;
+    const axes = totalShots > 1 ? firingAxes(entity.position, target.position) : undefined;
+    const shotOrigin = (shotIndex: number): Point | undefined => {
+      if (!axes || shotIndex <= 0) return undefined;
+      const lateral = volleyLateralOffset(shotIndex, totalShots, halfSpan);
+      return lateral !== 0
+        ? clampMapPoint(state, entity.position.x + axes.nx * lateral, entity.position.y + axes.ny * lateral)
+        : undefined;
+    };
+    let shotIndex = 0;
     // The building's own arrow first, where it has one...
     if (!volley || volley.ownProjectile) {
       releaseAttack(state, entity, target, attack.attacks, attack.projectileSpeed, attack.launchHeight,
         { accuracyPercent: attack.accuracyPercent, art: attack.projectileArt,
           blastRadius: attack.blastRadius, blastAttackLevel: attack.blastAttackLevel });
+      shotIndex++;
     }
     // ...then the rest of the volley (issue #75): the DAT's base arrows and
     // those the garrison adds, each the secondary projectile's own shot at
     // the same target. A town center's are all of this kind.
     if (volley) {
-      const extra = volleyArrows(state, entity) - (volley.ownProjectile ? 1 : 0);
-      for (let arrow = 0; arrow < extra; arrow++) {
+      const extra = totalShots - shotIndex;
+      for (let arrow = 0; arrow < extra; arrow++, shotIndex++) {
+        const origin = shotOrigin(shotIndex);
         releaseAttack(state, entity, target, volley.arrowAttacks ?? attack.attacks,
           volley.arrowSpeed ?? attack.projectileSpeed, attack.launchHeight,
-          { accuracyPercent: attack.accuracyPercent, art: volley.arrowArt });
+          { accuracyPercent: attack.accuracyPercent, art: volley.arrowArt, ...(origin ? { origin } : {}) });
       }
     }
     entity.attackWindup = undefined;

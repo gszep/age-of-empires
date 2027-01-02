@@ -155,17 +155,24 @@ describe.skipIf(!rules?.civilizations?.celts)('owned Celts gameplay', () => {
       const shooter = unit(s, kind, owner, x, 40), target = home(s, 'house', owner === 1 ? 2 : 1, x + 5.5, 40.5);
       target.hp = target.maxHp = 10000; order(s, shooter, target); shooters.push(shooter);
     }
-    const shots = volleys(s, shooters, 400);
+    const shots: number[][] = shooters.map(() => []);
+    for (let i = 0; i < 400; i++) {
+      const first = s.nextId; stepGame(s);
+      shooters.forEach((e, j) => {
+        for (const p of s.projectiles) if (p.id >= first && p.shooterId === e.id) shots[j].push(s.tick);
+      });
+    }
     shots.forEach((times, i) => {
-      // Mangonel's DAT volley has six shots, secondary spacing 1/6 second.
-      // Separate intra-volley spacing from attack reload instead of mistaking
-      // each small stone for a new attack.
+      // Mangonel's DAT volley releases all six stones simultaneously (`break_off_combat & 16`,
+      // `projectile_spawning_area = (1, 1, 99)`). Verify intra-volley simultaneity and
+      // the Celts 20% faster reload clock (96 vs 120 ticks).
+      expect(times.length % count).toBe(0);
       const attacks = times.filter((_, j) => j % count === 0);
       expect(attacks.length).toBeGreaterThanOrEqual(3);
       const interval = Math.round(reload * (i === 0 ? .8 : 1) * TICKS_PER_SECOND);
       expect(attacks.slice(1).map((t, j) => t - attacks[j])).toEqual(Array(attacks.length - 1).fill(interval));
       if (count > 1) for (let j = 1; j < times.length; j++) {
-        if (j % count !== 0) expect(times[j] - times[j - 1]).toBe(Math.round(TICKS_PER_SECOND / 6));
+        if (j % count !== 0) expect(times[j]).toBe(times[j - 1]);
       }
     });
     expect(shots[0].length).toBeGreaterThan(shots[1].length); continuation(s, 100);
