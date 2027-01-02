@@ -1,12 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { callTransport, discoverHouseholdClient, OpenCodeError, type HouseholdService, type OpenCodeModelRef, type VerifyLocation } from '../headless/opencode-client';
-import { VerificationError, type LiveStrategy } from './live-controller';
+import { VerificationError, type LiveControllerOptions, type LiveStrategy } from './live-controller';
 import { LiveAiMindStore } from './live-mind';
-import { opencodeLiveFactory, validateModel } from './opencode-live';
+import { opencodeLiveFactory, validateModel, type OpenCodeLiveOptions } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
 import type { SharedLiveOptions, SharedLiveSeatOptions } from './server';
 import type { AuthorizedModelSeat } from './lobby-live';
 import type { Strategy } from '../headless/runner';
+import { PLAYER_IDS, type PlayerId } from '../sim/types';
 
 export class LiveHostError extends VerificationError {
   readonly exitCode = 78;
@@ -14,19 +15,25 @@ export class LiveHostError extends VerificationError {
 }
 
 const singleOptions = ['MATCH_LIVE_MODEL', 'MATCH_LIVE_AUTHORIZE', 'MATCH_LIVE_LIMIT',
-  'MATCH_LIVE_INTERVAL_MS', 'MATCH_LIVE_TIMEOUT_MS', 'MATCH_LIVE_STRATEGY', 'MATCH_LIVE_MIND'];
-const dualOptions = ['MATCH_LIVE_AGENTS', 'MATCH_LIVE_MODEL_1', 'MATCH_LIVE_MODEL_2', 'MATCH_LIVE_AUTHORIZE',
-  'MATCH_LIVE_LIMIT', 'MATCH_LIVE_INTERVAL_MS', 'MATCH_LIVE_TIMEOUT_MS', 'MATCH_LIVE_STRATEGY',
-  'MATCH_LIVE_STRATEGY_1', 'MATCH_LIVE_STRATEGY_2', 'MATCH_LIVE_MIND'];
+  'MATCH_LIVE_INTERVAL_MS', 'MATCH_LIVE_TIMEOUT_MS', 'MATCH_LIVE_STRATEGY', 'MATCH_LIVE_MIND',
+  'MATCH_LIVE_SKILL_LIBRARY'];
+const multiOptions = [
+  'MATCH_LIVE_AGENTS',
+  'MATCH_LIVE_MODEL_1', 'MATCH_LIVE_MODEL_2', 'MATCH_LIVE_MODEL_3', 'MATCH_LIVE_MODEL_4', 'MATCH_LIVE_MODEL_5',
+  'MATCH_LIVE_STRATEGY_1', 'MATCH_LIVE_STRATEGY_2', 'MATCH_LIVE_STRATEGY_3', 'MATCH_LIVE_STRATEGY_4', 'MATCH_LIVE_STRATEGY_5',
+  'MATCH_LIVE_AUTHORIZE', 'MATCH_LIVE_LIMIT', 'MATCH_LIVE_INTERVAL_MS', 'MATCH_LIVE_TIMEOUT_MS',
+  'MATCH_LIVE_STRATEGY', 'MATCH_LIVE_MIND', 'MATCH_LIVE_SKILL_LIBRARY',
+];
 const modelPattern = /^([a-z0-9-]+)\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:#([a-zA-Z0-9][a-zA-Z0-9._-]*))?$/;
 
-export type LiveSeatStrategyKind = 'grove' | 'direct';
+export type LiveSeatStrategyKind = 'grove' | 'direct' | 'skills';
 export interface ParsedLiveSeat {
   strategy: LiveSeatStrategyKind;
   model: OpenCodeModelRef;
 }
 export interface ParsedSingleLiveHost extends ParsedLiveSeat {
   liveMind?: boolean;
+  skillLibraryPath?: string;
   lifetimeRequestCap: number;
   decisionIntervalMs?: number;
   timeoutMs?: number;
@@ -34,10 +41,32 @@ export interface ParsedSingleLiveHost extends ParsedLiveSeat {
 export interface ParsedDualLiveHost {
   agents: 2;
   liveMind?: boolean;
+  skillLibraryPath?: string;
   seats: { 1: ParsedLiveSeat; 2: ParsedLiveSeat };
   lifetimeRequestCap: number;
   decisionIntervalMs?: number;
   timeoutMs?: number;
+}
+export interface ParsedMultiLiveHost {
+  agents: number;
+  liveMind?: boolean;
+  skillLibraryPath?: string;
+  seats: Partial<Record<PlayerId, ParsedLiveSeat>>;
+  lifetimeRequestCap: number;
+  decisionIntervalMs?: number;
+  timeoutMs?: number;
+}
+
+export interface SkillStrategyFactoryOptions extends OpenCodeLiveOptions {
+  player: PlayerId;
+  skillLibraryPath?: string;
+}
+
+export type SkillStrategyFactory = (options: SkillStrategyFactoryOptions) => Promise<LiveControllerOptions>;
+
+export interface LiveHostExtraOptions {
+  /** Optional pluggable factory for `'skills'` strategy seats (#457). */
+  skillStrategyFactory?: SkillStrategyFactory;
 }
 
 function parseModelRef(raw: string | undefined, varName: string): OpenCodeModelRef {
@@ -49,16 +78,28 @@ function parseModelRef(raw: string | undefined, varName: string): OpenCodeModelR
 
 function parseStrategyKind(raw: string | undefined, varName = 'MATCH_LIVE_STRATEGY'): LiveSeatStrategyKind {
   const strategy = raw ?? 'grove';
-  if (strategy !== 'grove' && strategy !== 'direct') throw new LiveHostError(`Set ${varName} to grove or direct`);
+  if (strategy !== 'grove' && strategy !== 'direct' && strategy !== 'skills') {
+    throw new LiveHostError(`Set ${varName} to grove, direct or skills`);
+  }
   return strategy;
 }
 
-export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | ParsedDualLiveHost | undefined {
+function parseSkillLibraryPath(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new LiveHostError('Set MATCH_LIVE_SKILL_LIBRARY to a valid non-empty file path');
+  }
+  return trimmed;
+}
+
+export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | ParsedDualLiveHost | ParsedMultiLiveHost | undefined {
   const keys = Object.keys(env).filter(key => key.startsWith('MATCH_LIVE'));
   if (!keys.length) return undefined;
   if (env.MATCH_LIVE_MIND !== undefined && env.MATCH_LIVE_MIND !== '0' && env.MATCH_LIVE_MIND !== '1') {
     throw new LiveHostError('Set MATCH_LIVE_MIND to 1 or 0');
   }
+  const skillLibraryPath = parseSkillLibraryPath(env.MATCH_LIVE_SKILL_LIBRARY);
   const integer = (key: string, min: number, max: number) => {
     const raw = env[key] ?? '';
     if (!/^[1-9]\d*$/.test(raw) || Number(raw) < min || Number(raw) > max) {
@@ -66,28 +107,71 @@ export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | Pa
     }
     return Number(raw);
   };
-  const dualRequested = keys.some(key =>
-    key === 'MATCH_LIVE_AGENTS' || key === 'MATCH_LIVE_MODEL_1' || key === 'MATCH_LIVE_MODEL_2'
-    || key === 'MATCH_LIVE_STRATEGY_1' || key === 'MATCH_LIVE_STRATEGY_2');
-  if (dualRequested) {
+  const perSeatRequested = keys.some(key =>
+    key === 'MATCH_LIVE_AGENTS'
+    || /^MATCH_LIVE_MODEL_[1-5]$/.test(key)
+    || /^MATCH_LIVE_STRATEGY_[1-5]$/.test(key));
+  if (perSeatRequested) {
     if ('MATCH_LIVE_MODEL' in env) {
-      throw new LiveHostError('Use MATCH_LIVE_MODEL_1 and MATCH_LIVE_MODEL_2 when MATCH_LIVE_AGENTS=2');
+      throw new LiveHostError('Use MATCH_LIVE_MODEL_1..5 instead of MATCH_LIVE_MODEL for multi-seat mode');
     }
-    if (keys.some(key => !dualOptions.includes(key))) throw new LiveHostError('Unknown MATCH_LIVE option');
-    if (env.MATCH_LIVE_AGENTS !== '2') throw new LiveHostError('Set MATCH_LIVE_AGENTS=2 for dual-agent spectator mode');
-    const model1 = parseModelRef(env.MATCH_LIVE_MODEL_1, 'MATCH_LIVE_MODEL_1');
-    const model2 = parseModelRef(env.MATCH_LIVE_MODEL_2, 'MATCH_LIVE_MODEL_2');
-    if (env.MATCH_LIVE_AUTHORIZE !== '1') throw new LiveHostError('Live agents require MATCH_LIVE_AUTHORIZE=1');
+    if (keys.some(key => !multiOptions.includes(key))) throw new LiveHostError('Unknown MATCH_LIVE option');
+    const hasHighSeat = keys.some(key => /^MATCH_LIVE_(?:MODEL|STRATEGY)_[3-5]$/.test(key));
+    const configuredSeats = PLAYER_IDS.filter(seat => `MATCH_LIVE_MODEL_${seat}` in env);
+    const strategyOnlySeat = PLAYER_IDS.find(seat =>
+      `MATCH_LIVE_STRATEGY_${seat}` in env && !(`MATCH_LIVE_MODEL_${seat}` in env));
+    if (strategyOnlySeat !== undefined) {
+      throw new LiveHostError(`Set MATCH_LIVE_MODEL_${strategyOnlySeat} alongside MATCH_LIVE_STRATEGY_${strategyOnlySeat}`);
+    }
+    // Preserve exact dual-agent spectator validation when MATCH_LIVE_AGENTS=2 or only seats 1..2 with MATCH_LIVE_AGENTS.
+    if (!hasHighSeat && ('MATCH_LIVE_AGENTS' in env)) {
+      if (env.MATCH_LIVE_AGENTS !== '2') throw new LiveHostError('Set MATCH_LIVE_AGENTS=2 for dual-agent spectator mode');
+      const model1 = parseModelRef(env.MATCH_LIVE_MODEL_1, 'MATCH_LIVE_MODEL_1');
+      const model2 = parseModelRef(env.MATCH_LIVE_MODEL_2, 'MATCH_LIVE_MODEL_2');
+      if (env.MATCH_LIVE_AUTHORIZE !== '1') throw new LiveHostError('Live agents require MATCH_LIVE_AUTHORIZE=1');
+      const baseStrategy = 'MATCH_LIVE_STRATEGY' in env ? parseStrategyKind(env.MATCH_LIVE_STRATEGY) : undefined;
+      const strategy1 = 'MATCH_LIVE_STRATEGY_1' in env
+        ? parseStrategyKind(env.MATCH_LIVE_STRATEGY_1, 'MATCH_LIVE_STRATEGY_1')
+        : (baseStrategy ?? 'grove');
+      const strategy2 = 'MATCH_LIVE_STRATEGY_2' in env
+        ? parseStrategyKind(env.MATCH_LIVE_STRATEGY_2, 'MATCH_LIVE_STRATEGY_2')
+        : (baseStrategy ?? 'grove');
+      return {
+        agents: 2,
+        ...('MATCH_LIVE_MIND' in env ? { liveMind: env.MATCH_LIVE_MIND === '1' } : {}),
+        ...(skillLibraryPath !== undefined ? { skillLibraryPath } : {}),
+        seats: { 1: { strategy: strategy1, model: model1 }, 2: { strategy: strategy2, model: model2 } },
+        lifetimeRequestCap: integer('MATCH_LIVE_LIMIT', 1, 4096),
+        decisionIntervalMs: 'MATCH_LIVE_INTERVAL_MS' in env ? integer('MATCH_LIVE_INTERVAL_MS', 100, 60_000) : undefined,
+        timeoutMs: 'MATCH_LIVE_TIMEOUT_MS' in env ? integer('MATCH_LIVE_TIMEOUT_MS', 1, 300_000) : undefined,
+      };
+    }
+    if (!configuredSeats.length) {
+      throw new LiveHostError('Set at least one MATCH_LIVE_MODEL_1..5 for multi-seat live mode');
+    }
+    if ('MATCH_LIVE_AGENTS' in env) {
+      const requestedAgents = integer('MATCH_LIVE_AGENTS', 2, 5);
+      if (requestedAgents !== configuredSeats.length) {
+        throw new LiveHostError(`MATCH_LIVE_AGENTS=${requestedAgents} requires exactly ${requestedAgents} MATCH_LIVE_MODEL_1..5 entries`);
+      }
+    }
     const baseStrategy = 'MATCH_LIVE_STRATEGY' in env ? parseStrategyKind(env.MATCH_LIVE_STRATEGY) : undefined;
-    const strategy1 = 'MATCH_LIVE_STRATEGY_1' in env
-      ? parseStrategyKind(env.MATCH_LIVE_STRATEGY_1, 'MATCH_LIVE_STRATEGY_1')
-      : (baseStrategy ?? 'grove');
-    const strategy2 = 'MATCH_LIVE_STRATEGY_2' in env
-      ? parseStrategyKind(env.MATCH_LIVE_STRATEGY_2, 'MATCH_LIVE_STRATEGY_2')
-      : (baseStrategy ?? 'grove');
+    const seats: Partial<Record<PlayerId, ParsedLiveSeat>> = {};
+    for (const seat of configuredSeats) {
+      const modelVar = `MATCH_LIVE_MODEL_${seat}`;
+      const strategyVar = `MATCH_LIVE_STRATEGY_${seat}`;
+      const model = parseModelRef(env[modelVar], modelVar);
+      const strategy = strategyVar in env
+        ? parseStrategyKind(env[strategyVar], strategyVar)
+        : (baseStrategy ?? 'grove');
+      seats[seat] = { strategy, model };
+    }
+    if (env.MATCH_LIVE_AUTHORIZE !== '1') throw new LiveHostError('Live agents require MATCH_LIVE_AUTHORIZE=1');
     return {
-      agents: 2,
-      seats: { 1: { strategy: strategy1, model: model1 }, 2: { strategy: strategy2, model: model2 } },
+      agents: configuredSeats.length,
+      ...('MATCH_LIVE_MIND' in env ? { liveMind: env.MATCH_LIVE_MIND === '1' } : {}),
+      ...(skillLibraryPath !== undefined ? { skillLibraryPath } : {}),
+      seats,
       lifetimeRequestCap: integer('MATCH_LIVE_LIMIT', 1, 4096),
       decisionIntervalMs: 'MATCH_LIVE_INTERVAL_MS' in env ? integer('MATCH_LIVE_INTERVAL_MS', 100, 60_000) : undefined,
       timeoutMs: 'MATCH_LIVE_TIMEOUT_MS' in env ? integer('MATCH_LIVE_TIMEOUT_MS', 1, 300_000) : undefined,
@@ -100,6 +184,7 @@ export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | Pa
   return {
     strategy,
     liveMind: env.MATCH_LIVE_MIND === '1',
+    ...(skillLibraryPath !== undefined ? { skillLibraryPath } : {}),
     model,
     lifetimeRequestCap: integer('MATCH_LIVE_LIMIT', 1, 4096),
     decisionIntervalMs: 'MATCH_LIVE_INTERVAL_MS' in env ? integer('MATCH_LIVE_INTERVAL_MS', 100, 60_000) : undefined,
@@ -241,15 +326,25 @@ async function admitRoute(env: NodeJS.ProcessEnv, config: ParsedSingleLiveHost, 
   return { service, client, checkRoute, reverify: (signal: AbortSignal) => reverify(service, signal) };
 }
 
-export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover = discoverHouseholdClient): Promise<SharedLiveOptions | undefined> {
+export async function liveHostOptions(
+  env: NodeJS.ProcessEnv,
+  discover: Discover = discoverHouseholdClient,
+  extra?: LiveHostExtraOptions,
+): Promise<SharedLiveOptions | undefined> {
   const config = parseLiveHost(env);
   if (!config) return undefined;
-  const seatConfigs: [1 | 2, ParsedLiveSeat][] = 'agents' in config
-    ? [[1, config.seats[1]], [2, config.seats[2]]]
+  const seatConfigs: [PlayerId, ParsedLiveSeat][] = 'agents' in config
+    ? (() => {
+      const seatsMap: Partial<Record<PlayerId, ParsedLiveSeat>> = config.seats;
+      return PLAYER_IDS.flatMap(seat => seatsMap[seat] ? [[seat, seatsMap[seat]!] as [PlayerId, ParsedLiveSeat]] : []);
+    })()
     : [[2, config]];
   for (const [, seatConfig] of seatConfigs) {
     if (!providers.has(seatConfig.model.providerID)) {
       throw new LiveHostError('Live provider must be openai, anthropic or google-ai-plan');
+    }
+    if (seatConfig.strategy === 'skills' && !extra?.skillStrategyFactory) {
+      throw new LiveHostError('Skill strategy requires a skillStrategyFactory on this host');
     }
   }
   if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
@@ -285,32 +380,50 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
   }), 'Cannot reach the running OpenCode service or list its connections');
   const { client } = service;
 
-  const admitSeat = async (player: 1 | 2, seatConfig: ParsedLiveSeat, modelVar: string, enableMind: boolean): Promise<SharedLiveSeatOptions> => {
+  const admitSeat = async (
+    player: PlayerId,
+    seatConfig: ParsedLiveSeat,
+    modelVar: string,
+    enableMindHttp: boolean,
+    attachInternalMind: boolean,
+  ): Promise<SharedLiveSeatOptions> => {
     const { providerID, id } = seatConfig.model;
     await checkRouteFor(seatConfig.model, service, undefined, true);
     const grove = seatConfig.strategy === 'grove';
-    const createLiveSeat = grove ? groveLiveFactory : opencodeLiveFactory;
+    const skills = seatConfig.strategy === 'skills';
     let requestsUsed = 0;
-    const mind = enableMind ? new LiveAiMindStore({
-      strategy: grove ? 'grove' : 'direct',
+    const mind = (enableMindHttp || attachInternalMind) ? new LiveAiMindStore({
+      seat: player,
+      strategy: seatConfig.strategy,
       providerID,
       modelID: id,
       requestLimit: config.lifetimeRequestCap,
       requestsUsed: () => requestsUsed,
     }) : undefined;
-    const controller = await verify(admissionSignal => createLiveSeat({
-      player,
-      model: seatConfig.model,
-      lifetimeRequestCap: config.lifetimeRequestCap,
-      decisionIntervalMs: config.decisionIntervalMs,
-      timeoutMs: config.timeoutMs,
-      client,
-      authorize: true,
-      admissionSignal,
-      reverify: signal => reverifyFor(seatConfig.model, service, signal),
-      onRequest(used) { requestsUsed = used; },
-      mind,
-    }), `Cannot verify one enabled chat model in the OpenCode catalogue; check service and ${modelVar}`, undefined, true);
+    const controller = await verify(admissionSignal => {
+      const baseOpts: OpenCodeLiveOptions = {
+        player,
+        seat: player,
+        model: seatConfig.model,
+        lifetimeRequestCap: config.lifetimeRequestCap,
+        decisionIntervalMs: config.decisionIntervalMs,
+        timeoutMs: config.timeoutMs,
+        client,
+        authorize: true,
+        admissionSignal,
+        reverify: signal => reverifyFor(seatConfig.model, service, signal),
+        onRequest(used) { requestsUsed = used; },
+        mind,
+      };
+      if (skills) {
+        return extra!.skillStrategyFactory!({
+          ...baseOpts,
+          player,
+          ...(config.skillLibraryPath !== undefined ? { skillLibraryPath: config.skillLibraryPath } : {}),
+        });
+      }
+      return grove ? groveLiveFactory(baseOpts) : opencodeLiveFactory(baseOpts);
+    }, `Cannot verify one enabled chat model in the OpenCode catalogue; check service and ${modelVar}`, undefined, true);
     return {
       ...controller,
       commandSeat: player,
@@ -337,7 +450,7 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
             if (strategy?.backgroundReviews) await Promise.all([stopped, strategy.drain()]);
             else await stopped;
           },
-          // The wrapper is async; Grove routines must not wait for a background
+          // The wrapper is async; Grove/Skills routines must not wait for a background
           // review between decisions. Retirement above still owns its raw drain.
           async drain() { if (!strategy?.backgroundReviews) await strategy?.drain?.(); },
         };
@@ -345,25 +458,36 @@ export async function liveHostOptions(env: NodeJS.ProcessEnv, discover: Discover
       seat: {
         providerID,
         modelID: id,
+        strategy: seatConfig.strategy,
         requestLimit: config.lifetimeRequestCap,
         requestsUsed: () => requestsUsed,
-        ...(grove ? { civilization: 'britons' } : {}),
+        ...(mind ? { activeSkills: () => mind.currentActiveSkillNames() } : {}),
+        ...(grove ? { civilization: 'britons', civilizations: ['britons', 'incas', 'inca'] } : {}),
       },
-      ...(mind ? { mind, liveMind: true } : {}),
+      ...(mind ? { mind, ...(enableMindHttp ? { liveMind: true } : {}) } : {}),
     };
   };
 
   if (!('agents' in config)) {
-    const admitted = await admitSeat(2, config, 'MATCH_LIVE_MODEL', Boolean(config.liveMind));
+    const admitted = await admitSeat(2, config, 'MATCH_LIVE_MODEL', Boolean(config.liveMind), config.strategy === 'skills');
     const { commandSeat: _commandSeat, ...legacy } = admitted;
     return legacy;
   }
 
-  const seat1 = await admitSeat(1, config.seats[1], 'MATCH_LIVE_MODEL_1', false);
-  const seat2 = await admitSeat(2, config.seats[2], 'MATCH_LIVE_MODEL_2', Boolean(config.liveMind));
+  const admittedSeats: Partial<Record<PlayerId, SharedLiveSeatOptions>> = {};
+  const hasCoopSeat = seatConfigs.some(([seat]) => seat >= 3);
+  for (const [seat, seatConfig] of seatConfigs) {
+    // Enable HTTP AI Mind endpoints on every configured seat when MATCH_LIVE_MIND=1
+    // (preserving legacy dual-agent behavior when MATCH_LIVE_MIND is omitted).
+    const enableMindHttp = Boolean(config.liveMind);
+    const attachInternalMind = hasCoopSeat || seatConfig.strategy === 'skills';
+    admittedSeats[seat] = await admitSeat(seat, seatConfig, `MATCH_LIVE_MODEL_${seat}`, enableMindHttp, attachInternalMind);
+  }
+  const primarySeat = admittedSeats[2] ? 2 : seatConfigs[0][0];
+  const primary = admittedSeats[primarySeat]!;
   return {
-    ...seat2,
-    seats: { 1: seat1, 2: seat2 },
+    ...primary,
+    seats: admittedSeats,
   };
 }
 

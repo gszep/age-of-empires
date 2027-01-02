@@ -12,6 +12,8 @@ import { completeWonder, WONDER_VICTORY_TICKS } from '../sim/wonder';
 import { siphonsReplayRules } from '../headless/siphons-replay.fixture';
 import { trebuchetReplayRules } from '../headless/trebuchet-replay.fixture';
 import { playerFor } from '../sim/army-teams';
+import { validateCommandForState } from '../protocol/validate';
+import { observe } from '../sim/observe';
 
 function follow(host: SharedMatch, ...clients: GameState[]): void {
   const message = JSON.parse(JSON.stringify(host.advance())) as ReturnType<SharedMatch['advance']>;
@@ -346,5 +348,74 @@ describe('one household match', () => {
     match.restartCampaign(ARABIA_COOP_3V2_ACCOUNT, 'moderate', 325, 300);
     expect(match.state.populationLimit).toBe(300);
     expect(match.setup).toMatchObject({ map: 'arabia', seed: 325, populationLimit: 300 });
+  });
+
+  it('drives multi-seat LiveControllers on seats 3 and 5 in a 3v2 match while keeping built-in AI only on non-LLM seat 4 (#457)', async () => {
+    let match!: SharedMatch;
+    const c3 = new LiveController({
+      commandSeat: 3,
+      decisionIntervalMs: 100,
+      validateCommand: c => c.player === 3 && validateCommandForState(match.state, c),
+      createStrategy: () => ({
+        decide: input => {
+          const tc = input.observation.entities.find(e => e.owner === 3 && e.kind === 'town-center');
+          return tc ? [{ kind: 'train', player: 3, buildingId: tc.id, unit: 'villager' }] : [];
+        },
+      }),
+    });
+    const c5 = new LiveController({
+      commandSeat: 5,
+      decisionIntervalMs: 100,
+      validateCommand: c => c.player === 5 && validateCommandForState(match.state, c),
+      createStrategy: () => ({
+        decide: input => {
+          const tc = input.observation.entities.find(e => e.owner === 5 && e.kind === 'town-center');
+          return tc ? [{ kind: 'train', player: 5, buildingId: tc.id, unit: 'villager' }] : [];
+        },
+      }),
+    });
+    try {
+      match = new SharedMatch(createGame(7, FALLBACK_RULES), undefined, { 3: c3, 5: c5 });
+      match.humanTwo = true;
+      match.restartCampaign(ARABIA_COOP_3V2_ACCOUNT, 'standard', 325);
+      expect(match.controlledSeats()).toEqual([3, 5]);
+      // Human seats 1 & 2 keep autoReseedFarms while live seats stay controlled by LiveControllers.
+      expect(playerFor(match.state, 1).autoReseedFarms).toBe(true);
+      expect(playerFor(match.state, 2).autoReseedFarms).toBe(true);
+
+      // Human orders on live-controlled seats 3 & 5 are refused fail-closed.
+      const refused: string[] = [];
+      match.enqueue(3, { kind: 'stop', player: 3, entityIds: [1] }, reason => refused.push(reason));
+      match.enqueue(5, { kind: 'stop', player: 5, entityIds: [1] }, reason => refused.push(reason));
+      expect(refused).toEqual([
+        'Player 3 is controlled by a live agent',
+        'Player 5 is controlled by a live agent',
+      ]);
+
+      // Dispatch decisions for seats 3 & 5 and apply them on the very next tick.
+      await c3.requestDecision({ type: 'observation', observation: observe(match.state, 3), text: 'P3', rejected: [] }, 0, match.settings.generation);
+      await c5.requestDecision({ type: 'observation', observation: observe(match.state, 5), text: 'P5', rejected: [] }, 0, match.settings.generation);
+      const firstTick = match.advance();
+      expect(firstTick.commands.filter(c => c.player === 3)).toHaveLength(1);
+      expect(firstTick.commands.filter(c => c.player === 5)).toHaveLength(1);
+
+      // Stop both live controllers and step 30 ticks: built-in coopAiCommands MUST NOT
+      // substitute for live seats 3 or 5, while non-LLM AI seat 4 keeps playing normally!
+      c3.stop();
+      c5.stop();
+      const actedAfterStop = new Set<number>();
+      for (let i = 0; i < 30; i++) {
+        const msg = match.advance();
+        for (const cmd of msg.commands) actedAfterStop.add(cmd.player);
+      }
+      expect(actedAfterStop.has(1)).toBe(false);
+      expect(actedAfterStop.has(2)).toBe(false);
+      expect(actedAfterStop.has(3)).toBe(false);
+      expect(actedAfterStop.has(4)).toBe(true);
+      expect(actedAfterStop.has(5)).toBe(false);
+    } finally {
+      c3.stop();
+      c5.stop();
+    }
   });
 });

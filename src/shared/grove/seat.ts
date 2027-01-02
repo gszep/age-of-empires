@@ -3,11 +3,13 @@ import { MAX_OPENCODE_PROMPT_BYTES } from '../../headless/opencode-strategy';
 import type { Strategy } from '../../headless/runner';
 import type { PlayerObservation, StrategyInputMessage } from '../../protocol/types';
 import { TICKS_PER_SECOND } from '../../sim/data';
+import { isSeat } from '../../sim/army-teams';
+import type { PlayerId } from '../../sim/types';
 import { MAX_LIVE_COMMANDS, type LiveControllerOptions, type ReviewResult } from '../live-controller';
 import { formatPlanSummary, type LiveAiMindHooks } from '../live-mind';
 import { prepareOpenCodeLive, type OpenCodeLiveOptions } from '../opencode-live';
 import { createPolicy } from './executor';
-import { opposition } from './opposition';
+import { isSupportedGroveCivilization, opposition, type GroveObservation } from './opposition';
 import { OPENING, parseStrategy, type Strategy as Plan } from './plan';
 import { createPrompt } from './prompt';
 
@@ -36,7 +38,7 @@ function createSeat(
   timeoutMs: number,
   frozen: boolean,
   onReview?: (result: ReviewResult) => void,
-  expectedPlayer: 1 | 2 = 2,
+  expectedPlayer: PlayerId = 2,
   mind?: LiveAiMindHooks,
 ) {
   const execute = createPolicy(), promptFor = createPrompt(frozen);
@@ -59,11 +61,11 @@ function createSeat(
 
   function begin({ observation: o, rejected }: StrategyInputMessage) {
     adopt();
-    if (o.player !== expectedPlayer || o.civilization !== 'britons' || !Number.isFinite(o.time) || o.time <= previous) {
-      throw new Error('Grove requires increasing observations for the Britons live seat');
+    if (o.player !== expectedPlayer || !isSupportedGroveCivilization(o.civilization) || !Number.isFinite(o.time) || o.time <= previous) {
+      throw new Error('Grove requires increasing observations for a supported Britons or Inca live seat');
     }
     previous = o.time;
-    if (o.winner || o.draw) return;
+    if (o.winner || o.draw || (o as GroveObservation).teamVictory) return;
     for (const r of rejected) {
       if (r.player !== o.player) throw new Error('Foreign rejection');
       refusals.set(r.reason, (refusals.get(r.reason) ?? 0) + 1);
@@ -89,11 +91,14 @@ function createSeat(
     // still requires a fresh grant with budget; frozen runs remain strict.
     if (review || (!frozen && !grant.remaining) || (elapsed < 120 && !interrupt && !directiveInterrupt)) return;
     const directives = !frozen && mind ? mind.consumeDirectives() : [];
+    const hasAllySignal = directives.some(d => d.startsWith('[Ally Chat') || d.startsWith('[Ally Flare'));
     const event = directives.length
-      ? 'Player directive'
+      ? (hasAllySignal ? 'Allied chat/flare directive' : 'Player directive')
       : (reason ?? (interrupt ? 'Recent losses or threat' : 'Scheduled review'));
     const directiveClause = directives.length
-      ? `\nPlayer message / coaching directive (optional mid-game guidance; still return ONLY the valid eight-field JSON object): ${directives.map(d => JSON.stringify(d)).join('; ')}`
+      ? (hasAllySignal
+        ? `\nAllied teammate chat / map flare / coaching directive (coordinate with your ally; still return ONLY the valid eight-field JSON object): ${directives.map(d => JSON.stringify(d)).join('; ')}`
+        : `\nPlayer message / coaching directive (optional mid-game guidance; still return ONLY the valid eight-field JSON object): ${directives.map(d => JSON.stringify(d)).join('; ')}`)
       : '';
     const prompt = promptFor(o, plan) +
       `\n${event}. Town Center HP ${hp}. Own rejections since review: ${JSON.stringify(Object.fromEntries(refusals))}. ` +
@@ -173,7 +178,7 @@ function createSeat(
   }
 
   function routine(o: PlayerObservation) {
-    if (o.winner || o.draw) return [];
+    if (o.winner || o.draw || (o as GroveObservation).teamVictory) return [];
     return execute(o, plan ?? OPENING, lastReview).slice(0, MAX_LIVE_COMMANDS);
   }
 
@@ -193,10 +198,14 @@ function createSeat(
 
 /** Server-only. Pass these options directly to sharedMatchPlugin/LiveController. */
 export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<LiveControllerOptions> {
-  const { timeoutMs = 24_000, decisionIntervalMs = 100, onStatus, player = 2, mind } = options;
-  const open = await prepareOpenCodeLive(options);
+  const { timeoutMs = 24_000, decisionIntervalMs = 100, onStatus, mind } = options;
+  const player: PlayerId = options.seat ?? options.player ?? 2;
+  if (!isSeat(player)) throw new OpenCodeError('invalid-request', 'Invalid live player seat');
+  const open = await prepareOpenCodeLive({ ...options, player, seat: player });
   return {
-    commandSeat: player, timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
+    commandSeat: player,
+    ...(options.validateCommand ? { validateCommand: options.validateCommand } : {}),
+    timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
     createStrategy(onReview) {
       const seat = createSeat(open(), timeoutMs, false, onReview, player, mind);
       return {
@@ -213,8 +222,10 @@ export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<Li
 
 /** Headless preservation only. Never install a blocking review in the host. */
 export async function groveLockstep(options: OpenCodeLiveOptions): Promise<Strategy> {
-  const { timeoutMs = 24_000, player = 2 } = options;
-  const open = await prepareOpenCodeLive(options);
+  const { timeoutMs = 24_000 } = options;
+  const player: PlayerId = options.seat ?? options.player ?? 2;
+  if (!isSeat(player)) throw new OpenCodeError('invalid-request', 'Invalid live player seat');
+  const open = await prepareOpenCodeLive({ ...options, player, seat: player });
   const seat = createSeat(open(), timeoutMs, true, undefined, player);
   return {
     async decide(input) {

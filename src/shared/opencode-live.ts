@@ -34,8 +34,8 @@ export interface OpenCodeLiveOptions {
   admissionSignal?: AbortSignal;
   /** Only the household host can authorize one fresh, billed cold retry. */
   reverify?: (signal: AbortSignal) => Promise<void>;
-  /** Command seat for this live agent (#352). Defaults to player 2. */
-  player?: 1 | 2;
+  /** Command seat for this live agent (#352, #457). Defaults to player 2. */
+  player?: PlayerId;
   /** Exact model to use for the live agent. Must exist and be enabled chat. */
   model: OpenCodeModelRef;
   /** Seat this factory's strategies issue commands for (#374). Defaults to
@@ -58,6 +58,8 @@ export interface OpenCodeLiveOptions {
   onRequest?: (used: number) => void;
   /** Optional privacy-safe telemetry and mid-game player directive hooks (#402). */
   mind?: LiveAiMindHooks;
+  /** Optional seat-scoped command validator forwarded to LiveControllerOptions (#457). */
+  validateCommand?: LiveControllerOptions['validateCommand'];
 }
 
 /**
@@ -94,10 +96,11 @@ export async function validateModel(
  * per controller lifetime, not per generation or connection. */
 export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
   const { client, model, lifetimeRequestCap = 4096, authorize, player = 2 } = options;
+  const seatId = options.seat ?? player;
   if (authorize !== true) {
     throw new Error('OpenCode live agent requires explicit authorization (set authorize: true)');
   }
-  if (player !== 1 && player !== 2) {
+  if (!isSeat(player) || !isSeat(seatId)) {
     throw new OpenCodeError('invalid-request', 'Invalid live player seat');
   }
   if (!Number.isInteger(lifetimeRequestCap) || lifetimeRequestCap < 1 || lifetimeRequestCap > 1_000_000) {
@@ -166,6 +169,7 @@ export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise
   const open = await prepareOpenCodeLive(options);
   return {
     commandSeat: seatId,
+    ...(options.validateCommand ? { validateCommand: options.validateCommand } : {}),
     createStrategy: () => {
       const seat = open();
       let lastReasoning: string | undefined;

@@ -19,6 +19,9 @@ import { MatchGrant } from '../agents/protocol';
 import { opencodeStrategy } from '../headless/opencode-strategy';
 import { OpenCodeClient } from '../headless/opencode-client';
 import { playerFor } from '../sim/army-teams';
+import { ARABIA_COOP_3V2_ACCOUNT } from '../sim/battle-account';
+import { opencodeLiveFactory } from './opencode-live';
+import { LiveAiMindStore } from './live-mind';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -367,5 +370,195 @@ describe('private shared host with live P2', () => {
     const other = await two.wait('tick', p => p.tick === first.tick);
     expect(other).toEqual(first);
     expect(one.replayErrors).toEqual([]); expect(two.replayErrors).toEqual([]);
+  });
+});
+
+describe('5-seat 3v2 multi-seat LLM host with allied chat & flare interrupt routing (#457)', () => {
+  it('runs LLM Britons Seat 3 (ally) + LLM Inca Seat 5 (enemy), routes team chat & flares ONLY to allied Seat 3 with zero leakage to enemy Seat 5', async () => {
+    mkdirSync('/tmp/opencode', { recursive: true });
+    const root = mkdtempSync('/tmp/opencode/empires-3v2-llm-');
+    const checkpoint = resolve(root, 'match.json');
+
+    const promptsBySeat: Record<number, string[]> = { 3: [], 5: [] };
+    let used3 = 0, used5 = 0;
+    const client = OpenCodeClient.withTransport({
+      async listModels() {
+        return {
+          data: [
+            { id: 'ally-model', providerID: 'openai', enabled: true, type: 'chat' },
+            { id: 'enemy-model', providerID: 'anthropic', enabled: true, type: 'chat' },
+          ],
+        };
+      },
+      async generateText({ prompt, model }) {
+        const seat = model.id === 'ally-model' ? 3 : 5;
+        promptsBySeat[seat].push(prompt);
+        const obsLine = prompt.split('\n').find(line => line.startsWith('Observation JSON: '));
+        const obs = obsLine ? JSON.parse(obsLine.slice('Observation JSON: '.length)) : undefined;
+        const tc = obs?.entities?.find((e: { owner: number; kind: string; id: number }) => e.owner === seat && e.kind === 'town-center');
+        const commands: Command[] = tc && promptsBySeat[seat].length === 1
+          ? [{ kind: 'train', player: seat as 3 | 5, buildingId: tc.id, unit: 'villager' }]
+          : [];
+        return {
+          data: {
+            text: JSON.stringify({ type: 'commands', time: obs?.time ?? 0, commands }),
+            reasoning: `Seat ${seat} decision`,
+          },
+        };
+      },
+    });
+
+    const mind3 = new LiveAiMindStore({ seat: 3, strategy: 'direct', providerID: 'openai', modelID: 'ally-model', requestLimit: 16, requestsUsed: () => used3 });
+    const mind5 = new LiveAiMindStore({ seat: 5, strategy: 'direct', providerID: 'anthropic', modelID: 'enemy-model', requestLimit: 16, requestsUsed: () => used5 });
+    const opt3 = await opencodeLiveFactory({
+      player: 3,
+      client,
+      model: { providerID: 'openai', id: 'ally-model' },
+      authorize: true,
+      lifetimeRequestCap: 16,
+      decisionIntervalMs: 100,
+      onRequest: n => { used3 = n; },
+      mind: mind3,
+    });
+    const opt5 = await opencodeLiveFactory({
+      player: 5,
+      client,
+      model: { providerID: 'anthropic', id: 'enemy-model' },
+      authorize: true,
+      lifetimeRequestCap: 16,
+      decisionIntervalMs: 100,
+      onRequest: n => { used5 = n; },
+      mind: mind5,
+    });
+
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 },
+      plugins: [sharedMatchPlugin(root, checkpoint, {
+        ...opt3,
+        seats: {
+          3: {
+            ...opt3,
+            seat: { providerID: 'openai', modelID: 'ally-model', strategy: 'direct', requestLimit: 16, requestsUsed: () => used3 },
+            mind: mind3,
+            liveMind: true,
+          },
+          5: {
+            ...opt5,
+            seat: { providerID: 'anthropic', modelID: 'enemy-model', strategy: 'direct', requestLimit: 16, requestsUsed: () => used5 },
+            mind: mind5,
+            liveMind: true,
+          },
+        },
+      })],
+    });
+    const peers: Peer[] = [];
+    cleanups.push(async () => {
+      for (const peer of peers) peer.socket.terminate();
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === 'string') throw new Error('Missing port');
+    const base = `http://127.0.0.1:${address.port}`;
+
+    const connect = async (player: 1 | 2) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}/__match/socket?player=${player}`);
+      const peer = new Peer(socket);
+      peers.push(peer);
+      await once(socket, 'open', { signal: AbortSignal.timeout(5000) });
+      await peer.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      return peer;
+    };
+
+    const one = await connect(1);
+    const two = await connect(2);
+
+    // Host launches a 5-seat 3v2 co-op account (Team 1: 1, 2, 3 [Britons]; Team 2: 4, 5 [Inca]).
+    const snapTwoP = two.wait('snapshot');
+    const snapOne = await one.request({
+      type: 'restart-campaign',
+      account: ARABIA_COOP_3V2_ACCOUNT,
+      difficulty: 'standard',
+      seed: 457,
+    }, 'snapshot');
+    await snapTwoP;
+    expect(Object.keys(snapOne.state.players).map(Number).sort()).toEqual([1, 2, 3, 4, 5]);
+    // Pause while staging chat & flare so directives stay inspectable before consumption.
+    await one.request({ type: 'settings', paused: true }, 'settings');
+
+    // Verify per-seat AI Mind HTTP endpoints reflect 3v2 team/ally metadata!
+    const allMind = await (await fetch(`${base}/api/live-mind`)).json();
+    expect(Object.keys(allMind.seats).sort()).toEqual(['3', '5']);
+    expect(allMind.seats['3']).toMatchObject({ seat: 3, team: 1, ally: true, strategy: 'direct' });
+    expect(allMind.seats['5']).toMatchObject({ seat: 5, team: 2, ally: false, strategy: 'direct' });
+
+    // 1. Human Seat 1 sends TEAM CHAT -> routed ONLY to allied Seat 3 (ZERO leakage to enemy Seat 5!).
+    const chatTwoP = two.wait('chat');
+    one.send({ type: 'chat', audience: 'team', text: 'push west ridge together' });
+    expect((await chatTwoP).chat).toEqual({ from: 1, audience: 'team', text: 'push west ridge together' });
+
+    // 2. Human Seat 1 drops an ALLIED FLARE -> routed ONLY to allied Seat 3 (ZERO leakage to enemy Seat 5!).
+    const flareTwoP = two.wait('flare');
+    one.send({ type: 'flare', x: 24.5, y: 31.25 });
+    expect(await flareTwoP).toEqual({ type: 'flare', player: 1, x: 24.5, y: 31.25 });
+
+    // 3. Human Seat 1 sends ALL CHAT addressing Seat 3 AND attempting to address enemy Seat 5:
+    //    Seat 3 (ally) receives it; enemy Seat 5 MUST NOT receive it!
+    const directAllyP = two.wait('chat', p => p.chat.text.includes('@seat3'));
+    one.send({ type: 'chat', audience: 'all', text: '@seat3 guard my gold' });
+    await directAllyP;
+    const directEnemyP = two.wait('chat', p => p.chat.text.includes('@seat5'));
+    one.send({ type: 'chat', audience: 'all', text: '@seat5 secret bait' });
+    await directEnemyP;
+
+    // Inspect pending directives before unpausing: Seat 3 has all 3 allied signals; enemy Seat 5 has ZERO!
+    const seat3Snap = await (await fetch(`${base}/api/live-mind?seat=3`)).json();
+    const seat5Snap = await (await fetch(`${base}/api/live-mind?seat=5`)).json();
+    expect(seat3Snap.pendingDirectives.map((d: { text: string }) => d.text)).toEqual([
+      '[Ally Chat from Seat 1]: push west ridge together',
+      '[Ally Flare from Seat 1 at (24.5, 31.25)]',
+      '[Ally Chat from Seat 1]: @seat3 guard my gold',
+    ]);
+    expect(seat5Snap.pendingDirectives).toEqual([]);
+    expect(JSON.stringify(seat5Snap)).not.toContain('push west ridge');
+    expect(JSON.stringify(seat5Snap)).not.toContain('24.5');
+    expect(JSON.stringify(seat5Snap)).not.toContain('secret bait');
+
+    // Unpause and verify Seat 3 + Seat 5 LLM commands execute cleanly alongside built-in AI Seat 4,
+    // Seat 3's next LLM prompt receives the allied chat + flare, and enemy Seat 5 receives ZERO!
+    const promptsBefore3 = promptsBySeat[3].length;
+    const promptsBefore5 = promptsBySeat[5].length;
+    await one.request({ type: 'settings', speed: 5, paused: false }, 'settings');
+    await one.wait('tick', p => p.tick >= 20
+      && promptsBySeat[3].length > promptsBefore3
+      && promptsBySeat[5].length > promptsBefore5);
+    await one.request({ type: 'settings', paused: true }, 'settings');
+    await two.wait('settings', s => s.settings.paused);
+    const actedSeats = new Set(
+      one.history.filter(m => m.type === 'tick').flatMap(m => m.commands.map(c => c.player)),
+    );
+    expect(actedSeats.has(3)).toBe(true);
+    expect(actedSeats.has(4)).toBe(true);
+    expect(actedSeats.has(5)).toBe(true);
+    expect(one.replayErrors).toEqual([]);
+    expect(two.replayErrors).toEqual([]);
+
+    // Confirm allied Seat 3's prompt actually consumed the team chat & flare directives!
+    const allyPrompt = promptsBySeat[3][promptsBefore3];
+    expect(allyPrompt).toContain('[Ally Chat from Seat 1]: push west ridge together');
+    expect(allyPrompt).toContain('[Ally Flare from Seat 1 at (24.5, 31.25)]');
+    expect(allyPrompt).toContain('[Ally Chat from Seat 1]: @seat3 guard my gold');
+    // Confirm enemy Seat 5's prompts contain ZERO leakage of Seat 1's team chat, flare, or direct bait!
+    expect(promptsBySeat[5].length).toBeGreaterThan(promptsBefore5);
+    for (const p of promptsBySeat[5]) {
+      expect(p).not.toContain('push west ridge');
+      expect(p).not.toContain('24.5, 31.25');
+      expect(p).not.toContain('guard my gold');
+      expect(p).not.toContain('secret bait');
+    }
   });
 });

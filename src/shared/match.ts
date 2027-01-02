@@ -7,7 +7,7 @@ import { applyScenarioDifficulty, type CampaignDifficulty } from '../sim/histori
 import { observe } from '../sim/observe';
 import { assertSeatInvariant, isOccupied, occupiedSeats, playerFor } from '../sim/army-teams';
 import { synchronizationHash } from './checksum';
-import type { Command, GameMode, GameState, PlayerId } from '../sim/types';
+import { PLAYER_IDS, type Command, type GameMode, type GameState, type PlayerId } from '../sim/types';
 import {
   DEFAULT_GAME_SPEED,
   TICK_HISTORY_LIMIT,
@@ -18,7 +18,7 @@ import {
 import type { MatchSetup } from '../match-setup';
 import type { LiveController } from './live-controller';
 
-export type LiveControllerMap = Partial<Record<1 | 2, LiveController>>;
+export type LiveControllerMap = Partial<Record<PlayerId, LiveController>>;
 
 function isSingleController(value: LiveController | LiveControllerMap): value is LiveController {
   return typeof (value as LiveController).dequeueCommands === 'function';
@@ -28,8 +28,9 @@ function normalizeLiveControllers(input?: LiveController | LiveControllerMap): L
   if (!input) return {};
   if (isSingleController(input)) return { 2: input };
   const map: LiveControllerMap = {};
-  if (input[1]) map[1] = input[1];
-  if (input[2]) map[2] = input[2];
+  for (const seat of PLAYER_IDS) {
+    if (input[seat]) map[seat] = input[seat];
+  }
   return map;
 }
 
@@ -50,8 +51,8 @@ export class SharedMatch {
   constructor(public state: GameState, public setup?: MatchSetup, live?: LiveController | LiveControllerMap) {
     this.liveControllers = normalizeLiveControllers(live);
     this.liveController = this.liveControllers[2];
-    const hasLiveSeat = Boolean(this.liveControllers[1] || this.liveControllers[2]);
-    assertSeatInvariant(state, hasLiveSeat);
+    const legacySingleP2 = Boolean(live && isSingleController(live) && !isOccupied(state, 2));
+    assertSeatInvariant(state, legacySingleP2);
     this.refreshRoles();
   }
 
@@ -115,12 +116,12 @@ export class SharedMatch {
     if (this.historyCount < TICK_HISTORY_LIMIT) this.historyCount++;
   }
 
-  controlledSeats(): (1 | 2)[] {
-    return ([1, 2] as const).filter(seat => Boolean(this.liveControllers[seat]));
+  controlledSeats(): PlayerId[] {
+    return PLAYER_IDS.filter(seat => Boolean(this.liveControllers[seat]));
   }
 
   enqueue(player: PlayerId, command: Command, reject: (reason: string) => void): void {
-    if ((player === 1 || player === 2) && this.liveControllers[player]) {
+    if (this.liveControllers[player]) {
       reject(`Player ${player} is controlled by a live agent`);
       return;
     }
@@ -142,7 +143,7 @@ export class SharedMatch {
       if (result.ok) commands.push(entry.command);
       else entry.reject(result.reason ?? 'Order refused');
     }
-    const controlled = this.controlledSeats();
+    const controlled = this.controlledSeats().filter(seat => isOccupied(this.state, seat));
     if (controlled.length > 0) {
       // Configuration owns each live seat even when its controller is failed or stopped.
       for (const seat of controlled) {
@@ -157,13 +158,14 @@ export class SharedMatch {
     const seats = occupiedSeats(this.state);
     if (seats.length > 2 || this.state.armies) {
       // Multi-seat shared team/co-op match (e.g. 2v1, 2v2, 2v3, 3v2):
-      // Seat 1 is host human, Seat 2 is guest human once joined, and seats 3..5
-      // run coordinated co-op AI roles in authoritative lockstep. Stagger each
-      // AI seat across distinct modulo-10 ticks so at most one AI seat runs on
-      // any single tick (and none collide with the tick % 100 === 0 hash tick).
+      // Any seat with a LiveController is driven exclusively by that controller;
+      // non-LLM AI seats run coordinated co-op AI roles in authoritative lockstep,
+      // staggered across distinct modulo-10 ticks so at most one built-in AI seat
+      // runs on any single tick (and none collide with the tick % 100 === 0 hash tick).
       for (const seat of seats) {
+        if (this.liveControllers[seat]) continue;
         if (seat === 1) continue;
-        if (seat === 2 && (this.humanTwo || this.liveControllers[2])) continue;
+        if (seat === 2 && this.humanTwo) continue;
         if ((this.state.tick + seat * 3) % 10 !== 0) continue;
         if (this.aiRoles.size === 0) this.refreshRoles();
         for (const command of coopAiCommands(observe(this.state, seat), { role: this.aiRoles.get(seat) })) {
@@ -196,7 +198,7 @@ export class SharedMatch {
     const next = launchHumanGame({ map, seed, civilizations, ...(randomSeed ? { randomSeed } : {}),
       ...(mode === 'regicide' ? { mode } : {}), ...(populationLimit !== undefined ? { populationLimit } : {}),
       ...(wonderVictory ? { wonderVictory: true } : {}) }, this.state.rules, humanSeats);
-    for (const seat of [1, 2] as const) this.liveControllers[seat]?.reset(this.settings.generation + 1);
+    for (const seat of PLAYER_IDS) this.liveControllers[seat]?.reset(this.settings.generation + 1);
     this.state = next.state;
     this.setup = next.setup;
     this.refreshRoles();
@@ -220,9 +222,9 @@ export class SharedMatch {
       ...(populationLimit !== undefined ? { populationLimit } : {}),
     });
     applyScenarioDifficulty(compiled.state, difficulty, 1);
-    playerFor(compiled.state, 1).autoReseedFarms = true;
-    if (isOccupied(compiled.state, 2)) playerFor(compiled.state, 2).autoReseedFarms = true;
-    for (const seat of [1, 2] as const) this.liveControllers[seat]?.reset(this.settings.generation + 1);
+    if (!this.liveControllers[1]) playerFor(compiled.state, 1).autoReseedFarms = true;
+    if (isOccupied(compiled.state, 2) && !this.liveControllers[2]) playerFor(compiled.state, 2).autoReseedFarms = true;
+    for (const seat of PLAYER_IDS) this.liveControllers[seat]?.reset(this.settings.generation + 1);
     this.state = compiled.state;
     this.setup = {
       map: account.map,

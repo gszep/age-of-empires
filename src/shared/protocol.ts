@@ -36,6 +36,10 @@ export interface SharedLiveSeatStatus {
   mind?: boolean;
   providerID: string;
   modelID: string;
+  /** Optional strategy powering this live seat (e.g. 'grove' | 'direct' | 'skills') (#457). */
+  strategy?: string;
+  /** Optional active JS skill identifiers/names for skill-driven seats (#457). */
+  activeSkills?: string[];
   phase: string;
   reviewsAccepted: number;
   reviewsRejected: number;

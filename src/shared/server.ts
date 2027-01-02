@@ -12,11 +12,11 @@ import type { CampaignDifficulty } from '../sim/historical-scenarios';
 import { validPopulationLimit } from '../sim/population';
 import { validWonderVictory } from '../sim/wonder';
 import { matchOver } from '../sim/regicide';
-import { assertSeatInvariant, playerFor, sameSide, teamOfSeat } from '../sim/army-teams';
+import { assertSeatInvariant, isOccupied, isSeat, playerFor, sameSide, teamOfSeat } from '../sim/army-teams';
 import { FlareRateLimiter, validateFlareCoords } from './flare';
-import { validateCommand } from '../protocol/validate';
+import { validateCommandForState } from '../protocol/validate';
 import { observe, describeObservation } from '../sim/observe';
-import type { GameState, PlayerId } from '../sim/types';
+import { PLAYER_IDS, type GameState, type PlayerId } from '../sim/types';
 import { SharedMatch, type LiveControllerMap } from './match';
 import { CHAT_PER_SECOND, ChatRateWindow, chatAudienceOf, chatDeliveredTo, sanitizeChatText, type ChatWire } from './chat';
 import {
@@ -35,7 +35,7 @@ import {
 import { compatibleArabiaTerrainExtension } from './checkpoint-compat';
 import { SNAPSHOT_COMPRESSION } from './snapshot-compression';
 import { LiveController, type LiveControllerOptions, type LiveControllerStatus } from './live-controller';
-import { LiveAiMindStore } from './live-mind';
+import { LiveAiMindStore, type LiveAiMindSnapshot } from './live-mind';
 
 /** Periodic autosave cadence during active play (ms). Lifecycle transitions and pauses save promptly. */
 export const PERIODIC_SAVE_INTERVAL_MS = 60_000;
@@ -55,6 +55,12 @@ export interface SharedLiveSeatInfo {
   requestLimit: number;
   requestsUsed(): number;
   civilization?: string;
+  /** Optional allowed civilization list (e.g. ['britons', 'incas', 'inca'] for Grove). */
+  civilizations?: readonly string[];
+  /** Optional strategy identifier ('grove' | 'direct' | 'skills' | 'custom') (#457). */
+  strategy?: string;
+  /** Optional reader for active JS skill names/IDs (#457). */
+  activeSkills?: () => string[] | undefined;
 }
 
 export interface SharedLiveSeatOptions extends LiveControllerOptions {
@@ -65,8 +71,26 @@ export interface SharedLiveSeatOptions extends LiveControllerOptions {
 }
 
 export interface SharedLiveOptions extends SharedLiveSeatOptions {
-  /** Optional per-seat controllers when hosting dual-agent (`agents=2`) matches (#352). */
-  seats?: Partial<Record<1 | 2, SharedLiveSeatOptions>>;
+  /** Optional per-seat controllers when hosting dual-agent (`agents=2`) or multi-seat (`1..5`) co-op matches (#352, #457). */
+  seats?: Partial<Record<PlayerId, SharedLiveSeatOptions>>;
+}
+
+function seatSupportsCiv(info: SharedLiveSeatInfo | undefined, civ: string): boolean {
+  if (!info) return true;
+  if (info.civilizations?.length) return info.civilizations.includes(civ);
+  if (info.civilization) return info.civilization === civ;
+  return true;
+}
+
+/** Extract explicitly addressed seats (`@seat3`, `Seat 3:`, `@p3`, `@3`) from chat text. */
+function parseDirectChatTargetSeats(text: string): PlayerId[] {
+  const targets = new Set<PlayerId>();
+  const pattern = /(?:^|[\s,(])(?:@?seat\s*([1-5])|@p?([1-5]))(?=$|[\s,:;!?.)])/gi;
+  for (const match of text.matchAll(pattern)) {
+    const num = Number(match[1] ?? match[2]);
+    if (isSeat(num)) targets.add(num);
+  }
+  return [...targets];
 }
 
 export interface SharedPacingOptions {
@@ -980,26 +1004,47 @@ export function sharedMatchPlugin(
       const rulesTag = rulesTagOf(rules, rulesJson);
       const checkpoint = checkpointPath;
       const explicitSeats = liveControllerOptions?.seats;
-      const seatOptions: Partial<Record<1 | 2, SharedLiveSeatOptions>> = explicitSeats
-        ?? (liveControllerOptions ? { 2: liveControllerOptions } : {});
-      const dualAgents = Boolean(explicitSeats && seatOptions[1] && seatOptions[2]);
-      const phases: Record<1 | 2, LiveControllerStatus['phase'] | 'idle'> = { 1: 'idle', 2: 'idle' };
-      const mindSource = seatOptions[2] ?? liveControllerOptions;
-      const liveMind = mindSource?.liveMind === true
-        ? (mindSource.mind ?? new LiveAiMindStore({
-          providerID: mindSource.seat?.providerID,
-          modelID: mindSource.seat?.modelID,
-          requestLimit: mindSource.seat?.requestLimit,
-          requestsUsed: mindSource.seat?.requestsUsed,
-        }))
-        : undefined;
+      const seatOptions: Partial<Record<PlayerId, SharedLiveSeatOptions>> = {};
+      if (explicitSeats) {
+        for (const seat of PLAYER_IDS) {
+          if (explicitSeats[seat]) seatOptions[seat] = explicitSeats[seat];
+        }
+      } else if (liveControllerOptions) {
+        seatOptions[2] = liveControllerOptions;
+      }
+      const dualAgents = Boolean(explicitSeats && seatOptions[1] && seatOptions[2]
+        && !seatOptions[3] && !seatOptions[4] && !seatOptions[5]);
+      const phases: Record<PlayerId, LiveControllerStatus['phase'] | 'idle'> = {
+        1: 'idle', 2: 'idle', 3: 'idle', 4: 'idle', 5: 'idle',
+      };
+      const liveMinds: Partial<Record<PlayerId, LiveAiMindStore>> = {};
+      const seatMinds: Partial<Record<PlayerId, LiveAiMindStore>> = {};
+      for (const seat of PLAYER_IDS) {
+        const option = seatOptions[seat];
+        if (!option) continue;
+        const httpOptIn = option.liveMind === true
+          || (option.liveMind !== false && liveControllerOptions?.liveMind === true);
+        const store = option.mind ?? (httpOptIn ? new LiveAiMindStore({
+          seat,
+          strategy: option.seat?.strategy ?? 'custom',
+          providerID: option.seat?.providerID,
+          modelID: option.seat?.modelID,
+          requestLimit: option.seat?.requestLimit,
+          requestsUsed: option.seat?.requestsUsed,
+        }) : undefined);
+        if (store) seatMinds[seat] = store;
+        if (httpOptIn && store) liveMinds[seat] = store;
+      }
+      let match!: SharedMatch;
       const controllers: LiveControllerMap = {};
-      for (const seat of [1, 2] as const) {
+      for (const seat of PLAYER_IDS) {
         const option = seatOptions[seat];
         if (!option) continue;
         controllers[seat] = new LiveController({
           ...option,
           commandSeat: seat,
+          validateCommand: option.validateCommand ?? (command =>
+            command.player === seat && validateCommandForState(match.state, command)),
           onStatus(status) {
             // A discarded review warns the viewer, but the routine stays active.
             const warning = status.phase === 'discarded' && status.reason === 'reply-invalid';
@@ -1007,14 +1052,22 @@ export function sharedMatchPlugin(
             if (status.phase === 'failed' || warning) {
               broadcast({ type: 'error', reason: `Live player ${seat}: ${status.reason}` });
             }
-            if (seat === 2) liveMind?.recordControllerStatus(status);
+            seatMinds[seat]?.recordControllerStatus(status);
             option.onStatus?.(status);
           },
         });
       }
-      const controlledSeats = ([1, 2] as const).filter(seat => Boolean(controllers[seat]));
-      const liveController = controllers[2];
-      let match: SharedMatch;
+      const controlledSeats = PLAYER_IDS.filter(seat => Boolean(controllers[seat]));
+      const resetAllMinds = () => {
+        const visited = new Set<LiveAiMindStore>();
+        for (const seat of PLAYER_IDS) {
+          const store = seatMinds[seat];
+          if (store && !visited.has(store)) {
+            visited.add(store);
+            store.resetMatch();
+          }
+        }
+      };
       const profile1 = seatOptions[1]?.seat?.civilization;
       const profile2 = seatOptions[2]?.seat?.civilization;
       let pristine = !existsSync(checkpoint);
@@ -1042,14 +1095,15 @@ export function sharedMatchPlugin(
           || !validPopulationLimit(saved.state?.populationLimit) || !validWonderVictory(saved.state?.wonderVictory)) {
           throw new SharedCheckpointError(checkpoint, 'uses different rules/version');
         }
-        try { assertSeatInvariant(saved.state, controlledSeats.length > 0); }
+        try { assertSeatInvariant(saved.state, false); }
         catch { throw new SharedCheckpointError(checkpoint, 'has an invalid seat reference'); }
         match = new SharedMatch({ ...saved.state, rules }, undefined, controllers);
-        if (profile1 && playerFor(match.state, 1).civilization !== profile1) {
-          throw new SharedCheckpointError(checkpoint, 'uses an incompatible live player 1 civilization');
-        }
-        if (profile2 && playerFor(match.state, 2).civilization !== profile2) {
-          throw new SharedCheckpointError(checkpoint, 'uses an incompatible live player 2 civilization');
+        for (const seat of controlledSeats) {
+          if (!isOccupied(match.state, seat)) continue;
+          const seatInfo = seatOptions[seat]?.seat;
+          if (!seatSupportsCiv(seatInfo, playerFor(match.state, seat).civilization)) {
+            throw new SharedCheckpointError(checkpoint, `uses an incompatible live player ${seat} civilization`);
+          }
         }
         match.settings = saved.settings;
         match.humanTwo = controllers[2] ? false : saved.humanTwo;
@@ -1253,14 +1307,20 @@ export function sharedMatchPlugin(
             .finally(() => { asyncSaveInFlight = false; });
         });
       };
-      const seatStatusFor = (seat: 1 | 2): SharedLiveSeatStatus | undefined => {
-        const info = seatOptions[seat]?.seat;
+      const seatStatusFor = (seat: PlayerId): SharedLiveSeatStatus | undefined => {
+        const option = seatOptions[seat];
+        const info = option?.seat;
         const controller = controllers[seat];
         if (!info || !controller) return undefined;
+        const mindOptOut = option.liveMind === false
+          || (option.liveMind === undefined && liveControllerOptions?.liveMind === false);
+        const activeSkills = info.activeSkills?.() ?? seatMinds[seat]?.currentActiveSkillNames();
         return {
-          ...(seat === 2 && liveMind !== undefined ? { mind: true } : seat === 2 && mindSource?.liveMind === false ? { mind: false } : {}),
+          ...(liveMinds[seat] !== undefined ? { mind: true } : mindOptOut ? { mind: false } : {}),
           providerID: info.providerID,
           modelID: info.modelID,
+          ...(info.strategy ? { strategy: info.strategy } : {}),
+          ...(activeSkills !== undefined ? { activeSkills } : {}),
           phase: controller.failureReason ? 'failed' : phases[seat],
           ...controller.reviewStatus,
           requestsUsed: info.requestsUsed(),
@@ -1327,12 +1387,12 @@ export function sharedMatchPlugin(
           res.end(JSON.stringify({ enabled: true, player: 1, version: SHARED_VERSION, liveSeat }));
           return;
         }
-        const liveSeat1 = seatStatusFor(1);
-        const liveSeat2 = seatStatusFor(2);
-        const liveSeats = {
-          ...(liveSeat1 ? { 1: liveSeat1 } : {}),
-          ...(liveSeat2 ? { 2: liveSeat2 } : {}),
-        };
+        const liveSeats: Partial<Record<PlayerId, SharedLiveSeatStatus>> = {};
+        for (const seat of PLAYER_IDS) {
+          const status = seatStatusFor(seat);
+          if (status) liveSeats[seat] = status;
+        }
+        const liveSeat2 = liveSeats[2];
         res.end(JSON.stringify({
           enabled: true,
           player: 1,
@@ -1342,10 +1402,37 @@ export function sharedMatchPlugin(
           liveSeats,
         }));
       });
-      server.middlewares.use('/__match/ai/status', (req, res) => {
+      const activeMindSeats = () => PLAYER_IDS.filter(seat => Boolean(liveMinds[seat] && controllers[seat]));
+      const defaultMindSeat = (): PlayerId | undefined => {
+        const seats = activeMindSeats();
+        if (!seats.length) return undefined;
+        return seats.includes(2) ? 2 : seats[0];
+      };
+      const mindSnapshotFor = (seat: PlayerId, since: number): LiveAiMindSnapshot | undefined => {
+        const store = liveMinds[seat];
+        const controller = controllers[seat];
+        if (!store || !controller) return undefined;
+        const reviewStatus = controller.reviewStatus;
+        const occupied = isOccupied(match.state, seat);
+        const ally = occupied && match.state.armies !== undefined
+          ? (seat !== 1 && sameSide(match.state, seat, 1))
+          : undefined;
+        return store.snapshot({
+          seat,
+          ...(occupied ? { civilization: playerFor(match.state, seat).civilization } : {}),
+          ...(occupied ? { team: teamOfSeat(match.state, seat) } : {}),
+          ...(ally !== undefined ? { ally } : {}),
+          phase: phases[seat],
+          reviewsAccepted: reviewStatus.reviewsAccepted,
+          reviewsRejected: reviewStatus.reviewsRejected,
+          failureReason: controller.failureReason ?? null,
+        }, since);
+      };
+      const handleAiStatus = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
-        if (!liveMind || !liveController) {
+        const mindSeats = activeMindSeats();
+        if (!mindSeats.length) {
           res.statusCode = 404;
           res.end(JSON.stringify({ active: false, reason: 'Live AI is not active on this host' }));
           return;
@@ -1358,18 +1445,36 @@ export function sharedMatchPlugin(
         const url = new URL(req.url ?? '/', 'http://localhost');
         const sinceRaw = url.searchParams.get('since');
         const since = sinceRaw && /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : 0;
-        const reviewStatus = liveController.reviewStatus;
-        res.end(JSON.stringify(liveMind.snapshot({
-          phase: phases[2],
-          reviewsAccepted: reviewStatus.reviewsAccepted,
-          reviewsRejected: reviewStatus.reviewsRejected,
-          failureReason: liveController.failureReason ?? null,
-        }, since)));
-      });
-      server.middlewares.use('/__match/ai/prompt', (req, res) => {
+        const seatRaw = url.searchParams.get('seat');
+        if (seatRaw !== null) {
+          const requested = /^[1-5]$/.test(seatRaw) ? Number(seatRaw) as PlayerId : undefined;
+          const snap = requested !== undefined ? mindSnapshotFor(requested, since) : undefined;
+          if (!snap) {
+            res.statusCode = 404;
+            res.end(JSON.stringify({ active: false, reason: `Live AI mind is not active for seat ${seatRaw}` }));
+            return;
+          }
+          res.end(JSON.stringify(snap));
+          return;
+        }
+        const primarySeat = defaultMindSeat()!;
+        const primary = mindSnapshotFor(primarySeat, since)!;
+        if (mindSeats.length > 1) {
+          const seatsMap: Partial<Record<PlayerId, LiveAiMindSnapshot>> = {};
+          for (const seat of mindSeats) {
+            const s = mindSnapshotFor(seat, since);
+            if (s) seatsMap[seat] = s;
+          }
+          res.end(JSON.stringify({ ...primary, seats: seatsMap }));
+          return;
+        }
+        res.end(JSON.stringify(primary));
+      };
+      const handleAiPrompt = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'no-store');
-        if (!liveMind || !liveController) {
+        const mindSeats = activeMindSeats();
+        if (!mindSeats.length) {
           res.statusCode = 404;
           res.end(JSON.stringify({ ok: false, reason: 'Live AI is not active on this host' }));
           return;
@@ -1398,6 +1503,8 @@ export function sharedMatchPlugin(
           res.end(JSON.stringify({ ok: false, reason: 'Cross-origin prompt refused' }));
           return;
         }
+        const url = new URL(req.url ?? '/', 'http://localhost');
+        const querySeatRaw = url.searchParams.get('seat');
         const MAX_BODY_BYTES = 4096;
         let bytes = 0;
         let tooLarge = false;
@@ -1423,16 +1530,47 @@ export function sharedMatchPlugin(
             res.end(JSON.stringify({ ok: false, reason: 'Invalid JSON body' }));
             return;
           }
-          const payload = typeof body === 'object' && body !== null ? body as { text?: unknown; sender?: unknown } : {};
-          const result = liveMind.enqueueDirective(payload.text, payload.sender);
+          const payload = typeof body === 'object' && body !== null
+            ? body as { text?: unknown; sender?: unknown; seat?: unknown }
+            : {};
+          const rawTarget = querySeatRaw !== null
+            ? (/^[1-5]$/.test(querySeatRaw) ? Number(querySeatRaw) : NaN)
+            : payload.seat;
+          const targetSeat = rawTarget !== undefined
+            ? (isSeat(rawTarget) ? rawTarget : undefined)
+            : defaultMindSeat();
+          const targetMind = targetSeat !== undefined ? liveMinds[targetSeat] : undefined;
+          if (!targetMind) {
+            res.statusCode = 404;
+            res.end(JSON.stringify({ ok: false, reason: 'Live AI mind is not active for requested seat' }));
+            return;
+          }
+          const result = targetMind.enqueueDirective(payload.text, payload.sender);
           if (!result.ok) {
             res.statusCode = result.code === 'queue-full' ? 429 : 400;
             res.end(JSON.stringify({ ok: false, code: result.code, reason: result.reason }));
             return;
           }
-          res.end(JSON.stringify(result));
+          res.end(JSON.stringify({ ...result, seat: targetSeat }));
         });
-      });
+      };
+      server.middlewares.use('/__match/ai/status', handleAiStatus);
+      server.middlewares.use('/__match/ai/prompt', handleAiPrompt);
+      server.middlewares.use('/api/live-mind/prompt', handleAiPrompt);
+      server.middlewares.use('/api/live-mind', handleAiStatus);
+      /** Route human team chat / allied flares strictly to same-team live LLM commanders (zero cross-team leak). */
+      const routeAlliedInterrupt = (senderSeat: PlayerId, directive: string, onlySeats?: readonly PlayerId[]) => {
+        const allow = onlySeats ? new Set<PlayerId>(onlySeats) : undefined;
+        for (const seat of controlledSeats) {
+          if (seat === senderSeat) continue;
+          if (allow && !allow.has(seat)) continue;
+          if (!isOccupied(match.state, seat)) continue;
+          if (!sameSide(match.state, seat, senderSeat)) continue;
+          const mind = seatMinds[seat];
+          if (!mind) continue;
+          mind.enqueueDirective(directive, `Seat ${senderSeat}`);
+        }
+      };
       const upgrade = (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
         const url = new URL(req.url ?? '/', 'http://localhost');
         if (url.pathname !== '/__match/socket') return;
@@ -1473,14 +1611,14 @@ export function sharedMatchPlugin(
                 if (message.type === 'restart') {
                   if (!dualAgents) { error('Spectators cannot restart the match'); return; }
                   if (!validMatchSetup(message)) { error('Invalid map or seed'); return; }
-                  if (profile1 && message.civilizations && message.civilizations[1] !== profile1) {
-                    error('Live player 1 requires Britons'); return;
+                  if (message.civilizations?.[1] && !seatSupportsCiv(seatOptions[1]?.seat, message.civilizations[1])) {
+                    error('Live player 1 requires a supported civilization'); return;
                   }
-                  if (profile2 && message.civilizations && message.civilizations[2] !== profile2) {
-                    error('Live player 2 requires Britons'); return;
+                  if (message.civilizations?.[2] && !seatSupportsCiv(seatOptions[2]?.seat, message.civilizations[2])) {
+                    error('Live player 2 requires a supported civilization'); return;
                   }
                   match.restart(message.seed, message.map, message.civilizations, message.mode ?? 'random-map', message.populationLimit, message.wonderVictory, message.randomSeed);
-                  liveMind?.resetMatch();
+                  resetAllMinds();
                   updateLiveActivity();
                   broadcast(match.snapshot());
                   save();
@@ -1488,7 +1626,7 @@ export function sharedMatchPlugin(
                 }
                 return;
               }
-              if ((player === 1 || player === 2) && controllers[player] && (message.type === 'join' || message.type === 'command')) {
+              if (controllers[player] && (message.type === 'join' || message.type === 'command')) {
                 error(`Player ${player} is controlled by a live agent`); return;
               }
               if (message.type === 'join' && !players.has(ws)) {
@@ -1500,17 +1638,19 @@ export function sharedMatchPlugin(
                 if (resume && validMatchSetup(message.setup)
                   && ((message.setup.mode ?? 'random-map') !== (resume.mode ?? 'random-map')
                     || message.setup.populationLimit !== resume.populationLimit || !!message.setup.wonderVictory !== !!resume.wonderVictory)) { error('Inconsistent game setup metadata'); return; }
-                if (pristine && player === 1 && profile1 && resume && resume.players?.[1]?.civilization !== profile1) {
-                  error('Live player 1 requires Britons'); return;
-                }
-                if (pristine && player === 1 && profile2 && resume && resume.players?.[2]?.civilization !== profile2) {
-                  error('Live player 2 requires Britons'); return;
+                if (pristine && player === 1 && resume) {
+                  for (const seat of controlledSeats) {
+                    const civ = resume.players?.[seat]?.civilization;
+                    if (civ && !seatSupportsCiv(seatOptions[seat]?.seat, civ)) {
+                      error(`Live player ${seat} requires a supported civilization`); return;
+                    }
+                  }
                 }
                 let resumeRulesMatched = false;
                 if (pristine && player === 1 && resume && Number.isInteger(resume.tick)
                   && Array.isArray(resume.entities) && resume.players && resume.visibility
                   && createHash('sha256').update(JSON.stringify(resume.rules)).digest('hex') === rulesHash) {
-                  try { assertSeatInvariant(resume, controlledSeats.length > 0); }
+                  try { assertSeatInvariant(resume, false); }
                   catch { error('Invalid seat reference in resume'); return; }
                   match.state = { ...resume, rules };
                   match.setup = validMatchSetup(message.setup) ? message.setup : undefined;
@@ -1562,7 +1702,7 @@ export function sharedMatchPlugin(
               }
               if (message.type === 'resync') { handleResync(ws, message); return; }
               if (message.type === 'command') {
-                if (!validateCommand(message.command)) { error('Invalid command'); return; }
+                if (!validateCommandForState(match.state, message.command)) { error('Invalid command'); return; }
                 match.enqueue(player, message.command, error);
               } else if (message.type === 'flare') {
                 const coords = validateFlareCoords(message.x, message.y, match.state.width, match.state.height);
@@ -1572,6 +1712,7 @@ export function sharedMatchPlugin(
                 for (const [targetWs, targetPlayer] of players) {
                   if (sameSide(match.state, targetPlayer, player)) send(targetWs, packet);
                 }
+                routeAlliedInterrupt(player, `[Ally Flare from Seat ${player} at (${coords.x}, ${coords.y})]`);
               } else if (message.type === 'chat') {
                 // #318: relayed as chat, never enqueued as a command. The
                 // sender is the socket's own seat; the text is sanitized
@@ -1588,6 +1729,14 @@ export function sharedMatchPlugin(
                   if (chatDeliveredTo({ seat: player, team: teamOf(player) }, audience, { seat, team: teamOf(seat) }))
                     send(peer, { type: 'chat', chat });
                 }
+                if (audience === 'team') {
+                  routeAlliedInterrupt(player, `[Ally Chat from Seat ${player}]: ${text}`);
+                } else {
+                  const addressed = parseDirectChatTargetSeats(text);
+                  if (addressed.length > 0) {
+                    routeAlliedInterrupt(player, `[Ally Chat from Seat ${player}]: ${text}`, addressed);
+                  }
+                }
               } else if (message.type === 'settings') {
                 const wasPaused = match.settings.paused;
                 if (typeof message.paused === 'boolean') match.settings.paused = message.paused;
@@ -1598,21 +1747,18 @@ export function sharedMatchPlugin(
                 if (message.paused === false) sendLiveFailure(ws);
               } else if (message.type === 'restart' && player === 1) {
                 if (!validMatchSetup(message)) { error('Invalid map or seed'); return; }
-                if (profile1 && message.civilizations && message.civilizations[1] !== profile1) {
-                  error('Live player 1 requires Britons'); return;
+                if (message.civilizations?.[1] && !seatSupportsCiv(seatOptions[1]?.seat, message.civilizations[1])) {
+                  error('Live player 1 requires a supported civilization'); return;
                 }
-                if (profile2 && message.civilizations && message.civilizations[2] !== profile2) {
-                  error('Live player 2 requires Britons'); return;
+                if (message.civilizations?.[2] && !seatSupportsCiv(seatOptions[2]?.seat, message.civilizations[2])) {
+                  error('Live player 2 requires a supported civilization'); return;
                 }
                 match.restart(message.seed, message.map, message.civilizations, message.mode ?? 'random-map', message.populationLimit, message.wonderVictory, message.randomSeed);
-                liveMind?.resetMatch();
+                resetAllMinds();
                 updateLiveActivity();
                 broadcast(match.snapshot());
                 save();
               } else if (message.type === 'restart-campaign' && player === 1) {
-                if (controlledSeats.length > 0) {
-                  error('Live-agent hosts stay 1v1; use the household host for multi-seat co-op matches'); return;
-                }
                 const difficulty = message.difficulty ?? 'standard';
                 if (difficulty !== 'standard' && difficulty !== 'moderate' && difficulty !== 'hard') {
                   error('Invalid co-op difficulty'); return;
@@ -1635,7 +1781,7 @@ export function sharedMatchPlugin(
                   seed,
                   populationLimit,
                 );
-                liveMind?.resetMatch();
+                resetAllMinds();
                 updateLiveActivity();
                 broadcast(match.snapshot());
                 save();
@@ -1693,6 +1839,7 @@ export function sharedMatchPlugin(
         }
         // Gate before observing/cloning. Model latency never blocks this timer.
         for (const seat of controlledSeats) {
+          if (!isOccupied(match.state, seat)) continue;
           const controller = controllers[seat];
           if (controller?.canRequest(match.state.tick)) {
             const observation = observe(match.state, seat);
