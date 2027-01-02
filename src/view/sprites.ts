@@ -3,7 +3,7 @@ import { materialColor, materialOpacity, mix, texture as textureNode, uniform, v
 import { skinnedKey } from './skins';
 import { atlasPage, spriteTexture, type ContentAssets, type Atlas, type AnimationInfo, type ImportedEntity } from './assets';
 import type { SpriteResidency } from './sprite-residency';
-import { isAnimal, isBuilding, isUnit, isFishKind, TICK_SECONDS } from '../sim/data';
+import { isAnimal, isBuilding, isUnit, isFishKind, TICK_SECONDS, TICKS_PER_SECOND } from '../sim/data';
 import type { SoundPose } from './world-sounds';
 import { isLocomotion, UnitMotion } from './unit-motion';
 import { isGateKind, isWallKind, isWallLineKind } from '../sim/buildings';
@@ -99,6 +99,10 @@ export interface EntityView {
   layerDamage?: Piece[];
   garrisonFlags?: Piece[];
   garrisonColors?: Piece[];
+  /** Secondary pose piece for smooth packed<->unpacked cross-fade when `animations.pack` is absent (#442). */
+  packGhost?: { body: Piece; color: Piece };
+  /** Active trebuchet pack/unpack stage (`0..2`), or undefined when not transitioning (#442). */
+  packStage?: number;
   fallback: boolean;
   animationState?: string;
   animationStartedAt?: number;
@@ -335,7 +339,7 @@ export function profileArtKey(assets: ContentAssets | undefined, owner: number, 
   return civ && assets?.entities[qualified] ? qualified : key;
 }
 
-export function entityKey(entity: Entity): string {
+export function entityKey(entity: { readonly kind: Entity['kind']; readonly resourceKind?: Entity['resourceKind']; readonly node?: Entity['node'] }): string {
   if (entity.kind === 'resource') {
     if (isFishKind(entity.node)) return entity.node;
     if (entity.resourceKind === 'food') return 'berries';
@@ -531,6 +535,39 @@ function isVariantArt(entity: Entity, animation: AnimationInfo): boolean {
   return isBuilding(entity.kind) && animation.frameSeconds === 0 && animation.frames > 1;
 }
 
+/**
+ * Normalized progress `p in [0..1]` for an unpack or repack transition (#442).
+ * Uses the simulation's own `unpacked.seconds * TICKS_PER_SECOND` duration so
+ * unpacking progresses `0 -> 1` while `!entity.unpacked` and repacking
+ * progresses `0 -> 1` while `entity.unpacked`.
+ */
+export function packingProgress(
+  state: ReadonlyGameState,
+  entity: Pick<Entity, 'kind' | 'owner' | 'dead' | 'unpacked' | 'packingTicks' | 'convertedRules'>,
+): { progress: number; unpacking: boolean } | undefined {
+  if (entity.dead || entity.packingTicks === undefined || entity.packingTicks <= 0 || !isUnit(entity.kind)) {
+    return undefined;
+  }
+  const setupSeconds = unitRulesForEntity(state, entity as Entity).unpacked?.seconds;
+  const safeSeconds = Number.isFinite(setupSeconds) && setupSeconds! > 0 ? setupSeconds! : TICK_SECONDS;
+  const totalTicks = Math.max(1, Math.round(safeSeconds * TICKS_PER_SECOND));
+  const remaining = Math.max(0, entity.packingTicks);
+  const progress = Math.max(0, Math.min(1, 1 - remaining / totalTicks));
+  return { progress, unpacking: !entity.unpacked };
+}
+
+/**
+ * Maps packing progress `p in [0..1]` onto the `u_sie_construction_trebuchet`
+ * stage frames (#442): unpacking steps `0 -> 1 -> 2` across `p = 0..1`, and
+ * repacking steps `2 -> 1 -> 0` across `p = 0..1`.
+ */
+export function packingFrameInDirection(progress: number, unpacking: boolean, framesPerDirection: number): number {
+  const count = Math.max(1, Math.floor(framesPerDirection));
+  const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+  const stage = Math.min(count - 1, Math.floor(clamped * count));
+  return unpacking ? stage : (count - 1) - stage;
+}
+
 /** Choose the imported sprite source (entity variant) and animation name. */
 export function chooseAnimation(state: ReadonlyGameState, entity: Entity, traveling = false): { key: string; name: string } {
   if (entity.dead && entity.deathReplacement) return { key: entity.deathReplacement.art, name: 'death' };
@@ -553,7 +590,11 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
   }
   if (kind !== 'villager') {
     // A siege engine that is set up is its own DAT unit and its own art: the
-    // trebuchet packed is 331 and unpacked is 42 (issue #28).
+    // trebuchet packed is 331 and unpacked is 42 (issue #28). While packing or
+    // unpacking, both share the 3-stage construction graphic (`pack`, #442).
+    if (!entity.dead && entity.packingTicks !== undefined && entity.packingTicks > 0) {
+      return { key: entity.unpacked ? `${kind}-unpacked` : kind, name: 'pack' };
+    }
     if (entity.unpacked) {
       const key = `${kind}-unpacked`;
       if (entity.dead) return { key, name: 'death' };
@@ -771,6 +812,8 @@ function hasAnyPendingTexture(view: EntityView): boolean {
     || view.outline.pendingTexture
     || view.damage?.pendingTexture
     || view.leap?.pendingTexture
+    || view.packGhost?.body.pendingTexture
+    || view.packGhost?.color.pendingTexture
     || listHasPending(view.annexes)
     || listHasPending(view.annexColors)
     || listHasPending(view.annexShadows)
@@ -817,6 +860,8 @@ export function refreshEntityTextures(view: EntityView, assets: ContentAssets | 
   if (refreshPieceTexture(view.color, assets, false)) hasPending = true;
   if (refreshPieceTexture(view.damage, assets, false)) hasPending = true;
   if (refreshPieceTexture(view.leap, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.packGhost?.body, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.packGhost?.color, assets, false)) hasPending = true;
   if (refreshPieceList(view.annexes, assets)) hasPending = true;
   if (refreshPieceList(view.annexColors, assets)) hasPending = true;
   if (refreshPieceList(view.annexShadows, assets)) hasPending = true;
@@ -893,6 +938,7 @@ const staticResourcePoseCache = new WeakMap<EntityView, StaticResourcePoseCache>
 export function dimFogSnapshot(view: EntityView): void {
   staticResourcePoseCache.delete(view);
   for (const piece of [view.body, view.color, view.outline, view.damage, view.leap,
+    view.packGhost?.body, view.packGhost?.color,
     ...view.annexes, ...view.annexColors, ...(view.layerDamage ?? []),
     ...(view.garrisonFlags ?? []), ...(view.garrisonColors ?? []), ...view.flames]) {
     if (piece) (piece.mesh.material as THREE.MeshBasicMaterial).color.multiplyScalar(1 - FOG_EXPLORED);
@@ -962,7 +1008,10 @@ export function applyFrame(
 }
 
 /** Resolve the imported entity data for a given game entity (used by view effects to get particle definitions). */
-export function importedEntityFor(assets: ContentAssets | undefined, entity: Entity): ImportedEntity | undefined {
+export function importedEntityFor(
+  assets: ContentAssets | undefined,
+  entity: { readonly kind: Entity['kind']; readonly owner: Entity['owner']; readonly resourceKind?: Entity['resourceKind']; readonly node?: Entity['node'] },
+): ImportedEntity | undefined {
   if (!assets) return undefined;
   return assets.entities[profileArtKey(assets, entity.owner, entityKey(entity))];
 }
@@ -1783,6 +1832,17 @@ export function updateEntityView(
     retirePiece(view.outline);
     retirePieces(view.layerOutlines);
   };
+  const retirePackGhost = () => {
+    if (view.packGhost) {
+      retirePiece(view.packGhost.body);
+      retirePiece(view.packGhost.color);
+    }
+  };
+  const packing = packingProgress(state, entity);
+  if (!packing) {
+    view.packStage = undefined;
+    retirePackGhost();
+  }
   const coherentUnit = !!assets && !view.fallback && unit && !entity.dead;
   if (!coherentUnit) clearOutlines();
   // Retire old annex masks even on early returns (missing death art). A late
@@ -1802,10 +1862,38 @@ export function updateEntityView(
     return;
   }
   if (view.fallback || !assets) {
+    retirePackGhost();
     const iso = elevatedWorldToIso(state, position.x, position.y);
+    const fallbackMaterial = view.body.mesh.material as THREE.MeshBasicMaterial;
+    if (unit && unitRulesForEntity(state, entity).unpacked) {
+      const baseSize = Math.max(18, entity.radius * 2 * 48);
+      if (packing) {
+        const stage = packingFrameInDirection(packing.progress, packing.unpacking, 3);
+        const deploy = packing.unpacking ? packing.progress : 1 - packing.progress;
+        const env = Math.sin(packing.progress * Math.PI);
+        const heave = Math.abs(Math.sin(packing.progress * Math.PI * 6)) * env * 4;
+        const w = baseSize * (0.85 + 0.30 * deploy);
+        const h = baseSize * (0.75 + 0.65 * deploy);
+        view.body.mesh.scale.set(w, h, 1);
+        view.body.mesh.position.set(iso.x, iso.y + h / 2 + heave, 0);
+        fallbackMaterial.opacity = 0.85 + 0.15 * Math.cos(packing.progress * Math.PI * 6) * env;
+        view.packStage = stage;
+        view.frameIndex = stage;
+        view.animationState = `${entity.unpacked ? `${entity.kind}-unpacked` : entity.kind}/pack-fallback`;
+      } else {
+        const deploy = entity.unpacked ? 1 : 0;
+        const w = baseSize * (0.85 + 0.30 * deploy);
+        const h = baseSize * (0.75 + 0.65 * deploy);
+        view.body.mesh.scale.set(w, h, 1);
+        view.body.mesh.position.set(iso.x, iso.y + h / 2, 0);
+        fallbackMaterial.opacity = entity.dead ? 0.4 : 1;
+        view.packStage = undefined;
+      }
+      view.body.mesh.renderOrder = spriteLayerOrder(depth);
+      return;
+    }
     view.body.mesh.position.set(iso.x, iso.y + view.body.mesh.scale.y / 2, 0);
     view.body.mesh.renderOrder = spriteLayerOrder(depth);
-    const fallbackMaterial = view.body.mesh.material as THREE.MeshBasicMaterial;
     if (isBuilding(entity.kind)) {
       const baseColor = PLAYER_COLORS[entity.owner] ?? 0xffffff;
       if (entity.dead) {
@@ -1916,6 +2004,76 @@ export function updateEntityView(
   }
   let animation: AnimationInfo | undefined = imported?.animations[choice.name];
   let atlas: Atlas | undefined = imported?.atlases[choice.name];
+  interface PackFallbackPose {
+    stateKey: string;
+    stage: number;
+    primaryAlpha: number;
+    primaryScaleY: number;
+    liftPx: number;
+    secondary?: ImportedEntity;
+    secondaryAlpha: number;
+    secondaryScaleY: number;
+  }
+  let packFallback: PackFallbackPose | undefined;
+  if (choice.name === 'pack' && packing) {
+    // Both packed and unpacked DAT units share `animations.pack` (graphic 137);
+    // if only one carries it in a custom fixture, borrow the sibling's `pack`.
+    if (!animation || !atlas) {
+      const siblingBase = entity.unpacked ? entityKey(entity) : `${entityKey(entity)}-unpacked`;
+      const siblingKey = artKey(assets, entity, siblingBase, salt);
+      const sibling = assets.entities[siblingKey];
+      if (sibling?.animations.pack && sibling.atlases.pack) {
+        choice.key = siblingKey;
+        imported = sibling;
+        animation = sibling.animations.pack;
+        atlas = sibling.atlases.pack;
+      }
+    }
+    if (animation && atlas) {
+      retirePackGhost();
+    } else {
+      // Pre-regen manifest fallback: cross-fade packed <-> unpacked poses with
+      // ground-anchored assembly staging so trebuchets visibly animate through
+      // the full 11.1 s unpack/repack even before `animations.pack` publishes.
+      const basePackKey = choice.key;
+      const stage = packingFrameInDirection(packing.progress, packing.unpacking, 3);
+      const p = packing.progress;
+      const tRaw = Math.max(0, Math.min(1, (p - 0.1) / 0.8));
+      const toWeight = tRaw * tRaw * (3 - 2 * tRaw);
+      const fromAlpha = Math.max(0, Math.min(1, 1 - Math.pow(toWeight, 1.4)));
+      const toAlpha = Math.max(0, Math.min(1, Math.pow(toWeight, 0.75)));
+      const env = Math.sin(p * Math.PI);
+      const crank = Math.sin(p * Math.PI * 6) * env;
+      const liftPx = Math.abs(crank) * 3.5;
+      const fromScaleY = 1 - 0.12 * toWeight + crank * 0.03;
+      const toScaleY = 0.82 + 0.18 * toWeight + crank * 0.03;
+      const fromArtKey = artKey(assets, entity, packing.unpacking ? entityKey(entity) : `${entityKey(entity)}-unpacked`, salt);
+      const toArtKey = artKey(assets, entity, packing.unpacking ? `${entityKey(entity)}-unpacked` : entityKey(entity), salt);
+      const fromImported = assets.entities[fromArtKey] ?? imported;
+      const toImported = assets.entities[toArtKey];
+      const useTargetPrimary = p >= 0.5 && !!toImported?.animations.idle && !!toImported.atlases.idle;
+      const primaryImported = useTargetPrimary ? toImported! : fromImported;
+      const secondaryImported = useTargetPrimary ? fromImported : toImported;
+      choice.name = 'idle';
+      imported = primaryImported;
+      animation = primaryImported?.animations.idle;
+      atlas = primaryImported?.atlases.idle;
+      packFallback = {
+        stateKey: `${basePackKey}/pack-fallback`,
+        stage,
+        primaryAlpha: secondaryImported && secondaryImported !== primaryImported
+          ? (useTargetPrimary ? toAlpha : fromAlpha) : 1,
+        primaryScaleY: useTargetPrimary ? toScaleY : fromScaleY,
+        liftPx,
+        secondary: secondaryImported && secondaryImported !== primaryImported ? secondaryImported : undefined,
+        secondaryAlpha: useTargetPrimary ? fromAlpha : toAlpha,
+        secondaryScaleY: useTargetPrimary ? fromScaleY : toScaleY,
+      };
+      view.packStage = stage;
+    }
+  } else {
+    retirePackGhost();
+  }
   // An age's idle falls back through the older ages before the base art, so a
   // building the DAT restyles only at the Castle Age keeps its Dark Age
   // picture through the Feudal one instead of losing it (issue #13). Its
@@ -1972,7 +2130,7 @@ export function updateEntityView(
   }
   if (!animation || !atlas) { clearOutlines(); view.body.mesh.visible = false; recordTextureRefresh(view, assets, hasAnyPendingTexture(view)); return; }
 
-  const stateKey = `${choice.key}/${choice.name}`;
+  const stateKey = packFallback?.stateKey ?? `${choice.key}/${choice.name}`;
   if (view.animationState !== stateKey) {
     view.animationState = stateKey;
     view.animationStartedAt = time;
@@ -1981,7 +2139,14 @@ export function updateEntityView(
     : choice.name.startsWith('decay') ? Math.max(0, deathElapsed - dyingSeconds) : deathElapsed;
 
   let frameIndex: number;
-  if (isWallKind(entity.kind) && choice.name === 'idle') {
+  if (choice.name === 'pack' && packing) {
+    const framesPerDirection = Math.max(1, animation.frames);
+    const directionsInFile = Math.max(1, Math.floor(atlas.framesInFile / framesPerDirection));
+    const direction = directionIndex(facing, animation.directions) % directionsInFile;
+    const frameInDirection = packingFrameInDirection(packing.progress, packing.unpacking, framesPerDirection);
+    frameIndex = direction * framesPerDirection + frameInDirection;
+    view.packStage = frameInDirection;
+  } else if (isWallKind(entity.kind) && choice.name === 'idle') {
     frameIndex = Math.min(atlas.framesInFile - 1, wallShape(state, entity));
   } else if (choice.name === 'construction') {
     // Ahead of the variation rule: a foundation's frames are the stages of
@@ -2067,7 +2232,9 @@ export function updateEntityView(
         const before = elevatedWorldToIso(state, motion.previous.x, motion.previous.y);
         const anchor = elevatedWorldToIso(state, position.x, position.y);
         for (const piece of [view.body, view.color, view.shadow, view.outline,
+          view.packGhost?.body, view.packGhost?.color,
           ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
+          if (!piece) continue;
           piece.mesh.position.x += anchor.x - before.x;
           piece.mesh.position.y += anchor.y - before.y;
         }
@@ -2144,6 +2311,54 @@ export function updateEntityView(
   }
   (view.body.mesh.material as THREE.MeshBasicMaterial).opacity =
     (entity.buildProgress !== undefined ? 0.85 : 1) * (animation.alpha ?? 1);
+
+  if (packFallback) {
+    const groundY = worldToIso(position.x, position.y).y + raise;
+    const scaleAroundGround = (mesh: THREE.Mesh, sy: number, lift: number): void => {
+      if (!mesh.visible) return;
+      mesh.scale.y *= sy;
+      mesh.position.y = groundY + (mesh.position.y - groundY) * sy + lift;
+    };
+    const primaryOpacity = packFallback.primaryAlpha * (animation.alpha ?? 1);
+    (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = primaryOpacity;
+    scaleAroundGround(view.body.mesh, packFallback.primaryScaleY, packFallback.liftPx);
+    if (view.color.mesh.visible) {
+      (view.color.mesh.material as THREE.MeshBasicMaterial).opacity = primaryOpacity;
+      scaleAroundGround(view.color.mesh, packFallback.primaryScaleY, packFallback.liftPx);
+    }
+    const sec = packFallback.secondary;
+    const secAnim = sec?.animations.idle;
+    const secAtlas = sec?.atlases.idle;
+    if (sec && secAnim && secAtlas && packFallback.secondaryAlpha > 0.005) {
+      if (!view.packGhost) {
+        const ramp = assets.playerRamps.get(entity.owner);
+        const ghostBody = makePiece();
+        const ghostColor = ramp ? makeRampPiece(ramp) : makePiece();
+        view.packGhost = { body: ghostBody, color: ghostColor };
+        view.group.add(ghostBody.mesh, ghostColor.mesh);
+      }
+      const secFrames = Math.max(1, secAnim.frames);
+      const secDirs = Math.max(1, Math.floor(secAtlas.framesInFile / secFrames));
+      const secFrame = (directionIndex(facing, secAnim.directions) % secDirs) * secFrames;
+      const secOpacity = packFallback.secondaryAlpha * (secAnim.alpha ?? 1);
+      applyFrame(view.packGhost.body, assets, secAtlas, secFrame, position, tint, raise);
+      view.packGhost.body.mesh.renderOrder = spriteLayerOrder(depth, 1.2);
+      (view.packGhost.body.mesh.material as THREE.MeshBasicMaterial).opacity = secOpacity;
+      scaleAroundGround(view.packGhost.body.mesh, packFallback.secondaryScaleY, packFallback.liftPx);
+      const secColorAtlas = sec.atlases['idle-playercolor'];
+      if (secColorAtlas && entity.owner !== 0) {
+        const colorTint = view.packGhost.color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner];
+        applyFrame(view.packGhost.color, assets, secColorAtlas, secFrame, position, colorTint, raise);
+        view.packGhost.color.mesh.renderOrder = spriteLayerOrder(depth, 1.4);
+        (view.packGhost.color.mesh.material as THREE.MeshBasicMaterial).opacity = secOpacity;
+        scaleAroundGround(view.packGhost.color.mesh, packFallback.secondaryScaleY, packFallback.liftPx);
+      } else {
+        retirePiece(view.packGhost.color);
+      }
+    } else {
+      retirePackGhost();
+    }
+  }
 
   updateDamage(view, assets, state, entity, imported, choice.name, frameIndex, depth, time, raise);
 

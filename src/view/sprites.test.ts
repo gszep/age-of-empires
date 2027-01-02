@@ -6,10 +6,14 @@ import { rampLut, type ContentAssets } from './assets';
 import { worldToIso } from './iso';
 import { SpriteResidency } from './sprite-residency';
 import {
-  PLAYER_COLORS, createEntityView, playerColorHex, sceneryVariantIndex, updateEntityView, refreshEntityTextures, dimFogSnapshot,
+  PLAYER_COLORS, chooseAnimation, createEntityView, packingFrameInDirection, packingProgress,
+  playerColorHex, sceneryVariantIndex, updateEntityView, refreshEntityTextures, dimFogSnapshot,
   updateOcclusion, type EntityView,
 } from './sprites';
-import { fakeAssets, annexedAssets } from './test-helpers/sprite-assets';
+import { addTextures, fakeAssets, annexedAssets } from './test-helpers/sprite-assets';
+import { TICKS_PER_SECOND } from '../sim/data';
+import type { Atlas, AnimationInfo } from './assets';
+import type { Entity } from '../sim/types';
 import { playerFor } from '../sim/army-teams';
 
 describe('the colours a player is drawn in', () => {
@@ -472,5 +476,242 @@ describe('player colour through the imported ramp', () => {
       }
     }
     expect(diagMatches / totalPairs).toBeLessThan(0.15);
+  });
+});
+
+describe('trebuchet unpack and repack animations (#442)', () => {
+  function makeTrebuchetEntity(state: ReturnType<typeof createGame>, overrides: Partial<Entity> = {}): Entity {
+    const rule = state.rules.units.trebuchet;
+    const treb: Entity = {
+      id: state.nextId++,
+      kind: 'trebuchet',
+      owner: 1,
+      position: { x: 20, y: 20 },
+      hp: rule.hp,
+      maxHp: rule.hp,
+      radius: rule.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+      ...overrides,
+    };
+    state.entities.push(treb);
+    return treb;
+  }
+
+  function sheet(image: string, framesCount: number, w = 24, h = 24): Atlas {
+    return {
+      image,
+      size: [framesCount * w, h],
+      framesInFile: framesCount,
+      frames: Array.from({ length: framesCount }, (_, i) => ({
+        x: i * w, y: 0, w, h, cx: Math.floor(w / 2), cy: Math.floor(h * 0.75),
+      })),
+    };
+  }
+
+  function trebuchetAssets(withPack: boolean, directions = 1): ContentAssets {
+    const assets = fakeAssets();
+    const idleAnim: AnimationInfo = { frames: 1, directions, frameSeconds: 0, mirroringMode: 0 };
+    const packAnim: AnimationInfo = { frames: 3, directions, frameSeconds: 0, mirroringMode: 0 };
+    const images = [
+      'treb/idle.png', 'treb/idle-playercolor.png', 'treb/idle-shadow.png',
+      'treb-u/idle.png', 'treb-u/idle-playercolor.png', 'treb-u/idle-shadow.png',
+      'treb/death.png', 'treb-u/death.png',
+    ];
+    if (withPack) images.push('treb/pack.png', 'treb/pack-playercolor.png', 'treb/pack-shadow.png');
+    addTextures(assets.textures, images, Math.max(24, directions * 3 * 24), 24);
+    const packAnims: Record<string, AnimationInfo> = withPack ? { pack: packAnim } : {};
+    const packAtlases: Record<string, Atlas> = withPack ? {
+      pack: sheet('treb/pack.png', directions * 3),
+      'pack-playercolor': sheet('treb/pack-playercolor.png', directions * 3),
+      'pack-shadow': sheet('treb/pack-shadow.png', directions * 3),
+    } : {};
+    assets.entities.trebuchet = {
+      category: 'unit',
+      animations: { idle: idleAnim, death: idleAnim, ...packAnims },
+      atlases: {
+        idle: sheet('treb/idle.png', directions, 24, 24),
+        'idle-playercolor': sheet('treb/idle-playercolor.png', directions, 24, 24),
+        'idle-shadow': sheet('treb/idle-shadow.png', directions, 24, 24),
+        death: sheet('treb/death.png', directions, 24, 24),
+        ...packAtlases,
+      },
+    };
+    assets.entities['trebuchet-unpacked'] = {
+      category: 'unit',
+      animations: { idle: idleAnim, death: idleAnim, ...packAnims },
+      atlases: {
+        idle: sheet('treb-u/idle.png', directions, 32, 40),
+        'idle-playercolor': sheet('treb-u/idle-playercolor.png', directions, 32, 40),
+        'idle-shadow': sheet('treb-u/idle-shadow.png', directions, 32, 40),
+        death: sheet('treb-u/death.png', directions, 32, 40),
+        ...packAtlases,
+      },
+    };
+    return assets;
+  }
+
+  it('maps unpack progress 0..1 to frames 0->1->2 and repack progress 0..1 to frames 2->1->0', () => {
+    expect(packingFrameInDirection(0, true, 3)).toBe(0);
+    expect(packingFrameInDirection(0.2, true, 3)).toBe(0);
+    expect(packingFrameInDirection(0.5, true, 3)).toBe(1);
+    expect(packingFrameInDirection(0.8, true, 3)).toBe(2);
+    expect(packingFrameInDirection(1, true, 3)).toBe(2);
+
+    expect(packingFrameInDirection(0, false, 3)).toBe(2);
+    expect(packingFrameInDirection(0.2, false, 3)).toBe(2);
+    expect(packingFrameInDirection(0.5, false, 3)).toBe(1);
+    expect(packingFrameInDirection(0.8, false, 3)).toBe(0);
+    expect(packingFrameInDirection(1, false, 3)).toBe(0);
+  });
+
+  it('drives manifest animations.pack frames 0->1->2 on unpack and 2->1->0 on repack across directions', () => {
+    const state = createGame(442);
+    const totalTicks = Math.round(state.rules.units.trebuchet.unpacked!.seconds * TICKS_PER_SECOND);
+    const assets = trebuchetAssets(true, 32);
+    const treb = makeTrebuchetEntity(state, { unpacked: false });
+    const view = createEntityView(assets, treb);
+    view.facing = Math.PI / 3; // non-zero direction to verify direction*3 + stage indexing
+
+    // Unpacking: packingTicks counts down totalTicks -> 1 while unpacked === false.
+    const unpackSamples: number[] = [];
+    const unpackFrames: number[] = [];
+    for (const frac of [0.05, 0.5, 0.9]) {
+      treb.packingTicks = Math.max(1, Math.round(totalTicks * (1 - frac)));
+      expect(chooseAnimation(state, treb)).toEqual({ key: 'trebuchet', name: 'pack' });
+      const prog = packingProgress(state, treb)!;
+      expect(prog.unpacking).toBe(true);
+      expect(prog.progress).toBeCloseTo(frac, 1);
+      updateEntityView(view, assets, state, treb, frac * 10);
+      expect(view.animationState).toBe('trebuchet/pack');
+      expect(view.body.textureImage).toBe('treb/pack.png');
+      expect(view.color.textureImage).toBe('treb/pack-playercolor.png');
+      expect(view.shadow.textureImage).toBe('treb/pack-shadow.png');
+      expect(view.packGhost).toBeUndefined();
+      unpackSamples.push(view.packStage!);
+      unpackFrames.push(view.frameIndex! % 3);
+    }
+    expect(unpackSamples).toEqual([0, 1, 2]);
+    expect(unpackFrames).toEqual([0, 1, 2]);
+    // Same direction row across all three stages.
+    const dirRow = Math.floor(view.frameIndex! / 3);
+    expect(dirRow).toBeGreaterThanOrEqual(0);
+    expect(dirRow).toBeLessThan(32);
+
+    // Finish unpack -> returns cleanly to deployed idle.
+    treb.packingTicks = undefined;
+    treb.unpacked = true;
+    updateEntityView(view, assets, state, treb, 11.5);
+    expect(view.animationState).toBe('trebuchet-unpacked/idle');
+    expect(view.packStage).toBeUndefined();
+
+    // Repacking: packingTicks counts down totalTicks -> 1 while unpacked === true.
+    const repackSamples: number[] = [];
+    const repackFrames: number[] = [];
+    for (const frac of [0.05, 0.5, 0.9]) {
+      treb.packingTicks = Math.max(1, Math.round(totalTicks * (1 - frac)));
+      expect(chooseAnimation(state, treb)).toEqual({ key: 'trebuchet-unpacked', name: 'pack' });
+      const prog = packingProgress(state, treb)!;
+      expect(prog.unpacking).toBe(false);
+      updateEntityView(view, assets, state, treb, 12 + frac * 10);
+      expect(view.animationState).toBe('trebuchet-unpacked/pack');
+      expect(view.body.textureImage).toBe('treb/pack.png');
+      repackSamples.push(view.packStage!);
+      repackFrames.push(view.frameIndex! % 3);
+    }
+    expect(repackSamples).toEqual([2, 1, 0]);
+    expect(repackFrames).toEqual([2, 1, 0]);
+
+    // Dying mid-pack plays death, never pack.
+    treb.dead = true;
+    updateEntityView(view, assets, state, treb, 25);
+    expect(view.animationState).toBe('trebuchet-unpacked/death');
+    expect(view.packStage).toBeUndefined();
+  });
+
+  it('animates a progressive packed<->unpacked cross-fade fallback when animations.pack is absent', () => {
+    const state = createGame(443);
+    const totalTicks = Math.round(state.rules.units.trebuchet.unpacked!.seconds * TICKS_PER_SECOND);
+    const assets = trebuchetAssets(false, 1); // pre-regen manifest: no animations.pack
+    const treb = makeTrebuchetEntity(state, { unpacked: false });
+    const view = createEntityView(assets, treb);
+
+    // Unpacking: early progress shows packed primary + emerging unpacked ghost; late swaps to unpacked primary.
+    treb.packingTicks = Math.round(totalTicks * 0.75); // p = 0.25 (stage 0)
+    updateEntityView(view, assets, state, treb, 2.5);
+    expect(view.animationState).toBe('trebuchet/pack-fallback');
+    expect(view.packStage).toBe(0);
+    expect(view.body.textureImage).toBe('treb/idle.png');
+    expect(view.packGhost?.body.mesh.visible).toBe(true);
+    expect(view.packGhost?.body.textureImage).toBe('treb-u/idle.png');
+    const earlyGhostOpacity = (view.packGhost!.body.mesh.material as THREE.MeshBasicMaterial).opacity;
+    expect(earlyGhostOpacity).toBeGreaterThan(0);
+
+    treb.packingTicks = Math.round(totalTicks * 0.45); // p = 0.55 (stage 1)
+    updateEntityView(view, assets, state, treb, 6.0);
+    expect(view.packStage).toBe(1);
+    expect(view.body.textureImage).toBe('treb-u/idle.png'); // midpoint swapped to target pose
+    expect(view.packGhost?.body.textureImage).toBe('treb/idle.png');
+
+    treb.packingTicks = Math.round(totalTicks * 0.15); // p = 0.85 (stage 2)
+    updateEntityView(view, assets, state, treb, 9.5);
+    expect(view.packStage).toBe(2);
+    expect((view.body.mesh.material as THREE.MeshBasicMaterial).opacity).toBeGreaterThan(0.8);
+
+    // Completing unpack hides packGhost and restores full deployed idle.
+    treb.packingTicks = undefined;
+    treb.unpacked = true;
+    updateEntityView(view, assets, state, treb, 11.5);
+    expect(view.animationState).toBe('trebuchet-unpacked/idle');
+    expect(view.packStage).toBeUndefined();
+    expect(view.packGhost?.body.mesh.visible).toBe(false);
+    expect((view.body.mesh.material as THREE.MeshBasicMaterial).opacity).toBe(1);
+
+    // Repacking reverses 2 -> 1 -> 0 and transitions unpacked -> packed.
+    const repackStages: number[] = [];
+    for (const frac of [0.1, 0.5, 0.9]) {
+      treb.packingTicks = Math.max(1, Math.round(totalTicks * (1 - frac)));
+      updateEntityView(view, assets, state, treb, 12 + frac * 10);
+      expect(view.animationState).toBe('trebuchet-unpacked/pack-fallback');
+      repackStages.push(view.packStage!);
+    }
+    expect(repackStages).toEqual([2, 1, 0]);
+    expect(view.body.textureImage).toBe('treb/idle.png');
+  });
+
+  it('animates open-content fallback trebuchet scale and stage progression without imported assets', () => {
+    const state = createGame(444);
+    const totalTicks = Math.round(state.rules.units.trebuchet.unpacked!.seconds * TICKS_PER_SECOND);
+    const treb = makeTrebuchetEntity(state, { unpacked: false });
+    const view = createEntityView(undefined, treb);
+
+    treb.packingTicks = Math.round(totalTicks * 0.9); // p = 0.1 (stage 0)
+    updateEntityView(view, undefined, state, treb, 1);
+    const earlyHeight = view.body.mesh.scale.y;
+    expect(view.packStage).toBe(0);
+    expect(view.frameIndex).toBe(0);
+
+    treb.packingTicks = Math.round(totalTicks * 0.5); // p = 0.5 (stage 1)
+    updateEntityView(view, undefined, state, treb, 5.5);
+    const midHeight = view.body.mesh.scale.y;
+    expect(view.packStage).toBe(1);
+
+    treb.packingTicks = Math.round(totalTicks * 0.1); // p = 0.9 (stage 2)
+    updateEntityView(view, undefined, state, treb, 10);
+    const lateHeight = view.body.mesh.scale.y;
+    expect(view.packStage).toBe(2);
+    expect(lateHeight).toBeGreaterThan(midHeight);
+    expect(midHeight).toBeGreaterThan(earlyHeight);
+
+    // Repacking shrinks back down and steps stages 2 -> 1 -> 0.
+    treb.unpacked = true;
+    treb.packingTicks = Math.round(totalTicks * 0.9);
+    updateEntityView(view, undefined, state, treb, 12);
+    const repackStartH = view.body.mesh.scale.y;
+    expect(view.packStage).toBe(2);
+    treb.packingTicks = Math.round(totalTicks * 0.1);
+    updateEntityView(view, undefined, state, treb, 21);
+    expect(view.packStage).toBe(0);
+    expect(view.body.mesh.scale.y).toBeLessThan(repackStartH);
   });
 });

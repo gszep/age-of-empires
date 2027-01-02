@@ -6,6 +6,7 @@ import { worldToIso, isoDepth } from './iso';
 import { spriteLayerOrder } from './render-order';
 import { SpriteResidency } from './sprite-residency';
 import { effectSample, EffectPlayer } from './effects';
+import type { BuildingAmbientEffect } from './building-ambient-fx';
 import { detectEffectTriggers, type ViewSnapshot } from './effect-triggers';
 import type { ParticleEffect, Atlas, ContentAssets, ImportedEntity } from './assets';
 import { playerFor } from '../sim/army-teams';
@@ -389,5 +390,183 @@ describe('EffectPlayer', () => {
       const order = player.group.children[0].renderOrder, unitOrder = spriteLayerOrder(isoDepth(5, 8));
       expect(layer === 'Terrain' ? order < unitOrder : order > unitOrder).toBe(true);
     }
+  });
+
+  it('plays real AoE2:DE smoke_chimney & dock_seagulls flipbooks with elevation, DAT screen offset, and fog culling (#441)', () => {
+    const smokeEffect: ParticleEffect = {
+      atlas: { ...mockAtlas, image: 'smoke.png', framesInFile: 4 },
+      loop: true,
+      cycleSeconds: [3, 3],
+      fadeInSeconds: 0.75,
+      fadeOutSeconds: 0.75,
+    };
+    const gullsEffect: ParticleEffect = {
+      atlas: { ...mockAtlas, image: 'gulls.png', framesInFile: 4 },
+      loop: true,
+      cycleSeconds: [10, 10],
+      fadeInSeconds: 1.5,
+      fadeOutSeconds: 1.5,
+    };
+    const smokeTex = new THREE.Texture();
+    const gullsTex = new THREE.Texture();
+    const assets: ContentAssets = {
+      particles: { smoke_chimney: smokeEffect, dock_seagulls: gullsEffect },
+      textures: new Map([['smoke.png', smokeTex], ['gulls.png', gullsTex]]),
+      entities: {}, ages: [], skins: new Map(), terrain: {}, playerRamps: new Map(),
+    };
+    const player = new EffectPlayer(441, assets);
+    const smithyAmbient: BuildingAmbientEffect = {
+      entityId: 42,
+      kind: 'blacksmith',
+      owner: 1,
+      animationName: 'idle',
+      source: 'manifest',
+      anchors: [{
+        index: 0,
+        effect: 'smoke_chimney',
+        offset: [-84, -110],
+        world: { x: 10, y: 12 },
+        iso: worldToIso(10, 12),
+        elevation: 2,
+        elevationLiftPx: 32,
+        screenOffset: { x: -84, y: 110 },
+        phase: 0.25,
+      }],
+    };
+    const dockAmbient: BuildingAmbientEffect = {
+      entityId: 99,
+      kind: 'dock',
+      owner: 1,
+      animationName: 'idle',
+      source: 'manifest',
+      anchors: [{
+        index: 0,
+        effect: 'dock_seagulls',
+        offset: [0, -120],
+        world: { x: 14, y: 16 },
+        iso: worldToIso(14, 16),
+        elevation: 0,
+        elevationLiftPx: 0,
+        screenOffset: { x: 0, y: 120 },
+        phase: 0.5,
+      }],
+    };
+
+    // Coexists with research glow keyed on the exact same building id.
+    assets.particles!.research = { ...baseEffect, atlas: { ...mockAtlas, image: 'smoke.png' }, loop: true, timer: 'Real' };
+    player.start(42, 'research', { x: 10, y: 12 }, 0);
+    player.syncAmbient([smithyAmbient, dockAmbient]);
+    player.update(0.75, 0.75, new Set([42, 99]), p => (p.x === 10 ? 32 : 0));
+
+    expect(player.group.children).toHaveLength(3);
+    const smokeMesh = player.group.children.find(c => c.name === 'ambient:smoke_chimney') as THREE.Mesh;
+    const gullsMesh = player.group.children.find(c => c.name === 'ambient:dock_seagulls') as THREE.Mesh;
+    expect(smokeMesh.visible).toBe(true);
+    expect(gullsMesh.visible).toBe(true);
+    const iso = worldToIso(10, 12);
+    // Hotspot (cx=3, cy=7) on 20x30 frame + DAT screenOffset (-84, +110) + elevation (+32).
+    expect(smokeMesh.position.x).toBeCloseTo(iso.x + 10 - 3 - 84, 5);
+    expect(smokeMesh.position.y).toBeCloseTo(iso.y - 15 + 7 + 110 + 32, 5);
+    expect(smokeMesh.renderOrder).toBeGreaterThan(spriteLayerOrder(isoDepth(10, 12)));
+
+    // Fog loss immediately culls the ambient emitter without disposing the shared atlas texture.
+    const texDispose = vi.spyOn(smokeTex, 'dispose');
+    player.update(1.0, 1.0, new Set([99]), () => 0);
+    expect(player.group.children.map(c => c.name)).toEqual(['ambient:dock_seagulls']);
+    expect(texDispose).not.toHaveBeenCalled();
+  });
+
+  it('renders a subtle procedural chimney smoke fallback when smoke_chimney is absent and upgrades cleanly on setAssets (#441)', () => {
+    const player = new EffectPlayer(441); // open-content / pre-regen manifest without smoke_chimney
+    const smithyAmbient: BuildingAmbientEffect = {
+      entityId: 55,
+      kind: 'blacksmith',
+      owner: 1,
+      animationName: 'idle',
+      source: 'fallback',
+      anchors: [{
+        index: 0,
+        effect: 'smoke_chimney',
+        offset: [-84, -110],
+        world: { x: 12, y: 12 },
+        iso: worldToIso(12, 12),
+        elevation: 1,
+        elevationLiftPx: 16,
+        screenOffset: { x: -84, y: 110 },
+        phase: 0.1,
+      }],
+    };
+    const missingGulls: BuildingAmbientEffect = {
+      entityId: 56,
+      kind: 'dock',
+      owner: 1,
+      animationName: 'idle',
+      source: 'manifest',
+      anchors: [{
+        index: 0,
+        effect: 'dock_seagulls',
+        offset: [0, -120],
+        world: { x: 15, y: 15 },
+        iso: worldToIso(15, 15),
+        elevation: 0,
+        elevationLiftPx: 0,
+        screenOffset: { x: 0, y: 120 },
+        phase: 0.2,
+      }],
+    };
+
+    player.syncAmbient([smithyAmbient, missingGulls]);
+    player.update(0.5, 0.5, new Set([55, 56]), () => 16);
+
+    // Only smoke_chimney gets the procedural fallback; unimported dock_seagulls stays a no-op.
+    expect(player.group.children).toHaveLength(1);
+    const fallbackGroup = player.group.children[0] as THREE.Group;
+    expect(fallbackGroup.name).toBe('ambient:smoke_chimney:fallback');
+    expect(fallbackGroup.renderOrder).toBe(0); // never override child renderOrders
+    expect(fallbackGroup.children).toHaveLength(3);
+    const puff0 = fallbackGroup.children[0] as THREE.Mesh;
+    const yAtHalfSec = puff0.position.y;
+    expect(puff0.visible).toBe(true);
+    expect((puff0.material as THREE.MeshBasicMaterial).opacity).toBeGreaterThan(0);
+    expect((puff0.material as THREE.MeshBasicMaterial).opacity).toBeLessThan(0.5);
+    expect(puff0.renderOrder).toBeGreaterThan(spriteLayerOrder(isoDepth(12, 12)));
+
+    // Advancing game time rises the smoke wisp cleanly above the chimney.
+    player.update(1.0, 1.0, new Set([55, 56]), () => 16);
+    expect(puff0.position.y).toBeGreaterThan(yAtHalfSec);
+
+    // Automatically upgrades to the published AoE2:DE flipbook once assets carry smoke_chimney.
+    const published = assetsFor({ ...baseEffect, loop: true, cycleSeconds: [3, 3] });
+    published.particles = { smoke_chimney: published.particles!.test };
+    player.setAssets(published);
+    player.syncAmbient([smithyAmbient]);
+    player.update(1.2, 1.2, new Set([55]), () => 16);
+    expect(player.group.children.map(c => c.name)).toEqual(['ambient:smoke_chimney']);
+    expect(player.group.children[0].visible).toBe(true);
+
+    // Fogging removes the chimney smoke immediately.
+    player.syncAmbient([]);
+    expect(player.group.children).toHaveLength(0);
+  });
+
+  it('syncs subtle assembly dust under packing trebuchets and removes it on completion or fog loss (#442)', () => {
+    const player = new EffectPlayer(442);
+    player.syncPackingDust([{ entityId: 77, position: { x: 20, y: 20 }, progress: 0.5 }]);
+    player.update(0.4, 0.4, new Set([77]), () => 8);
+    expect(player.group.children).toHaveLength(1);
+    const group = player.group.children[0] as THREE.Group;
+    expect(group.name).toBe('ambient:packing-dust');
+    expect(group.renderOrder).toBe(0);
+    expect(group.children.some(m => m.visible)).toBe(true);
+
+    // Visibility loss culls dust immediately.
+    player.update(0.5, 0.5, new Set(), () => 8);
+    expect(player.group.children).toHaveLength(0);
+
+    // Re-syncing and completing packing removes dust cleanly.
+    player.syncPackingDust([{ entityId: 77, position: { x: 20, y: 20 }, progress: 0.8 }]);
+    expect(player.group.children).toHaveLength(1);
+    player.syncPackingDust([]);
+    expect(player.group.children).toHaveLength(0);
   });
 });

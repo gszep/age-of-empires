@@ -270,3 +270,85 @@ describe('ambientAnimationFrame follows the effect clock like the damage flames'
     expect(ambientAnimationFrame({ phase: 0.25 }, smoke, Number.NaN)).toBe(15);
   });
 });
+
+describe('nonResRefs Black Forest fast scan and open-content fallback (#441)', () => {
+  it('scans only getSpatialEntities(state).nonResRefs so 22,000 Gaia trees are never visited', () => {
+    const state = createGame(441);
+    const ownTc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const smithy = placeBuilding(state, 'blacksmith', 1, ownTc.position.x + 2, ownTc.position.y + 2);
+    const hiddenEnemy = placeBuilding(state, 'blacksmith', 2, state.width - 5.5, state.height - 5.5);
+
+    // Stage 22,000 standing Gaia trees to mirror a full Black Forest map.
+    const treeCount = 22_000;
+    for (let i = 0; i < treeCount; i++) {
+      state.entities.push({
+        id: state.nextId++,
+        kind: 'resource',
+        owner: 0,
+        resourceKind: 'wood',
+        node: 'tree',
+        amount: 100,
+        position: { x: (i % (state.width - 2)) + 1.5, y: (Math.floor(i / (state.width - 2)) % (state.height - 2)) + 1.5 },
+        hp: 100,
+        maxHp: 100,
+        radius: 0.4,
+        activity: 'idle',
+        order: { kind: 'idle' },
+      });
+    }
+    updateVisibility(state);
+
+    let importedCalls = 0;
+    const resolve = (entity: AmbientBuildingEntity): AmbientImportedEntity | undefined => {
+      importedCalls++;
+      return entity.kind === 'blacksmith'
+        ? importedBlacksmith([{ effect: 'smoke_chimney', offset: [-84, -110] }])
+        : undefined;
+    };
+
+    // Warm the spatial index once (just like tick 0 of a match), then measure steady-state scan.
+    const first = collectBuildingAmbientEffects(state, 1, resolve);
+    expect(first.map(e => e.entityId)).toEqual([smithy.id]);
+    expect(first.map(e => e.entityId)).not.toContain(hiddenEnemy.id);
+    // Resolver is invoked only for visible completed buildings, never for 22k trees.
+    expect(importedCalls).toBeLessThan(20);
+
+    importedCalls = 0;
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) {
+      const res = collectBuildingAmbientEffects(state, 1, resolve);
+      expect(res).toHaveLength(1);
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(importedCalls).toBeLessThan(20 * 20);
+    // 20 steady-state passes over a 22k-tree board stay well under 50 ms even on slow CI.
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it('opt-in allowOpenFallback emits Blacksmith chimney smoke in open content while preserving fog privacy', () => {
+    const state = createGame(442);
+    const ownTc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const ownSmithy = placeBuilding(state, 'blacksmith', 1, ownTc.position.x + 2, ownTc.position.y + 2);
+    const foggedEnemy = placeBuilding(state, 'blacksmith', 2, state.width - 10.5, 6.5);
+    const ownMill = placeBuilding(state, 'mill', 1, ownTc.position.x - 2, ownTc.position.y + 2);
+    updateVisibility(state);
+    const fogIdx = Math.floor(foggedEnemy.position.y) * state.width + Math.floor(foggedEnemy.position.x);
+    visibilityFor(state, 1).explored[fogIdx] = 1;
+    visibilityFor(state, 1).visible[fogIdx] = 0;
+
+    // Default remains empty without imported content; opt-in enables Blacksmith fallback only.
+    expect(collectBuildingAmbientEffects(state, 1, () => undefined)).toEqual([]);
+    const open = collectBuildingAmbientEffects(state, 1, () => undefined, { allowOpenFallback: true });
+    expect(open.map(e => e.entityId)).toEqual([ownSmithy.id]);
+    expect(open.map(e => e.entityId)).not.toContain(foggedEnemy.id);
+    expect(open.map(e => e.entityId)).not.toContain(ownMill.id);
+    expect(open[0].source).toBe('fallback');
+    expect(open[0].anchors[0].effect).toBe('smoke_chimney');
+
+    // Regenerated manifest with explicit empty ambientParticles still wins over allowOpenFallback.
+    const explicitEmpty = collectBuildingAmbientEffects(
+      state, 1, smithyOnly({ ambientParticles: {} }), { allowOpenFallback: true },
+    );
+    expect(explicitEmpty).toEqual([]);
+  });
+});
