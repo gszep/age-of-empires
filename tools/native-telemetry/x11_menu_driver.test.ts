@@ -3,6 +3,7 @@ import {
   DE_INGAME_COORDS_1920x1200,
   DE_MENU_COORDS_1920x1200,
   EXPECTED_BYTES,
+  parseArgs,
   scaleCoord,
   tileDeltaToScreen,
 } from './x11_menu_driver.mjs';
@@ -11,6 +12,8 @@ import { EXPECTED_TOTAL_BYTES as CANARY_BYTES } from './validate_canary.mjs';
 import { EXPECTED_TOTAL_BYTES as COLLISION_BYTES } from './validate_collision.mjs';
 import { EXPECTED_TOTAL_BYTES as COMBAT_BYTES } from './validate_combat_272.mjs';
 import { EXPECTED_TOTAL_BYTES as GATHER_BYTES } from './validate_gather.mjs';
+import { EXPECTED_TOTAL_BYTES as INCA_BYTES } from './validate_inca.mjs';
+import { EXPECTED_TOTAL_BYTES as RANGED_BYTES } from './validate_ranged.mjs';
 
 describe('x11_menu_driver pure helpers', () => {
   it('matches each validator EXPECTED_TOTAL_BYTES contract exactly', () => {
@@ -20,7 +23,31 @@ describe('x11_menu_driver pure helpers', () => {
       OEL349GatherProbe: GATHER_BYTES,
       OEL349Probe: CANARY_BYTES,
       OEL439CollisionProbe: COLLISION_BYTES,
+      OEL322IncaProbe: INCA_BYTES,
+      OEL272Ranged: RANGED_BYTES,
     });
+    expect(EXPECTED_BYTES.OEL322IncaProbe).toBe(8308);
+    expect(EXPECTED_BYTES.OEL272Ranged).toBe(10004);
+  });
+
+  it('parses --p1-civ and resolves Suite 5 (inca) & Suite 6 (ranged) expectedBytes cleanly', () => {
+    const incaOpts = parseArgs([
+      'OEL322IncaProbe',
+      '--host-rms', 'tools/native-telemetry/inca_fixture.rms',
+      '--p1-civ', 'Inca',
+    ]);
+    expect(incaOpts.stem).toBe('OEL322IncaProbe');
+    expect(incaOpts.p1Civ).toBe('Inca');
+    expect(incaOpts.expectedBytes).toBe(8308);
+    expect(incaOpts.hostRms).toBe('tools/native-telemetry/inca_fixture.rms');
+
+    const rangedOpts = parseArgs([
+      'OEL272Ranged',
+      '--host-rms', 'tools/native-telemetry/ranged_fixture.rms',
+    ]);
+    expect(rangedOpts.stem).toBe('OEL272Ranged');
+    expect(rangedOpts.p1Civ).toBe('');
+    expect(rangedOpts.expectedBytes).toBe(10004);
   });
 
   it('projects AoE2:DE XS world tile deltas with +x up-right and +y down-right inside viewport bounds', () => {

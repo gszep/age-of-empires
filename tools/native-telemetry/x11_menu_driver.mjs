@@ -17,6 +17,8 @@ import {
   EXPECTED_TOTAL_BYTES as COLLISION_BYTES,
   FRAME_BYTES as COLLISION_FRAME_BYTES,
 } from './validate_collision.mjs';
+import { EXPECTED_TOTAL_BYTES as INCA_BYTES } from './validate_inca.mjs';
+import { EXPECTED_TOTAL_BYTES as RANGED_BYTES } from './validate_ranged.mjs';
 
 export const EXPECTED_BYTES = {
   OEL349ArabiaProbe: 840,
@@ -24,6 +26,8 @@ export const EXPECTED_BYTES = {
   OEL349GatherProbe: 91948,
   OEL349Probe: 20272,
   OEL439CollisionProbe: COLLISION_BYTES,
+  OEL322IncaProbe: INCA_BYTES,
+  OEL272Ranged: RANGED_BYTES,
 };
 
 /** Verified 1920x1200 AoE2:DE menu anchor coordinates (build 188329). */
@@ -355,7 +359,7 @@ function probeXsdatSize(profileDir, stem) {
   return null;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     stem: '',
     profile: '76561197982128763',
@@ -384,7 +388,7 @@ function parseArgs(argv) {
     else if (!a.startsWith('-')) opts.stem = a;
     else throw new Error(`Unknown flag: ${a}`);
   }
-  if (!opts.stem) throw new Error('Usage: x11_menu_driver.mjs <probeStem> [--host-rms <path>] [--profile <id>] [--receipts-dir <dir>]');
+  if (!opts.stem) throw new Error('Usage: x11_menu_driver.mjs <probeStem> [--host-rms <path>] [--p1-civ <civ>] [--profile <id>] [--receipts-dir <dir>]');
   if (!opts.expectedBytes) opts.expectedBytes = EXPECTED_BYTES[opts.stem] ?? 0;
   if (!opts.expectedBytes) throw new Error(`Unknown expectedBytes for ${opts.stem}; pass --expected-bytes`);
   return opts;

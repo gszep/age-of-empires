@@ -9,10 +9,15 @@ import { buildOelArabiaSamples } from './sim_arabia_samples.mts';
 import { buildOelCombatSamples } from './sim_combat_samples.mts';
 import { buildOelCollisionSamples } from './sim_collision_samples.mts';
 import { buildOelGatherSamples } from './sim_gather_samples.mts';
+import { buildFallbackIncaRules, buildOelIncaSamples } from './sim_inca_samples.mts';
+import { buildOelRangedSamples } from './sim_ranged_samples.mts';
 import { compareCollision } from './compare_collision.mjs';
 import { compareCombat } from './compare_combat.mjs';
 import { compareGather } from './compare_gather.mjs';
+import { compareInca } from './compare_inca.mjs';
+import { compareRanged } from './compare_ranged.mjs';
 import {
+  ALL_SUITES,
   buildScorecard,
   discoverCachedCapture,
   FLYWHEEL_FORMAT,
@@ -24,6 +29,28 @@ import { EXPECTED_FRAMES as A_FRAMES, EXPECTED_MAGIC as A_MAGIC, FRAME_BYTES as 
 import { EXPECTED_FRAMES as K_FRAMES, EXPECTED_MAGIC as K_MAGIC, EXPECTED_ROWS as K_ROWS, EXPECTED_SLOT_ROLES as K_ROLES, FRAME_BYTES as K_BYTES, HEADER_BYTES as K_HDR, ROW_BYTES as K_ROW, validateCollisionBuffer } from './validate_collision.mjs';
 import { EXPECTED_FRAMES as C_FRAMES, EXPECTED_MAGIC as C_MAGIC, FRAME_BYTES as C_BYTES, ROLE_INFANTRY, validateCombat272Buffer } from './validate_combat_272.mjs';
 import { EXPECTED_FRAMES as G_FRAMES, EXPECTED_MAGIC as G_MAGIC, FRAME_BYTES as G_BYTES, validateGatherBuffer } from './validate_gather.mjs';
+import {
+  CHAMPI_SCOUT_OBJECT_ID,
+  EXPECTED_FRAMES as I_FRAMES,
+  EXPECTED_MAGIC as I_MAGIC,
+  EXPECTED_TOTAL_BYTES as I_TOTAL_BYTES,
+  FRAME_BYTES as I_BYTES,
+  INCA_CIV_ID,
+  INFANTRY_CLASS,
+  TC_OBJECT_ID,
+  validateIncaBuffer,
+} from './validate_inca.mjs';
+import {
+  ARCHER_OBJECT_ID,
+  EXPECTED_FRAMES as R_FRAMES,
+  EXPECTED_MAGIC as R_MAGIC,
+  EXPECTED_TOTAL_BYTES as R_TOTAL_BYTES,
+  FRAME_BYTES as R_BYTES,
+  HEADER_BYTES as R_HDR,
+  PIN_COUNT as R_PINS,
+  ROW_BYTES as R_ROW,
+  validateRangedBuffer,
+} from './validate_ranged.mjs';
 
 const FLYWHEEL_SCRIPT = fileURLToPath(new URL('./flywheel.mjs', import.meta.url));
 let scratchDir: string | undefined;
@@ -184,12 +211,135 @@ function synthCollision(): Buffer {
   return buf;
 }
 
+function synthInca(): Buffer {
+  const buf = Buffer.alloc(I_TOTAL_BYTES);
+  for (let seq = 0; seq < I_FRAMES; seq += 1) {
+    let off = seq * I_BYTES;
+    const wInt = (v: number) => { buf.writeInt32LE(v, off); off += 4; };
+    const wFlt = (v: number) => { buf.writeFloatLE(v, off); off += 4; };
+    wInt(I_MAGIC);
+    wInt(seq);
+    wInt(1 + seq);
+    wInt(INCA_CIV_ID);
+    wFlt(200);
+    wFlt(200);
+    wFlt(100);
+    wFlt(200);
+    wFlt(1);
+    wFlt(4);
+    wFlt(5);
+    wFlt(10);
+    wFlt(10);
+    wInt(1);
+    wInt(921);
+    wInt(TC_OBJECT_ID);
+    wFlt(28);
+    wFlt(50);
+    wFlt(2400);
+    wInt(3);
+    const vils = [
+      [934, 83, 28.5, 45.5, 4.528],
+      [935, 293, 22.5, 45.5, 7.106],
+      [936, 83, 32.5, 45.5, 6.364],
+      [-1, -1, -1, -1, -1],
+    ];
+    for (const [id, obj, x, y, d] of vils) {
+      wInt(id); wInt(obj); wFlt(x); wFlt(y); wFlt(d);
+    }
+    wInt(1);
+    wInt(1);
+    wInt(927);
+    wInt(1963);
+    wInt(1);
+    wFlt(25.69);
+    wFlt(52.31);
+    wFlt(3.267);
+    wFlt(7);
+    wFlt(0.7);
+    wFlt(2);
+    wInt(1);
+    wInt(940);
+    wInt(CHAMPI_SCOUT_OBJECT_ID);
+    wInt(INFANTRY_CLASS);
+    wFlt(26.5);
+    wFlt(43.5);
+    wFlt(6.671);
+    wFlt(35);
+    wFlt(35);
+    wFlt(3);
+    wFlt(3);
+    wFlt(0);
+    wFlt(2);
+    wFlt(1);
+    wFlt(5);
+    wFlt(2);
+  }
+  return buf;
+}
+
+function synthRanged(opts: { active?: boolean; perArrowDamage?: number } = {}): Buffer {
+  const active = opts.active ?? true;
+  const dmg = opts.perArrowDamage ?? 4;
+  const buf = Buffer.alloc(R_TOTAL_BYTES);
+  const slot0Hits = new Set([2, 4, 6, 8, 12, 14, 16, 18]);
+  const slot1Hits = new Set([2, 4, 6, 8, 10, 12, 14, 16]);
+  let hp0 = 30;
+  let hp1 = 30;
+  let hp2 = 30;
+  for (let seq = 0; seq < R_FRAMES; seq += 1) {
+    const t = 1 + seq;
+    if (active) {
+      if (slot0Hits.has(t)) hp0 = Math.max(0, hp0 - dmg);
+      if (slot1Hits.has(t)) hp1 = Math.max(0, hp1 - dmg);
+      if (t === 4 || t === 6 || t === 8) hp2 = Math.max(0, hp2 - dmg);
+    }
+    const alive = active ? (hp0 > 0 ? 1 : 0) + (hp1 > 0 ? 1 : 0) + 3 : 5;
+    const kills = !active ? 0 : t < 16 ? 0 : t < 18 ? 1 : t < 20 ? 2 : t < 22 ? 3 : 4;
+    const base = seq * R_BYTES;
+    buf.writeInt32LE(R_MAGIC, base);
+    buf.writeInt32LE(seq, base + 4);
+    buf.writeInt32LE(t, base + 8);
+    buf.writeInt32LE(alive, base + 12);
+    buf.writeInt32LE(R_PINS, base + 16);
+    buf.writeFloatLE(kills, base + 20);
+    const hps = [hp0, hp1, hp2, 30, 30];
+    const deadAt = [hp0 <= 0 && t > 20, hp1 <= 0 && t > 18, false, false, false];
+    for (let r = 0; r < R_PINS; r += 1) {
+      const rOff = base + R_HDR + r * R_ROW;
+      const missing = active && deadAt[r];
+      buf.writeInt32LE(500 + r, rOff);
+      buf.writeInt32LE(missing ? 0 : 1, rOff + 4);
+      buf.writeInt32LE(missing ? -1 : 1, rOff + 8);
+      buf.writeInt32LE(missing ? -1 : ARCHER_OBJECT_ID, rOff + 12);
+      buf.writeFloatLE(missing ? -1 : 30.5, rOff + 16);
+      buf.writeFloatLE(missing ? -1 : 30.5 + r, rOff + 20);
+      buf.writeFloatLE(missing ? -1 : hps[r], rOff + 24);
+    }
+  }
+  return buf;
+}
+
 describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
-  it('parses CLI options cleanly including --capture, --suites, --out-json, --out-md, and --strict', () => {
+  it('registers all 6 suites with fixture RMS & capture specs including Inca --p1-civ', () => {
+    expect(ALL_SUITES).toEqual(['arabia', 'gather', 'combat', 'collision', 'inca', 'ranged']);
+    expect(PROBE_SPECS.inca.stem).toBe('OEL322IncaProbe');
+    expect(PROBE_SPECS.inca.aliases).toContain('OEL322Inca');
+    expect(PROBE_SPECS.inca.expectedBytes).toBe(8308);
+    expect(PROBE_SPECS.inca.p1Civ).toBe('Inca');
+    expect(existsSync(PROBE_SPECS.inca.hostRms!)).toBe(true);
+
+    expect(PROBE_SPECS.ranged.stem).toBe('OEL272Ranged');
+    expect(PROBE_SPECS.ranged.expectedBytes).toBe(10004);
+    expect(existsSync(PROBE_SPECS.ranged.hostRms!)).toBe(true);
+  });
+
+  it('parses CLI options cleanly including --capture, --suite, --suites, --inca, --ranged, --out-json, --out-md, and --strict', () => {
     const opts = parseFlywheelArgs([
       '--cache-dir', '/tmp/cache',
       '--suites', 'arabia,gather',
       '--capture', 'collision',
+      '--inca', '/tmp/OEL322Inca.xsdat',
+      '--ranged', '/tmp/OEL272Ranged.xsdat',
       '--out-json', '/tmp/out.json',
       '--out-md', '/tmp/out.md',
       '--strict',
@@ -197,10 +347,17 @@ describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
     expect(opts.cacheDir).toBe('/tmp/cache');
     expect(opts.suites).toEqual(['arabia', 'gather']);
     expect(opts.captureSuites).toEqual(['collision']);
+    expect(opts.explicit.inca).toBe('/tmp/OEL322Inca.xsdat');
+    expect(opts.explicit.ranged).toBe('/tmp/OEL272Ranged.xsdat');
     expect(opts.strict).toBe(true);
+
+    expect(parseFlywheelArgs(['--suite', 'inca']).suites).toEqual(['inca']);
+    expect(parseFlywheelArgs(['--suite', 'ranged']).suites).toEqual(['ranged']);
+    expect(parseFlywheelArgs(['--suite', 'inca', '--suite', 'ranged']).suites).toEqual(['inca', 'ranged']);
+    expect(() => parseFlywheelArgs(['--suite', 'nonexistent'])).toThrow(/Unknown suite/);
   });
 
-  it('discovers exact-size cached .xsdat captures and ignores truncated files', () => {
+  it('discovers exact-size cached .xsdat captures (including golden aliases) and ignores truncated files', () => {
     scratchDir = mkdtempSync(resolve(tmpdir(), 'oel-flywheel-disc-'));
     const badPath = join(scratchDir, 'OEL349ArabiaProbe.xsdat');
     writeFileSync(badPath, Buffer.alloc(100));
@@ -213,9 +370,25 @@ describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
     expect(found).not.toBeNull();
     expect(found!.bytes).toBe(840);
     expect(found!.receiptCleanupOk).toBe(true);
+
+    const goldenDir = mkdtempSync(resolve(scratchDir, 'golden-'));
+    writeFileSync(join(goldenDir, 'OEL322Inca.xsdat'), synthInca());
+    writeFileSync(join(goldenDir, 'OEL322Inca.receipt.json'), JSON.stringify({ cleanup: { ok: true } }));
+    writeFileSync(join(goldenDir, 'OEL272Ranged.xsdat'), synthRanged());
+    writeFileSync(join(goldenDir, 'OEL272Ranged.receipt.json'), JSON.stringify({ cleanup: { ok: true } }));
+
+    const foundInca = discoverCachedCapture(PROBE_SPECS.inca.stem, PROBE_SPECS.inca.expectedBytes, [scratchDir]);
+    expect(foundInca).not.toBeNull();
+    expect(foundInca!.bytes).toBe(8308);
+    expect(foundInca!.receiptCleanupOk).toBe(true);
+
+    const foundRanged = discoverCachedCapture(PROBE_SPECS.ranged.stem, PROBE_SPECS.ranged.expectedBytes, [scratchDir]);
+    expect(foundRanged).not.toBeNull();
+    expect(foundRanged!.bytes).toBe(10004);
+    expect(foundRanged!.receiptCleanupOk).toBe(true);
   });
 
-  it('builds a structured scorecard + Markdown report across all 4 suites with honest calibration gaps', () => {
+  it('builds a structured scorecard + Markdown report across all 6 suites with honest calibration gaps', () => {
     const arabiaNative = validateArabiaBuffer(synthArabia());
     const arabiaOel = buildOelArabiaSamples({ seeds: [1, 2], rules: FALLBACK_RULES });
     const gatherNative = validateGatherBuffer(synthGather());
@@ -224,38 +397,104 @@ describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
     const combatOel = buildOelCombatSamples({ seed: 272, seconds: 121, rules: FALLBACK_RULES });
     const collisionNative = validateCollisionBuffer(synthCollision());
     const collisionOel = buildOelCollisionSamples({ seed: 439, rules: FALLBACK_RULES });
+    const incaNative = validateIncaBuffer(synthInca());
+    const incaOel = buildOelIncaSamples({ seed: 1, rules: buildFallbackIncaRules(), rulesOrigin: 'fallback' });
+    const rangedNative = validateRangedBuffer(synthRanged({ active: true }));
+    const rangedOel = buildOelRangedSamples({ seed: 272, seconds: 61, rules: FALLBACK_RULES, rulesOrigin: 'fallback' });
 
     const cap = (bytes: number) => ({ path: '/mock', bytes, sha256: 'a'.repeat(64), source: 'cached', receiptCleanupOk: true });
     const scorecard = buildScorecard({
-      generatedAt: '2027-01-01T21:30:00Z',
+      generatedAt: '2027-01-02T04:30:00Z',
       rulesOrigin: 'fallback',
       suites: {
         arabia: { capture: cap(840), native: arabiaNative, oel: arabiaOel },
         gather: { capture: cap(91948), native: gatherNative, oel: gatherOel, comparison: compareGather(gatherNative.summary!, gatherOel) },
         combat: { capture: cap(9680), native: combatNative, oel: combatOel, comparison: compareCombat(combatNative.summary!, combatOel) },
         collision: { capture: cap(70180), native: collisionNative, oel: collisionOel, comparison: compareCollision(collisionNative.summary!, collisionOel) },
+        inca: { capture: cap(8308), native: incaNative, oel: incaOel, comparison: compareInca(incaNative.summary!, incaOel) },
+        ranged: { capture: cap(10004), native: rangedNative, oel: rangedOel, comparison: compareRanged(rangedNative.summary!, rangedOel) },
       },
     });
 
     expect(scorecard.format).toBe(FLYWHEEL_FORMAT);
-    expect(scorecard.gates.length).toBeGreaterThanOrEqual(20);
-    // Calibration targets (e.g. #427 active clearance 0.72t vs 1.00t, #439 builder stacking 0.158t) surface honestly as 'gap'.
-    expect(scorecard.summary.calibrationGaps).toBeGreaterThan(0);
+    expect(scorecard.gates.length).toBeGreaterThanOrEqual(45);
+    const byId = new Map(scorecard.gates.map((g) => [g.id, g]));
+    // Suite 5 (inca) regression gates pass; honest calibration gaps remain visible
+    expect(byId.get('inca.native_stream_valid')?.status).toBe('pass');
+    expect(byId.get('inca.llama_grant')?.status).toBe('pass');
+    expect(byId.get('inca.champi_scout_stats')?.status).toBe('pass');
+    expect(byId.get('inca.llama_spawn_distance')?.status).toBe('gap');
+    expect(byId.get('inca.llama_los')?.status).toBe('gap');
+    expect(byId.get('inca.villager_spawn_distance')?.status).toBe('gap');
+    // Suite 6 (ranged) regression gates & calibration targets pass on active capture
+    expect(byId.get('ranged.native_stream_valid')?.status).toBe('pass');
+    expect(byId.get('ranged.per_arrow_damage_hp')?.status).toBe('pass');
+    expect(byId.get('ranged.firing_interval_seconds')?.status).toBe('pass');
+    expect(byId.get('ranged.sealed_corridor_no_melee')?.status).toBe('pass');
+    expect(byId.get('ranged.active_engagement_coverage')?.status).toBe('pass');
+    // Calibration targets across suites surface honestly as 'gap'.
+    expect(scorecard.summary.calibrationGaps).toBeGreaterThanOrEqual(3);
 
     const md = formatMarkdownScorecard(scorecard);
     expect(md).toContain('# Steam AoE2:DE vs OEL Telemetry Flywheel Scorecard');
     expect(md).toContain('#427 Gather Per-Node Subgroup Calibration');
     expect(md).toContain('#439 Unit / Builder / Gaia Separation Measurements');
+    expect(md).toContain('## #322 Dark Age Inca Opening Calibration (Steam DE vs OEL)');
+    expect(md).toContain('## #272 Live Ranged Archer Calibration (Steam DE vs OEL)');
+    expect(md).toContain('OEL322IncaProbe');
+    expect(md).toContain('OEL272Ranged');
   });
 
-  it('runs standalone end-to-end via CLI writing both JSON and Markdown scorecards', () => {
+  it('strictly enforces regression gates on Suite 5 (inca) and Suite 6 (ranged) without weakening failures', () => {
+    const rangedBad = validateRangedBuffer(synthRanged({ active: true, perArrowDamage: 7 }));
+    const rangedOel = buildOelRangedSamples({ seed: 272, seconds: 61, rules: FALLBACK_RULES, rulesOrigin: 'fallback' });
+    const cap = (bytes: number) => ({ path: '/mock', bytes, sha256: 'c'.repeat(64), source: 'cached', receiptCleanupOk: true });
+
+    const badRangedScorecard = buildScorecard({
+      generatedAt: '2027-01-02T04:30:00Z',
+      rulesOrigin: 'fallback',
+      suites: {
+        ranged: { capture: cap(10004), native: rangedBad, oel: rangedOel, comparison: compareRanged(rangedBad.summary!, rangedOel) },
+      },
+    });
+    expect(badRangedScorecard.summary.regressionGateOk).toBe(false);
+    expect(badRangedScorecard.gates.find((g) => g.id === 'ranged.per_arrow_damage_hp')?.status).toBe('fail');
+
+    const invalidIncaScorecard = buildScorecard({
+      generatedAt: '2027-01-02T04:30:00Z',
+      rulesOrigin: 'fallback',
+      suites: {
+        inca: { capture: cap(100), native: validateIncaBuffer(Buffer.alloc(100)), oel: null, comparison: null },
+      },
+    });
+    expect(invalidIncaScorecard.summary.regressionGateOk).toBe(false);
+    expect(invalidIncaScorecard.gates.find((g) => g.id === 'inca.native_stream_valid')?.status).toBe('fail');
+
+    const missingScorecard = buildScorecard({
+      generatedAt: '2027-01-02T04:30:00Z',
+      rulesOrigin: 'fallback',
+      suites: {
+        inca: { capture: null, native: null, oel: null, comparison: null },
+        ranged: { capture: null, native: null, oel: null, comparison: null },
+      },
+    });
+    expect(missingScorecard.summary.missingCaptures).toBe(2);
+    expect(missingScorecard.gates.find((g) => g.id === 'inca.native_stream_valid')?.status).toBe('missing');
+    expect(missingScorecard.gates.find((g) => g.id === 'ranged.native_stream_valid')?.status).toBe('missing');
+  });
+
+  it('runs standalone end-to-end via CLI for --suite inca, --suite ranged, and multi-suite runs writing JSON & Markdown', () => {
     scratchDir = mkdtempSync(resolve(tmpdir(), 'oel-flywheel-cli-'));
     const arabiaPath = join(scratchDir, 'OEL349ArabiaProbe.xsdat');
     const combatPath = join(scratchDir, 'OEL272Combat.xsdat');
+    const incaPath = join(scratchDir, 'OEL322Inca.xsdat');
+    const rangedPath = join(scratchDir, 'OEL272Ranged.xsdat');
     const outJson = join(scratchDir, 'scorecard.json');
     const outMd = join(scratchDir, 'scorecard.md');
     writeFileSync(arabiaPath, synthArabia());
     writeFileSync(combatPath, synthCombat());
+    writeFileSync(incaPath, synthInca());
+    writeFileSync(rangedPath, synthRanged({ active: true }));
 
     const run = spawnSync(process.execPath, [
       FLYWHEEL_SCRIPT,
@@ -274,6 +513,41 @@ describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
     expect(parsed.summary.regressionGateOk).toBe(true);
     expect(readFileSync(outMd, 'utf8')).toContain('arabia');
     expect(readFileSync(outMd, 'utf8')).toContain('combat');
+
+    const incaRun = spawnSync(process.execPath, [
+      FLYWHEEL_SCRIPT,
+      '--suite', 'inca',
+      '--inca', incaPath,
+      '--data', 'fallback',
+      '--json',
+    ], { encoding: 'utf8' });
+    expect(incaRun.status).toBe(0);
+    const incaParsed = JSON.parse(incaRun.stdout);
+    expect(incaParsed.summary.regressionGateOk).toBe(true);
+    expect(incaParsed.summary.regressionPassed).toBe(6);
+    expect(incaParsed.summary.calibrationGaps).toBe(3);
+
+    const incaStrict = spawnSync(process.execPath, [
+      FLYWHEEL_SCRIPT,
+      '--suite', 'inca',
+      '--inca', incaPath,
+      '--data', 'fallback',
+      '--strict',
+    ], { encoding: 'utf8' });
+    expect(incaStrict.status).toBe(1);
+
+    const rangedRun = spawnSync(process.execPath, [
+      FLYWHEEL_SCRIPT,
+      '--suite', 'ranged',
+      '--ranged', rangedPath,
+      '--data', 'fallback',
+      '--json',
+    ], { encoding: 'utf8' });
+    expect(rangedRun.status).toBe(0);
+    const rangedParsed = JSON.parse(rangedRun.stdout);
+    expect(rangedParsed.summary.regressionGateOk).toBe(true);
+    expect(rangedParsed.summary.regressionPassed).toBe(6);
+    expect(rangedParsed.summary.calibrationGaps).toBe(0);
   });
 
   it('transitions #272 from awaiting-active-de-capture to LIVE VERIFIED PASS on an active DE combat capture', () => {

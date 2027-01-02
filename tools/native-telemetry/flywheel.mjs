@@ -1,22 +1,25 @@
 #!/usr/bin/env node
-// flywheel.mjs - Unified Differential Telemetry Flywheel Runner (#349, #427, #272, #439).
+// flywheel.mjs - Unified Differential Telemetry Flywheel Runner (#349, #427, #272, #439, #322).
 //
 // Compares cached (or freshly captured via --capture) real Steam AoE2:DE
 // private single-player .xsdat captures against the current Open Empires Lab
-// TypeScript simulation across all four native telemetry suites:
-//   1. Arabia opening geometry  (OEL349ArabiaProbe vs sim_arabia_samples.mts)
-//   2. Gather & #427 subgroups  (OEL349GatherProbe vs sim_gather_samples.mts)
-//   3. Combat & #272 cadence    (OEL272Combat      vs sim_combat_samples.mts)
+// TypeScript simulation across all six native telemetry suites:
+//   1. Arabia opening geometry  (OEL349ArabiaProbe    vs sim_arabia_samples.mts)
+//   2. Gather & #427 subgroups  (OEL349GatherProbe    vs sim_gather_samples.mts)
+//   3. Combat & #272 melee      (OEL272Combat         vs sim_combat_samples.mts)
 //   4. Collision & #439 spacing (OEL439CollisionProbe vs sim_collision_samples.mts)
+//   5. Inca Dark Age & #322     (OEL322IncaProbe      vs sim_inca_samples.mts)
+//   6. Ranged Archer & #272     (OEL272Ranged         vs sim_ranged_samples.mts)
 //
 // Emits a machine-readable JSON calibration scorecard AND a human-readable
 // Markdown scorecard with two-tier pass/fail gates:
 //   - regression-gate:    hard CI/PR invariants (invalid stream, broken economy,
-//                         broken Arabia bounds, broken #272 cadence, or gatherer
-//                         stacking regression) -> exits 1 on failure.
-//   - calibration-target: open DE calibration gaps (#427, #272 active capture,
-//                         #439 builder/mover/Gaia separation) tracked with exact
-//                         target deltas; exits 1 only under --strict.
+//                         broken Arabia bounds, broken #272 melee/ranged cadence,
+//                         broken #322 Inca grant/stats, or gatherer stacking
+//                         regression) -> exits 1 on failure.
+//   - calibration-target: open DE calibration gaps (#427, #272, #439, #322
+//                         spawn geometry / Llama LOS) tracked with exact target
+//                         deltas; exits 1 only under --strict.
 //
 // Usage:
 //   node tools/native-telemetry/flywheel.mjs [options]
@@ -27,7 +30,10 @@
 //   --gather <path>           explicit OEL349GatherProbe.xsdat path
 //   --combat <path>           explicit OEL272Combat.xsdat path
 //   --collision <path>        explicit OEL439CollisionProbe.xsdat path
-//   --suites <csv>            subset of arabia,gather,combat,collision (default: all)
+//   --inca <path>             explicit OEL322Inca.xsdat / OEL322IncaProbe.xsdat path
+//   --ranged <path>           explicit OEL272Ranged.xsdat path
+//   --suite <csv>             alias for --suites (repeatable)
+//   --suites <csv>            subset of arabia,gather,combat,collision,inca,ranged (default: all)
 //   --capture [csv|all]       capture fresh real Steam DE .xsdat sequentially via
 //                             x11_menu_driver.mjs + run_private_probe.mjs before comparing
 //   --profile <id>            Steam profile id for --capture (default: 76561197982128763)
@@ -47,13 +53,17 @@ import { fileURLToPath } from 'node:url';
 import { ACTIVITIES, compareGather, parseOelGatherSamples } from './compare_gather.mjs';
 import { compareCombat, parseOelCombatSamples } from './compare_combat.mjs';
 import { compareCollision, parseOelCollisionSamples } from './compare_collision.mjs';
+import { compareInca, parseOelIncaSamples } from './compare_inca.mjs';
+import { compareRanged, parseOelRangedSamples } from './compare_ranged.mjs';
 import { EXPECTED_TOTAL_BYTES as ARABIA_BYTES, validateArabiaFile } from './validate_arabia.mjs';
 import { EXPECTED_TOTAL_BYTES as COLLISION_BYTES, validateCollisionFile } from './validate_collision.mjs';
 import { EXPECTED_TOTAL_BYTES as COMBAT_BYTES, validateCombat272File } from './validate_combat_272.mjs';
 import { EXPECTED_TOTAL_BYTES as GATHER_BYTES, validateGatherFile } from './validate_gather.mjs';
+import { EXPECTED_TOTAL_BYTES as INCA_BYTES, validateIncaFile } from './validate_inca.mjs';
+import { EXPECTED_TOTAL_BYTES as RANGED_BYTES, validateRangedFile } from './validate_ranged.mjs';
 
 export const FLYWHEEL_FORMAT = 'oel-telemetry-flywheel/1';
-export const ALL_SUITES = ['arabia', 'gather', 'combat', 'collision'];
+export const ALL_SUITES = ['arabia', 'gather', 'combat', 'collision', 'inca', 'ranged'];
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../..');
@@ -65,6 +75,7 @@ export const PROBE_SPECS = {
     issue: '#349',
     hostRms: null,
     script: '',
+    p1Civ: '',
   },
   gather: {
     stem: 'OEL349GatherProbe',
@@ -72,6 +83,7 @@ export const PROBE_SPECS = {
     issue: '#427',
     hostRms: join(HERE, 'gather_fixture.rms'),
     script: '',
+    p1Civ: '',
   },
   combat: {
     stem: 'OEL272Combat',
@@ -79,6 +91,7 @@ export const PROBE_SPECS = {
     issue: '#272',
     hostRms: join(HERE, 'combat_fixture.rms'),
     script: '',
+    p1Civ: '',
   },
   collision: {
     stem: 'OEL439CollisionProbe',
@@ -86,6 +99,24 @@ export const PROBE_SPECS = {
     issue: '#439',
     hostRms: join(HERE, 'collision_fixture.rms'),
     script: 'collision439',
+    p1Civ: '',
+  },
+  inca: {
+    stem: 'OEL322IncaProbe',
+    aliases: ['OEL322Inca'],
+    expectedBytes: INCA_BYTES,
+    issue: '#322',
+    hostRms: join(HERE, 'inca_fixture.rms'),
+    script: '',
+    p1Civ: 'Inca',
+  },
+  ranged: {
+    stem: 'OEL272Ranged',
+    expectedBytes: RANGED_BYTES,
+    issue: '#272',
+    hostRms: join(HERE, 'ranged_fixture.rms'),
+    script: '',
+    p1Civ: '',
   },
 };
 
@@ -120,10 +151,15 @@ export function defaultCacheDirs(repoRoot = REPO_ROOT, extraDir = null) {
   return dirs;
 }
 
-/** Find the newest exact-byte-size cached capture for a probe stem across searchDirs. */
-export function discoverCachedCapture(stem, expectedBytes, searchDirs) {
+/** Find the newest exact-byte-size cached capture for a probe stem (or aliases) across searchDirs. */
+export function discoverCachedCapture(stem, expectedBytes, searchDirs, aliases = null) {
   const candidates = [];
-  const wantedNames = new Set([`${stem}.xsdat`, `${stem}Host.xsdat`]);
+  const resolvedAliases = aliases ?? (Object.values(PROBE_SPECS).find((s) => s.stem === stem)?.aliases ?? []);
+  const wantedNames = new Set();
+  for (const s of [stem, ...resolvedAliases]) {
+    wantedNames.add(`${s}.xsdat`);
+    wantedNames.add(`${s}Host.xsdat`);
+  }
 
   const walk = (dir, depth) => {
     if (depth > 3 || !existsSync(dir)) return;
@@ -138,7 +174,9 @@ export function discoverCachedCapture(stem, expectedBytes, searchDirs) {
           const st = statSync(full);
           if (st.size === expectedBytes) {
             let receiptCleanupOk = null;
-            for (const rName of ['receipt.json', `${stem}.receipt.json`]) {
+            const fileStem = entry.name.replace(/(?:Host)?\.xsdat$/, '');
+            const receiptNames = [...new Set(['receipt.json', `${fileStem}.receipt.json`, `${stem}.receipt.json`])];
+            for (const rName of receiptNames) {
               const receiptPath = join(dirname(full), rName);
               if (existsSync(receiptPath)) {
                 try {
@@ -199,6 +237,7 @@ function runHandsFreeCapture(suite, opts) {
   ];
   if (spec.hostRms && existsSync(spec.hostRms)) args.push('--host-rms', spec.hostRms);
   if (spec.script) args.push('--script', spec.script);
+  if (spec.p1Civ) args.push('--p1-civ', spec.p1Civ);
   const res = spawnSync(process.execPath, args, {
     cwd: REPO_ROOT,
     env: { ...process.env, DISPLAY: process.env.DISPLAY || ':0' },
@@ -510,6 +549,57 @@ export function buildScorecard({ generatedAt, rulesOrigin, suites }) {
     }
   }
 
+  // ---- 5. Inca Dark Age opening & #322 ----
+  if (suites.inca) {
+    const inc = suites.inca;
+    if (inc.comparison?.ok && Array.isArray(inc.comparison.gates)) {
+      for (const gate of inc.comparison.gates) {
+        pushGate(gate);
+      }
+    } else {
+      pushGate({
+        id: 'inca.native_stream_valid',
+        suite: 'inca',
+        issue: '#349',
+        tier: 'regression-gate',
+        metric: 'DE Inca capture valid (31 frames, P1=Inca 21)',
+        native: inc.native?.ok
+          ? `${inc.native.summary.frames}f (civ=${inc.native.summary.civilization.p1Civ})`
+          : (!inc.capture ? 'missing' : 'invalid'),
+        oel: inc.oel ? `${inc.oel.samples.length}f` : 'n/a',
+        delta: null,
+        threshold: 'valid 8,308 B stream, p1Civ === 21',
+        status: !inc.capture ? 'missing' : 'fail',
+      });
+    }
+  }
+
+  // ---- 6. Ranged Archer & #272 projectile cadence ----
+  if (suites.ranged) {
+    const r = suites.ranged;
+    pushGate({
+      id: 'ranged.native_stream_valid',
+      suite: 'ranged',
+      issue: '#272',
+      tier: 'regression-gate',
+      metric: 'DE Ranged-272 capture valid (61 frames)',
+      native: r.native?.ok
+        ? `${r.native.summary.frames}f (kills=+${r.native.summary.p1Kills.delta}, lost=${r.native.summary.p1AliveArchers.casualties})`
+        : (!r.capture ? 'missing' : 'invalid'),
+      oel: r.oel
+        ? `${r.oel.samples.length}f (kills=+${r.comparison?.oel.p1Kills.delta ?? 0}, lost=${r.comparison?.oel.p1AliveArchers.casualties ?? 0})`
+        : 'n/a',
+      delta: null,
+      threshold: 'valid 10,004 B stream',
+      status: !r.capture ? 'missing' : (r.native?.ok ? 'pass' : 'fail'),
+    });
+    if (r.comparison?.ok && Array.isArray(r.comparison.gates)) {
+      for (const gate of r.comparison.gates) {
+        pushGate(gate);
+      }
+    }
+  }
+
   const regressionGates = gates.filter((g) => g.tier === 'regression-gate');
   const calibrationGates = gates.filter((g) => g.tier === 'calibration-target');
   const regressionFailed = regressionGates.filter((g) => g.status === 'fail').length;
@@ -545,7 +635,7 @@ export function formatMarkdownScorecard(scorecard) {
     `- **Generated:** ${scorecard.generatedAt}`,
     `- **OEL Rules:** \`${scorecard.rulesOrigin}\``,
     `- **Regression Gates:** **${s.regressionPassed}** passed, **${s.regressionFailed}** failed (${s.regressionGateOk ? 'PASS' : 'FAIL'})`,
-    `- **Wave 2 Calibration Targets:** **${s.calibrationAligned}** aligned, **${s.calibrationGaps}** open gaps, **${s.missingCaptures}** missing coverage`,
+    `- **Calibration Targets:** **${s.calibrationAligned}** aligned, **${s.calibrationGaps}** open gaps, **${s.missingCaptures}** missing coverage`,
     '',
     '## Capture Provenance',
     '',
@@ -633,13 +723,54 @@ export function formatMarkdownScorecard(scorecard) {
     lines.push(`| (c) Co-gatherers same pile (stationary) | ${fmt(nr.sameResourcePileStationary)} | ${fmt(or.sameResourcePileStationary)} | ${cell(colCmp.metrics.sameResourcePileStationaryMin.delta)} |`);
   }
 
+  const incaCmp = scorecard.suites.inca?.comparison;
+  if (incaCmp?.ok) {
+    const ni = incaCmp.native;
+    const oi = incaCmp.oel;
+    lines.push('', '## #322 Dark Age Inca Opening Calibration (Steam DE vs OEL)', '');
+    lines.push('| Metric | Real Steam AoE2:DE | Current OEL Sim | Delta (DE-OEL) |');
+    lines.push('|---|---|---|---|');
+    lines.push(`| Starting Resources (F/W/G/S) | ${ni.initialResources.food}/${ni.initialResources.wood}/${ni.initialResources.gold}/${ni.initialResources.stone} | ${oi.initialResources.food}/${oi.initialResources.wood}/${oi.initialResources.gold}/${oi.initialResources.stone} | 0 |`);
+    lines.push(`| Population & Support | ${ni.population.initialCurrent}/${ni.population.initialPopCap} (headroom=${ni.population.initialHeadroom}, TC+${ni.population.tcPopSupport}, House+${ni.population.housePopSupport}, Settlement+${ni.population.settlementPopSupport}) | ${oi.population.initialCurrent}/${oi.population.initialPopCap} (headroom=${oi.population.initialHeadroom}, TC+${oi.population.tcPopSupport}, House+${oi.population.housePopSupport}, Settlement+${oi.population.settlementPopSupport}) | 0 |`);
+    lines.push(`| Andean Town Center | obj=${ni.tc.objectId} @ ${ni.tc.hp} HP | obj=${oi.tc.objectId} @ ${oi.tc.hp} HP | ${cell(incaCmp.metrics.tc.hp.delta)} |`);
+    lines.push(`| Starting Villagers (mean TC dist) | ${ni.villagers.initialCount} vils (${ni.villagers.meanDistFromTc}t) | ${oi.villagers.initialCount} vils (${oi.villagers.meanDistFromTc}t) | ${cell(incaCmp.metrics.villagers.meanDistFromTc.delta)}t |`);
+    lines.push(`| Starting Llama (#322) | ${ni.llama.maxCount}x obj=${ni.llama.objectId} P${ni.llama.owner}, dist=${ni.llama.distFromTc}t@${ni.llama.angleDeg}deg, ${ni.llama.hp}HP, spd=${ni.llama.speed}, los=${ni.llama.los} | ${oi.llama.maxCount}x obj=${oi.llama.objectId} P${oi.llama.owner}, dist=${oi.llama.distFromTc}t@${oi.llama.angleDeg}deg, ${oi.llama.hp}HP, spd=${oi.llama.speed}, los=${oi.llama.los} | dist=${cell(incaCmp.metrics.llama.distFromTc.delta)}t, los=${cell(incaCmp.metrics.llama.los.delta)} |`);
+    lines.push(`| Starting Champi Scout | obj=${ni.scout.objectId} (c${ni.scout.unitClass}), dist=${ni.scout.distFromTc}t, ${ni.scout.hp}HP, ${ni.scout.meleeAttack}atk, ${ni.scout.meleeArmor}/${ni.scout.pierceArmor}arm, spd=${ni.scout.speed}, los=${ni.scout.los}, rld=${ni.scout.reloadTime}s | obj=${oi.scout.objectId} (c${oi.scout.unitClass}), dist=${oi.scout.distFromTc}t, ${oi.scout.hp}HP, ${oi.scout.meleeAttack}atk, ${oi.scout.meleeArmor}/${oi.scout.pierceArmor}arm, spd=${oi.scout.speed}, los=${oi.scout.los}, rld=${oi.scout.reloadTime}s | dist=${cell(incaCmp.metrics.scout.distFromTc.delta)}t |`);
+    if (Array.isArray(oi.seedPanel) && oi.seedPanel.length > 0) {
+      const variants = [...new Set(oi.seedPanel.map((p) => p.llamaObjectId).filter((v) => v !== null))];
+      lines.push(`- **OEL Seed Panel (n=${oi.seedPanel.length}):** Llama variants observed \`[${variants.join(', ')}]\`, distances \`[${oi.seedPanel.map((p) => `${p.llamaDistFromTc}t`).join(', ')}]\``);
+    }
+  }
+
+  const rangedCmp = scorecard.suites.ranged?.comparison;
+  if (rangedCmp?.ok && rangedCmp.engagementCoverage === 'active-ranged-combat') {
+    const nrc = rangedCmp.native.rangedCadence;
+    const orc = rangedCmp.oel.rangedCadence;
+    lines.push('', '## #272 Live Ranged Archer Calibration (Steam DE vs OEL)', '');
+    lines.push('| Metric | Real Steam AoE2:DE | Current OEL Sim | Delta (DE-OEL) | Verdict |');
+    lines.push('|---|---:|---:|---:|---|');
+    lines.push(`| P1 Kills (timestamps) | +${rangedCmp.native.p1Kills.delta} ([${rangedCmp.native.p1Kills.killEventSeconds.join(',')}]) | +${rangedCmp.oel.p1Kills.delta} ([${rangedCmp.oel.p1Kills.killEventSeconds.join(',')}]) | ${cell(rangedCmp.ranged.killsDelta.delta)} | ${rangedCmp.ranged.killsDelta.verdict} |`);
+    lines.push(`| P1 Casualties (deaths) | ${rangedCmp.native.p1AliveArchers.casualties} ([${rangedCmp.native.p1AliveArchers.deathEventSeconds.join(',')}]) | ${rangedCmp.oel.p1AliveArchers.casualties} ([${rangedCmp.oel.p1AliveArchers.deathEventSeconds.join(',')}]) | ${round3(rangedCmp.native.p1AliveArchers.casualties - rangedCmp.oel.p1AliveArchers.casualties)} | info |`);
+    lines.push(`| Per-Arrow HP Damage (HP) | ${cell(nrc?.perArrowDamage)} (hits=${nrc?.totalHitEvents ?? 0}) | ${cell(orc?.perArrowDamage)} | ${cell(rangedCmp.ranged.perArrowDamage.delta)} | ${rangedCmp.ranged.perArrowDamage.verdict} |`);
+    lines.push(`| Single-Attacker Reload Interval (s) | ${cell(nrc?.singleAttackerIntervalSeconds)} (n=${nrc?.singleAttackerIntervalSamples ?? 0}, slots=[${(nrc?.singleAttackerSourceSlots ?? []).join(',')}]) | ${cell(orc?.singleAttackerIntervalSeconds)} | ${cell(rangedCmp.ranged.firingIntervalSeconds.delta)} | ${rangedCmp.ranged.firingIntervalSeconds.verdict} |`);
+    lines.push(`| Effective Hit Interval (s) | ${cell(nrc?.effectiveHitIntervalSeconds)} (misses=${nrc?.missGapCount ?? 0}, hitRate~${cell(nrc?.empiricalHitRateEstimate)}) | ${cell(orc?.effectiveHitIntervalSeconds)} (hitRate~${cell(orc?.empiricalHitRateEstimate)}) | ${cell(rangedCmp.ranged.effectiveHitIntervalSeconds.delta)} | ${rangedCmp.ranged.effectiveHitIntervalSeconds.verdict} |`);
+    lines.push(`| First-Hit Latency (s) | ${cell(nrc?.firstHitLatencySeconds)} (1st=${cell(nrc?.firstHitSecond)}s) | ${cell(orc?.firstHitLatencySeconds)} | ${cell(rangedCmp.ranged.firstHitLatencySeconds.delta)} | ${rangedCmp.ranged.firstHitLatencySeconds.verdict} |`);
+    lines.push(`| Archer 1v1 TTK (s) | ${cell(nrc?.implied1v1EffectiveTtkSeconds)} (min=${cell(nrc?.implied1v1MinTtkSeconds)}s) | ${cell(orc?.ttkSeconds)} | ${cell(rangedCmp.ranged.ttkSeconds.delta)} | ${rangedCmp.ranged.ttkSeconds.verdict} |`);
+    lines.push(`| Sealed Corridor Max Displacement (t) | ${cell(nrc?.maxArcherDisplacementTiles)} | ${cell(orc?.maxArcherDisplacementTiles)} | ${cell(rangedCmp.ranged.maxDisplacementTiles.delta)} | ${rangedCmp.ranged.maxDisplacementTiles.verdict} |`);
+    for (const a of rangedCmp.actors) {
+      const nPath = a.native.hpSequence?.length ? a.native.hpSequence.join(' -> ') : 'n/a';
+      const oPath = a.oel.hpSequence?.length ? a.oel.hpSequence.join(' -> ') : 'n/a';
+      lines.push(`- **Slot ${a.slot} (obj=${a.native.objectIds.join(',')}):** DE HP \`${nPath}\` (live=${a.native.liveFrames}f${a.native.deathSecond !== null ? `, dead@${a.native.deathSecond}s` : ''}, disp=${a.native.maxDisplacementTiles}t) vs OEL HP \`${oPath}\` (live=${a.oel.liveFrames}f${a.oel.deathSecond !== null ? `, dead@${a.oel.deathSecond}s` : ''}, disp=${a.oel.maxDisplacementTiles}t)`);
+    }
+  }
+
   return `${lines.join('\n')}\n`;
 }
 
 export function parseFlywheelArgs(argv) {
   const opts = {
     cacheDir: null,
-    explicit: { arabia: null, gather: null, combat: null, collision: null },
+    explicit: { arabia: null, gather: null, combat: null, collision: null, inca: null, ranged: null },
     suites: [...ALL_SUITES],
     captureSuites: [],
     profile: '76561197982128763',
@@ -651,6 +782,7 @@ export function parseFlywheelArgs(argv) {
     strict: false,
     help: false,
   };
+  let explicitSuitesSet = false;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') { opts.help = true; continue; }
@@ -663,7 +795,12 @@ export function parseFlywheelArgs(argv) {
         opts.captureSuites = [...ALL_SUITES];
         if (next === 'all') i += 1;
       } else {
-        opts.captureSuites = next.split(',').map((s) => s.trim()).filter(Boolean);
+        const requested = next.split(',').map((s) => s.trim()).filter(Boolean);
+        const unknown = requested.filter((s) => !ALL_SUITES.includes(s));
+        if (unknown.length > 0) {
+          throw new Error(`Unknown capture suite(s): ${unknown.join(', ')} (expected subset of ${ALL_SUITES.join(',')})`);
+        }
+        opts.captureSuites = requested;
         i += 1;
       }
       continue;
@@ -674,12 +811,28 @@ export function parseFlywheelArgs(argv) {
     else if (a === '--gather') { opts.explicit.gather = val; i += 1; }
     else if (a === '--combat') { opts.explicit.combat = val; i += 1; }
     else if (a === '--collision') { opts.explicit.collision = val; i += 1; }
+    else if (a === '--inca') { opts.explicit.inca = val; i += 1; }
+    else if (a === '--ranged') { opts.explicit.ranged = val; i += 1; }
     else if (a === '--profile') { opts.profile = val; i += 1; }
     else if (a === '--data') { opts.data = val; i += 1; }
     else if (a === '--out-json') { opts.outJson = val; i += 1; }
     else if (a === '--out-md') { opts.outMd = val; i += 1; }
-    else if (a === '--suites') {
-      opts.suites = val.split(',').map((s) => s.trim()).filter((s) => ALL_SUITES.includes(s));
+    else if (a === '--suites' || a === '--suite') {
+      if (!val || val.startsWith('--')) throw new Error(`Missing value for ${a}`);
+      const requested = val.split(',').map((s) => s.trim()).filter(Boolean);
+      const expanded = requested.includes('all') ? [...ALL_SUITES] : requested;
+      const unknown = expanded.filter((s) => !ALL_SUITES.includes(s));
+      if (unknown.length > 0) {
+        throw new Error(`Unknown suite(s): ${unknown.join(', ')} (expected subset of ${ALL_SUITES.join(',')})`);
+      }
+      if (!explicitSuitesSet) {
+        opts.suites = [...new Set(expanded)];
+        explicitSuitesSet = true;
+      } else {
+        for (const s of expanded) {
+          if (!opts.suites.includes(s)) opts.suites.push(s);
+        }
+      }
       i += 1;
     } else {
       throw new Error(`Unknown flag: ${a}`);
@@ -710,7 +863,7 @@ export function runFlywheel(opts) {
         receiptCleanupOk: null,
       };
     }
-    return discoverCachedCapture(spec.stem, spec.expectedBytes, searchDirs);
+    return discoverCachedCapture(spec.stem, spec.expectedBytes, searchDirs, spec.aliases ?? []);
   };
 
   for (const suite of opts.suites) {
@@ -744,6 +897,20 @@ export function runFlywheel(opts) {
       const oelParsed = parseOelCollisionSamples(oelRaw);
       const comparison = native?.ok && oelParsed.ok ? compareCollision(native.summary, oelParsed.samples) : null;
       suites.collision = { capture, native, oel: oelRaw, comparison };
+    } else if (suite === 'inca') {
+      const native = capture ? validateIncaFile(capture.path) : null;
+      const oelRaw = runTsxSampler('sim_inca_samples.mts', dataArgs);
+      detectedRulesOrigin = oelRaw.rulesOrigin;
+      const oelParsed = parseOelIncaSamples(oelRaw);
+      const comparison = native?.ok && oelParsed.ok ? compareInca(native.summary, oelParsed.samples) : null;
+      suites.inca = { capture, native, oel: oelRaw, comparison };
+    } else if (suite === 'ranged') {
+      const native = capture ? validateRangedFile(capture.path) : null;
+      const oelRaw = runTsxSampler('sim_ranged_samples.mts', dataArgs);
+      detectedRulesOrigin = oelRaw.rulesOrigin;
+      const oelParsed = parseOelRangedSamples(oelRaw);
+      const comparison = native?.ok && oelParsed.ok ? compareRanged(native.summary, oelParsed.samples) : null;
+      suites.ranged = { capture, native, oel: oelRaw, comparison };
     }
   }
 
@@ -763,7 +930,7 @@ function main(argv) {
     process.exit(2);
   }
   if (opts.help) {
-    console.log('Usage: node tools/native-telemetry/flywheel.mjs [--cache-dir <dir>] [--suites arabia,gather,combat,collision] [--capture [csv|all]] [--json|--markdown] [--out-json <file>] [--out-md <file>] [--strict]');
+    console.log('Usage: node tools/native-telemetry/flywheel.mjs [--cache-dir <dir>] [--suite|--suites arabia,gather,combat,collision,inca,ranged] [--capture [csv|all]] [--json|--markdown] [--out-json <file>] [--out-md <file>] [--strict]');
     process.exit(0);
   }
 
@@ -799,9 +966,15 @@ function main(argv) {
     process.stdout.write(markdown);
   }
 
-  if (!scorecard.summary.regressionGateOk) process.exit(1);
-  if (opts.strict && !scorecard.summary.allCalibrationAligned) process.exit(1);
-  process.exit(0);
+  if (!scorecard.summary.regressionGateOk) {
+    process.exitCode = 1;
+    return;
+  }
+  if (opts.strict && !scorecard.summary.allCalibrationAligned) {
+    process.exitCode = 1;
+    return;
+  }
+  process.exitCode = 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
