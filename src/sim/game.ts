@@ -554,6 +554,7 @@ function reseedFarm(state: GameState, builder: Entity, plot: Point): Entity | un
     return undefined;
   }
   const rules = buildingRulesFor(state, owner, 'farm');
+  clearFelledTreesUnderFootprint(state, at, buildingFootprint(state, 'farm', 'x', owner));
   const site = addEntity(state, 'farm', owner, at, rules, { hp: 1, buildProgress: 0 });
   site.maxHp = rules.hp;
   return site;
@@ -754,6 +755,91 @@ export function buildingFootprint(
   return orientation === 'y' ? { x: half.y, y: half.x } : { ...half };
 }
 
+/**
+ * Whether `entity` is a felled tree lying on the ground — cut below its full
+ * starting wood (`state.rules.nodes.tree.amount`) and not yet removed. Matches
+ * `treeIsFelled` in `src/view/sprites.ts`: AoE2 allows building foundations to
+ * be placed over felled trees, immediately clearing them without granting the
+ * remaining wood (#452).
+ */
+export function isFelledTree(
+  state: ReadonlyGameState,
+  entity: Readonly<Pick<Entity, 'kind' | 'resourceKind' | 'amount' | 'dead'>>,
+): boolean {
+  return !entity.dead
+    && entity.kind === 'resource'
+    && entity.resourceKind === 'wood'
+    && (entity.amount ?? 0) < state.rules.nodes.tree.amount;
+}
+
+const spatialMaxResHalfCache = new WeakMap<SpatialEntityIndex, number>();
+
+function spatialMaxResHalf(spatial: SpatialEntityIndex): number {
+  let maxResHalf = spatialMaxResHalfCache.get(spatial);
+  if (maxResHalf === undefined) {
+    maxResHalf = 0.5;
+    const resRefs = spatial.resRefs;
+    for (let k = 0, len = resRefs.length; k < len; k++) {
+      const e = resRefs[k];
+      const fp = e.footprint;
+      const h = fp ? Math.max(fp.x, fp.y) : e.radius;
+      if (h > maxResHalf) maxResHalf = h;
+    }
+    spatialMaxResHalfCache.set(spatial, maxResHalf);
+  }
+  return maxResHalf;
+}
+
+/**
+ * Immediately clear any felled trees (or lingering tree stumps) overlapped by a
+ * newly placed building foundation (#452). Standing uncut trees are never
+ * touched (and were already rejected by `placementLegal`), and clearing yields
+ * no free wood. Setting `decayTicks = 0` after `kill` removes the cleared tree
+ * visually immediately and sweeps it on the next simulation tick.
+ */
+function clearFelledTreesUnderFootprint(state: GameState, target: Point, half: { x: number; y: number }): void {
+  const treeFullAmount = state.rules.nodes.tree.amount;
+  const clearIfFelledTree = (entity: Entity): void => {
+    if (entity.kind !== 'resource' || entity.resourceKind !== 'wood') return;
+    if (!entity.dead && (entity.amount ?? 0) >= treeFullAmount) return;
+    if (!footprintsOverlap(target, half, entity.position, halfExtent(entity))) return;
+    if (!entity.dead) {
+      entity.amount = 0;
+      kill(state, entity);
+    } else {
+      entity.amount = 0;
+    }
+    entity.decayTicks = 0;
+  };
+  if (state.entities.length > 128 && state.width > 0 && state.height > 0) {
+    const spatial = getSpatialEntities(state);
+    const maxResHalf = spatialMaxResHalf(spatial);
+    const { nonResRefs, tileHead, resNext, resRefs } = spatial;
+    for (let m = 0, mLen = nonResRefs.length; m < mLen; m++) {
+      clearIfFelledTree(nonResRefs[m]);
+    }
+    const padX = half.x + maxResHalf + 1;
+    const padY = half.y + maxResHalf + 1;
+    const x0 = Math.max(0, Math.floor(target.x - padX));
+    const x1 = Math.min(state.width - 1, Math.ceil(target.x + padX));
+    const y0 = Math.max(0, Math.floor(target.y - padY));
+    const y1 = Math.min(state.height - 1, Math.ceil(target.y + padY));
+    const w = state.width;
+    for (let y = y0; y <= y1; y++) {
+      const row = y * w;
+      for (let x = x0; x <= x1; x++) {
+        for (let k = tileHead[row + x]; k !== -1; k = resNext[k]) {
+          clearIfFelledTree(resRefs[k]);
+        }
+      }
+    }
+    return;
+  }
+  for (let i = 0, len = state.entities.length; i < len; i++) {
+    clearIfFelledTree(state.entities[i]);
+  }
+}
+
 export function placementLegal(
   state: GameState, building: BuildingKind, target: Point, orientation: 'x' | 'y' = 'x', owner: Entity['owner'] = 0,
 ): CommandResult {
@@ -802,24 +888,13 @@ export function placementLegal(
   // 20,000+ trees, while preserving exact earliest-index overlap error reporting.
   if (state.entities.length > 128 && state.width > 0 && state.height > 0) {
     const spatial = getSpatialEntities(state);
-    let maxResHalf = spatialMaxResHalfCache.get(spatial);
-    if (maxResHalf === undefined) {
-      maxResHalf = 0.5;
-      const resRefs = spatial.resRefs;
-      for (let k = 0, len = resRefs.length; k < len; k++) {
-        const e = resRefs[k];
-        const fp = e.footprint;
-        const h = fp ? Math.max(fp.x, fp.y) : e.radius;
-        if (h > maxResHalf) maxResHalf = h;
-      }
-      spatialMaxResHalfCache.set(spatial, maxResHalf);
-    }
+    const maxResHalf = spatialMaxResHalf(spatial);
     let bestIdx = Infinity;
     let bestEntity: Entity | undefined;
     const { nonResRefs, nonResIndices, tileHead, resNext, resRefs, resIndices } = spatial;
     for (let m = 0, mLen = nonResRefs.length; m < mLen; m++) {
       const entity = nonResRefs[m];
-      if (entity.dead) continue;
+      if (entity.dead || isFelledTree(state, entity)) continue;
       if (!isBuilding(entity.kind) && entity.kind !== 'resource') continue;
       if (footprintsOverlap(target, half, entity.position, halfExtent(entity))) {
         bestIdx = nonResIndices[m];
@@ -841,7 +916,7 @@ export function placementLegal(
           const idx = resIndices[k];
           if (idx >= bestIdx) continue;
           const entity = resRefs[k];
-          if (entity.dead) continue;
+          if (entity.dead || isFelledTree(state, entity)) continue;
           if (footprintsOverlap(target, half, entity.position, halfExtent(entity))) {
             bestIdx = idx;
             bestEntity = entity;
@@ -853,7 +928,7 @@ export function placementLegal(
     return { ok: true };
   }
   for (const entity of state.entities) {
-    if (entity.dead) continue;
+    if (entity.dead || isFelledTree(state, entity)) continue;
     if (!isBuilding(entity.kind) && entity.kind !== 'resource') continue;
     if (footprintsOverlap(target, half, entity.position, halfExtent(entity))) {
       return rejected(`placement overlaps ${entity.kind} ${entity.id}`);
@@ -861,8 +936,6 @@ export function placementLegal(
   }
   return { ok: true };
 }
-
-const spatialMaxResHalfCache = new WeakMap<SpatialEntityIndex, number>();
 
 /** Resource nodes, and the owner's finished farms, can be gathered from. */
 /**
@@ -1961,6 +2034,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
   const paid = spend(state, command.player, command.building);
   if (!paid.ok) return paid;
   const footprint = buildingFootprint(state, command.building, orientation, command.player);
+  clearFelledTreesUnderFootprint(state, command.target, footprint);
   const site = addEntity(state, command.building, command.player, command.target, rules, {
     hp: 1,
     buildProgress: 0,
