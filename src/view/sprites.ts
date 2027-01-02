@@ -328,6 +328,9 @@ export interface EntityView {
   shadowVersion?: number;
   /** Last `shadowVersion` observed by the scene's ground-shadow dirty gate. */
   syncedShadowVersion?: number;
+  /** Hysteresis latch for occlusion contour visibility so frame-to-frame
+   * animation bbox jitter near HIDDEN_FRACTION does not strobe contours (#445). */
+  occluded?: boolean;
   /** Last `group.visible` observed by the scene's ground-shadow dirty gate. */
   syncedGroupVisible?: boolean;
 }
@@ -1727,6 +1730,7 @@ export function updateProjectileView(
  * unit; other units do not hide each other in AoE2.
  */
 const HIDDEN_FRACTION = 0.5;
+const HIDDEN_EXIT_FRACTION = 0.42;
 const OCCLUSION_BUCKET_PX = 128;
 
 interface OccluderBox {
@@ -1784,6 +1788,7 @@ export function updateOcclusion(
       }
     }
     if (!mainReady && !layerReady) {
+      view.occluded = false;
       mesh.visible = false;
       if (view.layerOutlines) {
         for (let j = 0; j < view.layerOutlines.length; j++) view.layerOutlines[j].mesh.visible = false;
@@ -1793,6 +1798,7 @@ export function updateOcclusion(
     const body = view.body.mesh;
     const area = body.scale.x * body.scale.y;
     if (!(area > 0)) {
+      view.occluded = false;
       mesh.visible = false;
       if (view.layerOutlines) {
         for (let j = 0; j < view.layerOutlines.length; j++) view.layerOutlines[j].mesh.visible = false;
@@ -1814,7 +1820,7 @@ export function updateOcclusion(
     if (depth < minUnitDepth) minUnitDepth = depth;
     candidates.push({
       view, depth, left, right, bottom, top,
-      minOverlapArea: area * HIDDEN_FRACTION,
+      minOverlapArea: area * (view.occluded ? HIDDEN_EXIT_FRACTION : HIDDEN_FRACTION),
     });
   }
 
@@ -1925,6 +1931,7 @@ export function updateOcclusion(
     // Occlusion may choose to show a contour, but cannot make an absent,
     // pending or retired frame drawable. Its old texture may be evicted (#172).
     const view = u.view;
+    view.occluded = covered;
     view.outline.mesh.visible = covered && !!view.outline.textureImage && !view.outline.pendingTexture;
     if (view.layerOutlines) {
       for (let j = 0; j < view.layerOutlines.length; j++) {
