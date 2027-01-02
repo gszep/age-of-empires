@@ -900,14 +900,26 @@ export class Hud {
         <div class="menu-stack"></div>
       </div>
       <dialog id="end-dialog" aria-labelledby="end-title" tabindex="-1">
-        <div class="end-frame"></div>
-        <div class="end-content">
-          <div class="end-title-space"><h2 id="end-title"></h2></div>
-          <div class="end-separator"></div>
-          <div class="end-summary" hidden></div>
-          <div class="end-actions"><button data-end="return"></button><button data-end="restart" data-menu="restart"></button><button data-end="leave"></button><button type="button" data-end="save-replay">Save Replay (.json)</button></div>
-        </div>
         <canvas class="end-embers" aria-hidden="true"></canvas>
+        <div class="end-shell">
+          <div class="end-frame" aria-hidden="true"></div>
+          <div class="end-content">
+            <header class="end-header">
+              <div class="end-title-space">
+                <h2 id="end-title"></h2>
+                <p id="end-subtitle" class="end-subtitle"></p>
+              </div>
+              <div class="end-separator" aria-hidden="true"></div>
+            </header>
+            <div class="end-summary" hidden></div>
+            <div class="end-actions">
+              <button type="button" data-end="return" data-menu="return-map"></button>
+              <button type="button" data-end="restart" data-menu="restart"></button>
+              <button type="button" data-end="leave" data-menu="leave-map"></button>
+              <button type="button" data-end="save-replay" data-menu="export-replay">Save Replay (.json)</button>
+            </div>
+          </div>
+        </div>
       </dialog>
     `;
     this.root.querySelector<HTMLButtonElement>('[data-pause-resume]')?.addEventListener('click', event => {
@@ -1031,6 +1043,7 @@ export class Hud {
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-end]');
       const action = button?.dataset.end;
       if (!action || button?.disabled) return;
+      event.stopPropagation();
       this.callbacks.onSound('button_ui');
       if (action === 'save-replay') {
         this.callbacks.onExportReplay?.();
@@ -2483,14 +2496,26 @@ export class Hud {
     this.commandTooltip?.hide();
     this.resolveConfirmation?.('aborted');
     this.closePopup();
-    // Army matches have a Lab result dialog, not a defeat skin for a draw.
-    // Move the live stack above the modal backdrop, retaining each timer.
-    if (army) this.endDialog.append(this.root.querySelector('#army-defeats')!);
-    else placeEndScreen(this.root, this.ui, outcome === 'victory');
-    this.endDialog.querySelector('#end-title')!.textContent = outcome === 'draw'
-      ? this.strings.gameDraw ?? 'The match is a draw.'
-      : outcome === 'victory'
-        ? this.strings.victoryTitle ?? 'You are victorious!' : this.strings.defeatTitle ?? 'You have been defeated!';
+    // Apply the official AoE2:DE Statistics Screen chrome to both 1v1 and
+    // multi-seat army matches; keep live defeat notices visible above the backdrop.
+    if (army) {
+      const defeats = this.root.querySelector('#army-defeats');
+      if (defeats) this.endDialog.append(defeats);
+    }
+    this.endDialog.dataset.outcome = outcome;
+    placeEndScreen(this.root, this.ui, outcome === 'victory');
+    const titleEl = this.endDialog.querySelector('#end-title');
+    if (titleEl) {
+      titleEl.textContent = outcome === 'draw' ? 'DRAW' : outcome === 'victory' ? 'VICTORY' : 'DEFEAT';
+    }
+    const subtitleEl = this.endDialog.querySelector<HTMLElement>('#end-subtitle');
+    if (subtitleEl) {
+      subtitleEl.textContent = outcome === 'draw'
+        ? this.strings.gameDraw ?? 'The match is a draw.'
+        : outcome === 'victory'
+          ? this.strings.victoryTitle ?? 'You are victorious!'
+          : this.strings.defeatTitle ?? 'You have been defeated!';
+    }
     const summaryEl = this.endDialog.querySelector<HTMLElement>('.end-summary');
     if (summaryEl) {
       if (summary) renderPostGameSummary(summaryEl, summary, { onSound: () => this.callbacks.onSound('button_ui') });
@@ -2505,7 +2530,7 @@ export class Hud {
     if (!this.endOpen) (this.endDialog as HTMLDialogElement).showModal();
     this.endDialog.focus();
     this.stopEmbers?.();
-    if (!army && this.ui?.nativeFeedback) this.stopEmbers = animateEmbers(this.endDialog.querySelector('canvas')!);
+    if (this.ui?.nativeFeedback) this.stopEmbers = animateEmbers(this.endDialog.querySelector('canvas')!);
   }
 
   get endOpen(): boolean { return (this.endDialog as HTMLDialogElement).open; }

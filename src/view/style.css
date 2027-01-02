@@ -798,43 +798,85 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 .message-lines { overflow: hidden; overflow-wrap: anywhere; }
 #confirm-dialog {
   position: fixed; inset: 0; margin: auto; pointer-events: auto;
-  width: calc(1280px * var(--ui-scale)); padding: calc(60px * var(--ui-scale));
-  background: #e0c89a; color: #391c1b; border: 0;
+  width: min(560px, 92vw); padding: 26px 28px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(48, 36, 22, 0.97), rgba(18, 14, 10, 0.98));
+  color: #f3e6c8; border: 2px solid #c99228;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.28);
   font: inherit; text-align: center;
 }
-#confirm-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.5)); }
-#confirm-dialog button { font: inherit; padding: 0.5em 2em; cursor: pointer; }
-#confirm-dialog.owned-confirmation { padding: 0; background-color: transparent; background-size: 100% 100%; }
+#confirm-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.72)); }
+#confirm-dialog button {
+  font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 9px 22px; cursor: pointer;
+  border: 1.5px solid #e69f1a; color: #ffebc2;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.28);
+}
+#confirm-dialog button:hover { filter: brightness(1.16); border-color: #ffd966; }
+#confirm-dialog button:active { filter: brightness(0.92); }
+#confirm-dialog.owned-confirmation { padding: 0; background: transparent; border: 0; box-shadow: none; color: #391c1b; }
 #confirm-dialog.owned-confirmation p { margin: 0; display: grid; place-items: center; }
 #confirm-dialog.owned-confirmation button {
-  border: 0; padding: 0; background: var(--normal) center / 100% 100%;
+  border: 0; padding: 0; box-shadow: none; text-transform: none; letter-spacing: 0; color: inherit;
+  background: var(--normal) center / 100% 100%;
 }
-#confirm-dialog.owned-confirmation button:hover { background-image: var(--hover); }
-#confirm-dialog.owned-confirmation button:active { background-image: var(--pressed); }
+#confirm-dialog.owned-confirmation button:hover { background-image: var(--hover); filter: none; }
+#confirm-dialog.owned-confirmation button:active { background-image: var(--pressed); filter: none; }
 
 /* WPFG uses actual XAML font sizes, independently of the widget/SDF text scale. */
 .native-frame { position: absolute; inset: 0; display: grid; pointer-events: none; z-index: -1; }
-#options-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; width: 620px; max-width: 94vw; max-height: 92vh; padding: 24px; border: 1px solid #776345;
-  background: #211f19 center / 100% 100% no-repeat; color: #e0ddd3; pointer-events: auto; }
-#options-dialog::backdrop { background: rgba(0, 0, 0, .92); }
-#options-dialog form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 20px; }
-#options-title { grid-column: 1 / -1; text-align: center; margin: 0 0 12px; }
-#options-dialog select { min-width: 0; width: 100%; font: inherit; color: inherit; background: #292720; padding: 6px; }
+#options-dialog {
+  position: fixed; inset: 0; margin: auto; height: fit-content; width: 640px; max-width: 94vw; max-height: 92vh;
+  padding: 26px 30px; border: 2px solid #c99228;
+  background: radial-gradient(ellipse at 50% 0%, rgba(48, 36, 22, 0.97) 0%, rgba(20, 16, 11, 0.98) 100%);
+  color: #efe2c4;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.28);
+  pointer-events: auto;
+}
+#options-dialog::backdrop { background: rgba(0, 0, 0, .82); }
+#options-dialog form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 18px 20px; }
+#options-title {
+  grid-column: 1 / -1; text-align: center; margin: 0 0 10px; padding-bottom: 10px;
+  font: bold 24px 'AoE2 heading', Georgia, serif; letter-spacing: 0.08em; text-transform: uppercase;
+  background: linear-gradient(to top, #e89b00 0%, #ffe65c 65%, #fff8c8 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  border-bottom: 1px solid rgba(214, 158, 46, 0.45);
+}
+#options-dialog label { color: #e8d8b4; text-shadow: 0 1px 2px #000; }
+#options-dialog select {
+  min-width: 0; width: 100%; font: inherit; color: #f6ead0;
+  background: #1a150f; border: 1px solid #9f7a32; border-radius: 2px; padding: 6px 8px;
+}
+#options-dialog select:focus-visible { outline: 1px solid #ffd24c; border-color: #ffd24c; }
 .option-volume { display: flex; gap: 10px; align-items: center; }
-.option-volume input { min-width: 0; width: 100%; accent-color: var(--native-border-color, #bda45c); }
-.option-volume output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
-.options-actions { grid-column: 1 / -1; display: flex; gap: 12px; margin-top: 12px; }
-.options-actions button { flex: 1; min-width: 0; padding: 8px; font: inherit; }
-#options-dialog.native-options { width: calc(var(--options-width) * 1px * var(--ui-scale));
+.option-volume input { min-width: 0; width: 100%; accent-color: var(--native-border-color, #ffa800); }
+.option-volume output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; color: #ffd466; }
+.options-actions { grid-column: 1 / -1; display: flex; gap: 12px; margin-top: 10px; }
+.options-actions button { flex: 1; min-width: 0; padding: 9px 12px; font: inherit; }
+#options-dialog:not(.native-options) .options-actions button {
+  font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.05em; text-transform: uppercase;
+  border: 1.5px solid #e69f1a; color: #ffebc2;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.26);
+}
+#options-dialog:not(.native-options) .options-actions button:hover { filter: brightness(1.16); border-color: #ffd966; }
+#options-dialog.native-options {
+  width: calc(var(--options-width) * 1px * var(--ui-scale));
   min-height: min(80vh, calc(var(--options-height) * 1px * var(--ui-scale)));
-  padding: calc(80px * var(--ui-scale)); border: none; background: transparent; isolation: isolate;
-  font: bold max(13px, calc(var(--options-font) * 1px * var(--ui-scale))) 'AoE2 body', Georgia, serif; }
-#options-dialog.native-options #options-title { font: max(20px, calc(var(--options-heading) * 1px * var(--ui-scale))) 'AoE2 heading', Georgia, serif; }
+  padding: calc(80px * var(--ui-scale)); border: none;
+  background: rgba(14, 11, 8, 0.72); box-shadow: 0 20px 56px rgba(0, 0, 0, 0.85);
+  isolation: isolate;
+  font: bold max(13px, calc(var(--options-font) * 1px * var(--ui-scale))) 'AoE2 body', Georgia, serif;
+}
+#options-dialog.native-options #options-title { font: bold max(20px, calc(var(--options-heading) * 1px * var(--ui-scale))) 'AoE2 heading', Georgia, serif; }
 #options-dialog.native-options form { gap: calc(60px * var(--ui-scale)); }
 #diplomacy-dialog { --diplomacy-row: 42px; --tribute-width: 48px; --tribute-height: 30px;
-  width: 940px; max-width: 96vw; max-height: 92vh; margin: auto; padding: 0; border: 2px solid #8a7340;
-  background: linear-gradient(180deg, #241d13 0%, #17140e 100%); color: #e8dfc8;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.78); isolation: isolate; pointer-events: auto; }
+  width: 940px; max-width: 96vw; max-height: 92vh; margin: auto; padding: 0; border: 2px solid #c99228;
+  background: radial-gradient(ellipse at 50% 0%, rgba(46, 35, 22, 0.97) 0%, rgba(18, 14, 10, 0.98) 100%);
+  color: #efe2c4;
+  box-shadow: 0 18px 52px rgba(0, 0, 0, 0.86), inset 0 1px 0 rgba(255, 224, 132, 0.28);
+  isolation: isolate; pointer-events: auto; }
 #diplomacy-dialog.team-match { width: 1120px; margin: auto; }
 .team-match .diplomacy-table { overflow-x: auto; }
 .team-match .diplomacy-row > span { padding-inline: .2em; overflow-wrap: anywhere; }
@@ -847,20 +889,36 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 [data-diplomacy-summary] { text-align: center; color: #ffe082; font-weight: bold; margin: .65em 0 0; }
 [data-diplomacy-totals] { text-align: center; color: #ffd986; margin-top: .75em; }
 #diplomacy-dialog:has(.native-frame) { background: transparent; border: none; box-shadow: none; }
-#diplomacy-dialog::backdrop { background: rgba(0, 0, 0, .92); }
-.diplomacy-content { padding: calc(70px * var(--ui-scale)) calc(20px * var(--ui-scale)) calc(60px * var(--ui-scale)); }
-#diplomacy-title { margin: 0 0 calc(50px * var(--ui-scale)); text-align: center; color: #ffd966; font: var(--diplomacy-title-font, 24px) 'AoE2 heading', Georgia, serif; }
-#diplomacy-dialog:has(.native-frame) #diplomacy-title { color: inherit; }
+#diplomacy-dialog::backdrop { background: rgba(0, 0, 0, .86); }
+.diplomacy-content { padding: calc(70px * var(--ui-scale)) calc(24px * var(--ui-scale)) calc(60px * var(--ui-scale)); }
+#diplomacy-title {
+  margin: 0 0 calc(36px * var(--ui-scale)); padding-bottom: calc(16px * var(--ui-scale));
+  text-align: center; letter-spacing: 0.08em; text-transform: uppercase;
+  font: bold var(--diplomacy-title-font, 24px) 'AoE2 heading', Georgia, serif;
+  background: linear-gradient(to top, #e89b00 0%, #ffe65c 65%, #fff8c8 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.92));
+  border-bottom: 1px solid rgba(214, 158, 46, 0.42);
+}
 [data-diplomacy-close] { position: absolute; top: 0; right: 0; cursor: pointer; }
-.diplomacy-heading { border-bottom: 1px solid rgba(255, 217, 134, 0.25); color: #ffd986; }
+#diplomacy-dialog:not(:has(.native-frame)) [data-diplomacy-close] {
+  width: 32px; height: 32px; font-size: 20px; line-height: 1;
+  border: 1.5px solid #e69f1a; color: #ffebc2;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+}
+.diplomacy-heading {
+  border-bottom: 1px solid rgba(255, 198, 72, 0.42);
+  color: #f4c652;
+  background: rgba(16, 12, 8, 0.55);
+}
 .diplomacy-row { display: grid; grid-template-columns: var(--diplomacy-columns); align-items: center; min-height: var(--diplomacy-row); gap: 0; font: bold var(--diplomacy-stance-font, 14px) 'AoE2 body', Georgia, serif; }
 .diplomacy-row [data-diplomacy-cell="name"] { font-size: var(--diplomacy-name-font, 16px); }
-.diplomacy-row [data-diplomacy-cell="civilization"] { font-size: var(--diplomacy-civilization-font, 13px); }
+.diplomacy-row [data-diplomacy-cell="civilization"] { font-size: var(--diplomacy-civilization-font, 13px); color: #d8c69b; }
 .diplomacy-row > * { min-width: 0; text-align: center; }
 .diplomacy-row [data-diplomacy-cell="name"], .diplomacy-row [data-diplomacy-cell="civilization"] { text-align: left; overflow-wrap: anywhere; }
-.diplomacy-row:nth-child(even) { background: #50505014; }
+.diplomacy-row:nth-child(even) { background: rgba(0, 0, 0, 0.34); }
 .diplomacy-row input { width: calc(42px * var(--ui-scale)); height: calc(42px * var(--ui-scale)); }
-#hud .tribute-button { width: var(--tribute-width); height: var(--tribute-height); min-width: 0; padding: 0; margin: 0; border: 1px solid rgba(255, 217, 134, 0.28); border-radius: 2px; color: white; cursor: pointer;
+#hud .tribute-button { width: var(--tribute-width); height: var(--tribute-height); min-width: 0; padding: 0; margin: 0; border: 1px solid rgba(255, 217, 134, 0.32); border-radius: 2px; color: white; cursor: pointer;
   background: var(--tribute-normal, #3d392c) center / 100% 100% no-repeat; font: inherit; font-variant-numeric: tabular-nums; text-shadow: 1px 1px #000; }
 #diplomacy-dialog:has(.native-frame) .tribute-button { border: 0; border-radius: 0; }
 #diplomacy-dialog:not(:has(.native-frame)) .tribute-button[data-tribute-resource="wood"] { border-bottom: 3px solid #4f9e59; }
@@ -870,11 +928,15 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #hud .tribute-button:hover:not(:disabled) { background-image: var(--tribute-hover); filter: brightness(1.12); }
 #hud .tribute-button:active:not(:disabled) { background-image: var(--tribute-active); }
 #hud .tribute-button:disabled { background-image: var(--tribute-disabled); opacity: .45; cursor: default; }
-.diplomacy-actions { display: flex; justify-content: space-around; gap: calc(20px * var(--ui-scale)); margin-top: calc(50px * var(--ui-scale)); }
+.diplomacy-actions { display: flex; justify-content: space-around; gap: calc(20px * var(--ui-scale)); margin-top: calc(44px * var(--ui-scale)); }
 .diplomacy-actions button { width: 30%; cursor: pointer; }
 #diplomacy-dialog:not(:has(.native-frame)) .diplomacy-actions button {
-  padding: .45em 1em; border: 1px solid #8a7340; background: #2e2518; color: #faf1dc; font: inherit;
+  padding: 9px 14px; border: 1.5px solid #e69f1a;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.26);
+  color: #ffebc2; font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.04em; text-transform: uppercase;
 }
+#diplomacy-dialog:not(:has(.native-frame)) .diplomacy-actions button:hover:not(:disabled) { filter: brightness(1.16); border-color: #ffd966; }
 #diplomacy-dialog:not(:has(.native-frame)) .diplomacy-actions button:disabled { opacity: .5; cursor: default; }
 .diplomacy-lock, .diplomacy-victory, [data-diplomacy-market], [data-diplomacy-error] { display: block; text-align: center; margin: calc(20px * var(--ui-scale)) 0; }
 [data-diplomacy-market] { color: #ffd986; }
@@ -890,38 +952,244 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #hud .native-button:hover, #hud .native-button:focus-visible { background-image: var(--native-button-hover); }
 #hud .native-button:active { background-image: var(--native-button-active); }
 #hud .native-button span { background: var(--native-button-gradient); background-clip: text; color: transparent; filter: drop-shadow(0 1px 1px #000); }
-#confirm-dialog.native-confirmation { background: transparent; isolation: isolate; overflow: visible; font-kerning: none; }
+#confirm-dialog.native-confirmation { background: transparent; border: 0; box-shadow: none; isolation: isolate; overflow: visible; font-kerning: none; }
 #confirm-dialog.native-confirmation::backdrop { background: rgba(0, 0, 0, 0.92); }
 #confirm-dialog.native-confirmation #confirm-message {
   position: static; width: var(--native-message-width); max-width: 100%; margin: auto;
   font: bold var(--native-message-font)/1.15 'AoE2 body', 'Times New Roman', serif;
   background: var(--native-message-gradient); background-clip: text; color: transparent;
 }
-.confirm-actions { display: flex; }
+.confirm-actions { display: flex; justify-content: center; gap: 16px; margin-top: 18px; }
 #confirm-dialog [data-confirm-cancel] { position: absolute; right: 0; top: 0; }
-#confirm-dialog.native-confirmation [data-confirm-cancel] { font-size: 0; background-size: 100% 100%; }
+#confirm-dialog.native-confirmation [data-confirm-cancel] { font-size: 0; background-size: 100% 100%; padding: 0; }
 
-#end-dialog {
-  position: fixed; inset: 0; margin: auto; padding: 2em; border: 0;
-  background: #241c10; color: #f3ead2; pointer-events: auto; text-align: center;
+/* Official AoE2:DE Post-Game Statistics Screen (ScreenAchievements.xaml + dialogendgame.xaml) */
+#end-dialog:not([open]) { display: none; }
+#end-dialog[open] {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 14px;
+  border: 0;
+  background: radial-gradient(ellipse at center, rgba(16, 12, 8, 0.7) 0%, rgba(4, 3, 2, 0.88) 100%);
+  color: #f3e6c8;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  isolation: isolate;
 }
-#end-dialog::backdrop { background: rgba(0, 0, 0, 0.92); }
-#end-dialog button { padding: 0.5em; margin: 1em; font: inherit; }
+#end-dialog::backdrop { background: rgba(0, 0, 0, 0.76); }
 #end-dialog .end-embers { display: none; }
-#end-dialog.native-end {
-  width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; padding: 0;
-  overflow: hidden; background: transparent; isolation: isolate;
-  font-kerning: none;
+#end-dialog.native-end .end-embers {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
 }
-.native-end .end-content { position: absolute; left: 0; width: 100%; display: grid; }
-.native-end .end-title-space { grid-row: 2; display: grid; }
-.native-end #end-title {
-  grid-row: 2; margin: 0; font-family: 'AoE2 heading', Georgia, serif; font-weight: normal; line-height: 1.2;
-  background-clip: text; color: transparent;
+#end-dialog #army-defeats {
+  position: fixed;
+  top: 14px;
+  left: 16px;
+  z-index: 3;
+  pointer-events: none;
 }
-.native-end .end-separator { grid-row: 4; justify-self: center; background-size: 100% 100%; }
-.native-end .end-actions { grid-row: 8; display: flex; justify-content: center; }
-#end-dialog.native-end .end-embers { display: block; position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#end-dialog .end-shell {
+  position: relative;
+  z-index: 1;
+  width: min(1140px, 95vw);
+  max-height: calc(100vh - 28px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  isolation: isolate;
+  background: radial-gradient(ellipse at 50% 0%, rgba(56, 42, 24, 0.96) 0%, rgba(25, 20, 15, 0.97) 48%, rgba(15, 12, 9, 0.99) 100%);
+  border: 2px solid #c99228;
+  box-shadow:
+    0 24px 68px rgba(0, 0, 0, 0.92),
+    0 0 0 1px rgba(0, 0, 0, 0.95),
+    inset 0 1px 0 rgba(255, 224, 132, 0.36),
+    inset 0 0 40px rgba(0, 0, 0, 0.65);
+}
+#end-dialog.native-end .end-shell {
+  border-color: rgba(255, 168, 0, 0.65);
+}
+#end-dialog .end-frame {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+#end-dialog.native-end .end-frame.native-frame {
+  grid-template-columns: 38px 1fr 38px !important;
+  grid-template-rows: 38px 1fr 38px !important;
+  opacity: 0.92;
+}
+#end-dialog .end-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 16px 26px 16px;
+  overflow: hidden;
+}
+#end-dialog .end-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 3px;
+}
+#end-dialog .end-title-space {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+#end-dialog #end-title {
+  margin: 0;
+  font-family: 'AoE2 heading', Georgia, 'Times New Roman', serif;
+  font-size: clamp(28px, 3.2vw, 42px);
+  font-weight: bold;
+  letter-spacing: 0.14em;
+  line-height: 1.05;
+  text-transform: uppercase;
+  background: linear-gradient(to top, #e89b00 0%, #ffe65c 62%, #fff8c8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.95));
+}
+#end-dialog[data-outcome="defeat"] #end-title,
+#end-dialog[data-outcome="draw"] #end-title {
+  background: linear-gradient(to top, #858585 0%, #cfcfcf 62%, #f4f4f4 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+#end-dialog .end-subtitle {
+  margin: 2px 0 0;
+  font-family: 'AoE2 body', Georgia, serif;
+  font-size: 13px;
+  font-weight: bold;
+  color: #dbc698;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 3px #000;
+}
+#end-dialog .end-separator {
+  width: min(520px, 78%);
+  height: 22px;
+  margin: 2px auto 0;
+  position: relative;
+}
+#end-dialog .end-separator.has-native-separator {
+  background-position: center;
+  background-size: contain;
+  background-repeat: no-repeat;
+}
+#end-dialog .end-separator:not(.has-native-separator)::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  background: linear-gradient(90deg, transparent 0%, rgba(232, 168, 42, 0.85) 28%, #ffe27a 50%, rgba(232, 168, 42, 0.85) 72%, transparent 100%);
+}
+#end-dialog .end-separator:not(.has-native-separator)::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: #ffd24c;
+  border: 1px solid #593b00;
+  box-shadow: 0 0 8px rgba(255, 200, 56, 0.65);
+}
+#end-dialog .end-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  margin-top: 2px;
+}
+#hud #end-dialog .end-actions button {
+  flex: 0 1 220px;
+  min-width: 148px;
+  height: 42px;
+  margin: 0;
+  padding: 0 16px;
+  border: 2px solid #ffa800;
+  background: linear-gradient(180deg, #8e0d15 0%, #580509 100%);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 198, 120, 0.32);
+  font: bold 13px 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #ffebc2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#hud #end-dialog .end-actions button[hidden] { display: none; }
+#hud #end-dialog .end-actions button:not(:disabled):hover,
+#hud #end-dialog .end-actions button:not(:disabled):focus-visible {
+  background: linear-gradient(180deg, #b8111b 0%, #6f070d 100%);
+  border-color: #ffe066;
+  filter: brightness(1.06);
+}
+#hud #end-dialog .end-actions button:not(:disabled):active {
+  background: linear-gradient(180deg, #68070d 0%, #420307 100%);
+}
+#hud #end-dialog .end-actions button:disabled {
+  background: linear-gradient(180deg, #44403a 0%, #2a2723 100%);
+  border-color: #6b6356;
+  color: #9f988c;
+  opacity: 0.75;
+  cursor: default;
+}
+#hud #end-dialog.native-end .end-actions button.native-button {
+  height: 42px;
+  border: 2px solid var(--native-border-color, #ffa800);
+  background: var(--native-button-normal) center / 100% 100%;
+  font: bold 13px 'AoE2 button', Georgia, serif;
+}
+#hud #end-dialog.native-end .end-actions button.native-button:not(:disabled):hover,
+#hud #end-dialog.native-end .end-actions button.native-button:not(:disabled):focus-visible {
+  background-image: var(--native-button-hover);
+  border-color: #ffe066;
+}
+#hud #end-dialog.native-end .end-actions button.native-button:not(:disabled):active {
+  background-image: var(--native-button-active);
+}
+#hud #end-dialog.native-end .end-actions button.native-button:disabled {
+  background-image: var(--native-button-disable);
+  border-color: #6b6356;
+}
+#hud #end-dialog.native-end .end-actions button.native-button span {
+  background: var(--native-button-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 1px #000);
+}
+#hud #end-dialog.native-end .end-actions button.native-button:disabled span {
+  background: none;
+  color: #c8c4bc;
+  filter: none;
+}
 
 /* Runtime placement measured from the supplied 2560x1440 / 100% HUD capture. */
 #production-warning {
@@ -974,16 +1242,30 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 
 #popup-dialog {
   position: fixed; inset: 0; margin: auto; pointer-events: auto;
-  width: calc(1280px * var(--ui-scale)); padding: calc(60px * var(--ui-scale));
-  background: #e0c89a; color: #391c1b; border: 0; font: inherit; text-align: center;
+  width: min(520px, 92vw); padding: 24px 28px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(48, 36, 22, 0.97), rgba(18, 14, 10, 0.98));
+  color: #f3e6c8; border: 2px solid #c99228;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.28);
+  font: inherit; text-align: center;
 }
-#popup-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.5)); }
-#popup-dialog button { font: inherit; padding: 0.5em 2em; cursor: pointer; }
-#popup-dialog.owned-popup { padding: 0; background-color: transparent; background-size: 100% 100%; }
-#popup-dialog.owned-popup p { margin: 0; display: grid; place-items: center; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
-#popup-dialog.owned-popup button { border: 0; padding: 0; background: var(--normal) center / 100% 100%; }
-#popup-dialog.owned-popup button:hover { background-image: var(--hover); --active-font-size: var(--hover-font-size); }
-#popup-dialog.owned-popup button:active { background-image: var(--pressed); --active-font-size: var(--pressed-font-size); }
+#popup-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.72)); }
+#popup-dialog #popup-message { margin: 0 0 16px; line-height: 1.45; white-space: pre-wrap; }
+#popup-dialog button {
+  font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 9px 28px; cursor: pointer;
+  border: 1.5px solid #e69f1a; color: #ffebc2;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.28);
+}
+#popup-dialog button:hover { filter: brightness(1.16); border-color: #ffd966; }
+#popup-dialog.owned-popup { padding: 0; background: transparent; border: 0; box-shadow: none; color: #391c1b; width: calc(1280px * var(--ui-scale)); }
+#popup-dialog.owned-popup #popup-message { margin: 0; display: grid; place-items: center; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+#popup-dialog.owned-popup button {
+  border: 0; padding: 0; box-shadow: none; text-transform: none; letter-spacing: 0; color: inherit;
+  background: var(--normal) center / 100% 100%;
+}
+#popup-dialog.owned-popup button:hover { background-image: var(--hover); filter: none; --active-font-size: var(--hover-font-size); }
+#popup-dialog.owned-popup button:active { background-image: var(--pressed); filter: none; --active-font-size: var(--pressed-font-size); }
 #defeat-notification {
   position: absolute; left: 30%; top: 10%; isolation: isolate;
   width: calc(520px * var(--ui-scale)); min-height: calc(100px * var(--ui-scale));
@@ -1025,7 +1307,31 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 .dialog button:hover { filter: brightness(1.2); }
 .dialog :disabled { opacity: 0.45; cursor: default; }
-#menu-dialog { max-height: 95vh; overflow-y: auto; }
+#menu-dialog {
+  max-height: 95vh;
+  overflow-y: auto;
+  background: radial-gradient(ellipse at 50% 0%, rgba(46, 35, 22, 0.97) 0%, rgba(18, 14, 10, 0.98) 100%);
+  border-color: #c99228;
+  box-shadow: 0 18px 52px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.28);
+}
+#menu-dialog:not(.native-pause) .menu-stack button {
+  border: 1.5px solid #c99228;
+  background: linear-gradient(180deg, #7c0d14 0%, #4c0509 100%);
+  color: #ffebc2;
+  font-family: 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 198, 120, 0.25);
+}
+#menu-dialog:not(.native-pause) .menu-stack button:hover:not(:disabled) {
+  background: linear-gradient(180deg, #a6111a 0%, #64070c 100%);
+  border-color: #ffd966;
+}
+#menu-dialog:not(.native-pause) .menu-stack button:disabled {
+  background: linear-gradient(180deg, #3c3730 0%, #26231e 100%);
+  border-color: #665d4f;
+  color: #a69e8e;
+}
 /* WonderPanel's90×457 flag and45/34/65-point labels; boxes come from widgetui. */
 .wonder-banner { position: absolute; padding: 0; border: 0; background-color: transparent; background-size: 100% 100%; color: white; pointer-events: auto; cursor: pointer; }
 /* The menu's PNG has a transparent276px box; visible timer controls must win
@@ -1215,25 +1521,29 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 #menu-dialog .resign-confirm-actions button,
 #menu-dialog .menu-export-bar button {
-  padding: calc(10px * var(--ui-scale)) calc(22px * var(--ui-scale));
-  font-size: calc(30px * var(--text-scale));
-  color: #f7ecd0;
-  background: linear-gradient(#5c4928, #3b2e19);
-  border: 1px solid #b8984c;
-  border-radius: 3px;
+  padding: calc(12px * var(--ui-scale)) calc(26px * var(--ui-scale));
+  font: bold calc(30px * var(--text-scale)) 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #ffebc2;
+  background: linear-gradient(180deg, #5d4522 0%, #372813 100%);
+  border: 1.5px solid #d99f2b;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 224, 144, 0.25);
 }
 #menu-dialog .resign-confirm-actions [data-resign="confirm"] {
-  background: linear-gradient(#7a2924, #4c1714);
-  border-color: #d06b60;
+  background: linear-gradient(180deg, #911017 0%, #5a060b 100%);
+  border-color: #ffa800;
 }
 #menu-dialog .resign-confirm-actions button:hover,
-#menu-dialog .menu-export-bar button:hover { filter: brightness(1.16); }
+#menu-dialog .menu-export-bar button:hover { filter: brightness(1.16); border-color: #ffe066; }
+#menu-dialog .menu-export-bar button[hidden] { display: none; }
+#menu-dialog .menu-export-bar:not(:has(button:not([hidden]))) { display: none; }
 #menu-dialog .menu-export-bar {
   position: relative;
   z-index: 2;
   display: flex;
   justify-content: center;
-  margin-top: calc(12px * var(--ui-scale));
+  margin-top: calc(16px * var(--ui-scale));
 }
 
 /* The separate lab setup surface (#349): the old dialog palette, clearly its
@@ -1243,55 +1553,66 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   position: fixed;
   inset: 0;
   margin: auto;
-  width: min(920px, 92vw);
+  width: min(940px, 92vw);
   max-height: 86vh;
-  padding: 18px 22px;
+  padding: 20px 24px;
   overflow-y: auto;
-  background: rgba(20, 15, 10, 0.96);
-  color: #f3ead2;
-  border: 2px solid #9f8344;
-  border-radius: 6px;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.78);
+  background: radial-gradient(ellipse at 50% 0%, rgba(48, 36, 22, 0.97) 0%, rgba(18, 14, 10, 0.98) 100%);
+  color: #f3e6c8;
+  border: 2px solid #c99228;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.32);
   pointer-events: auto;
 }
-#hotkey-guide-dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
+#hotkey-guide-dialog::backdrop { background: rgba(0, 0, 0, 0.78); }
 .hotkey-guide-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding-bottom: 10px;
   margin-bottom: 14px;
-  border-bottom: 1px solid rgba(196, 164, 92, 0.45);
+  border-bottom: 1px solid rgba(214, 158, 46, 0.5);
 }
-#hotkey-guide-title { font-size: 20px; color: #ffe28a; margin: 0; }
+#hotkey-guide-title {
+  font: bold 22px 'AoE2 heading', Georgia, serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: linear-gradient(to top, #e89b00 0%, #ffe65c 65%, #fff8c8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  margin: 0;
+}
 #hud .hotkey-guide-close {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   font-size: 20px;
   line-height: 1;
-  color: #f3ead2;
-  background: rgba(92, 73, 40, 0.75);
-  border: 1px solid #b8984c;
-  border-radius: 3px;
+  color: #ffebc2;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  border: 1.5px solid #e69f1a;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
 }
-#hud .hotkey-guide-close:hover { filter: brightness(1.18); }
+#hud .hotkey-guide-close:hover { filter: brightness(1.18); border-color: #ffd966; }
 .hotkey-guide-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 16px;
+  gap: 14px;
 }
 .hotkey-guide-section {
-  background: rgba(34, 26, 17, 0.72);
-  border: 1px solid rgba(159, 131, 68, 0.35);
-  border-radius: 4px;
-  padding: 10px 12px;
+  background: rgba(14, 11, 8, 0.74);
+  border: 1px solid rgba(201, 146, 40, 0.42);
+  box-shadow: inset 0 1px 8px rgba(0, 0, 0, 0.55);
+  padding: 11px 13px;
 }
 .hotkey-guide-heading {
-  font-size: 14px;
-  color: #ffd966;
-  margin: 0 0 8px 0;
+  font: bold 13px 'AoE2 heading', Georgia, serif;
+  color: #f4c652;
+  margin: 0 0 9px 0;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(201, 146, 40, 0.3);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
 }
 .hotkey-guide-list { margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .hotkey-guide-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 13px; }
@@ -1302,18 +1623,18 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   color: #ffe9a8;
-  background: rgba(12, 9, 6, 0.88);
-  border: 1px solid rgba(214, 182, 92, 0.6);
-  border-radius: 3px;
+  background: rgba(24, 18, 12, 0.94);
+  border: 1px solid rgba(214, 165, 56, 0.65);
+  border-radius: 2px;
   white-space: nowrap;
 }
-.hotkey-guide-action { margin: 0; color: #e8dcbc; text-align: right; line-height: 1.25; }
+.hotkey-guide-action { margin: 0; color: #ece0c2; text-align: right; line-height: 1.25; }
 .hotkey-guide-footer {
   margin-top: 14px;
   padding-top: 8px;
-  border-top: 1px solid rgba(196, 164, 92, 0.3);
+  border-top: 1px solid rgba(201, 146, 40, 0.32);
   font-size: 12px;
-  color: #bfb08a;
+  color: #cbb88b;
   text-align: center;
 }
 
@@ -1469,18 +1790,15 @@ body:has(#start-screen:not(.hidden)) canvas.battlefield { visibility: hidden; }
   #start-screen { --ui-scale: 0.24 !important; }
 }
 
-/* Post-game match statistics table & copyable seed/replay badge */
+/* Official AoE2:DE Post-Game Statistics tabs, table, column leaders, & Timeline SVG */
 #end-dialog .end-summary {
   width: 100%;
-  max-width: min(92vw, 760px);
-  margin: 8px auto 12px;
-  padding: 10px 12px;
-  box-sizing: border-box;
-  border: 1px solid #9d7d47;
-  border-radius: 3px;
-  background: rgba(24, 16, 11, 0.88);
-  color: #f3e4c3;
-  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #f3e6c8;
+  text-align: left;
+  font-family: 'AoE2 body', Georgia, 'Times New Roman', serif;
 }
 
 #end-dialog .end-summary[hidden] {
@@ -1493,63 +1811,411 @@ body:has(#start-screen:not(.hidden)) canvas.battlefield { visibility: hidden; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid rgba(157, 125, 71, 0.45);
+  padding: 6px 12px;
+  background: rgba(12, 10, 8, 0.72);
+  border: 1px solid rgba(201, 146, 40, 0.45);
 }
 
 .postgame-seed-badge {
-  color: #dec07c;
+  color: #e8d098;
+  font-size: 12.5px;
   font-weight: bold;
   letter-spacing: 0.02em;
+  text-shadow: 0 1px 2px #000;
 }
 
-.postgame-copy {
-  padding: 3px 10px;
-  border: 1px solid #b59254;
-  border-radius: 2px;
-  background: linear-gradient(180deg, #6e3322, #4d2014);
-  color: #f7e7c5;
-  font: inherit;
-  font-size: 11px;
-  font-weight: bold;
-  cursor: pointer;
+#hud .postgame-copy {
+  padding: 4px 12px;
+  border: 1px solid #e09f24;
+  background: linear-gradient(180deg, #861016 0%, #52060a 100%);
+  color: #ffe9b3;
+  font: bold 11px 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 200, 120, 0.25);
 }
 
-.postgame-copy:hover {
-  border-color: #e4c682;
-  background: linear-gradient(180deg, #863f2a, #5f2718);
+#hud .postgame-copy:hover {
+  border-color: #ffe066;
+  background: linear-gradient(180deg, #a8141c 0%, #68090e 100%);
+}
+
+.postgame-tabs {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+}
+
+#hud .postgame-tab {
+  position: relative;
+  height: 36px;
+  padding: 0 6px;
+  border: 1px solid rgba(196, 144, 44, 0.55);
+  background: linear-gradient(180deg, #2d241a 0%, #19140e 100%);
+  color: #cbb888;
+  font: bold 12px 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  box-shadow: inset 0 1px 0 rgba(255, 224, 136, 0.14);
+  transition: filter 0.12s ease, border-color 0.12s ease;
+}
+
+#hud .postgame-tab:hover:not(.active) {
+  border-color: #e6a82e;
+  background: linear-gradient(180deg, #3f2f1e 0%, #241b12 100%);
+  color: #f6e4b6;
+}
+
+#hud .postgame-tab.active {
+  border: 1.5px solid #ffa800;
+  background: linear-gradient(180deg, #960f17 0%, #5b060b 100%);
+  color: #fff2c2;
+  box-shadow: 0 0 12px rgba(255, 168, 0, 0.28), inset 0 1px 0 rgba(255, 224, 142, 0.4);
+}
+
+#hud #end-dialog.native-end .postgame-tab.active {
+  background: var(--native-button-normal) center / 100% 100%;
+}
+
+#hud #end-dialog.native-end .postgame-tab.active span {
+  background: var(--native-button-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 1px #000);
+}
+
+.postgame-stage {
+  background: rgba(11, 9, 7, 0.88);
+  border: 1px solid rgba(214, 158, 46, 0.62);
+  box-shadow: inset 0 2px 14px rgba(0, 0, 0, 0.78);
+  padding: 8px 12px;
+  min-height: 312px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  overflow: hidden;
 }
 
 .postgame-table {
   width: 100%;
   border-collapse: collapse;
-  text-align: left;
+  table-layout: auto;
   font-variant-numeric: tabular-nums;
 }
 
-.postgame-table th {
-  padding: 4px 6px;
-  border-bottom: 1px solid rgba(181, 146, 84, 0.55);
-  color: #d7be8c;
-  font-size: 11px;
-  white-space: nowrap;
+.postgame-table thead th {
+  padding: 6px 6px;
+  border-bottom: 1.5px solid rgba(226, 168, 48, 0.58);
+  background: linear-gradient(180deg, rgba(64, 46, 22, 0.52) 0%, rgba(28, 21, 13, 0.72) 100%);
+  color: #f3c654;
+  font: bold 10.5px/1.2 'AoE2 heading', Georgia, serif;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  text-align: center;
+  vertical-align: middle;
+  white-space: normal;
+  text-shadow: 0 1px 2px #000;
+}
+
+.postgame-table thead th.postgame-col-player {
+  text-align: left;
+  padding-left: 10px;
+}
+
+.postgame-table thead th.postgame-col-emphasis {
+  color: #ffe27c;
+}
+
+.postgame-table tbody tr.postgame-row {
+  background: rgba(34, 28, 21, 0.44);
+  transition: background-color 0.1s ease;
+}
+
+.postgame-table tbody tr.postgame-row:nth-child(even) {
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.postgame-table tbody tr.postgame-row:hover {
+  background: rgba(126, 86, 28, 0.24);
+}
+
+.postgame-table tbody tr.postgame-team-break td {
+  border-top: 1.5px solid rgba(226, 168, 48, 0.52);
 }
 
 .postgame-table td {
-  padding: 5px 6px;
-  border-bottom: 1px solid rgba(157, 125, 71, 0.22);
+  padding: 7px 6px;
+  border-bottom: 1px solid rgba(178, 136, 56, 0.18);
   white-space: nowrap;
+  font-size: 13.5px;
+  color: #f3ebd9;
 }
 
-.postgame-table tr[data-winner="true"] td {
-  background: rgba(181, 146, 84, 0.16);
-  color: #fff2cf;
-  font-weight: bold;
+.postgame-table tr[data-winner="true"] {
+  background: linear-gradient(90deg, rgba(186, 136, 36, 0.2) 0%, rgba(186, 136, 36, 0.08) 100%);
+}
+
+.postgame-table tr[data-winner="true"]:nth-child(even) {
+  background: linear-gradient(90deg, rgba(186, 136, 36, 0.14) 0%, rgba(186, 136, 36, 0.04) 100%);
 }
 
 .postgame-table tr[data-defeated="true"] td {
-  opacity: 0.65;
+  color: #a99f8c;
+}
+
+.postgame-table tr[data-defeated="true"] .postgame-player-name {
+  text-decoration: line-through;
+  text-decoration-color: rgba(210, 180, 140, 0.55);
+}
+
+.postgame-player-td {
+  padding-left: 8px;
+}
+
+.postgame-player-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.postgame-color-swatch {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 224, 148, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 1px 3px rgba(0, 0, 0, 0.75);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: bold;
+  text-shadow: 0 1px 2px #000, 0 -1px 2px #000, 1px 0 2px #000, -1px 0 2px #000;
+}
+
+.postgame-civ-icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+}
+
+.postgame-civ-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(201, 146, 40, 0.6);
+  background: rgba(48, 36, 20, 0.85);
+  color: #f3c654;
+  font-size: 10px;
+  font-weight: bold;
+  border-radius: 3px;
+}
+
+.postgame-player-text {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.postgame-player-name-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.postgame-player-name {
+  font-weight: bold;
+  color: #fcf5e4;
+}
+
+.postgame-player-civ {
+  font-size: 12px;
+  color: #c9b68c;
+}
+
+.postgame-team-pill {
+  padding: 1px 5px;
+  font-size: 10.5px;
+  font-weight: bold;
+  border-radius: 2px;
+  border: 1px solid rgba(214, 120, 108, 0.52);
+  background: rgba(164, 42, 34, 0.28);
+  color: #ffc8bf;
+}
+
+.postgame-team-pill.winner {
+  border-color: rgba(126, 212, 140, 0.55);
+  background: rgba(46, 134, 62, 0.28);
+  color: #c2f5c9;
+}
+
+.postgame-outcome-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.postgame-crown-icon {
+  width: 16px;
+  height: 13px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
+}
+
+.postgame-skull-icon {
+  width: 14px;
+  height: 14px;
+  opacity: 0.82;
+}
+
+.postgame-mvp-pill {
+  padding: 1px 5px;
+  font-family: 'AoE2 button', Georgia, serif;
+  font-size: 9.5px;
+  font-weight: bold;
+  letter-spacing: 0.05em;
+  color: #291a00;
+  background: linear-gradient(180deg, #ffe782 0%, #e09e18 100%);
+  border: 1px solid #fff3b5;
+  border-radius: 2px;
+}
+
+.postgame-cell-num {
+  text-align: center;
+  font-weight: bold;
+  color: #f0e6d2;
+}
+
+.postgame-cell-emphasis {
+  font-size: 14.5px;
+  color: #fff6dc;
+}
+
+.postgame-cell-num.postgame-muted {
+  color: #7b7161;
+  font-weight: normal;
+}
+
+.postgame-cell-num.postgame-leader {
+  color: #ffd54a;
+  text-shadow: 0 0 8px rgba(255, 200, 48, 0.35), 0 1px 2px #000;
+}
+
+.postgame-leader-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.postgame-star-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
+}
+
+.postgame-team-total td {
+  padding: 6px 8px;
+  background: rgba(54, 40, 18, 0.45);
+  color: #f2cf78;
+  font-size: 12.5px;
+  font-weight: bold;
+  border-bottom: 1px solid rgba(201, 146, 40, 0.3);
+}
+
+.postgame-team-total-first td {
+  border-top: 1.5px solid rgba(226, 168, 48, 0.65);
+}
+
+.postgame-team-total-label {
+  padding-left: 10px;
+  font-family: 'AoE2 heading', Georgia, serif;
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #f6d57a;
+}
+
+/* Timeline tab */
+.postgame-timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.postgame-timeline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.postgame-timeline-modes {
+  display: inline-flex;
+  gap: 4px;
+}
+
+#hud .postgame-timeline-mode {
+  padding: 3px 10px;
+  border: 1px solid rgba(196, 144, 44, 0.55);
+  background: rgba(34, 26, 18, 0.9);
+  color: #cbb888;
+  font: bold 11px 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+#hud .postgame-timeline-mode.active {
+  border-color: #ffa800;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  color: #fff0c2;
+}
+
+.postgame-timeline-note {
+  font-size: 11.5px;
+  color: #cbb88b;
+  letter-spacing: 0.02em;
+}
+
+.postgame-timeline-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 238px;
+}
+
+.postgame-timeline-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 16px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(201, 146, 40, 0.25);
+  font-size: 11.5px;
+  color: #e6d7b5;
+}
+
+.postgame-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.postgame-legend-swatch {
+  width: 11px;
+  height: 11px;
+  border: 1px solid rgba(255, 224, 148, 0.72);
+  display: inline-block;
 }
 
 /* Floating replay & spectator playback toolbar (hidden during live matches). */

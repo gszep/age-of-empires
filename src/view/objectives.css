@@ -1,10 +1,47 @@
 #objectives-dialog { position: fixed; inset: 0; margin: auto; padding: 0; border: 0; max-width: 96vw; max-height: 94vh; background: #ead4ad center / 100% 100%; color: rgb(57,28,27); pointer-events: auto; }
 #objectives-dialog::backdrop { background: #0009; }
 #objectives-dialog.objectives-native h2, #objectives-dialog.objectives-native .objectives-lines, #objectives-dialog.objectives-native button { position: absolute; box-sizing: border-box; margin: 0; }
-#objectives-dialog.objectives-fallback { width: min(560px, 92vw); padding: 20px 24px; border: 2px solid #776345; border-radius: 6px; background: #221b12; color: #f3ead2; font-family: Georgia, 'Times New Roman', serif; }
-#objectives-dialog.objectives-fallback h2 { margin: 0 0 14px; color: #ffd966; font-size: 22px; text-align: center; }
-#objectives-dialog.objectives-fallback .objectives-lines { max-height: 68vh; overflow: auto; margin-bottom: 16px; }
-#objectives-dialog.objectives-fallback [data-objectives-close] { display: block; margin: 0 auto; padding: 8px 24px; border: 1px solid #9d8251; background: #5a3820; color: #f3ead2; border-radius: 4px; }
+#objectives-dialog.objectives-fallback {
+  width: min(600px, 92vw);
+  padding: 22px 26px;
+  border: 2px solid #c99228;
+  background: radial-gradient(ellipse at 50% 0%, rgba(48, 36, 22, 0.97) 0%, rgba(18, 14, 10, 0.98) 100%);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 224, 132, 0.32);
+  color: #f3e6c8;
+  font-family: 'AoE2 body', Georgia, 'Times New Roman', serif;
+}
+#objectives-dialog.objectives-fallback h2 {
+  margin: 0 0 14px;
+  padding-bottom: 10px;
+  font: bold 24px 'AoE2 heading', Georgia, serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
+  background: linear-gradient(to top, #e89b00 0%, #ffe65c 65%, #fff8c8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  border-bottom: 1px solid rgba(214, 158, 46, 0.45);
+}
+#objectives-dialog.objectives-fallback .objectives-lines { max-height: 64vh; overflow: auto; margin-bottom: 18px; }
+#hud #objectives-dialog.objectives-fallback [data-objectives-close] {
+  display: block;
+  margin: 0 auto;
+  min-width: 160px;
+  padding: 9px 26px;
+  border: 1.5px solid #e69f1a;
+  background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.28);
+  color: #ffebc2;
+  font: bold 13px 'AoE2 button', Georgia, serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+#hud #objectives-dialog.objectives-fallback [data-objectives-close]:hover {
+  filter: brightness(1.16);
+  border-color: #ffd966;
+}
 #objectives-dialog h2 { text-align: center; font-weight: normal; }
 #objectives-dialog .objectives-lines { overflow: auto; white-space: pre-line; }
 #objectives-dialog .objectives-lines p { margin: 0 0 0.6em; }
