@@ -6,13 +6,14 @@ import { assignTeamRoles, coopAiCommands } from './ai-roles';
 import { createArmyGame } from './army-scenario';
 import { BLACK_FOREST_COOP_2V3_ACCOUNT, compileBattleAccountToGame } from './battle-account';
 import { FALLBACK_RULES, rulesFromManifest } from './data';
-import { applyCommand, stepGame } from './game';
-import { playerFor } from './army-teams';
+import { addNode, addStartingEntity, applyCommand, createGame, placementLegal, stepGame } from './game';
+import { playerFor, visibilityFor } from './army-teams';
 import { canonicalSnapshot, checksumState } from './checksum';
 import { observe } from './observe';
+import { updateVisibility } from './visibility';
 import { SharedMatch } from '../shared/match';
 import { synchronizationHash } from '../shared/checksum';
-import type { BuildingKind, Command, PlayerId } from './types';
+import type { BuildingKind, Command, Entity, PlayerId } from './types';
 import type { TerrainRun } from '../protocol/types';
 
 const seats = ([1, 2, 3, 4, 5] as PlayerId[]).map(id => ({
@@ -276,4 +277,343 @@ describe('Wave 4 playtest stalls: reachable dock siting and local food (seeds 52
     expect(feudalResearch, 'feudal-age research').toBeLessThanOrEqual(16000);
     expect(playerFor(state, 3).age, 'reached the Feudal Age').toBeGreaterThanOrEqual(1);
   }, 120_000);
+});
+
+describe('AI idle-villager recovery and farm placement fallback (#450)', () => {
+  function flatEconomyBoard(seed: number) {
+    const state = createGame(seed, FALLBACK_RULES);
+    state.entities = state.entities.filter(e => e.kind === 'town-center' || (e.owner === 1 && e.kind === 'villager'));
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    tc.position = { x: 40, y: 40 };
+    const putBuilding = (kind: BuildingKind, dx: number, dy: number): Entity => {
+      const r = state.rules.buildings[kind];
+      const entity: Entity = {
+        id: state.nextId++, kind, owner: 1,
+        position: { x: tc.position.x + dx, y: tc.position.y + dy },
+        hp: r.hp, maxHp: r.hp, radius: r.radius,
+        ...(r.footprint ? { footprint: { ...r.footprint } } : {}),
+        activity: 'idle', order: { kind: 'idle' },
+        ...(kind === 'farm' ? { resourceKind: 'food' as const, amount: 175 } : {}),
+      };
+      state.entities.push(entity);
+      return entity;
+    };
+    const spawnVillagers = (total: number) => {
+      const existing = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+      const vilRule = state.rules.units.villager;
+      for (let i = existing.length; i < total; i++) {
+        const v: Entity = {
+          id: state.nextId++, kind: 'villager', owner: 1,
+          position: { x: tc.position.x + 2.5 + (i % 4) * 0.6, y: tc.position.y + 1 + Math.floor(i / 4) * 0.6 },
+          hp: vilRule.hp, maxHp: vilRule.hp, radius: vilRule.radius,
+          activity: 'idle', order: { kind: 'idle' },
+        };
+        state.entities.push(v);
+        existing.push(v);
+      }
+      return existing;
+    };
+    visibilityFor(state, 1).visible.fill(1);
+    visibilityFor(state, 1).explored.fill(1);
+    visibilityFor(state, 1).memory = {};
+    return { state, tc, putBuilding, spawnVillagers };
+  }
+
+  it('puts idle food-slot villagers onto fallback wood while wood is reserved for Feudal buildings, then reclaims them when a farm opens', () => {
+    const { state, tc, putBuilding, spawnVillagers } = flatEconomyBoard(450);
+    // Reproduce live Black Forest seed 524 seat 3 conditions: Feudal Age,
+    // 14F/145W/290G/200S, barracks up (175W reserved for archery-range),
+    // 1 occupied farm, zero local berries/sheep, plenty of wood and gold.
+    putBuilding('mill', 8, 8);
+    putBuilding('barracks', -10, 8);
+    putBuilding('lumber-camp', -6, -5);
+    putBuilding('mining-camp', 10, -8);
+    const farm1 = putBuilding('farm', -4, 3);
+    for (let i = 0; i < 8; i++) {
+      addNode(state, 'tree', { x: tc.position.x - 8.5 - (i % 4), y: tc.position.y - 5.5 - Math.floor(i / 4) });
+    }
+    for (let i = 0; i < 3; i++) {
+      addNode(state, 'gold', { x: tc.position.x + 12.5 + i, y: tc.position.y - 8.5 });
+    }
+    const workers = spawnVillagers(10);
+    workers[0].order = { kind: 'gather', targetId: farm1.id };
+    Object.assign(playerFor(state, 1), {
+      age: 1, food: 14, wood: 145, gold: 290, stone: 200,
+      population: 10, populationCap: 30,
+      researched: ['feudal-age', 'loom'],
+    });
+    state.tick = 1000;
+    visibilityFor(state, 1).visible.fill(1);
+    visibilityFor(state, 1).explored.fill(1);
+
+    const obs = JSON.parse(JSON.stringify(observe(state, 1)));
+    const before = JSON.stringify(obs);
+    const cmds = exampleAiCommands(obs, { fishing: false, siege: false });
+    expect(JSON.stringify(obs)).toBe(before);
+    // Military wood reserve (175W for archery-range) still holds at 145W.
+    expect(cmds.some(c => c.kind === 'build' && c.building === 'farm')).toBe(false);
+    for (const c of cmds) expect(applyCommand(state, c).ok).toBe(true);
+    // Every previously idle food-slot villager is now productively assigned (0 idle).
+    expect(workers.filter(v => v.order.kind === 'idle')).toHaveLength(0);
+    expect(workers.filter(v => v.order.kind === 'gather')).toHaveLength(10);
+
+    // Step forward through a full harvest cycle (~513 ticks for 10 wood at 0.39/s + walk):
+    // extra woodcutters stay busy, bank wood, and unblock the archery-range.
+    const startWood = playerFor(state, 1).wood;
+    let builtRange = false;
+    for (let tick = 0; tick < 1100; tick++) {
+      if (tick % 10 === 0) {
+        for (const c of exampleAiCommands(observe(state, 1), { fishing: false, siege: false })) {
+          if (c.kind === 'build' && c.building === 'archery-range') builtRange = true;
+          applyCommand(state, c);
+        }
+      }
+      stepGame(state);
+    }
+    expect(workers.filter(v => v.order.kind === 'idle').length).toBeLessThanOrEqual(1);
+    expect(builtRange || playerFor(state, 1).wood > startWood).toBe(true);
+
+    // Once a second completed farm opens up while food-slot villagers are chopping
+    // wood on fallback, exactly one wood-chopping food-slot villager reclaims it.
+    const farm2 = putBuilding('farm', 3, -5);
+    visibilityFor(state, 1).visible.fill(1);
+    const reclaimCmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))), { fishing: false, siege: false });
+    const claims = reclaimCmds.filter(c => c.kind === 'order' && c.targetId === farm2.id);
+    expect(claims).toHaveLength(1);
+    for (const c of reclaimCmds) expect(applyCommand(state, c).ok).toBe(true);
+    expect(workers.filter(v => v.order.kind === 'gather' && v.order.targetId === farm2.id)).toHaveLength(1);
+  });
+
+  it('places farms on reachable fallback tiles when all 10 nominal FARM_SPOTS are occupied, without crossing a sealed wall', () => {
+    const { state, tc, putBuilding, spawnVillagers } = flatEconomyBoard(451);
+    const dir = tc.position.x < state.width / 2 ? 1 : -1;
+    // Occupy all 10 nominal FARM_SPOTS (1 existing farm + 9 houses/trees),
+    // reproducing live seed 524 seat 5 where 0/10 FARM_SPOTS were legal.
+    const FARM_OFFSETS: readonly [number, number][] = [
+      [-4, 3], [-4, -2], [-1, 4], [3, 4], [-7, 3],
+      [-7, -2], [3, -5], [6, 4], [6, -5], [-10, 1],
+    ];
+    const farm1 = putBuilding('farm', dir * FARM_OFFSETS[0][0], FARM_OFFSETS[0][1]);
+    for (let i = 1; i < FARM_OFFSETS.length; i++) {
+      addNode(state, 'tree', {
+        x: tc.position.x + dir * FARM_OFFSETS[i][0] + 0.5,
+        y: tc.position.y + FARM_OFFSETS[i][1] + 0.5,
+      });
+    }
+    // Seal off the east side (x >= 45.5) with a full-height stone barrier so
+    // any fallback farm must be sited on the reachable west side (x < 45).
+    for (let y = 0; y < state.height; y++) {
+      addNode(state, 'stone', { x: tc.position.x + 5.5, y: y + 0.5 });
+    }
+    putBuilding('mill', -12, -8);
+    putBuilding('barracks', -12, 8);
+    putBuilding('archery-range', -16, 8);
+    putBuilding('blacksmith', -16, -8);
+    const workers = spawnVillagers(8);
+    workers[0].order = { kind: 'gather', targetId: farm1.id };
+    Object.assign(playerFor(state, 1), {
+      age: 1, food: 40, wood: 240, gold: 100, stone: 200,
+      population: 8, populationCap: 30,
+      researched: ['feudal-age', 'loom'],
+    });
+    state.tick = 1000;
+    visibilityFor(state, 1).visible.fill(1);
+    visibilityFor(state, 1).explored.fill(1);
+
+    const cmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))), { fishing: false, siege: false });
+    const farmBuild = cmds.find(c => c.kind === 'build' && c.building === 'farm');
+    expect(farmBuild).toBeDefined();
+    if (farmBuild?.kind !== 'build') throw new Error('expected fallback farm build');
+    expect(farmBuild.target.x).toBeLessThan(tc.position.x + 5);
+    expect(placementLegal(state, 'farm', farmBuild.target, 'x', 1)).toEqual({ ok: true });
+    // Builder must not pull workers[0] off the existing completed farm.
+    expect(farmBuild.builderIds).not.toContain(workers[0].id);
+    for (const c of cmds) expect(applyCommand(state, c).ok).toBe(true);
+
+    const added = state.entities.find(e => e.kind === 'farm' && e.id !== farm1.id)!;
+    expect(added).toBeDefined();
+    for (let tick = 0; tick < 1200 && added.buildProgress !== undefined; tick++) {
+      if (tick % 10 === 0) {
+        for (const c of exampleAiCommands(observe(state, 1), { fishing: false, siege: false })) {
+          applyCommand(state, c);
+        }
+      }
+      stepGame(state);
+    }
+    expect(added.buildProgress).toBeUndefined();
+    expect(workers.some(v => v.order.kind === 'gather' && v.order.targetId === added.id)).toBe(true);
+    expect(workers.filter(v => v.order.kind === 'idle')).toHaveLength(0);
+  });
+});
+
+describe('AI burning Town Center repair and home defense (#453)', () => {
+  it('dispatches repair villagers to a burning Town Center (505/2400 HP), keeps them repairing to full HP, and skips hopeless repair when stone is zero', () => {
+    const state = createGame(453, FALLBACK_RULES);
+    state.entities = state.entities.filter(e => e.kind === 'town-center' || (e.owner === 1 && e.kind === 'villager'));
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    tc.position = { x: 40, y: 40 };
+    tc.hp = 505;
+    const trees = Array.from({ length: 10 }, (_, i) =>
+      addNode(state, 'tree', { x: tc.position.x - 9.5 - (i % 5), y: tc.position.y - 4.5 - Math.floor(i / 5) }));
+    const vilRule = state.rules.units.villager;
+    const workers = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    for (let i = workers.length; i < 10; i++) {
+      const v: Entity = {
+        id: state.nextId++, kind: 'villager', owner: 1,
+        position: { x: tc.position.x + 3 + (i % 5) * 0.6, y: tc.position.y + 2 + Math.floor(i / 5) * 0.6 },
+        hp: vilRule.hp, maxHp: vilRule.hp, radius: vilRule.radius,
+        activity: 'idle', order: { kind: 'idle' },
+      };
+      state.entities.push(v);
+      workers.push(v);
+    }
+    // All villagers are actively gathering wood (matching live snapshot where 18/18 were gathering, 0 repairing).
+    for (let i = 0; i < workers.length; i++) {
+      workers[i].order = { kind: 'gather', targetId: trees[i % trees.length].id };
+    }
+    Object.assign(playerFor(state, 1), {
+      age: 1, food: 100, wood: 350, gold: 100, stone: 200,
+      population: 10, populationCap: 30,
+      researched: ['feudal-age', 'loom'],
+    });
+    state.tick = 1000;
+    visibilityFor(state, 1).visible.fill(1);
+    visibilityFor(state, 1).explored.fill(1);
+    visibilityFor(state, 1).memory = {};
+
+    // First decision dispatches 3 villagers to repair the critically damaged (21% HP) TC.
+    const firstCmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))), { fishing: false, siege: false });
+    const repairOrders = firstCmds.filter(c => c.kind === 'order' && c.targetId === tc.id);
+    expect(repairOrders).toHaveLength(3);
+    for (const c of firstCmds) expect(applyCommand(state, c).ok).toBe(true);
+    const activeRepairers = workers.filter(v => v.order.kind === 'repair' && v.order.targetId === tc.id);
+    expect(activeRepairers).toHaveLength(3);
+
+    // Subsequent decisions keep repairers on the TC (never re-pinning wood/gold slots off repair)
+    // and repair the TC all the way back to full 2400/2400 HP.
+    for (let tick = 0; tick < 2000 && tc.hp < tc.maxHp; tick++) {
+      if (tick % 10 === 0) {
+        const cmds = exampleAiCommands(observe(state, 1), { fishing: false, siege: false });
+        for (const c of cmds) expect(applyCommand(state, c).ok).toBe(true);
+      }
+      stepGame(state);
+    }
+    expect(tc.hp).toBe(tc.maxHp);
+    // Once repaired to full HP, former repairers smoothly return to work (0 idle).
+    for (let tick = 0; tick < 40; tick++) {
+      if (tick % 10 === 0) {
+        for (const c of exampleAiCommands(observe(state, 1), { fishing: false, siege: false })) {
+          applyCommand(state, c);
+        }
+      }
+      stepGame(state);
+    }
+    expect(workers.filter(v => v.order.kind === 'idle')).toHaveLength(0);
+
+    // Control: with 0 stone, AI cannot pay TC repair bills and must not spam repair orders.
+    tc.hp = 505;
+    playerFor(state, 1).stone = 0;
+    for (let i = 0; i < workers.length; i++) {
+      workers[i].order = { kind: 'gather', targetId: trees[i % trees.length].id };
+    }
+    const brokeCmds = exampleAiCommands(JSON.parse(JSON.stringify(observe(state, 1))), { fishing: false, siege: false });
+    expect(brokeCmds.some(c => c.kind === 'order' && c.targetId === tc.id)).toBe(false);
+  });
+
+  it('rallies home military defenders, rings Town Bell to fire TC arrows when outnumbered, prioritizes own TC in co-op, and ungarrisons + repairs once clear', () => {
+    const seats2v1 = [
+      { id: 1 as PlayerId, team: 1 as const, civ: FALLBACK_RULES.civilization.key },
+      { id: 2 as PlayerId, team: 1 as const, civ: FALLBACK_RULES.civilization.key },
+      { id: 3 as PlayerId, team: 2 as const, civ: FALLBACK_RULES.civilization.key },
+    ];
+    const state = createArmyGame(453, FALLBACK_RULES, seats2v1, { map: 'arabia' });
+    state.entities = state.entities.filter(e => e.owner !== 0);
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    const allyTc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const selfTc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+    const enemyTc = state.entities.find(e => e.owner === 3 && e.kind === 'town-center')!;
+    const vilRule = state.rules.units.villager;
+    const workers = state.entities.filter(e => e.owner === 2 && e.kind === 'villager');
+    for (let i = workers.length; i < 6; i++) {
+      workers.push(addStartingEntity(state, 'villager', 2, {
+        x: selfTc.position.x + 2.6 + (i % 3) * 0.5,
+        y: selfTc.position.y + Math.floor(i / 3) * 0.6,
+      }, vilRule));
+    }
+    const def1 = addStartingEntity(state, 'militia', 2, { x: selfTc.position.x - 4, y: selfTc.position.y }, FALLBACK_RULES.units.militia);
+    const def2 = addStartingEntity(state, 'militia', 2, { x: selfTc.position.x - 4, y: selfTc.position.y + 1 }, FALLBACK_RULES.units.militia);
+    // An unseen enemy far away in fog triggers neither Town Bell nor home defense.
+    addStartingEntity(state, 'militia', 3, { x: enemyTc.position.x + 3, y: enemyTc.position.y }, FALLBACK_RULES.units.militia);
+    updateVisibility(state);
+    const calmCmds = coopAiCommands(JSON.parse(JSON.stringify(observe(state, 2))), { role: 'pocket-boom' });
+    expect(calmCmds.some(c => c.kind === 'town-bell')).toBe(false);
+    expect(calmCmds.some(c => c.kind === 'order' && c.entityIds.includes(def1.id))).toBe(false);
+
+    // Three enemy raiders attack seat 2's TC while a separate raider attacks ally seat 1's TC.
+    const raiders = [
+      addStartingEntity(state, 'militia', 3, { x: selfTc.position.x + 3.2, y: selfTc.position.y - 1 }, FALLBACK_RULES.units.militia),
+      addStartingEntity(state, 'militia', 3, { x: selfTc.position.x + 3.2, y: selfTc.position.y }, FALLBACK_RULES.units.militia),
+      addStartingEntity(state, 'militia', 3, { x: selfTc.position.x + 3.2, y: selfTc.position.y + 1 }, FALLBACK_RULES.units.militia),
+    ];
+    for (const r of raiders) {
+      r.order = { kind: 'attack', targetId: selfTc.id };
+    }
+    const allyRaider = addStartingEntity(state, 'militia', 3, { x: allyTc.position.x + 3.5, y: allyTc.position.y }, FALLBACK_RULES.units.militia);
+    updateVisibility(state);
+
+    const underAttackCmds = coopAiCommands(JSON.parse(JSON.stringify(observe(state, 2))), { role: 'pocket-boom' });
+    expect(underAttackCmds).toContainEqual({ kind: 'town-bell', player: 2, buildingId: selfTc.id, enabled: true });
+    // Own-TC defenders attack our own raiders, not pulled away to allyRaider.
+    const defOrders = underAttackCmds.filter(c => c.kind === 'order' && c.entityIds.some(id => id === def1.id || id === def2.id));
+    expect(defOrders.length).toBeGreaterThanOrEqual(1);
+    const raiderIds = new Set(raiders.map(r => r.id));
+    for (const o of defOrders) {
+      expect(o.kind === 'order' && raiderIds.has(o.targetId ?? -1)).toBe(true);
+      expect(o.kind === 'order' && o.targetId).not.toBe(allyRaider.id);
+    }
+    for (const c of underAttackCmds) expect(applyCommand(state, c).ok).toBe(true);
+
+    // Clear allyRaider so we isolate seat 2's garrison -> TC arrow defense -> ungarrison -> repair lifecycle.
+    allyRaider.hp = 0;
+    allyRaider.dead = true;
+    selfTc.hp = 1400; // damaged below 70% so post-defense repair also runs
+    playerFor(state, 2).wood = 300;
+    playerFor(state, 2).stone = 200;
+
+    let peakGarrisoned = 0;
+    for (let tick = 0; tick < 1200 && raiders.some(r => !r.dead); tick++) {
+      if (tick % 10 === 0) {
+        for (const c of coopAiCommands(observe(state, 2), { role: 'pocket-boom' })) {
+          applyCommand(state, c);
+        }
+      }
+      stepGame(state);
+      peakGarrisoned = Math.max(peakGarrisoned, selfTc.garrison?.length ?? 0);
+    }
+    expect(peakGarrisoned).toBeGreaterThan(0);
+    expect(raiders.every(r => r.dead)).toBe(true);
+
+    // Once threats are eliminated, AI releases the Town Bell, ungarrisons villagers,
+    // and dispatches repairers to restore the damaged Town Center.
+    let sawRepair = false;
+    for (let tick = 0; tick < 200; tick++) {
+      if (tick % 10 === 0) {
+        for (const c of coopAiCommands(observe(state, 2), { role: 'pocket-boom' })) {
+          applyCommand(state, c);
+        }
+      }
+      stepGame(state);
+      if (state.entities.some(e => e.owner === 2 && e.kind === 'villager' && e.order.kind === 'repair' && e.order.targetId === selfTc.id)) {
+        sawRepair = true;
+      }
+    }
+    expect(selfTc.townBell).toBe(false);
+    expect(selfTc.garrison?.length ?? 0).toBe(0);
+    expect(sawRepair || selfTc.hp > 1400).toBe(true);
+  });
 });
