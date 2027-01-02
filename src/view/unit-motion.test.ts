@@ -503,3 +503,117 @@ it('counts actual translated non-locomotion frames, excluding discontinuities an
   counter.observe({ x: 9, y: 9 }, 'idle', true);
   expect(counter.count).toBe(3);
 });
+
+const shortestAngleDiff = (a: number, b: number): number =>
+  Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+
+it.each([
+  { label: 'mangonel', kind: 'mangonel' as const, unpacked: undefined, target: { x: 24, y: 36 } },
+  { label: 'onager', kind: 'onager' as const, unpacked: undefined, target: { x: 22, y: 22 } },
+  { label: 'unpacked trebuchet', kind: 'trebuchet' as const, unpacked: true as const, target: { x: 30, y: 18 } },
+])('rotates $label to face order.target on attack-ground without touching sim state (#465)', ({
+  kind, unpacked, target,
+}) => {
+  const { state, unit, assets, view, draw } = fixture();
+  unit.kind = kind;
+  unit.unpacked = unpacked;
+  assets.entities[kind] = assets.entities.villager;
+  if (unpacked) assets.entities[`${kind}-unpacked`] = assets.entities.villager;
+  // Establish initial East facing (0 rad).
+  draw(0);
+  expect(view.motion!.displayFacing).toBeCloseTo(0, 6);
+
+  unit.activity = 'attacking';
+  unit.order = { kind: 'attack-ground', target };
+  const expected = Math.atan2(target.y - unit.position.y, target.x - unit.position.x);
+
+  // Slew across several 60 Hz frames until aligned with the ground target.
+  for (let i = 1; i <= 30; i++) {
+    state.tick = Math.floor(i / 3);
+    const hashBefore = synchronizationHash(state);
+    draw(i / 60);
+    expect(synchronizationHash(state)).toBe(hashBefore);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, expected)).toBeLessThan(1e-6);
+  expect(shortestAngleDiff(view.facing, expected)).toBeLessThan(1e-6);
+});
+
+it('rotates a trebuchet toward its attack or attack-ground target while unpacking, not while re-packing (#465)', () => {
+  const { state, unit, assets, view, draw } = fixture();
+  unit.kind = 'trebuchet';
+  unit.unpacked = undefined;
+  assets.entities.trebuchet = assets.entities.villager;
+  assets.entities['trebuchet-unpacked'] = assets.entities.villager;
+  const enemy = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+  enemy.position = { x: 20, y: 40 }; // South-West (3*pi/4)
+
+  // Establish initial East facing (0 rad) while idle.
+  draw(0);
+  expect(view.motion!.displayFacing).toBeCloseTo(0, 6);
+
+  // Begin unpacking toward enemy building: sim keeps activity === 'idle' during packingTicks.
+  unit.activity = 'idle';
+  unit.packingTicks = 222;
+  unit.order = { kind: 'attack', targetId: enemy.id };
+  const toEnemy = Math.atan2(enemy.position.y - unit.position.y, enemy.position.x - unit.position.x);
+  for (let i = 1; i <= 25; i++) {
+    state.tick = Math.floor(i / 3);
+    draw(i / 60);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, toEnemy)).toBeLessThan(1e-6);
+
+  // Also works for attack-ground unpacking toward a different bearing (North-West).
+  const groundPoint = { x: 18, y: 24 };
+  unit.order = { kind: 'attack-ground', target: groundPoint };
+  const toGround = Math.atan2(groundPoint.y - unit.position.y, groundPoint.x - unit.position.x);
+  for (let i = 26; i <= 55; i++) {
+    state.tick = Math.floor(i / 3);
+    draw(i / 60);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, toGround)).toBeLessThan(1e-6);
+
+  // Once unpacked and re-packing (`unpacked: true`, `packingTicks > 0`), the fixed wooden
+  // turntable must NOT spin toward a new attack-ground coordinate.
+  unit.unpacked = true;
+  unit.packingTicks = 222;
+  unit.order = { kind: 'attack-ground', target: { x: 45, y: 30 } };
+  const beforeRepack = view.motion!.displayFacing;
+  for (let i = 56; i <= 70; i++) {
+    state.tick = Math.floor(i / 3);
+    draw(i / 60);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, beforeRepack)).toBeLessThan(1e-6);
+});
+
+it('rotates a monk to face its target while healing an ally or converting an enemy (#465)', () => {
+  const { state, unit, assets, view, draw } = fixture();
+  unit.kind = 'monk';
+  assets.entities.monk = assets.entities.villager;
+  const ally = state.entities.find(e => e.owner === 1 && e.id !== unit.id && e.kind === 'villager')!;
+  const enemy = state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+  ally.position = { x: 30, y: 34 };  // +pi/2
+  enemy.position = { x: 26, y: 28 }; // South-North-West
+
+  draw(0);
+  expect(view.motion!.displayFacing).toBeCloseTo(0, 6);
+
+  // Healing ally
+  unit.activity = 'healing';
+  unit.order = { kind: 'heal', targetId: ally.id };
+  const toAlly = Math.atan2(ally.position.y - unit.position.y, ally.position.x - unit.position.x);
+  for (let i = 1; i <= 20; i++) {
+    state.tick = Math.floor(i / 3);
+    draw(i / 60);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, toAlly)).toBeLessThan(1e-6);
+
+  // Converting enemy
+  unit.activity = 'converting';
+  unit.order = { kind: 'convert', targetId: enemy.id };
+  const toEnemy = Math.atan2(enemy.position.y - unit.position.y, enemy.position.x - unit.position.x);
+  for (let i = 21; i <= 50; i++) {
+    state.tick = Math.floor(i / 3);
+    draw(i / 60);
+  }
+  expect(shortestAngleDiff(view.motion!.displayFacing, toEnemy)).toBeLessThan(1e-6);
+});

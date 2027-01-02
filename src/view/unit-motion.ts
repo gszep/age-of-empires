@@ -1,8 +1,11 @@
-import { TICK_SECONDS, type UnitRules } from '../sim/data';
+import { isAnimal, isUnit, TICK_SECONDS, type UnitRules } from '../sim/data';
 import { seatValue } from '../sim/army-teams';
 import { rulesForPlayer } from '../sim/civilizations';
+import { swingSeconds } from '../sim/game';
 import { unitRulesForEntity } from '../sim/rules';
-import type { DeepReadonly, Entity, Point, ReadonlyGameState, UnitKind } from '../sim/types';
+import { getSpatialEntities } from '../sim/visibility';
+import type { DeepReadonly, Entity, GameState, Point, Projectile, ReadonlyGameState, UnitKind } from '../sim/types';
+import type { SoundPose } from './world-sounds';
 import { TILE_H, TILE_W } from './iso';
 import { ELEVATION_PIXELS } from './terrain-elevation';
 
@@ -365,6 +368,212 @@ export function sharedMotionTime(previous: number, tick: number, elapsedGameSeco
   return Math.min(tick * TICK_SECONDS, Math.max((tick - 1) * TICK_SECONDS, previous + elapsedGameSeconds));
 }
 
+/**
+ * Compute the continuous presentation clock (`motionTime`) for solo/replay mode (#465).
+ *
+ * - While running (`!frozen`), returns `tick * TICK_SECONDS + clampedAccumulator`,
+ *   advancing smoothly at 60/120+ Hz across each 50 ms simulation tick.
+ * - While frozen (`paused || matchOver || replayEnded`), stays frozen inside
+ *   `[tickTime, tickTime + TICK_SECONDS]` without stepping backwards on the
+ *   same tick (preventing negative animation elapsed times or duplicate
+ *   `WorldSounds` crossings), while snapping crisply to `tickTime` whenever the
+ *   tick steps forward (e.g. paused replay single-step) or resets.
+ */
+export function soloMotionTime(
+  previous: number,
+  tick: number,
+  accumulator: number,
+  frozen: boolean,
+): number {
+  const tickTime = tick * TICK_SECONDS;
+  if (frozen) {
+    if (previous >= tickTime && previous <= tickTime + TICK_SECONDS) return previous;
+    return tickTime;
+  }
+  const frac = Number.isFinite(accumulator) ? Math.min(TICK_SECONDS, Math.max(0, accumulator)) : 0;
+  const candidate = tickTime + frac;
+  // Guard tiny FP drift across tick boundaries while still allowing clean resets.
+  if (previous > candidate && previous <= tickTime + TICK_SECONDS && tickTime - previous >= -TICK_SECONDS) {
+    return previous;
+  }
+  return candidate;
+}
+
+/** Sub-tick interpolation alpha for solo mode (`1` when frozen/paused/ended). */
+export function soloInterpolationAlpha(accumulator: number, frozen: boolean): number {
+  if (frozen) return 1;
+  if (!Number.isFinite(accumulator) || accumulator <= 0) return 0;
+  return Math.min(1, accumulator / TICK_SECONDS);
+}
+
+export interface ProjectileFlightMetrics {
+  readonly heading: number;
+  readonly span: number;
+  readonly flown: number;
+  readonly progress: number;
+}
+
+/**
+ * Compute visual projectile heading, total ground span, distance flown, and
+ * normalized arc progress directly from authoritative `origin -> aim` (#465).
+ *
+ * Unlike looking up `targetId`, `origin -> aim` stays accurate on `attack-ground`
+ * (`targetId === 0`), resource/felled-tree targets, moving targets, and targets
+ * that die or disappear mid-flight.
+ */
+export function projectileFlightMetrics(
+  projectile: DeepReadonly<Pick<Projectile, 'origin' | 'aim' | 'impact'>>,
+  sample: Point,
+): ProjectileFlightMetrics {
+  const dx = projectile.aim.x - projectile.origin.x;
+  const dy = projectile.aim.y - projectile.origin.y;
+  const span = Math.hypot(dx, dy);
+  const heading = (dx !== 0 || dy !== 0) ? Math.atan2(dy, dx) : 0;
+  const flown = Math.hypot(sample.x - projectile.origin.x, sample.y - projectile.origin.y);
+  let progress: number;
+  if (projectile.impact) {
+    const total = projectile.impact.totalTicks;
+    progress = total > 0
+      ? Math.min(1, Math.max(0, 1 - projectile.impact.remainingTicks / total))
+      : 1;
+  } else {
+    progress = span > 1e-6 ? Math.min(1, Math.max(0, flown / span)) : 0;
+  }
+  return { heading, span, flown, progress };
+}
+
+/**
+ * Anchor timed attack `SoundPose` entries to the authoritative tick clock so
+ * continuous 60/120 Hz `motionTime` never flips a swing's pose key mid-tick or
+ * double-fires weapon cues in `WorldSounds.poll` (#465).
+ *
+ * Non-swing poses (gather/build foley loops, idle/walk, deaths, Monk heal/convert)
+ * keep their monotonic frame clock and pass through unchanged.
+ */
+export function authoritativeSoundPose(
+  state: ReadonlyGameState,
+  entity: DeepReadonly<Entity>,
+  pose: SoundPose,
+): SoundPose {
+  if (entity.dead || entity.activity !== 'attacking') return pose;
+  const lastSlash = pose.key.lastIndexOf('/');
+  if (lastSlash <= 0) return pose;
+  const prevSlash = pose.key.lastIndexOf('/', lastSlash - 1);
+  const animName = pose.key.slice(prevSlash + 1, lastSlash);
+  if (!animName.startsWith('attack')) return pose;
+  const swing = swingSeconds(state as GameState, entity as Entity);
+  if (swing === undefined) return pose;
+  const startTick = Math.round((state.tick * TICK_SECONDS - swing) / TICK_SECONDS);
+  const expectedKey = `${pose.key.slice(0, lastSlash)}/${startTick}`;
+  const frameSeconds = pose.animation.frameSeconds;
+  const expectedFrame = frameSeconds > 0
+    ? Math.min(Math.max(0, pose.animation.frames - 1), Math.floor(swing / frameSeconds))
+    : 0;
+  if (pose.key === expectedKey && pose.frame === expectedFrame) return pose;
+  return {
+    key: expectedKey,
+    frame: expectedFrame,
+    direction: pose.direction,
+    animation: pose.animation,
+  };
+}
+
+interface SoloTrackEntry {
+  prevX: number;
+  prevY: number;
+  readonly sample: Point;
+}
+
+const SOLO_POOL_CAP = 8192;
+
+/**
+ * Zero-allocation solo-mode tick interpolation buffer (#465).
+ *
+ * Snapshots previous-tick positions for living units, animals, and projectiles
+ * immediately before `stepGame(state)` via `nonResRefs` (matching `SharedClient`),
+ * recycling entry objects across ticks, and linearly blends `[previous -> current]`
+ * by `alpha` (`0..1`).
+ */
+export class SoloInterpolation {
+  private readonly previousEntities = new Map<number, SoloTrackEntry>();
+  private readonly previousProjectiles = new Map<number, SoloTrackEntry>();
+  private readonly pool: SoloTrackEntry[] = [];
+  private alpha = 1;
+
+  get currentAlpha(): number {
+    return this.alpha;
+  }
+
+  get trackedEntityCount(): number {
+    return this.previousEntities.size;
+  }
+
+  get trackedProjectileCount(): number {
+    return this.previousProjectiles.size;
+  }
+
+  setAlpha(alpha: number): void {
+    this.alpha = Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1;
+  }
+
+  clear(): void {
+    this.recycleMap(this.previousEntities);
+    this.recycleMap(this.previousProjectiles);
+    this.alpha = 1;
+  }
+
+  snapshot(state: ReadonlyGameState): void {
+    this.recycleMap(this.previousEntities);
+    this.recycleMap(this.previousProjectiles);
+    const nonRes = getSpatialEntities(state as GameState).nonResRefs;
+    for (let i = 0, len = nonRes.length; i < len; i++) {
+      const entity = nonRes[i];
+      if (!entity.dead && (isUnit(entity.kind) || isAnimal(entity.kind, state.rules))) {
+        this.previousEntities.set(entity.id, this.acquire(entity.position.x, entity.position.y));
+      }
+    }
+    const projectiles = state.projectiles;
+    for (let i = 0, len = projectiles.length; i < len; i++) {
+      const projectile = projectiles[i];
+      this.previousProjectiles.set(projectile.id, this.acquire(projectile.position.x, projectile.position.y));
+    }
+  }
+
+  renderPosition(entity: DeepReadonly<Pick<Entity, 'id' | 'position'>>): Point {
+    return this.blend(this.previousEntities.get(entity.id), entity.position);
+  }
+
+  renderProjectile(projectile: DeepReadonly<Pick<Projectile, 'id' | 'position'>>): Point {
+    return this.blend(this.previousProjectiles.get(projectile.id), projectile.position);
+  }
+
+  private blend(entry: SoloTrackEntry | undefined, current: Point): Point {
+    const a = this.alpha;
+    if (!entry || a >= 1 || (entry.prevX === current.x && entry.prevY === current.y)) return current;
+    entry.sample.x = entry.prevX + (current.x - entry.prevX) * a;
+    entry.sample.y = entry.prevY + (current.y - entry.prevY) * a;
+    return entry.sample;
+  }
+
+  private acquire(x: number, y: number): SoloTrackEntry {
+    const entry = this.pool.pop();
+    if (entry) {
+      entry.prevX = x;
+      entry.prevY = y;
+      return entry;
+    }
+    return { prevX: x, prevY: y, sample: { x, y } };
+  }
+
+  private recycleMap(map: Map<number, SoloTrackEntry>): void {
+    if (map.size === 0) return;
+    for (const entry of map.values()) {
+      if (this.pool.length < SOLO_POOL_CAP) this.pool.push(entry);
+    }
+    map.clear();
+  }
+}
+
 export function isLocomotion(animation: string | undefined): boolean {
   return animation === 'walk' || animation === 'carry';
 }
@@ -533,14 +742,26 @@ export class UnitMotion {
     this.translating = translating;
     let desired = facing;
     if (translating) desired = Math.atan2(dy, dx);
+    const order = entity.order;
+    const unpackingToTarget = entity.packingTicks !== undefined
+      && entity.packingTicks > 0
+      && !entity.unpacked
+      && (order.kind === 'attack' || order.kind === 'attack-ground');
     if ((!translating || !attackMotion)
       && (activity === 'attacking' || activity === 'gathering'
-        || activity === 'building' || activity === 'repairing')) {
-      const order = entity.order;
-      if ('targetId' in order && order.targetId !== undefined) {
+        || activity === 'building' || activity === 'repairing'
+        || activity === 'healing' || activity === 'converting'
+        || unpackingToTarget)) {
+      if (order.kind === 'attack-ground') {
+        const tdx = order.target.x - p.x;
+        const tdy = order.target.y - p.y;
+        if (tdx !== 0 || tdy !== 0) desired = Math.atan2(tdy, tdx);
+      } else if ('targetId' in order && order.targetId !== undefined) {
         const target = findMotionTargetById(state, order.targetId);
         if (target !== undefined) {
-          desired = Math.atan2(target.position.y - p.y, target.position.x - p.x);
+          const tdx = target.position.x - p.x;
+          const tdy = target.position.y - p.y;
+          if (tdx !== 0 || tdy !== 0) desired = Math.atan2(tdy, tdx);
         }
       }
     }

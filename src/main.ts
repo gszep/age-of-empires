@@ -66,13 +66,18 @@ import { buildObjectivesBriefing } from './view/objectives-dialog';
 import { civilizationRules } from './sim/civilizations';
 import { profileArtKey, renderShotPosition } from './view/sprites';
 import {
+  authoritativeSoundPose,
   computeViewportIsoBounds,
   expandViewportIsoBounds,
   isWorldPointInViewport,
   LocalOrderFeedbackDeduper,
   orderFeedbackKey,
   probeWebGpuAdapter,
+  projectileFlightMetrics,
   sharedMotionTime,
+  SoloInterpolation,
+  soloInterpolationAlpha,
+  soloMotionTime,
   VIEWPORT_CULL_HYSTERESIS,
   worldPointElevatedIsoY,
   type ViewportIsoBounds,
@@ -343,6 +348,10 @@ const renderEntity = (entity: Entity): Entity => {
   const position = renderPosition(entity);
   return position === entity.position ? entity : { ...entity, position };
 };
+// Solo-mode sub-tick position interpolation buffer and continuous presentation
+// clock (#465). Authoritative gameplay and audio cues remain tick-anchored.
+const soloInterpolation = new SoloInterpolation();
+let motionTime = gameTimeSeconds(game);
 let presentationRebuilds = 0;
 let cursorStamp = '';
 const isSpectatorMode = (): boolean => Boolean(replay || shared?.spectator);
@@ -890,9 +899,9 @@ function selectionMarker(entity: Entity): { shape: 'round' | 'square'; half: { x
  */
 const targetFlashes = new TargetFlashTracker();
 /** Real-time clock in shared multiplayer so target/move confirmation rings
- * animate immediately on pointerdown without waiting for tick drain; game
- * clock in solo mode so paused solo probes keep deterministic timing. */
-const flashClock = (): number => (shared ? performance.now() / 1000 : gameTimeSeconds(game));
+ * animate immediately on pointerdown without waiting for tick drain; continuous
+ * presentation clock in solo mode (frozen while paused for deterministic probes). */
+const flashClock = (): number => (shared ? performance.now() / 1000 : motionTime);
 
 /**
  * Placement preview: the building's own art where it will stand, over the tile
@@ -1478,7 +1487,9 @@ const replayControls = new ReplayControls(app, {
     replay.failed = outcome.failed;
     if (outcome.desyncTick !== undefined) hud.showMessage(`Replay desync at tick ${outcome.desyncTick}`);
     if (outcome.completedJustNow) hud.showMessage(`Replay verified: ${replay.verified} checksums match`);
+    soloInterpolation.clear();
     accumulator = 0;
+    motionTime = gameTimeSeconds(game);
     hudClock = 1;
     syncReplayControls();
   },
@@ -1590,6 +1601,8 @@ if (shared) {
   shared.onSnapshot = (state, changedMap) => {
     visibilityFor(state, localPlayer);
     game = state;
+    soloInterpolation.clear();
+    motionTime = gameTimeSeconds(game);
     resetFeedbackEffects(); // Includes same-map recovery/resync.
     invalidateFrameCaches();
     rules = state.rules;
@@ -1644,7 +1657,7 @@ async function installDevelopmentDebug(): Promise<void> {
       camera.zoom = zoom;
       camera.updateProjectionMatrix();
       camera.updateMatrixWorld();
-      syncScene(gameTimeSeconds(game));
+      syncScene(motionTime);
     },
     renderer,
     adapterInfo: webgpuProbe.adapterDesc !== undefined || webgpuProbe.isFallbackAdapter !== undefined
@@ -1741,6 +1754,8 @@ function resetMatchView(): void {
   targetFlashes.reset();
   aiClock = 0;
   accumulator = 0;
+  soloInterpolation.clear();
+  motionTime = gameTimeSeconds(game);
   ended = false;
   recordedCommands = [];
   recordedChecksums = [{ tick: game.tick, hash: checksumState(game) }];
@@ -1801,7 +1816,7 @@ function selectIdleVillager(selectAll = false): void {
   cameraCenter = elevatedWorldToIso(game, position.x, position.y);
   // Spawn idle pointer effect above the villager (if manifest has it)
   if (!selectAll && assets?.particles?.['idlepointer']) {
-    effectPlayer.spawn('idlepointer', position, gameTimeSeconds(game), performance.now() / 1000,
+    effectPlayer.spawn('idlepointer', position, motionTime, performance.now() / 1000,
       { entityId: result.focus.id, once: true, offsetY: 60 });
   }
 }
@@ -2214,7 +2229,7 @@ function placeBuilding(kind: BuildingKind, targets: Point[], queue = false): boo
       if (shared) {
         const fx = importedEntity(kind)?.constructionEffect;
         if (fx) {
-          const gameNow = gameTimeSeconds(game);
+          const gameNow = motionTime;
           const realNow = nowMs / 1000;
           for (let i = 0; i < acceptedTargets.length; i++) {
             const pt = acceptedTargets[i];
@@ -2556,7 +2571,7 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
   }
   // Spawn move marker for successful move orders (cosmetic feedback only)
   if (groundMove) {
-    effectPlayer.spawn('move', point, gameTimeSeconds(game), nowMs / 1000);
+    effectPlayer.spawn('move', point, motionTime, nowMs / 1000);
   }
 }
 
@@ -2878,7 +2893,7 @@ addEventListener('keydown', event => {
       if (!idleMilitaryMatch.selectAll) {
         cameraCenter = elevatedWorldToIso(game, target.position.x, target.position.y);
         if (assets?.particles?.['idlepointer']) {
-          effectPlayer.spawn('idlepointer', target.position, gameTimeSeconds(game), performance.now() / 1000,
+          effectPlayer.spawn('idlepointer', target.position, motionTime, performance.now() / 1000,
             { entityId: target.id, once: true, offsetY: 60 });
         }
       }
@@ -3700,9 +3715,6 @@ function entityVisible(entity: Entity): boolean {
   return isTileVisible(game, localPlayer, entity.position.x, entity.position.y);
 }
 
-// Fractional game seconds for presentation only. Authoritative swing and
-// effect clocks remain on `time`; shared interpolation also runs between ticks.
-let motionTime = 0;
 let lastFogTick = -1;
 let lastFogGame: GameState | undefined;
 let lastFogPlayer: PlayerId | undefined;
@@ -3818,7 +3830,10 @@ const targetFlashSampleOptions = {
 };
 const elevatedRaiseAt = (point: Point): number => interpolatedElevationAt(game, point.x, point.y) * ELEVATION_PIXELS;
 
-function syncLiveEntity(entity: Entity, sample: Point = shared?.renderPosition(entity) ?? entity.position): void {
+function syncLiveEntity(
+  entity: Entity,
+  sample: Point = shared ? shared.renderPosition(entity) : soloInterpolation.renderPosition(entity),
+): void {
   visibleLiveEntities.push(entity);
   const key = liveKeyFor(entity.id);
   wantedViews.add(key);
@@ -3840,7 +3855,7 @@ function syncLiveEntity(entity: Entity, sample: Point = shared?.renderPosition(e
   noteViewShadowChange(entityView);
   if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
     && isEntityAudible(game, localPlayer, entity)) {
-    syncSoundPoses.set(entity.id, entityView.soundPose);
+    syncSoundPoses.set(entity.id, authoritativeSoundPose(game, entity, entityView.soundPose));
   }
 }
 
@@ -3931,6 +3946,7 @@ function syncSceneBody(time: number): void {
   syncMapW = game.width;
   syncMapH = game.height;
   syncTime = time;
+  const tickTime = gameTimeSeconds(game);
   const mapW = syncMapW;
   const mapH = syncMapH;
   const elevation = game.elevation;
@@ -4133,7 +4149,7 @@ function syncSceneBody(time: number): void {
     if (!syncEntityVisibleFast(entity)) continue;
     if (isDepletedFarm(entity)) continue;
     if (entity.kind === 'resource' && entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
-    const sample = shared?.renderPosition(entity) ?? entity.position;
+    const sample = shared ? shared.renderPosition(entity) : soloInterpolation.renderPosition(entity);
     const key = liveKeyFor(entity.id);
     const existing = views.get(key);
     const bounds = existing ? keepBounds : viewportBounds;
@@ -4249,14 +4265,14 @@ function syncSceneBody(time: number): void {
   // Keep simulation timing/progress separate from the visual launch anchor.
   // Shared playback can drain at 2x. Finish the launch within its shortest
   // tick, before a new contact can be reported. Solo uses the full tick.
-  const launchFraction = shared ? 2 * (motionTime - time + TICK_SECONDS) / TICK_SECONDS
-    : (motionTime - time) / TICK_SECONDS;
+  const launchFraction = shared ? 2 * (motionTime - tickTime + TICK_SECONDS) / TICK_SECONDS
+    : (motionTime - tickTime) / TICK_SECONDS;
   const projectileBounds = cachedProjectileBounds;
   const projectileKeepBounds = cachedProjectileKeepBounds;
   for (let pIdx = 0, pLen = game.projectiles.length; pIdx < pLen; pIdx++) {
     const projectile = game.projectiles[pIdx];
     if (!revealMap && !syncTileSeenFast(projectile.position.x, projectile.position.y)) continue;
-    const sample = shared?.renderProjectile(projectile) ?? projectile.position;
+    const sample = shared ? shared.renderProjectile(projectile) : soloInterpolation.renderProjectile(projectile);
     const key = `p${projectile.id}`;
     let entityView = views.get(key);
     const bounds = entityView ? projectileKeepBounds : projectileBounds;
@@ -4267,26 +4283,10 @@ function syncSceneBody(time: number): void {
       views.set(key, entityView);
     }
     const shooter = nonResById.get(projectile.shooterId);
-    const target = nonResById.get(projectile.targetId);
     const position = renderShotPosition(entityView, projectile, sample,
       shooter && game.attackMotionVersion && syncEntityVisibleFast(shooter) ? renderPosition(shooter) : undefined,
       launchFraction);
-    const targetPosition = target ? renderPosition(target) : undefined;
-    const heading = targetPosition
-      ? Math.atan2(targetPosition.y - position.y, targetPosition.x - position.x)
-      : 0;
-    // Progress along the shot, measured against the launch point so a moving
-    // target still gives a sane 0..1 sweep.
-    const flown = Math.hypot(
-      sample.x - projectile.origin.x,
-      sample.y - projectile.origin.y,
-    );
-    const left = targetPosition
-      ? Math.hypot(targetPosition.x - sample.x, targetPosition.y - sample.y)
-      : 0;
-    const span = flown + left;
-    const progress = projectile.impact ? 1 - projectile.impact.remainingTicks / projectile.impact.totalTicks
-      : span > 1e-6 ? flown / span : 0;
+    const { heading, span, progress } = projectileFlightMetrics(projectile, sample);
     // The rules name each shooter's shot (the DAT's own projectile unit):
     // the trebuchet throws its rock, the mangonel its stone, everything else
     // an arrow (issue #30 -- the rock's art existed and was never drawn).
@@ -4303,7 +4303,7 @@ function syncSceneBody(time: number): void {
 
   // Spent/fallow farm plots: view-only ground patches kept past the 3 s dead
   // entity window and cleared immediately when replaced by a visible building.
-  const activeFallow = fallowFarms.sync(game, localPlayer, revealMap, time);
+  const activeFallow = fallowFarms.sync(game, localPlayer, revealMap, tickTime);
   for (const plot of activeFallow) {
     const key = `fallow-${plot.id}`;
     let entityView = views.get(key);
@@ -4337,13 +4337,13 @@ function syncSceneBody(time: number): void {
     const building = nonResById.get(id);
     if (building) playUnitSound(building, 'construction');
   }
-  const herdableCue = resolveHerdableCollectionCue(herdableCues.poll(game, localPlayer, time), game, assets, audioAssets);
+  const herdableCue = resolveHerdableCollectionCue(herdableCues.poll(game, localPlayer, tickTime), game, assets, audioAssets);
   if (herdableCue) audioPlayer.play(herdableCue.alias, herdableCue.channel);
   // Alerts and feedback, read out of what the view can already see. The
   // simulation never raises them: it does not know about sound.
   const researchedBefore = cueWatcher.researched;
   const cuesStarted = cueWatcher.started;
-  for (const cue of view.pollCues(cueWatcher, game, localPlayer, gameTimeSeconds(game))) {
+  for (const cue of view.pollCues(cueWatcher, game, localPlayer, tickTime)) {
     playSound(cue);
     if (cue === 'under_attack') hud.showMessage('Your units are under attack!');
     if (cue === 'under_attack_town') hud.showMessage('Your town is under attack!');
@@ -4356,7 +4356,7 @@ function syncSceneBody(time: number): void {
   }
   // A perspective switch must not turn the previous viewer's buildings into "lost" ones.
   if (worldAlertViewer !== localPlayer) { worldAlertWatcher = createWorldAlertWatcher(); worldAlertViewer = localPlayer; }
-  for (const alert of pollWorldAlerts(worldAlertWatcher, game, localPlayer, gameTimeSeconds(game))) {
+  for (const alert of pollWorldAlerts(worldAlertWatcher, game, localPlayer, tickTime)) {
     hud.showMessage(formatWorldAlert(alert, displayName));
   }
   if (cuesStarted) {
@@ -4637,7 +4637,8 @@ function presentMatchProgress(rows: ScoreRow[], reopen = false): void {
 }
 
 if (shared) {
-  syncScene(gameTimeSeconds(game));
+  motionTime = gameTimeSeconds(game);
+  syncScene(motionTime);
   shared.markReady();
 }
 
@@ -4655,6 +4656,7 @@ renderer.setAnimationLoop(now => {
 
   let frameSimMs = 0;
   let frameHashMs = 0;
+  const replayEnded = Boolean(replay && game.tick >= replay.lastTick);
   if (shared) {
     const stepTotal = shared.stats.totalStepMs;
     const hashTotal = shared.stats.totalHashMs;
@@ -4662,7 +4664,10 @@ renderer.setAnimationLoop(now => {
     frameHashMs = Math.max(0, hashTotal - prevSharedHashMs);
     prevSharedStepMs = stepTotal;
     prevSharedHashMs = hashTotal;
-  } else if (!paused && !matchOver(game)) {
+  } else if (paused || matchOver(game) || replayEnded) {
+    if (replayEnded) accumulator = 0;
+    soloInterpolation.clear();
+  } else {
     const simStart = performance.now();
     // `elapsed` is already capped at 0.1s, so a frame runs at most the fastest
     // setting's multiplier over `TICK_SECONDS` ticks: a machine that cannot
@@ -4683,7 +4688,10 @@ renderer.setAnimationLoop(now => {
           verified: replay.verified,
           failed: replay.failed,
           apply: applyLocalCommand,
-          step: stepGame,
+          step: state => {
+            soloInterpolation.snapshot(state);
+            stepGame(state);
+          },
           checksum: checksumState,
           isOver: matchOver,
         });
@@ -4692,6 +4700,7 @@ renderer.setAnimationLoop(now => {
         if (outcome.desyncTick !== undefined) hud.showMessage(`Replay desync at tick ${outcome.desyncTick}`);
         if (outcome.completedJustNow) hud.showMessage(`Replay verified: ${replay.verified} checksums match`);
       } else {
+        soloInterpolation.snapshot(game);
         stepGame(game);
         aiClock += TICK_SECONDS;
         if (aiClock >= 0.5) {
@@ -4739,12 +4748,23 @@ renderer.setAnimationLoop(now => {
     lastSelPruneIds = selectedIds;
   }
   buildMenuState.onSelectionPruned(hasOwnSelectedVillager());
-  // Solo's accumulator is the fractional tick, including while single-stepping
-  // a paused replay/probe. Shared playback owns its own tick interpolation.
-  if (!shared) motionTime = gameTimeSeconds(game) + accumulator;
-  else motionTime = sharedMotionTime(motionTime, game.tick, paused || matchOver(game) ? 0 : elapsed * gameSpeed());
-  syncScene(gameTimeSeconds(game));
-  effectPlayer.update(gameTimeSeconds(game), now / 1000, effectCache.snapshot?.visibleIds, elevatedRaiseAt);
+  // Continuous presentation clock for 60/120+ Hz sprite & particle playback (#465).
+  // Solo freezes cleanly while paused, ended, or at replay end; shared tracks its
+  // playback window. Authoritative audio cues remain anchored to simulation ticks.
+  const postStepReplayEnded = Boolean(replay && game.tick >= replay.lastTick);
+  const postStepFrozen = paused || matchOver(game) || postStepReplayEnded;
+  if (!shared) {
+    if (postStepFrozen) {
+      if (postStepReplayEnded) accumulator = 0;
+      soloInterpolation.clear();
+    }
+    soloInterpolation.setAlpha(soloInterpolationAlpha(accumulator, postStepFrozen));
+    motionTime = soloMotionTime(motionTime, game.tick, accumulator, postStepFrozen);
+  } else {
+    motionTime = sharedMotionTime(motionTime, game.tick, paused || matchOver(game) ? 0 : elapsed * gameSpeed());
+  }
+  syncScene(motionTime);
+  effectPlayer.update(motionTime, now / 1000, effectCache.snapshot?.visibleIds, elevatedRaiseAt);
   fog.mesh.visible = !revealMap;
   if (!revealMap && (lastFogGame !== game || lastFogTick !== game.tick
     || lastFogPlayer !== localPlayer || lastFogReveal !== revealMap)) {
@@ -4923,7 +4943,7 @@ function rebuildPresentation(): void {
   hud.setSelection(selectionInfo());
   if (endWasOpen) presentMatchProgress(rows, true);
 
-  syncScene(gameTimeSeconds(game));
+  syncScene(motionTime);
 }
 
 if (import.meta.hot) {
