@@ -25,6 +25,9 @@ export const OEL_COMBAT_FORMAT = 'oel-combat-samples/1';
 
 export const COMBAT_TOLERANCES = {
   startingHp: { relative: 0.0, absolute: 0.01 },
+  strikeDamage: { relative: 0.05, absolute: 0.5 },
+  strikeIntervalSeconds: { relative: 0.15, absolute: 0.35 },
+  ttkSeconds: { relative: 0.2, absolute: 2.5 },
   hpLoss: { relative: 0.25, absolute: 5 },
   killsDelta: { relative: 0.25, absolute: 1 },
   firstKillSecond: { relative: 0.25, absolute: 5 },
@@ -33,6 +36,20 @@ export const COMBAT_TOLERANCES = {
 
 function round3(value) {
   return Math.round(value * 1000) / 1000;
+}
+
+function median(values) {
+  if (!values || values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? round3(sorted[mid])
+    : round3((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function mean(values) {
+  if (!values || values.length === 0) return null;
+  return round3(values.reduce((sum, v) => sum + v, 0) / values.length);
 }
 
 function isFiniteNumber(value) {
@@ -116,26 +133,72 @@ export function oelCombatMetrics(doc) {
     let lastHp = null;
     let minHp = Infinity;
     let maxHp = -Infinity;
+    let prevHp = null;
+    let deathSecond = null;
+    let wasEverLive = false;
     const objectIds = new Set();
-    for (const sample of doc.samples) {
+    const hpSequence = [];
+    const strikeEvents = [];
+    const stepByFrame = new Map();
+    for (let sIdx = 0; sIdx < doc.samples.length; sIdx += 1) {
+      const sample = doc.samples[sIdx];
       const a = sample.actors[slot];
       objectIds.add(a.objectId);
       if (a.missing === true) {
         missingFrames += 1;
+        if (wasEverLive && deathSecond === null) deathSecond = sample.second;
         prevPos = null;
+        prevHp = null;
         continue;
       }
       liveFrames += 1;
-      if (firstHp === null) firstHp = a.hp;
-      lastHp = a.hp;
-      if (a.hp < minHp) minHp = a.hp;
-      if (a.hp > maxHp) maxHp = a.hp;
+      wasEverLive = true;
+      const hpVal = round3(a.hp);
+      if (firstHp === null) firstHp = hpVal;
+      lastHp = hpVal;
+      if (hpVal < minHp) minHp = hpVal;
+      if (hpVal > maxHp) maxHp = hpVal;
+      let step = 0;
       if (prevPos) {
-        const step = Math.hypot(a.x - prevPos.x, a.y - prevPos.y);
+        step = Math.hypot(a.x - prevPos.x, a.y - prevPos.y);
         distanceTiles += step;
         if (step <= 0.05) stationarySamples += 1;
       }
+      stepByFrame.set(sIdx, step);
       prevPos = { x: a.x, y: a.y };
+      if (hpSequence.length === 0 || Math.abs(hpSequence[hpSequence.length - 1] - hpVal) > 1e-3) {
+        hpSequence.push(hpVal);
+      }
+      if (prevHp !== null && hpVal < prevHp - 1e-3) {
+        strikeEvents.push({
+          frameIndex: sIdx,
+          second: sample.second,
+          fromHp: prevHp,
+          toHp: hpVal,
+          damage: round3(prevHp - hpVal),
+        });
+      }
+      if (hpVal <= 0 && deathSecond === null) deathSecond = sample.second;
+      prevHp = hpVal;
+    }
+    const strikeSeconds = strikeEvents.map((ev) => ev.second);
+    const strikeDeltas = strikeEvents.map((ev) => ev.damage);
+    const rawIntervals = [];
+    const stationaryIntervals = [];
+    for (let i = 1; i < strikeEvents.length; i += 1) {
+      const prevEv = strikeEvents[i - 1];
+      const curEv = strikeEvents[i];
+      const dt = curEv.second - prevEv.second;
+      rawIntervals.push(dt);
+      let stayedStationary = true;
+      for (let fi = prevEv.frameIndex + 1; fi <= curEv.frameIndex; fi += 1) {
+        const st = stepByFrame.get(fi);
+        if (st === undefined || st > 0.25) {
+          stayedStationary = false;
+          break;
+        }
+      }
+      if (stayedStationary && dt > 0 && dt <= 3) stationaryIntervals.push(dt);
     }
     return {
       slot,
@@ -149,8 +212,38 @@ export function oelCombatMetrics(doc) {
       endingHp: lastHp !== null ? round3(lastHp) : null,
       hpLoss: firstHp !== null && Number.isFinite(minHp) ? round3(Math.max(0, firstHp - minHp)) : null,
       attrHeld: liveFrames > 0 ? { min: round3(minHp), max: round3(maxHp) } : null,
+      hpSequence,
+      deathSecond,
+      strikes: {
+        count: strikeEvents.length,
+        seconds: strikeSeconds,
+        deltas: strikeDeltas,
+        medianDamage: median(strikeDeltas),
+        minDamage: strikeDeltas.length > 0 ? round3(Math.min(...strikeDeltas)) : null,
+        maxDamage: strikeDeltas.length > 0 ? round3(Math.max(...strikeDeltas)) : null,
+        rawIntervals,
+        stationaryIntervals,
+        medianInterval: median(stationaryIntervals),
+        meanInterval: mean(stationaryIntervals),
+      },
     };
   });
+
+  const allStrikeDeltas = actors.flatMap((a) => a.strikes.deltas);
+  const singleAttackerIntervals = [];
+  const singleAttackerSourceSlots = [];
+  for (const actor of actors) {
+    if (actor.strikes.stationaryIntervals.length >= 2 && (actor.strikes.medianInterval ?? 0) >= 1.5) {
+      singleAttackerSourceSlots.push(actor.slot);
+      singleAttackerIntervals.push(...actor.strikes.stationaryIntervals);
+    }
+  }
+  const duelCadence = doc.cadence?.militiaDuel ?? null;
+  const streamStrikeDamage = median(allStrikeDeltas);
+  const strikeDamage = duelCadence?.medianStrikeDamage ?? streamStrikeDamage;
+  const streamSingleInterval = median(singleAttackerIntervals);
+  const singleAttackerIntervalSeconds = duelCadence?.meanIntervalSeconds ?? streamSingleInterval;
+  const ttkSeconds = duelCadence?.timeToKillSeconds ?? null;
 
   return {
     secondsSpan: last.second - first.second,
@@ -164,11 +257,25 @@ export function oelCombatMetrics(doc) {
       killEventSeconds,
     },
     actors,
+    combatCadence: {
+      totalStrikes: allStrikeDeltas.length,
+      medianStrikeDamage: strikeDamage,
+      streamStrikeDamage,
+      singleAttackerIntervalSeconds,
+      streamSingleInterval,
+      singleAttackerIntervalSamples: singleAttackerIntervals.length,
+      singleAttackerSourceSlots,
+      deathToZeroObserved: actors.some((a) => a.deathSecond !== null),
+      firstKillSecond: killEventSeconds[0] ?? null,
+      medianKillSecond: median(killEventSeconds),
+      ttkSeconds,
+    },
     cadence: doc.cadence ?? null,
   };
 }
 
 function nativeCombatMetrics(summary) {
+  const cc = summary.combatCadence ?? null;
   return {
     secondsSpan: summary.measuredSeconds.span,
     frames: summary.frames,
@@ -187,8 +294,12 @@ function nativeCombatMetrics(summary) {
         startingHp: startHp,
         hpLoss,
         attrHeld: actor.attrHeld,
+        hpSequence: actor.hpSequence ?? [],
+        deathSecond: actor.deathSecond ?? null,
+        strikes: actor.strikes ?? null,
       };
     }),
+    combatCadence: cc,
   };
 }
 
@@ -251,6 +362,30 @@ export function compareCombat(nativeSummary, oelDoc) {
     ? verdictFor('firstKillSecond', nativeFirstKill, oelFirstKill)
     : { delta: null, verdict: 'missing-coverage' };
 
+  const nativeDamage = native.combatCadence?.medianStrikeDamage ?? null;
+  const oelDamage = oel.combatCadence?.medianStrikeDamage ?? null;
+  const strikeDamageMetric = engagementCoverage === 'active-combat'
+    ? verdictFor('strikeDamage', nativeDamage, oelDamage)
+    : { delta: null, verdict: 'missing-coverage' };
+
+  const nativeInterval = native.combatCadence?.singleAttackerIntervalSeconds ?? null;
+  const oelInterval = oel.combatCadence?.singleAttackerIntervalSeconds ?? null;
+  const strikeIntervalMetric = engagementCoverage === 'active-combat'
+    ? verdictFor('strikeIntervalSeconds', nativeInterval, oelInterval)
+    : { delta: null, verdict: 'missing-coverage' };
+
+  const nativeTtk = native.combatCadence?.implied1v1TtkSeconds ?? native.combatCadence?.medianKillSecond ?? null;
+  const oelTtk = oel.combatCadence?.ttkSeconds ?? null;
+  const ttkMetric = engagementCoverage === 'active-combat'
+    ? verdictFor('ttkSeconds', nativeTtk, oelTtk)
+    : { delta: null, verdict: 'missing-coverage' };
+
+  const liveCadenceVerified = engagementCoverage === 'active-combat'
+    && native.p1Kills.delta >= 2
+    && strikeDamageMetric.verdict === 'within-tolerance'
+    && strikeIntervalMetric.verdict === 'within-tolerance'
+    && ttkMetric.verdict === 'within-tolerance';
+
   const cadenceAudit = oel.cadence ? {
     rulesOrigin: oel.rulesOrigin,
     militiaDuel: oel.cadence.militiaDuel,
@@ -267,9 +402,10 @@ export function compareCombat(nativeSummary, oelDoc) {
       cannonGalleonAlternationOk: !oel.cadence.cannonGalleon.hasSecondAttackGraphic
         || oel.cadence.cannonGalleon.alternationObserved,
     },
-    nativeAlternateAttackParity: engagementCoverage === 'active-combat'
-      ? 'needs-frame-video-pairing'
-      : 'awaiting-active-de-capture',
+    nativeCombatCadenceVerified: liveCadenceVerified,
+    nativeAlternateAttackParity: engagementCoverage !== 'active-combat'
+      ? 'awaiting-active-de-capture'
+      : (liveCadenceVerified ? 'live-verified-cadence' : 'active-capture-needs-calibration'),
   } : null;
 
   return {
@@ -282,6 +418,9 @@ export function compareCombat(nativeSummary, oelDoc) {
     combat: {
       killsDelta: killsMetric,
       firstKillSecond: firstKillMetric,
+      strikeDamage: strikeDamageMetric,
+      strikeIntervalSeconds: strikeIntervalMetric,
+      ttkSeconds: ttkMetric,
     },
     cadenceAudit,
   };
@@ -292,16 +431,18 @@ function formatHumanReport(report) {
     `COMBAT-272 COMPARISON [${report.engagementCoverage}]:`,
     `  Span    : Native ${report.native.secondsSpan}s (${report.native.frames} frames) vs OEL ${report.oel.secondsSpan}s (${report.oel.frames} frames, mode=${report.oel.mode}, rules=${report.oel.rulesOrigin})`,
     `  Kills   : Native +${report.native.p1Kills.delta} (events=[${report.native.p1Kills.killEventSeconds.join(',')}]) vs OEL +${report.oel.p1Kills.delta} (events=[${report.oel.p1Kills.killEventSeconds.join(',')}]) -> ${report.combat.killsDelta.verdict}`,
+    `  Cadence : dmg=${report.native.combatCadence?.medianStrikeDamage ?? 'n/a'}/${report.oel.combatCadence?.medianStrikeDamage ?? 'n/a'}HP (${report.combat.strikeDamage.verdict}) interval=${report.native.combatCadence?.singleAttackerIntervalSeconds ?? 'n/a'}s/${report.oel.combatCadence?.singleAttackerIntervalSeconds ?? 'n/a'}s (${report.combat.strikeIntervalSeconds.verdict}) 1v1TTK=${report.native.combatCadence?.implied1v1TtkSeconds ?? 'n/a'}s/${report.oel.combatCadence?.ttkSeconds ?? 'n/a'}s (${report.combat.ttkSeconds.verdict})`,
   ];
   for (const a of report.actors) {
+    const nHpPath = a.native.hpSequence?.length ? a.native.hpSequence.join('->') : 'n/a';
     lines.push(
-      `  Slot ${a.slot}  : role=${a.native.role}/${a.oel.role} (${a.roleMatch ? 'match' : 'mismatch'}) obj=[${a.native.objectIds.join(',')}]/[${a.oel.objectIds.join(',')}] (${a.objectIdMatch ? 'match' : 'mismatch'}) startHP=${a.native.startingHp}/${a.oel.startingHp} (${a.metrics.startingHp.verdict}) hpLoss=${a.native.hpLoss}/${a.oel.hpLoss} (${a.metrics.hpLoss.verdict}) live=${a.native.liveFrames}/${a.oel.liveFrames}`,
+      `  Slot ${a.slot}  : role=${a.native.role}/${a.oel.role} (${a.roleMatch ? 'match' : 'mismatch'}) obj=[${a.native.objectIds.join(',')}]/[${a.oel.objectIds.join(',')}] (${a.objectIdMatch ? 'match' : 'mismatch'}) startHP=${a.native.startingHp}/${a.oel.startingHp} (${a.metrics.startingHp.verdict}) hpLoss=${a.native.hpLoss}/${a.oel.hpLoss} (${a.metrics.hpLoss.verdict}) live=${a.native.liveFrames}/${a.oel.liveFrames} deHP=[${nHpPath}]`,
     );
   }
   if (report.cadenceAudit) {
     const c = report.cadenceAudit;
     lines.push(`  #272 OEL Cadence Audit (${c.rulesOrigin}; native=${c.nativeAlternateAttackParity}):`);
-    lines.push(`    militia duel       : HP=${c.militiaDuel.initialHp} reload=${c.militiaDuel.attackReloadSeconds}s hits=${c.militiaDuel.hitTicks.length} meanInt=${c.militiaDuel.meanIntervalSeconds}s TTK=${c.militiaDuel.timeToKillSeconds}s`);
+    lines.push(`    militia duel       : HP=${c.militiaDuel.initialHp} dmg=${c.militiaDuel.medianStrikeDamage ?? 'n/a'} reload=${c.militiaDuel.attackReloadSeconds}s hits=${c.militiaDuel.hitTicks.length} meanInt=${c.militiaDuel.meanIntervalSeconds}s TTK=${c.militiaDuel.timeToKillSeconds}s`);
     lines.push(`    alternate infantry : ${c.alternateInfantry.unitKind}(obj=${c.alternateInfantry.datId}) alt=${c.alternateInfantry.alternationObserved} seq=[${c.alternateInfantry.attackAnimations.join(',')}] stopRetask=${c.alternateInfantry.stopRetaskPreservesSequence}`);
     lines.push(`    warship recoil     : ${c.warshipRecoil.unitKind}(obj=${c.warshipRecoil.datId}) reload=${c.warshipRecoil.attackReloadSeconds}s alt=${c.warshipRecoil.alternationObserved} seq=[${c.warshipRecoil.attackAnimations.join(',')}]`);
     lines.push(`    cannon galleon     : obj=${c.cannonGalleon.datId} reload=${c.cannonGalleon.attackReloadSeconds}s alt=${c.cannonGalleon.alternationObserved} seq=[${c.cannonGalleon.attackAnimations.join(',')}]`);

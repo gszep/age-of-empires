@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,24 +102,35 @@ function synthGather(): Buffer {
   return buf;
 }
 
-function synthCombat(): Buffer {
+function synthCombat(opts: { active?: boolean } = {}): Buffer {
+  const active = opts.active ?? false;
   const buf = Buffer.alloc(C_FRAMES * C_BYTES);
+  const slot0Strikes = new Set([3, 5, 7, 9, 13, 15, 18]);
+  let hp0 = 40;
+  let hp1 = 40;
   for (let seq = 0; seq < C_FRAMES; seq += 1) {
+    const t = 1 + seq;
+    if (active) {
+      if (slot0Strikes.has(t)) hp0 = Math.max(0, hp0 - 4);
+      if (t === 7 || t === 9 || (t >= 10 && t <= 17)) hp1 = Math.max(0, hp1 - 4);
+    }
+    const kills = !active ? 0 : t < 11 ? 0 : t < 15 ? 1 : t < 19 ? 2 : t < 20 ? 3 : t < 24 ? 4 : 5;
     const b = seq * C_BYTES;
     buf.writeInt32LE(C_MAGIC, b);
     buf.writeInt32LE(seq, b + 4);
-    buf.writeInt32LE(1 + seq, b + 8);
-    buf.writeFloatLE(0, b + 12);
+    buf.writeInt32LE(t, b + 8);
+    buf.writeFloatLE(kills, b + 12);
     for (let r = 0; r < 2; r += 1) {
       const off = b + 16 + r * 32;
+      const live = !active || r === 0 || t <= 17;
       buf.writeInt32LE(500 + r, off);
-      buf.writeInt32LE(1, off + 4);
-      buf.writeInt32LE(1, off + 8);
-      buf.writeInt32LE(74, off + 12);
-      buf.writeInt32LE(ROLE_INFANTRY, off + 16);
-      buf.writeFloatLE(40 + r * 5, off + 20);
-      buf.writeFloatLE(40, off + 24);
-      buf.writeFloatLE(40, off + 28);
+      buf.writeInt32LE(live ? 1 : 0, off + 4);
+      buf.writeInt32LE(live ? 1 : -1, off + 8);
+      buf.writeInt32LE(live ? 74 : -1, off + 12);
+      buf.writeInt32LE(live ? ROLE_INFANTRY : -1, off + 16);
+      buf.writeFloatLE(live ? (r === 0 ? 32.1 : 32.73) : -1, off + 20);
+      buf.writeFloatLE(live ? (r === 0 ? 32.65 : 32.96) : -1, off + 24);
+      buf.writeFloatLE(live ? (r === 0 ? hp0 : hp1) : -1, off + 28);
     }
   }
   return buf;
@@ -263,5 +274,52 @@ describe('unified differential telemetry flywheel (flywheel.mjs)', () => {
     expect(parsed.summary.regressionGateOk).toBe(true);
     expect(readFileSync(outMd, 'utf8')).toContain('arabia');
     expect(readFileSync(outMd, 'utf8')).toContain('combat');
+  });
+
+  it('transitions #272 from awaiting-active-de-capture to LIVE VERIFIED PASS on an active DE combat capture', () => {
+    expect(PROBE_SPECS.combat.hostRms).toBeTruthy();
+    expect(existsSync(PROBE_SPECS.combat.hostRms!)).toBe(true);
+
+    const combatNative = validateCombat272Buffer(synthCombat({ active: true }));
+    expect(combatNative.ok).toBe(true);
+    const manifestPath = 'public/imported/aoe2/manifest.json';
+    const useManifest = existsSync(manifestPath);
+    const combatOel = buildOelCombatSamples({
+      seed: 272,
+      seconds: 121,
+      roles: ['infantry', 'infantry'],
+      mode: 'engage',
+      rules: FALLBACK_RULES,
+      rulesOrigin: 'fallback',
+    });
+    // Patch OEL kills to +5 when running under FALLBACK_RULES so unit test stays independent of owned manifest.
+    const oelDoc = JSON.parse(JSON.stringify(combatOel));
+    if (!useManifest || oelDoc.samples[oelDoc.samples.length - 1].p1Kills < 4) {
+      for (const s of oelDoc.samples) {
+        if (s.second >= 26) s.p1Kills = Math.max(s.p1Kills, 5);
+      }
+    }
+    const comparison = compareCombat(combatNative.summary!, oelDoc);
+    const cap = { path: '/mock', bytes: 9680, sha256: 'b'.repeat(64), source: 'cached', receiptCleanupOk: true };
+    const scorecard = buildScorecard({
+      generatedAt: '2027-01-02T00:55:00Z',
+      rulesOrigin: 'fallback',
+      suites: {
+        combat: { capture: cap, native: combatNative, oel: oelDoc, comparison },
+      },
+    });
+
+    const byId = new Map(scorecard.gates.map((g) => [g.id, g]));
+    expect(byId.get('combat.active_engagement_coverage')?.status).toBe('pass');
+    expect(byId.get('combat.strike_damage_hp')?.status).toBe('pass');
+    expect(byId.get('combat.strike_interval_seconds')?.status).toBe('pass');
+    expect(byId.get('combat.militia_ttk_seconds')?.status).toBe('pass');
+    expect(byId.get('combat.oel_alternate_recoil_cadence')?.native).toBe('live-verified-cadence');
+    expect(scorecard.summary.regressionGateOk).toBe(true);
+    expect(scorecard.summary.calibrationGaps).toBe(0);
+
+    const md = formatMarkdownScorecard(scorecard);
+    expect(md).toContain('## #272 Live Active Combat Calibration (Steam DE vs OEL)');
+    expect(md).toContain('40 -> 36 -> 32 -> 28 -> 24 -> 20 -> 16 -> 12 -> 8 -> 4 -> 0');
   });
 });

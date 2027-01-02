@@ -58,6 +58,9 @@ export interface CadenceProbeResult {
   secondAttackReleaseSeconds: number | null;
   hasSecondAttackGraphic: boolean;
   hitTicks: number[];
+  strikeDeltas?: number[];
+  medianStrikeDamage?: number | null;
+  hpSequence?: number[];
   attackAnimations: number[];
   alternationObserved: boolean;
   meanIntervalSeconds: number | null;
@@ -148,6 +151,8 @@ function runMilitiaDuelCadence(seed: number, rules: GameRules): CadenceProbeResu
   const stats = unitRulesFor(state, 1, 'militia');
   applyCommand(state, { kind: 'order', player: 1, entityIds: [p1.id], targetId: p2.id, target: p2.position });
   const hitTicks: number[] = [];
+  const strikeDeltas: number[] = [];
+  const hpSequence: number[] = [round3(p2.hp)];
   const attackAnimations: number[] = [];
   let prevTargetHp = p2.hp;
   let firstSwing: number | null = null;
@@ -160,12 +165,18 @@ function runMilitiaDuelCadence(seed: number, rules: GameRules): CadenceProbeResu
     }
     if (p2.hp < prevTargetHp) {
       hitTicks.push(state.tick);
+      strikeDeltas.push(round3(prevTargetHp - p2.hp));
+      hpSequence.push(round3(Math.max(0, p2.hp)));
       attackAnimations.push(p1.attackAnimation ?? 0);
       prevTargetHp = p2.hp;
     }
     if (p2.dead && ttk === null) ttk = round3(state.tick * TICK_SECONDS);
   }
   const intervals = hitTicks.slice(1).map((t, idx) => (t - hitTicks[idx]) * TICK_SECONDS);
+  const sortedDeltas = [...strikeDeltas].sort((a, b) => a - b);
+  const medianStrikeDamage = sortedDeltas.length > 0
+    ? sortedDeltas[Math.floor(sortedDeltas.length / 2)]
+    : null;
   return {
     unitKind: 'militia',
     datId: datIdFor(state, 1, 'militia'),
@@ -175,6 +186,9 @@ function runMilitiaDuelCadence(seed: number, rules: GameRules): CadenceProbeResu
     secondAttackReleaseSeconds: stats.secondAttackReleaseSeconds ?? null,
     hasSecondAttackGraphic: stats.secondAttackReleaseSeconds !== undefined,
     hitTicks,
+    strikeDeltas,
+    medianStrikeDamage,
+    hpSequence,
     attackAnimations,
     alternationObserved: attackAnimations.includes(0) && attackAnimations.includes(1),
     meanIntervalSeconds: intervals.length > 0
@@ -331,43 +345,68 @@ export function buildOelCombatSamples(options: OelCombatOptions = {}): OelCombat
     }
   }
 
-  const spawnForRole = (role: CombatRole, slot: number): Entity => {
-    const kind: UnitKind = role === 'warship' ? 'galley' : 'militia';
-    const x = role === 'warship' ? Math.floor(state.map.width / 2) + 8 : 30 + slot * 3;
-    const y = 30 + slot * 4;
-    return spawnActor(state, kind, 1, x, y);
-  };
-
-  const pinned: [Entity, Entity] = [spawnForRole(roles[0], 0), spawnForRole(roles[1], 1)];
+  const isInfantryPit = !hasWater && mode === 'engage';
+  let pinned: [Entity, Entity];
   const enemies: Entity[] = [];
-  if (mode === 'engage') {
-    for (let slot = 0; slot < 2; slot += 1) {
-      const role = roles[slot];
-      const actor = pinned[slot];
-      const enemyKind: UnitKind = role === 'warship' ? 'galley' : 'militia';
-      // Give P1 actors slightly bruised enemy targets so deterministic kills register cleanly within 120s.
-      const enemy = spawnActor(
-        state,
-        enemyKind,
-        2,
-        actor.position.x + (role === 'warship' ? 4.0 : 1.5),
-        actor.position.y,
-        role === 'warship' ? 60 : 30,
-      );
-      enemies.push(enemy);
-    }
-  }
-  updateVisibility(state);
 
-  if (mode === 'engage') {
-    for (let slot = 0; slot < 2; slot += 1) {
-      applyCommand(state, {
-        kind: 'order',
-        player: 1,
-        entityIds: [pinned[slot].id],
-        targetId: enemies[slot].id,
-        target: enemies[slot].position,
-      });
+  if (isInfantryPit) {
+    // Mirror combat_fixture.rms directly: 5 full-HP (40 HP) P1 Militia vs 5
+    // full-HP (40 HP) P2 Militia face-to-face ~2.0t apart, auto-engaging with
+    // zero artificial HP handicap or manual click orders; Slots 0 & 1 pin P1's
+    // first two Militia just like OEL272Combat.xs.
+    const p1 = [
+      spawnActor(state, 'militia', 1, 32.1, 32.6),
+      spawnActor(state, 'militia', 1, 32.9, 34.5),
+      spawnActor(state, 'militia', 1, 30.5, 32.5),
+      spawnActor(state, 'militia', 1, 32.5, 30.5),
+      spawnActor(state, 'militia', 1, 30.5, 34.5),
+    ];
+    pinned = [p1[0], p1[1]];
+    enemies.push(
+      spawnActor(state, 'militia', 2, 34.1, 32.6),
+      spawnActor(state, 'militia', 2, 34.9, 34.5),
+      spawnActor(state, 'militia', 2, 34.1, 30.5),
+      spawnActor(state, 'militia', 2, 36.0, 32.5),
+      spawnActor(state, 'militia', 2, 34.9, 36.3),
+    );
+    updateVisibility(state);
+  } else {
+    const spawnForRole = (role: CombatRole, slot: number): Entity => {
+      const kind: UnitKind = role === 'warship' ? 'galley' : 'militia';
+      const x = role === 'warship' ? Math.floor(state.map.width / 2) + 8 : 30 + slot * 3;
+      const y = 30 + slot * 4;
+      return spawnActor(state, kind, 1, x, y);
+    };
+
+    pinned = [spawnForRole(roles[0], 0), spawnForRole(roles[1], 1)];
+    if (mode === 'engage') {
+      for (let slot = 0; slot < 2; slot += 1) {
+        const role = roles[slot];
+        const actor = pinned[slot];
+        const enemyKind: UnitKind = role === 'warship' ? 'galley' : 'militia';
+        const enemy = spawnActor(
+          state,
+          enemyKind,
+          2,
+          actor.position.x + (role === 'warship' ? 4.0 : 1.5),
+          actor.position.y,
+          role === 'warship' ? 60 : 30,
+        );
+        enemies.push(enemy);
+      }
+    }
+    updateVisibility(state);
+
+    if (mode === 'engage') {
+      for (let slot = 0; slot < 2; slot += 1) {
+        applyCommand(state, {
+          kind: 'order',
+          player: 1,
+          entityIds: [pinned[slot].id],
+          targetId: enemies[slot].id,
+          target: enemies[slot].position,
+        });
+      }
     }
   }
 
