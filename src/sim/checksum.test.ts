@@ -492,5 +492,113 @@ describe('hardening guards for the streaming hash and the LOS stamp (#386 review
     expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
     expect(checksumState(state)).toBe(referenceChecksumState(state));
   });
+
+  it('keeps FNV-1a affine bit-array chunks, RLE/low-byte grids, templates, float cache, and fast-path guards bit-identical (#443)', () => {
+    const state = createGame(771);
+    // Add >=6 identical trees (promotes NodeTemplate & MemGaiaTemplate) including 5-digit IDs and non-.5 coords.
+    const added: Entity[] = [];
+    for (let i = 0; i < 6; i++) {
+      const node = addNode(state, 'tree', { x: 10.5 + i, y: 12.5 });
+      if (i === 4) node.id = 12345;
+      if (i === 5) { node.position.x = 15.25; node.position.y = 12.75; }
+      added.push(node);
+    }
+    updateVisibility(state);
+
+    // Warm both sorted and raw paths across multiple tick values (new prefix hashes hitting RLE + lowByteLut grids).
+    for (const tick of [0, 1, 2, 17, 46887, 100005]) {
+      state.tick = tick;
+      expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+      expect(checksumState(state)).toBe(referenceChecksumState(state));
+    }
+
+    // Mutate low-run grid (`landIds`) & high-run grid (`terrain`) and verify cache invalidation.
+    state.terrain[0] = 7;
+    state.terrain[state.terrain.length - 1] = 19;
+    state.elevation[state.elevation.length >> 1] = 4;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Exercise 16-bit bit-array affine chunk boundaries (all-0, all-1, mixed, lengths 16..35)
+    // and non-binary values (including undefined/0.5/'0'/2) at every mod-16 offset.
+    const vis1 = visibilityFor(state, 1);
+    for (const pattern of ['zero', 'one', 'alt'] as const) {
+      for (const len of [16, 17, 18, 32, 33, 35]) {
+        vis1.visible = Array.from({ length: len }, (_, i) =>
+          pattern === 'zero' ? 0 : pattern === 'one' ? 1 : (i & 1));
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+      }
+    }
+    for (let badIdx = 0; badIdx <= 18; badIdx++) {
+      for (const badVal of [2, -1, 0.5, undefined, '0'] as unknown[]) {
+        const arr: unknown[] = new Array(34).fill(0);
+        arr[badIdx] = badVal;
+        vis1.visible = arr as number[];
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+      }
+    }
+    vis1.visible = new Array(state.width * state.height).fill(0);
+
+    // Exercise float cache, negative zero, non-finite numbers, order fast-paths,
+    // sortedKeysCache invalidation, and inherited/non-enumerable Point edge cases.
+    const unit = state.entities.find(e => e.owner === 1 && isUnit(e.kind))!;
+    unit.position.x = -0;
+    unit.position.y = 0.25;
+    unit.radius = 0.2;
+    unit.gatherProgress = 0.3;
+    unit.hp = 130.0555702330196;
+    unit.order = { kind: 'gather', targetId: added[0]!.id };
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Reordered raw keys on `{ targetId, kind }` order must change checksumState while keeping syncHash identical.
+    const syncBeforeOrd = synchronizationHash(state);
+    unit.order = { targetId: added[0]!.id, kind: 'gather' } as unknown as Entity['order'];
+    expect(synchronizationHash(state)).toBe(syncBeforeOrd);
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Inherited `{ x, y }` prototype & non-enumerable own property must bypass Point fast path cleanly.
+    const inheritedPt = Object.create({ x: 1.5, y: 2.5 }) as { x: number; y: number };
+    const nonEnumPt: Record<string, unknown> = { y: 3.5, z: 9 };
+    Object.defineProperty(nonEnumPt, 'x', { value: 4.5, enumerable: false });
+    unit.path = [inheritedPt, nonEnumPt as unknown as { x: number; y: number }, { x: 12.5, y: 34.5 }];
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Mutate entity key set to verify sortedKeysCache invalidation.
+    (unit as unknown as Record<string, unknown>).alphaExtra = 0.4;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete (unit as unknown as Record<string, unknown>).alphaExtra;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Moving an own property onto a custom prototype inheriting Object.prototype
+    // (`constructor === Object`, omitted by JSON.stringify) must invalidate cached
+    // NodeSlot, RememberedSlot, and hashMemoryObject inline fast paths.
+    const cachedTree = added[0] as unknown as Record<string, unknown>;
+    const savedTreeHp = cachedTree.hp;
+    delete cachedTree.hp;
+    Object.setPrototypeOf(cachedTree, { hp: savedTreeHp });
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    Object.setPrototypeOf(cachedTree, Object.prototype);
+    cachedTree.hp = savedTreeHp;
+
+    const cachedMem = Object.values(visibilityFor(state, 1).memory).find(
+      m => m.kind === 'resource' && m.node === 'tree',
+    ) as unknown as Record<string, unknown>;
+    expect(cachedMem).toBeDefined();
+    const savedMemAmt = cachedMem.amount;
+    delete cachedMem.amount;
+    Object.setPrototypeOf(cachedMem, { amount: savedMemAmt });
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    Object.setPrototypeOf(cachedMem, Object.prototype);
+    cachedMem.amount = savedMemAmt;
+  });
 });
 
