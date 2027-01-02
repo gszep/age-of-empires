@@ -600,6 +600,40 @@ describe('hardening guards for the streaming hash and the LOS stamp (#386 review
     expect(checksumState(state)).toBe(referenceChecksumState(state));
     Object.setPrototypeOf(cachedMem, Object.prototype);
     cachedMem.amount = savedMemAmt;
+
+    // Replacing a known own key with a non-enumerable property + adding an extra
+    // enumerable property preserves key count (12/2/1 for resource, 11 for memory)
+    // but must bypass the fast path and match reference FNV-1a bit-for-bit.
+    Object.defineProperty(cachedTree, 'node', { value: 'tree', enumerable: false, configurable: true, writable: true });
+    cachedTree.sneaky = 99;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete cachedTree.sneaky;
+    Object.defineProperty(cachedTree, 'node', { value: 'tree', enumerable: true, configurable: true, writable: true });
+
+    const treePos = (added[0] as Entity).position as unknown as Record<string, unknown>;
+    const savedPosX = treePos.x;
+    Object.defineProperty(treePos, 'x', { value: savedPosX, enumerable: false, configurable: true, writable: true });
+    treePos.sneaky = 7;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete treePos.sneaky;
+    Object.defineProperty(treePos, 'x', { value: savedPosX, enumerable: true, configurable: true, writable: true });
+
+    const treeOrd = (added[0] as Entity).order as unknown as Record<string, unknown>;
+    Object.defineProperty(treeOrd, 'kind', { value: 'idle', enumerable: false, configurable: true, writable: true });
+    treeOrd.sneaky = 3;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete treeOrd.sneaky;
+    Object.defineProperty(treeOrd, 'kind', { value: 'idle', enumerable: true, configurable: true, writable: true });
+
+    Object.defineProperty(cachedMem, 'node', { value: 'tree', enumerable: false, configurable: true, writable: true });
+    cachedMem.sneaky = 'boom';
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete cachedMem.sneaky;
+    Object.defineProperty(cachedMem, 'node', { value: 'tree', enumerable: true, configurable: true, writable: true });
   });
 
   it('maintains 100% bit-exact parity on 5-player BF-200 (seed 523) ticks 0..500 with chopping, spawns, deletes, and terrain >= 100 (#443)', () => {

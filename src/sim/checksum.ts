@@ -1582,19 +1582,11 @@ function hashNonTreeEntitySorted(
         && Object.getPrototypeOf(ord) === objProto
         && (e as { toJSON?: unknown }).toJSON === undefined
         && (pos as { toJSON?: unknown }).toJSON === undefined
-        && (ord as { toJSON?: unknown }).toJSON === undefined) {
-        let c = 0; for (const _ in e) c++;
-        if (c === 12) {
-          c = 0; for (const _ in pos) c++;
-          if (c === 2) {
-            c = 0; for (const _ in ord) c++;
-            if (c === 1) {
-              const tpl = selectStaticNodeTemplate(amount, hp, maxHp, radius, resourceKind, node);
-              if (tpl !== undefined) return hashStaticNodeSorted(h, tpl, id, pos.x, pos.y, comma);
-              return hashGenericNodeSorted(h, id, amount, hp, maxHp, radius, resourceKind, node, pos.x, pos.y, comma);
-            }
-          }
-        }
+        && (ord as { toJSON?: unknown }).toJSON === undefined
+        && checkNodeKeysRawOrder(e, pos, ord)) {
+        const tpl = selectStaticNodeTemplate(amount, hp, maxHp, radius, resourceKind, node);
+        if (tpl !== undefined) return hashStaticNodeSorted(h, tpl, id, pos.x, pos.y, comma);
+        return hashGenericNodeSorted(h, id, amount, hp, maxHp, radius, resourceKind, node, pos.x, pos.y, comma);
       }
     }
     if (comma) h = Math.imul(h ^ 44, FNV_PRIME);
@@ -1636,45 +1628,36 @@ function hashEntitiesSliceSorted(
           && (ord as { toJSON?: unknown }).toJSON === undefined) {
           const px = pos.x;
           const py = pos.y;
-          if (typeof px === 'number' && typeof py === 'number') {
-            let c = 0; for (const _ in e) c++;
-            if (c === 12) {
-              c = 0; for (const _ in pos) c++;
-              if (c === 2) {
-                c = 0; for (const _ in ord) c++;
-                if (c === 1) {
-                  h = (Math.imul(h & ~255, TREE_S1C_P) + TREE_S1C_LUT[h & 255]) | 0;
-                  h = hashPosInt(h, id);
-                  h = (Math.imul(h & ~255, TREE_S2_P) + TREE_S2_LUT[h & 255]) | 0;
-                  if (px >= 0 && px < 1000 && py >= 0 && py < 1000) {
-                    const ix = px | 0;
-                    const iy = py | 0;
-                    if (px - ix === 0.5 && py - iy === 0.5) {
-                      const p1 = DIG1000[ix];
-                      h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
-                      if (p1 > 255) {
-                        h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
-                        if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
-                      }
-                      h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
-                      const p2 = DIG1000[iy];
-                      h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
-                      if (p2 > 255) {
-                        h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
-                        if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
-                      }
-                      h = (Math.imul(h & ~255, TREE_S3H_P) + TREE_S3H_LUT[h & 255]) | 0;
-                      continue;
-                    }
-                  }
-                  h = hashJsonNumber(h, px);
-                  h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
-                  h = hashJsonNumber(h, py);
-                  h = (Math.imul(h & ~255, TREE_S3_P) + TREE_S3_LUT[h & 255]) | 0;
-                  continue;
+          if (typeof px === 'number' && typeof py === 'number' && checkNodeKeysRawOrder(e, pos, ord)) {
+            h = (Math.imul(h & ~255, TREE_S1C_P) + TREE_S1C_LUT[h & 255]) | 0;
+            h = hashPosInt(h, id);
+            h = (Math.imul(h & ~255, TREE_S2_P) + TREE_S2_LUT[h & 255]) | 0;
+            if (px >= 0 && px < 1000 && py >= 0 && py < 1000) {
+              const ix = px | 0;
+              const iy = py | 0;
+              if (px - ix === 0.5 && py - iy === 0.5) {
+                const p1 = DIG1000[ix];
+                h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+                if (p1 > 255) {
+                  h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+                  if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
                 }
+                h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
+                const p2 = DIG1000[iy];
+                h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
+                if (p2 > 255) {
+                  h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
+                  if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
+                }
+                h = (Math.imul(h & ~255, TREE_S3H_P) + TREE_S3H_LUT[h & 255]) | 0;
+                continue;
               }
             }
+            h = hashJsonNumber(h, px);
+            h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+            h = hashJsonNumber(h, py);
+            h = (Math.imul(h & ~255, TREE_S3_P) + TREE_S3_LUT[h & 255]) | 0;
+            continue;
           }
         }
       }
@@ -1783,13 +1766,11 @@ function hashNonTreeMemorySorted(
         && typeof lsa === 'number' && typeof amount === 'number'
         && typeof resource === 'string' && typeof node === 'string'
         && Object.getPrototypeOf(rec) === Object.prototype
-        && rec.toJSON === undefined) {
-        let c = 0; for (const _ in rec) c++;
-        if (c === 11) {
-          const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
-          if (tpl !== undefined) return hashStaticMemSorted(h, mk, tpl, id, lsa, x, y);
-          return hashGenericMemSorted(h, mk, id, amount, hp, maxHp, lsa, resource, node, x, y);
-        }
+        && rec.toJSON === undefined
+        && checkMemGaiaKeysRawOrder(rec)) {
+        const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
+        if (tpl !== undefined) return hashStaticMemSorted(h, mk, tpl, id, lsa, x, y);
+        return hashGenericMemSorted(h, mk, id, amount, hp, maxHp, lsa, resource, node, x, y);
       }
     }
   }
@@ -1836,43 +1817,41 @@ function hashMemorySliceSorted(
         const lsa = rec.lastSeenAt;
         if (typeof id === 'number' && (id | 0) === id && id >= 0
           && typeof x === 'number' && typeof y === 'number' && typeof lsa === 'number'
-          && Object.getPrototypeOf(rec) === objProto && rec.toJSON === undefined) {
-          let c = 0; for (const _ in rec) c++;
-          if (c === 11) {
-            h = Math.imul(h ^ 34, FNV_PRIME);
-            h = hashString(h, mk);
-            h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
-            h = hashPosInt(h, id);
-            h = (Math.imul(h & ~255, MEM_TREE_S2_P) + MEM_TREE_S2_LUT[h & 255]) | 0;
-            h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
-            h = (Math.imul(h & ~255, MEM_TREE_S3_P) + MEM_TREE_S3_LUT[h & 255]) | 0;
-            if (x >= 0 && x < 1000 && y >= 0 && y < 1000) {
-              const ix = x | 0;
-              const iy = y | 0;
-              if (x - ix === 0.5 && y - iy === 0.5) {
-                const p1 = DIG1000[ix];
-                h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
-                if (p1 > 255) {
-                  h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
-                  if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
-                }
-                h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
-                const p2 = DIG1000[iy];
-                h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
-                if (p2 > 255) {
-                  h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
-                  if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
-                }
-                h = (Math.imul(h & ~255, DOT5_CL_P) + DOT5_CL_LUT[h & 255]) | 0;
-                continue;
+          && Object.getPrototypeOf(rec) === objProto && rec.toJSON === undefined
+          && checkMemGaiaKeysRawOrder(rec)) {
+          h = Math.imul(h ^ 34, FNV_PRIME);
+          h = hashString(h, mk);
+          h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+          h = hashPosInt(h, id);
+          h = (Math.imul(h & ~255, MEM_TREE_S2_P) + MEM_TREE_S2_LUT[h & 255]) | 0;
+          h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+          h = (Math.imul(h & ~255, MEM_TREE_S3_P) + MEM_TREE_S3_LUT[h & 255]) | 0;
+          if (x >= 0 && x < 1000 && y >= 0 && y < 1000) {
+            const ix = x | 0;
+            const iy = y | 0;
+            if (x - ix === 0.5 && y - iy === 0.5) {
+              const p1 = DIG1000[ix];
+              h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+              if (p1 > 255) {
+                h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+                if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
               }
+              h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
+              const p2 = DIG1000[iy];
+              h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
+              if (p2 > 255) {
+                h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
+                if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
+              }
+              h = (Math.imul(h & ~255, DOT5_CL_P) + DOT5_CL_LUT[h & 255]) | 0;
+              continue;
             }
-            h = hashJsonNumber(h, x);
-            h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
-            h = hashJsonNumber(h, y);
-            h = Math.imul(h ^ 125, FNV_PRIME);
-            continue;
           }
+          h = hashJsonNumber(h, x);
+          h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+          h = hashJsonNumber(h, y);
+          h = Math.imul(h ^ 125, FNV_PRIME);
+          continue;
         }
       }
     }
