@@ -170,4 +170,33 @@ describe('AI drop-site placement (#147)', () => {
     if (command.kind !== 'build') throw new Error('expected camp placement');
     expect(Math.hypot(command.target.x - remote.position.x, command.target.y - remote.position.y)).toBeLessThan(5);
   });
+
+  // Wave 4's 20,000-tick Black Forest v5 co-op stress boards: legal-but-
+  // unreachable camps. The placement fan and the mill plan only ask whether
+  // terrain connects, and on a shared-vision board the nearest worked patch
+  // can sit behind the forest wall in a teammate's clearing. The measured
+  // result was a paid foundation whose builder stands at the wall forever.
+  it.each(['mill', 'lumber-camp'] as const)(
+    'does not buy a %s behind a wall the town cannot walk through, and places it once the wall opens',
+    kind => {
+      const { state, home } = fixture(kind);
+      if (kind === 'mill') {
+        // The fixture's +29 patch is already served by the existing mill;
+        // the camp under test is the second patch at +45.
+        addNode(state, 'berries', { x: home.position.x + 45, y: home.position.y });
+      }
+      // A one-tile stone column across the whole board between home and the
+      // patch. Stone draws no camp in the Dark Age, so nothing but the
+      // reachability of the site can reject here.
+      const wall: Entity[] = [];
+      for (let y = 0; y < state.height; y++) {
+        wall.push(addNode(state, 'stone', { x: home.position.x + 14.5, y: y + 0.5 }));
+      }
+      visibilityFor(state, 1).visible.fill(1);
+      expect(camps(state, kind), 'sealed wall').toEqual([]);
+      for (const node of wall) {
+        if (Math.abs(node.position.y - home.position.y) <= 1.6) node.dead = true;
+      }
+      expect(camps(state, kind), 'opened wall').toHaveLength(1);
+    });
 });
