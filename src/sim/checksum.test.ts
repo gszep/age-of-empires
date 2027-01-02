@@ -575,6 +575,30 @@ describe('hardening guards for the streaming hash and the LOS stamp (#386 review
     delete (unit as unknown as Record<string, unknown>).alphaExtra;
     expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
     expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    // Moving an own property onto a custom prototype inheriting Object.prototype
+    // (`constructor === Object`, omitted by JSON.stringify) must invalidate cached
+    // NodeSlot, RememberedSlot, and hashMemoryObject inline fast paths.
+    const cachedTree = added[0] as unknown as Record<string, unknown>;
+    const savedTreeHp = cachedTree.hp;
+    delete cachedTree.hp;
+    Object.setPrototypeOf(cachedTree, { hp: savedTreeHp });
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    Object.setPrototypeOf(cachedTree, Object.prototype);
+    cachedTree.hp = savedTreeHp;
+
+    const cachedMem = Object.values(visibilityFor(state, 1).memory).find(
+      m => m.kind === 'resource' && m.node === 'tree',
+    ) as unknown as Record<string, unknown>;
+    expect(cachedMem).toBeDefined();
+    const savedMemAmt = cachedMem.amount;
+    delete cachedMem.amount;
+    Object.setPrototypeOf(cachedMem, { amount: savedMemAmt });
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    Object.setPrototypeOf(cachedMem, Object.prototype);
+    cachedMem.amount = savedMemAmt;
   });
 });
 

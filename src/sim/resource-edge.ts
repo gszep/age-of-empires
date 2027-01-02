@@ -541,6 +541,7 @@ function localApproachCosts(
       if (eff > bestEff + MARGIN) break;
       const gi = localAvailOrder[a]!;
       const idx = gi + 1;
+      localAvailFlag[gi] = 2; // mark as tested from `from` (still !== 0 for availability checks)
       if (localSegmentClearFlat(
         width, height, blocked, onlyU8, onlySet,
         fromX, fromY, localPx[idx]!, localPy[idx]!, radius, piles, pLen, sealCorners,
@@ -550,10 +551,12 @@ function localApproachCosts(
       }
     }
     // Expand remaining vertices from `from` within `bestEff + MARGIN`.
+    // Only skip goals already tested in loop 1 (`=== 2`): untested Ring-1 goals with
+    // `d <= cut0 < d + ring1Penalty` must still expand as intermediate stepping stones.
     const cut0 = bestEff + MARGIN;
     const cut0Sq = Number.isFinite(cut0) ? (cut0 + 1e-9) * (cut0 + 1e-9) : Infinity;
     for (let i = 1; i < nPoints; i++) {
-      if (i <= goalCount && localAvailFlag[i - 1] !== 0) continue;
+      if (i <= goalCount && localAvailFlag[i - 1] === 2) continue;
       const dx = localPx[i]! - fromX, dy = localPy[i]! - fromY;
       if (dx > cut0 || dx < -cut0 || dy > cut0 || dy < -cut0) continue;
       if (dx * dx + dy * dy > cut0Sq) continue;

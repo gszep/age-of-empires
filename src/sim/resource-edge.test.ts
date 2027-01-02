@@ -1321,3 +1321,95 @@ it('solidWorkSlot allocates deterministic non-overlapping slots across shared-or
     expect(solidContext(state).units.length).toBe(countBefore);
   }
 });
+
+it('v21 bounded early-exit localApproachCosts keeps Ring-1 stepping-stone paths to occluded Ring-0 slots identical to full Dijkstra (#438)', () => {
+  // Reproduces the shoreline/blocked-tile geometry where an untested Ring-1 goal `g1`
+  // satisfies `d(from, g1) <= bestEff < d(from, g1) + 0.45` and bridges `from -> g1 -> g0`
+  // around a water blocker to an occluded Ring-0 goal `g0`.
+  const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 38.1, y: 30.1 }) });
+  const { state, workers: [worker], piles: [pile] } = scene;
+  state.solidResourceVersion = 3;
+  state.entities = [pile, worker];
+  pile.position = { x: 40.5, y: 30.5 };
+  // Place a blocking water tile directly between the worker and the near Ring-0 arc.
+  state.terrain[30 * state.width + 39] = TERRAIN_WATER;
+  visibilityFor(state, 1).visible.fill(1);
+  visibilityFor(state, 1).explored.fill(1);
+  const grid = buildNavGrid(state);
+  const ctx = solidContext(state);
+
+  // Reference full all-goals visibility-graph slot picker (no early-exit pruning).
+  const fullSlotRef = (from: Point): Point | undefined => {
+    const reach = pile.radius + worker.radius;
+    const cands: Point[] = [];
+    let ring0Count = 0;
+    for (let ring = 0; ring < 2; ring++) {
+      const r = ring === 0 ? reach + 1e-3 : reach + 0.3;
+      for (let k = 0; k < 64; k++) {
+        const a = k * (Math.PI * 2 / 64);
+        const x = pile.position.x + Math.cos(a) * r, y = pile.position.y + Math.sin(a) * r;
+        const cx = Math.floor(x), cy = Math.floor(y);
+        if (cx < 0 || cy < 0 || cx >= grid.width || cy >= grid.height || (grid.blocked[cy * grid.width + cx] === 1 && !(grid.solidOnly instanceof Uint8Array ? grid.solidOnly[cy * grid.width + cx] === 1 : grid.solidOnly?.has(cy * grid.width + cx)))) continue;
+        let free = grid.blocked[cy * grid.width + cx] === 0;
+        if (!free) {
+          outer: for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height || grid.blocked[ny * grid.width + nx] !== 0) continue;
+            if (solidSegmentClear(grid, { x, y }, { x: nx + 0.5, y: ny + 0.5 }, worker.radius, ctx.piles)
+              && solidSegmentClear(grid, { x: nx + 0.5, y: ny + 0.5 }, { x, y }, worker.radius, ctx.piles)) { free = true; break outer; }
+          }
+        }
+        if (free) cands.push({ x, y });
+      }
+      if (ring === 0) ring0Count = cands.length;
+    }
+    const pts: Point[] = [from, ...cands];
+    const ringR = (pile.radius + worker.radius) / Math.cos(Math.PI / 16) + 1e-3;
+    for (let k = 0; k < 16; k++) {
+      const a = k * (Math.PI * 2 / 16);
+      const px = pile.position.x + Math.cos(a) * ringR, py = pile.position.y + Math.sin(a) * ringR;
+      const cx = Math.floor(px), cy = Math.floor(py);
+      if (cx >= 0 && cy >= 0 && cx < grid.width && cy < grid.height
+        && (grid.blocked[cy * grid.width + cx] === 0 || (grid.solidOnly instanceof Uint8Array ? grid.solidOnly[cy * grid.width + cx] === 1 : grid.solidOnly?.has(cy * grid.width + cx)))) {
+        pts.push({ x: px, y: py });
+      }
+    }
+    const n = pts.length, dist = new Array<number>(n).fill(Infinity), vis = new Uint8Array(n);
+    dist[0] = 0;
+    for (let iter = 0; iter < n; iter++) {
+      let u = -1, ud = Infinity;
+      for (let i = 0; i < n; i++) if (!vis[i] && dist[i]! < ud) { u = i; ud = dist[i]!; }
+      if (u < 0 || !Number.isFinite(ud)) break;
+      vis[u] = 1;
+      for (let v = 1; v < n; v++) {
+        if (vis[v]) continue;
+        const c = ud + distance(pts[u]!, pts[v]!);
+        if (c < dist[v]! - 1e-9 && solidSegmentClear(grid, pts[u]!, pts[v]!, worker.radius, ctx.piles)) dist[v] = c;
+      }
+    }
+    const useLocal = cands.some((_, i) => Number.isFinite(dist[i + 1]));
+    let best: Point | undefined, bestK = Infinity;
+    for (let i = 0; i < cands.length; i++) {
+      const base = useLocal ? dist[i + 1]! : distance(cands[i]!, from);
+      const k = i >= ring0Count ? base + 0.45 : base;
+      if (k < bestK - 1e-9) { best = cands[i]; bestK = k; }
+    }
+    return best;
+  };
+
+  let occludedRing0Picks = 0;
+  for (let i = 0; i < 24; i++) {
+    const angle = i * (Math.PI * 2 / 24);
+    worker.position = { x: 40.5 + Math.cos(angle) * 2.4, y: 30.5 + Math.sin(angle) * 2.4 };
+    delete worker.pathGoal;
+    const slot = solidWorkSlot(state, grid, worker, pile, ctx);
+    const expected = fullSlotRef(worker.position);
+    expect(slot.standing).toBe(true);
+    expect(slot.point).toEqual(expected);
+    if (slot.point && distance(slot.point, pile.position) < 0.72
+      && !solidSegmentClear(grid, worker.position, slot.point, worker.radius, ctx.piles)) {
+      occludedRing0Picks++;
+    }
+  }
+  expect(occludedRing0Picks).toBeGreaterThan(0);
+});

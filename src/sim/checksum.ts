@@ -1283,7 +1283,9 @@ function validNodeSlot(e: Entity, slot: NodeSlot, sortedKeys: boolean): boolean 
     || e.maxHp !== slot.maxHp || e.radius !== slot.radius || e.activity !== 'idle'
     || e.resourceKind !== slot.resourceKind || e.node !== slot.node
     || pos.x !== slot.x || pos.y !== slot.y || ord.kind !== 'idle') return false;
-  if (e.constructor !== Object || pos.constructor !== Object || ord.constructor !== Object) return false;
+  if (Object.getPrototypeOf(e) !== Object.prototype
+    || Object.getPrototypeOf(pos) !== Object.prototype
+    || Object.getPrototypeOf(ord) !== Object.prototype) return false;
   if ((e as { toJSON?: unknown }).toJSON !== undefined
     || (pos as { toJSON?: unknown }).toJSON !== undefined
     || (ord as { toJSON?: unknown }).toJSON !== undefined) return false;
@@ -1861,7 +1863,7 @@ function hashRememberedEntry(
   sortedKeys: boolean,
 ): number {
   if (item === null || typeof item !== 'object' || Array.isArray(item)
-    || item.constructor !== Object
+    || Object.getPrototypeOf(item) !== Object.prototype
     || typeof (item as { toJSON?: unknown }).toJSON === 'function') {
     let h = hashJsonString(hash, mk);
     h = Math.imul(h ^ 58, FNV_PRIME);
@@ -1934,7 +1936,7 @@ function hashRememberedEntry(
     }
   }
 
-  if (Object.getPrototypeOf(rec) !== Object.prototype || mk.length > 64 || !isSimpleAscii(mk)) {
+  if (mk.length > 64 || !isSimpleAscii(mk)) {
     let h = hashJsonString(hash, mk);
     h = Math.imul(h ^ 58, FNV_PRIME);
     return hashJsonValue(h, rec, sortedKeys);
@@ -2145,7 +2147,8 @@ function hashMemoryObject(hash: number, pval: Record<string, unknown>, sortedKey
       if (typeof rawId === 'number' && (rawId | 0) === rawId && rawId >= 0 && rawId < MAX_SLOT_ID) {
         const cached = memSlots[rawId];
         if (cached !== undefined && cached.item === rec && cached.mask === MEM_MASK_GAIA_RES
-          && cached.keyStr === mk && rec.constructor === Object && typeof rec.toJSON !== 'function'
+          && cached.keyStr === mk && Object.getPrototypeOf(rec) === Object.prototype
+          && typeof rec.toJSON !== 'function'
           && cached.amount === rec.amount && cached.hp === rec.hp && cached.id === rawId
           && cached.kind === rec.kind && cached.maxHp === rec.maxHp && cached.node === rec.node
           && cached.owner === rec.owner && cached.resource === rec.resource
