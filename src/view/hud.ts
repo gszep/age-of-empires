@@ -231,6 +231,12 @@ export interface SelectionInfo {
    */
   members?: { id: number; name: string; icon?: string; hp: number; maxHp: number; hpColor?: string; controlGroup?: number }[];
   /**
+   * Full selected count rendered as the AoE2:DE badge on the first multi-selection
+   * portrait (#448). Defaults to `members.length`; callers that cap displayed
+   * portraits can supply the uncapped selection total here.
+   */
+  totalCount?: number;
+  /**
    * Garrisoned passengers inside a single selected owned building or carrier
    * (Town Center, Castle, Tower, Ram, Transport): each renders an icon + HP bar
    * and clicks to ungarrison that individual unit (AoE2:DE standard).
@@ -458,6 +464,39 @@ export function detailBoxBelowProgress(
     top: progress.top + progress.height + 4 + QUEUE_ROW_REFERENCE_PITCH + 2,
     width: ownerRight - progress.left,
     height: 40,
+  };
+}
+
+/**
+ * Placed bounds for the multi-selection portrait grid inside `#selection-panel`
+ * (`BackgroundRight`, #448). Anchors at `ObjectImage`'s top-left, stops
+ * horizontally at `ObjectOwnerNameCulture`'s right margin (where the parchment
+ * ends, matching `#437`'s `detailBoxBelowProgress` — never at `Clipped`'s right
+ * edge, which runs across the iron/stone bezel), and stops vertically above the
+ * bottom panel bezel (`panelHeight - 40` = 373 reference px, clearing both
+ * Britons `WEST` 377 and Inca `ANDE` 375 bezels rather than `Clipped`'s 470).
+ */
+export function multiSelectionGridBox(
+  clip: WidgetBox | undefined,
+  image: WidgetBox | undefined,
+  owner: WidgetBox | undefined,
+  panelHeight = 413,
+): WidgetBox | undefined {
+  if (!clip || !image) return undefined;
+  const clipRight = clip.left + clip.width - 10;
+  const right = owner && owner.left + owner.width > image.left
+    ? Math.min(owner.left + owner.width, clipRight)
+    : clipRight;
+  const clipBottom = clip.top + clip.height - 10;
+  const bottom = panelHeight > image.top + 40
+    ? Math.min(clipBottom, panelHeight - 40)
+    : clipBottom;
+  if (right <= image.left || bottom <= image.top) return undefined;
+  return {
+    left: image.left,
+    top: image.top,
+    width: right - image.left,
+    height: bottom - image.top,
   };
 }
 
@@ -2016,26 +2055,25 @@ export class Hud {
     // A group is shown as its members, not as whichever of them happens to be
     // first: one portrait per selected unit, each with what is left of it.
     if (info.members && info.members.length > 1) {
-      // Placed where the widget file puts a selection's parts: the portraits
-      // run from `ObjectImage`'s corner to `Clipped`'s far edges, and the
-      // reference writes no count beside them -- the grid is the count. One
-      // box holding a count and the grid had stacked the count over the whole
-      // height and pushed the grid out of sight.
-      const grid = (() => {
-        const clipped = widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped');
-        const image = widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'ObjectImage');
-        if (!clipped || !image) return '';
-        const scaled = (value: number): string => `calc(${value}px * var(--ui-scale))`;
-        return `left:${scaled(image.left)};top:${scaled(image.top)};`
-          + `width:${scaled(clipped.left + clipped.width - image.left - 10)};`
-          + `height:${scaled(clipped.top + clipped.height - image.top - 10)};`;
-      })();
+      // Placed inside the parchment: runs from `ObjectImage`'s top-left to
+      // `ObjectOwnerNameCulture`'s right margin (matching #437, never `Clipped`'s
+      // right edge across the bezel) and clears the bottom bezel (#448).
+      // Like native AoE2:DE, the first portrait tile wears the total selection count.
+      const gridBox = multiSelectionGridBox(
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped'),
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'ObjectImage'),
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'ObjectOwnerNameCulture'),
+        this.ui?.layouts.commandpanel?.viewPort?.height,
+      );
+      const grid = gridBox ? placedBoxStyle(gridBox) : '';
+      const totalCount = Math.max(info.members.length, info.totalCount ?? info.members.length);
       this.selectionPanel.innerHTML = `
         <div class="placed-box" style="${grid}">
         <div class="selection-grid">
-          ${info.members.map(member => `
-            <button class="selection-member" data-id="${member.id}" title="${selectionMemberTooltip(member.name)}">
+          ${info.members.map((member, index) => `
+            <button class="selection-member${index === 0 ? ' selection-member-first' : ''}" data-id="${member.id}" title="${selectionMemberTooltip(member.name)}">
               <span class="member-portrait" style="background-image:${member.icon ?? 'none'}"></span>
+              ${index === 0 ? `<span class="selection-count" aria-label="${totalCount} selected">${totalCount}</span>` : ''}
               <span class="member-hp"><span class="member-hp-fill" style="width:${
                 (Math.max(0, Math.min(1, member.maxHp > 0 ? member.hp / member.maxHp : 0)) * 100).toFixed(1)
               }%;${member.hpColor ? `background:${member.hpColor}` : ''}"></span></span>
@@ -2751,7 +2789,8 @@ export class Hud {
 /** Compact dirty-check key for `#selection-content` innerHTML + listeners. */
 function selectionContentSignature(info: SelectionInfo, placed: boolean): string {
   if (info.members && info.members.length > 1) {
-    let sig = placed ? 'G1|' : 'G0|';
+    const totalCount = Math.max(info.members.length, info.totalCount ?? info.members.length);
+    let sig = `${placed ? 'G1' : 'G0'}|${totalCount}|`;
     for (let i = 0; i < info.members.length; i++) {
       const m = info.members[i];
       sig += `${m.id}:${m.name}:${m.icon ?? ''}:${m.hp}:${m.maxHp}:${m.hpColor ?? ''}:${m.controlGroup ?? ''}|`;
