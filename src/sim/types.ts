@@ -518,7 +518,9 @@ export type Command =
   | { kind: 'town-bell'; player: PlayerId; buildingId: number; enabled: boolean }
   /**
    * Destroy your own things, as the reference's Delete does: a unit you no
-   * longer want, or a building in the way. Nothing is refunded and nothing
-   * belonging to anybody else can be named.
+   * longer want, or a building in the way. Completed buildings and units give
+   * nothing back; cancelling an unfinished building foundation refunds
+   * resources pro-rata for the unbuilt fraction (#446). Nothing belonging to
+   * anybody else can be named.
    */
   | { kind: 'delete'; player: PlayerId; entityIds: number[] };

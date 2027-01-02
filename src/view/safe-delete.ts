@@ -184,16 +184,30 @@ export function buildDeleteCommandButton(
   const mine = selection.filter(e => !e.dead && e.owner === owner);
   if (!mine.length) return undefined;
   const critical = mine.filter(isCriticalCompletedBuilding);
+  const foundations = mine.filter(e => isBuilding(e.kind) && e.buildProgress !== undefined);
+  const allFoundations = foundations.length === mine.length;
   const armed = Boolean(options.armed && critical.length > 0);
-  const title = armed ? 'Confirm Delete' : 'Delete Selected';
+  const title = armed ? 'Confirm Delete' : allFoundations ? 'Cancel Construction' : 'Delete Selected';
   const warning = critical.length ? formatSafeDeleteWarning(critical, options.nameOf) : undefined;
 
-  const body = critical.length
+  const body = allFoundations
     ? [
-      'Destroy the selected structure with no resource refund.',
-      'Completed Town Centers, Castles, and Wonders require a second Delete press within 2.5s (or Shift+Delete to bypass).',
+      mine.length === 1
+        ? 'Cancel this unfinished building foundation and refund resources pro-rata for the remaining unbuilt work.'
+        : 'Cancel the selected unfinished building foundations and refund resources pro-rata for the remaining unbuilt work.',
     ]
-    : ['Destroy the selected owned units or structures immediately with no resource refund.'];
+    : critical.length
+      ? [
+        foundations.length
+          ? 'Destroy completed structures with no refund; unfinished foundations refund resources pro-rata for unbuilt work.'
+          : 'Destroy the selected structure with no resource refund.',
+        'Completed Town Centers, Castles, and Wonders require a second Delete press within 2.5s (or Shift+Delete to bypass).',
+      ]
+      : [
+        foundations.length
+          ? 'Destroy completed structures or units with no refund; unfinished foundations refund resources pro-rata for unbuilt work.'
+          : 'Destroy the selected owned units or structures immediately with no resource refund.',
+      ];
 
   const tooltip: CommandHelp = {
     title,
