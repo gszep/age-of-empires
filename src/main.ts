@@ -3805,6 +3805,7 @@ function syncScene(time: number): void {
     const resRefs = spatial.resRefs;
     for (let i = 0, len = resRefs.length; i < len; i++) {
       const entity = resRefs[i];
+      if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
       if (staticResources.handlesLive(game, entity)) continue;
       if (revealMap || syncTileSeenFast(entity.position.x, entity.position.y)) {
         cachedVisibleResources.push(entity);
@@ -3875,6 +3876,7 @@ function syncScene(time: number): void {
     const entity = nonResRefs[i];
     if (!syncEntityVisibleFast(entity)) continue;
     if (isDepletedFarm(entity)) continue;
+    if (entity.kind === 'resource' && entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
     const sample = shared?.renderPosition(entity) ?? entity.position;
     const key = liveKeyFor(entity.id);
     const existing = views.get(key);

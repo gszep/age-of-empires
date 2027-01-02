@@ -2440,6 +2440,22 @@ export function updateEntityView(
     updateFarmView(view, assets, state, entity);
     return;
   }
+  // A cleared resource (such as a felled tree removed when a building
+  // foundation is placed over it) carries `dead: true`, `amount: 0`, and
+  // `decayTicks: 0`: hide its sprite immediately instead of drawing a stump
+  // or fallback shape through the foundation (#452).
+  if (entity.kind === 'resource' && entity.dead && entity.decayTicks !== undefined
+    && entity.decayTicks <= 0 && (entity.amount ?? 0) <= 0) {
+    if (retirePiece(view.shadow)) shadowChanged = true;
+    retireAllExtraShadows();
+    for (const piece of [view.body, view.color, view.outline, ...view.annexes, ...view.annexColors,
+      ...(view.layerOutlines ?? [])]) {
+      retirePiece(piece);
+    }
+    if (shadowChanged) bumpShadowVersion(view);
+    if (assets) recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
+    return;
+  }
   if (view.fallback || !assets) {
     retireAllExtraShadows();
     if (shadowChanged) bumpShadowVersion(view);
