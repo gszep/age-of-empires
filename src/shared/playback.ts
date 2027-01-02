@@ -15,6 +15,16 @@ export const PLAYBACK_DELAY_MS = 25;
 export const PLAYBACK_MIN_DELAY_MS = PLAYBACK_DELAY_MS;
 export const PLAYBACK_MAX_DELAY_MS = 100;
 export const PLAYBACK_BUDGET_MS = 10;
+/**
+ * Measured per-tick drain cost at or above this level marks the stream as
+ * CPU-heavy: a second back-to-back tick would overrun a 60 fps frame slice,
+ * so each pump steps at most one tick and immediately reschedules. The
+ * MessageChannel yield keeps deep-backlog catch-up moving one tick per
+ * macrotask while rendering gets an opportunity between pumps, instead of
+ * spiralling into multi-tick stall frames. Cheaper streams keep batching
+ * ticks inside PLAYBACK_BUDGET_MS exactly as before.
+ */
+export const PLAYBACK_HEAVY_TICK_MS = 6;
 
 const JITTER_DEADBAND_MS = 12;
 const JITTER_GAIN = 2.5;
@@ -32,6 +42,8 @@ export class TickPlayback {
   private previousDue?: number;
   private interval = TICK_SECONDS * 1000;
   private jitterMs = 0;
+  /** Exponential moving average of one tick's consume cost (step + any hash). */
+  private tickCostEmaMs = 0;
   private expectedArrival?: number;
   private _targetDelayMs = PLAYBACK_MIN_DELAY_MS;
   pendingTicks = 0;
@@ -101,6 +113,7 @@ export class TickPlayback {
     this.due = undefined; this.previousDue = undefined;
     this.jitterMs = 0;
     this.expectedArrival = undefined;
+    this.tickCostEmaMs = 0;
     this._targetDelayMs = PLAYBACK_MIN_DELAY_MS;
   }
 
@@ -108,10 +121,24 @@ export class TickPlayback {
   drain(clock: () => number, consume: (message: PlaybackMessage) => void): number | undefined {
     const started = clock();
     let count = 0;
+    let ticks = 0;
     while (this.head < this.queue.length) {
-      if (count && (clock() - started >= PLAYBACK_BUDGET_MS || count >= 32)) break;
       const entry = this.queue[this.head];
-      if (entry.message.type === 'tick') {
+      const message = entry.message;
+      const elapsed = clock() - started;
+      if (count && (elapsed >= PLAYBACK_BUDGET_MS || count >= 32)) break;
+      // A synchronizationHash pass is a second full sweep over authoritative
+      // state, and it must hash exactly the state its own tick produced. Never
+      // couple it onto a slice that already stepped the simulation: a hash
+      // tick always opens a fresh slice, so the worst frame is one tick plus
+      // its hash verification instead of several ticks plus the hash.
+      if (ticks && message.type === 'tick' && message.hash !== undefined) break;
+      // Heavy boards (>= PLAYBACK_HEAVY_TICK_MS per step) yield after one
+      // tick: breaking before a predicted overrun keeps catch-up chaining
+      // through immediate rescheduling without multi-tick stall cascades.
+      if (count && message.type === 'tick' && this.tickCostEmaMs >= PLAYBACK_HEAVY_TICK_MS
+        && elapsed + this.tickCostEmaMs > PLAYBACK_BUDGET_MS) break;
+      if (message.type === 'tick') {
         const delayTarget = this._targetDelayMs;
         this.due ??= entry.arrived + delayTarget;
         if (clock() < this.due) break;
@@ -122,7 +149,7 @@ export class TickPlayback {
           this.due = entry.arrived;
         }
         this.previousDue = this.due;
-        const nominal = TICK_SECONDS * 1000 / SHARED_SPEEDS[entry.message.settings.speed];
+        const nominal = TICK_SECONDS * 1000 / SHARED_SPEEDS[message.settings.speed];
         entry.segment.milliseconds = Math.max(0, entry.segment.milliseconds - nominal);
         // Keep the adaptive buffer plus one tick of packetization tolerance.
         // Catch up at at most 2x the authoritative speed, without changing sim
@@ -141,13 +168,28 @@ export class TickPlayback {
         this.interval = step;
         this.due += this.interval;
         this.pendingTicks--;
-      } else if (entry.message.settings.paused) {
+      } else if (message.settings.paused) {
         // Pause arrives after the last tick. Resume gets a fresh wall-clock anchor.
         this.due = undefined; this.previousDue = undefined;
       }
+      const queue = this.queue;
+      const before = clock();
       this.head++;
       count++;
-      consume(entry.message);
+      consume(message);
+      if (message.type === 'tick') {
+        ticks++;
+        // Track the real frame cost of one tick (step, plus any hash pass) so
+        // the next drain can predict a heavy step before it stalls a slice.
+        // A consume that abandoned this stream via clear() must not seed the
+        // next stream's estimate.
+        if (this.queue === queue) {
+          const sample = clock() - before;
+          this.tickCostEmaMs = this.tickCostEmaMs === 0
+            ? sample
+            : this.tickCostEmaMs + (sample - this.tickCostEmaMs) * 0.5;
+        }
+      }
     }
     if (this.head === this.queue.length) { this.queue = []; this.head = 0; return; }
     if (this.head > 256) { this.queue.splice(0, this.head); this.head = 0; }

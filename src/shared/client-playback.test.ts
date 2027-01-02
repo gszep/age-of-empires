@@ -5,7 +5,7 @@ import { TICK_SECONDS } from '../sim/data';
 import { SharedClient } from './client';
 import { synchronizationHash } from './checksum';
 import { PLAYBACK_BUDGET_MS, PLAYBACK_DELAY_MS } from './playback';
-import { SHARED_SPEEDS, type HostMessage, type MatchSettings } from './protocol';
+import { SHARED_SPEEDS, SHARED_VERSION, type HostMessage, type MatchSettings } from './protocol';
 
 /** Real SharedClient scheduler, fake browser task queue. Socket arrivals keep
  * their independent cadence; consuming a tick blocks delivery, not the wire.
@@ -16,9 +16,21 @@ class BrowserClock {
   now = 0;
   nextId = 0;
   maxPumps = 0;
+  /** Ticks applied by the SharedClient so far; pump tasks record their per-slice tick count. */
+  countTicks: () => number = () => 0;
+  pumpTicks: number[] = [];
   tasks: { id: number; at: number; run: () => void; pump: boolean }[] = [];
   add(at: number, run: () => void, pump = false): number {
     const id = ++this.nextId;
+    if (pump) {
+      const clock = this;
+      const inner = run;
+      run = () => {
+        const before = clock.countTicks();
+        inner();
+        clock.pumpTicks.push(clock.countTicks() - before);
+      };
+    }
     this.tasks.push({ id, at, run, pump });
     this.maxPumps = Math.max(this.maxPumps, this.tasks.filter(task => task.pump).length);
     return id;
@@ -71,6 +83,7 @@ async function stream(cost: number) {
   vi.stubGlobal('WebSocket', Socket);
   const host = createGame(123);
   const client = new SharedClient(2);
+  clock.countTicks = () => client.stats.ticksApplied;
   const connected = client.connect();
   const socket = Socket.current;
   socket.receive({ type: 'snapshot', state: host, settings: settings(2) });
@@ -83,7 +96,7 @@ async function stream(cost: number) {
     applied.push({ tick: client.state.tick, at: clock.now, settings: value });
     clock.now += cost; // Included in drain's budget.
   };
-  function sendTick(at: number, speed = 2): void {
+  function sendTick(at: number, speed = 2, hashOverride?: string): void {
     const commands: Command[] = host.tick % 25 === 0 ? [
       { kind: 'order', player: 2, entityIds: [worker!.id], target: { x: worker!.position.x + 1, y: worker!.position.y } },
       { kind: 'order', player: 2, entityIds: [worker!.id], target: { x: worker!.position.x + 2, y: worker!.position.y }, queue: true },
@@ -91,7 +104,8 @@ async function stream(cost: number) {
     for (const command of commands) expect(applyCommand(host, command)).toEqual({ ok: true });
     stepGame(host);
     const message: Delivery['message'] = {
-      type: 'tick', tick: host.tick, commands, settings: settings(speed), hash: synchronizationHash(host),
+      type: 'tick', tick: host.tick, commands, settings: settings(speed),
+      hash: hashOverride ?? synchronizationHash(host),
     };
     deliveries.push({ at, message });
     clock.add(at, () => socket.receive(message));
@@ -129,7 +143,7 @@ async function stream(cost: number) {
         return application!.at - delivery.at;
       });
   }
-  return { clock, client, sendTick, sendSettings, verify, latencies, applied };
+  return { clock, client, host, socket, sendTick, sendSettings, verify, latencies, applied };
 }
 
 for (const cost of [0, 1, 4]) {
@@ -206,4 +220,59 @@ it('recovers an event-loop stall, speed transitions and pause/resume without cha
   run.verify();
   for (const latency of run.latencies(4000, 5200)) expect(latency).toBeCloseTo(PLAYBACK_DELAY_MS, 6);
   expect(Math.max(...run.latencies(1600, 1900))).toBeLessThanOrEqual(PLAYBACK_DELAY_MS + 2 * interval(2) + 4);
+});
+
+/** A poisoned hash on tick 10 with two further ticks queued behind it. The
+ * mismatch evidence must not depend on how expensive each tick was. */
+async function divergence(cost: number) {
+  const run = await stream(cost);
+  for (let i = 0; i < 9; i++) run.sendTick(i * interval(2));
+  const queued = 9 * interval(2) + 5; // Before tick 10's due time, after tick 9's arrival.
+  run.sendTick(queued, 2, 'corrupted-host-hash');
+  const actualHash = synchronizationHash(run.host); // True state hash at tick 10.
+  run.sendTick(queued, 2);
+  run.sendTick(queued, 2);
+  run.clock.run(1500);
+  const { client, host } = run;
+  expect(client.stats.resyncs).toBe(1);
+  expect(client.state.tick).toBe(10);
+  expect(client.pendingTicks).toBe(0); // The poisoned stream discarded its queued ticks.
+  run.socket.receive({ type: 'snapshot', state: host, settings: settings(2) });
+  run.sendTick(2000); // Host steps to 13; the client re-enters lockstep.
+  run.clock.run(2200);
+  expect(client.stats.checks).toBe(11); // Nine clean, one rejected, one after recovery.
+  expect(synchronizationHash(client.state)).toBe(synchronizationHash(host));
+  return { client, host, actualHash };
+}
+
+it('paces heavy 8ms ticks one step per pump through deep backlog and still catches up', async () => {
+  const run = await stream(8);
+  for (let at = 0; at < 500; at += interval(2)) run.sendTick(at);
+  run.clock.add(500, () => { run.clock.now += 600; }); // Main thread frozen 600ms; arrivals queue independently.
+  for (let at = 500; at < 2000; at += interval(2)) run.sendTick(at);
+  run.clock.run(6000);
+  run.verify();
+  // No pump ever stepped two heavy ticks: the 600ms backlog drains one 8ms
+  // step per pump with immediate rescheduling, not 2-3-tick stall frames.
+  expect(Math.max(...run.clock.pumpTicks)).toBe(1);
+  expect(run.clock.pumpTicks.every(ticks => ticks <= 1)).toBe(true);
+  // The stream stays caught up afterwards: bounded steady latency, zero resyncs.
+  const latency = run.latencies(1500, 1900);
+  expect(latency.length).toBeGreaterThanOrEqual(10);
+  expect(Math.max(...latency)).toBeLessThanOrEqual(PLAYBACK_DELAY_MS + 2 * interval(2) + 8);
+  expect(Math.min(...latency)).toBeGreaterThanOrEqual(PLAYBACK_DELAY_MS - interval(2));
+});
+
+it('catches a poisoned checksum under heavy single-tick pacing exactly like a cheap stream', async () => {
+  const heavy = await divergence(8);
+  const light = await divergence(0);
+  const evidence = {
+    version: SHARED_VERSION, player: 2, generation: 0, matchSeed: heavy.host.matchSeed,
+    hostTick: 10, localTick: 10, receivedTick: 12, pendingTicks: 2,
+    expectedHash: 'corrupted-host-hash', actualHash: heavy.actualHash,
+  };
+  expect(heavy.client.stats.lastChecksumMismatch).toEqual(evidence);
+  // Identical desync detection regardless of per-tick cost.
+  expect(light.client.stats.lastChecksumMismatch).toEqual(evidence);
+  expect(synchronizationHash(light.client.state)).toBe(synchronizationHash(light.host));
 });
