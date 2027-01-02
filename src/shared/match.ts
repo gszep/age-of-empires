@@ -38,6 +38,14 @@ function normalizeLiveControllers(input?: LiveController | LiveControllerMap): L
 export class SharedMatch {
   settings: MatchSettings = { paused: false, speed: DEFAULT_GAME_SPEED, generation: 0 };
   humanTwo = false;
+  /**
+   * Optional opt-in safety fallback: when `true`, if a live-controlled seat's
+   * `LiveController` is stopped or terminally failed, `SharedMatch.advance()`
+   * falls back to built-in `coopAiCommands` / `exampleAiCommands` for that seat
+   * instead of leaving it frozen. Defaults to `false` to preserve strict
+   * live-seat reservation for tests and opt-in host policy (#461).
+   */
+  fallbackAiOnLiveFailure = false;
   readonly liveControllers: LiveControllerMap;
   readonly liveController?: LiveController;
   private aiRoles: ReadonlyMap<PlayerId, CoopAiRole> = new Map();
@@ -48,9 +56,15 @@ export class SharedMatch {
   private historyCount = 0;
   private historyGeneration = -1;
 
-  constructor(public state: GameState, public setup?: MatchSetup, live?: LiveController | LiveControllerMap) {
+  constructor(
+    public state: GameState,
+    public setup?: MatchSetup,
+    live?: LiveController | LiveControllerMap,
+    options?: { fallbackAiOnLiveFailure?: boolean },
+  ) {
     this.liveControllers = normalizeLiveControllers(live);
     this.liveController = this.liveControllers[2];
+    if (options?.fallbackAiOnLiveFailure === true) this.fallbackAiOnLiveFailure = true;
     const legacySingleP2 = Boolean(live && isSingleController(live) && !isOccupied(state, 2));
     assertSeatInvariant(state, legacySingleP2);
     this.refreshRoles();
@@ -156,14 +170,19 @@ export class SharedMatch {
       }
     }
     const seats = occupiedSeats(this.state);
+    const liveSeatUnavailable = (seat: PlayerId): boolean => {
+      const controller = this.liveControllers[seat];
+      return Boolean(controller && this.fallbackAiOnLiveFailure && (controller.isStopped || controller.isFailed));
+    };
     if (seats.length > 2 || this.state.armies) {
       // Multi-seat shared team/co-op match (e.g. 2v1, 2v2, 2v3, 3v2):
-      // Any seat with a LiveController is driven exclusively by that controller;
-      // non-LLM AI seats run coordinated co-op AI roles in authoritative lockstep,
-      // staggered across distinct modulo-10 ticks so at most one built-in AI seat
-      // runs on any single tick (and none collide with the tick % 100 === 0 hash tick).
+      // Any seat with an active LiveController is driven exclusively by that controller;
+      // non-LLM AI seats (and stopped/failed live seats when fallbackAiOnLiveFailure is enabled)
+      // run coordinated co-op AI roles in authoritative lockstep, staggered across distinct
+      // modulo-10 ticks so at most one built-in AI seat runs on any single tick
+      // (and none collide with the tick % 100 === 0 hash tick).
       for (const seat of seats) {
-        if (this.liveControllers[seat]) continue;
+        if (this.liveControllers[seat] && !liveSeatUnavailable(seat)) continue;
         if (seat === 1) continue;
         if (seat === 2 && this.humanTwo) continue;
         if ((this.state.tick + seat * 3) % 10 !== 0) continue;
@@ -172,7 +191,7 @@ export class SharedMatch {
           if (applyCommand(this.state, command).ok) commands.push(command);
         }
       }
-    } else if (this.state.tick % 10 === 0 && controlled.length === 0 && !this.humanTwo) {
+    } else if (this.state.tick % 10 === 0 && !this.humanTwo && (controlled.length === 0 || liveSeatUnavailable(2))) {
       for (const command of exampleAiCommands(observe(this.state, 2))) {
         if (applyCommand(this.state, command).ok) commands.push(command);
       }

@@ -187,7 +187,7 @@ describe('ArmyMatch (#374 five-seat in-memory authoritative match)', () => {
       roster: fiveSeatRoster(),
       seed: 374,
       decisionIntervalMs: 100,
-      onStatus: (seat, status) => statuses.push({ seat, phase: status.phase, ...(status.phase === 'failed' ? { reason: status.reason } : {}) }),
+      onStatus: (seat, status) => statuses.push({ seat, phase: status.phase, ...(status.phase === 'failed' || status.phase === 'discarded' ? { reason: status.reason } : {}) }),
       createStrategy: seat => ({
         decide: input => seat === 5
           // Seat 5 tries to impersonate human seat 2.
@@ -203,7 +203,7 @@ describe('ArmyMatch (#374 five-seat in-memory authoritative match)', () => {
     await Promise.all(match.requestDecisions());
     const applied = match.advance();
     expect(applied.commands.map(command => command.player)).toEqual([1, 3, 4]);
-    expect(statuses).toContainEqual({ seat: 5, phase: 'failed', reason: 'invalid-command-batch' });
+    expect(statuses).toContainEqual({ seat: 5, phase: 'discarded', reason: 'invalid-command-dropped' });
     // The spoofed seat-2 order was never applied: seat 2 trains only what its human asked.
     expect(townCenterOf(match.state, 2).training?.kind).toBeUndefined();
     match.stop();
@@ -216,7 +216,7 @@ describe('ArmyMatch (#374 five-seat in-memory authoritative match)', () => {
       roster: fiveSeatRoster(),
       seed: 374,
       decisionIntervalMs: 100,
-      onStatus: (seat, status) => statuses.push({ seat, phase: status.phase, ...(status.phase === 'failed' ? { reason: status.reason } : {}) }),
+      onStatus: (seat, status) => statuses.push({ seat, phase: status.phase, ...(status.phase === 'failed' || status.phase === 'discarded' ? { reason: status.reason } : {}) }),
       createStrategy: seat => ({
         decide: input => {
           calls.set(seat, (calls.get(seat) ?? 0) + 1);

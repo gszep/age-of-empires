@@ -5,7 +5,7 @@ import type { PlayerObservation, StrategyInputMessage } from '../../protocol/typ
 import { TICKS_PER_SECOND } from '../../sim/data';
 import { isSeat } from '../../sim/army-teams';
 import type { PlayerId } from '../../sim/types';
-import { MAX_LIVE_COMMANDS, type LiveControllerOptions, type ReviewResult } from '../live-controller';
+import { isTerminalLiveError, MAX_LIVE_COMMANDS, type LiveControllerOptions, type ReviewResult } from '../live-controller';
 import { formatPlanSummary, type LiveAiMindHooks } from '../live-mind';
 import { prepareOpenCodeLive, type OpenCodeLiveOptions } from '../opencode-live';
 import { createPolicy } from './executor';
@@ -25,12 +25,17 @@ function raidWarning(o: PlayerObservation) {
         w.hp > 0 && Math.hypot(e.x - w.x, e.y - w.y) <= 4))));
 }
 
-// All eight fields are scalars. Never pick a candidate from multiple objects,
-// unwrap an array or nested envelope, or repair anything inside the order.
-function liveOrder(text: string) {
-  const match = /^[^{}[\]]*(\{[^{}[\]]*\})[^{}[\]]*$/.exec(text);
+// All eight fields are scalars. Allow bracketed notes or markdown outside the
+// JSON object (e.g. `[Plan] {...}` or fenced blocks), while still refusing
+// multiple objects, array wrappers (`[{...}]`), and nested envelopes.
+export function liveOrder(text: string) {
+  const match = /^([^{}]*)(\{[^{}[\]]*\})([^{}]*)$/.exec(text);
   if (!match) throw new Error('Expected one flat order');
-  return parseStrategy(JSON.parse(match[1]));
+  const [, before, body, after] = match;
+  if (/\[\s*$/.test(before) && /^\s*\]/.test(after)) {
+    throw new Error('Expected one flat order');
+  }
+  return parseStrategy(JSON.parse(body));
 }
 
 function createSeat(
@@ -47,6 +52,9 @@ function createSeat(
   let lastReview = -Infinity, lastLoss = -Infinity;
   let plan: Plan | null = null, ready: Plan | undefined;
   let epoch = 0, failure: OpenCodeError | undefined;
+  let consecutiveTransientErrors = 0;
+  let pendingTransientRetry = false;
+  let retryNotBeforeGameTime = -Infinity;
   let review: Promise<void> | undefined, transport: Promise<void> | undefined;
 
   function checkActive() {
@@ -87,14 +95,18 @@ function createSeat(
     const interrupt = lastLoss > lastReview && elapsed >= 30;
     const hasDirective = !frozen && !!mind?.hasPendingDirectives();
     const directiveInterrupt = hasDirective && (lastReview === -Infinity || elapsed >= 5);
+    // Respect transient-error retry backoff without starving local execution.
+    if (!frozen && pendingTransientRetry && o.time < retryNotBeforeGameTime) return;
+    const retryDue = !frozen && pendingTransientRetry && o.time >= retryNotBeforeGameTime;
     // A spent cap stops reviews, not the current local order. A new seat
     // still requires a fresh grant with budget; frozen runs remain strict.
-    if (review || (!frozen && !grant.remaining) || (elapsed < 120 && !interrupt && !directiveInterrupt)) return;
+    if (review || (!frozen && !grant.remaining) || (!retryDue && elapsed < 120 && !interrupt && !directiveInterrupt)) return;
+    pendingTransientRetry = false;
     const directives = !frozen && mind ? mind.consumeDirectives() : [];
     const hasAllySignal = directives.some(d => d.startsWith('[Ally Chat') || d.startsWith('[Ally Flare'));
     const event = directives.length
       ? (hasAllySignal ? 'Allied chat/flare directive' : 'Player directive')
-      : (reason ?? (interrupt ? 'Recent losses or threat' : 'Scheduled review'));
+      : (reason ?? (interrupt ? 'Recent losses or threat' : (retryDue ? 'Retry after transient error' : 'Scheduled review')));
     const directiveClause = directives.length
       ? (hasAllySignal
         ? `\nAllied teammate chat / map flare / coaching directive (coordinate with your ally; still return ONLY the valid eight-field JSON object): ${directives.map(d => JSON.stringify(d)).join('; ')}`
@@ -128,6 +140,9 @@ function createSeat(
       if (token !== epoch) return;
       try { ready = frozen ? parseStrategy(JSON.parse(text)) : liveOrder(text); }
       catch { throw new OpenCodeError('malformed-reply', 'Invalid Grove strategic order'); }
+      consecutiveTransientErrors = 0;
+      pendingTransientRetry = false;
+      retryNotBeforeGameTime = -Infinity;
       if (reviewId !== undefined) {
         const planRecord = ready as unknown as Record<string, unknown>;
         mind?.onReviewComplete({
@@ -143,7 +158,8 @@ function createSeat(
       onReview?.('accepted');
     }).catch(error => {
       if (token !== epoch) return;
-      if (!frozen && error instanceof OpenCodeError && error.code === 'malformed-reply') {
+      const err = error instanceof OpenCodeError ? error : new OpenCodeError('unknown', 'Grove review failed');
+      if (!frozen && err.code === 'malformed-reply') {
         mind?.requeueDirectives(directives, reviewId);
         if (reviewId !== undefined) {
           mind?.onReviewComplete({
@@ -158,8 +174,29 @@ function createSeat(
         onReview?.('rejected');
         return;
       }
+      if (!frozen && !isTerminalLiveError(err.code)) {
+        // Non-fatal transient LLM/transport error: keep local Grove routine alive
+        // and automatically retry on a later tick with exponential backoff (#461).
+        consecutiveTransientErrors++;
+        const backoffSec = Math.min(60, 10 * (2 ** Math.min(3, consecutiveTransientErrors - 1)));
+        pendingTransientRetry = true;
+        retryNotBeforeGameTime = o.time + backoffSec;
+        mind?.requeueDirectives(directives, reviewId);
+        if (reviewId !== undefined) {
+          mind?.onReviewComplete({
+            reviewId,
+            gameTime: o.time,
+            status: 'failed',
+            durationMs: Date.now() - startedAt,
+            thinking: reasoningText,
+            errorCode: err.code,
+          });
+        }
+        onReview?.(err);
+        return;
+      }
       epoch++;
-      failure = error instanceof OpenCodeError ? error : new OpenCodeError('unknown', 'Grove review failed');
+      failure = err;
       mind?.requeueDirectives(directives, reviewId);
       if (reviewId !== undefined) {
         mind?.onReviewComplete({
@@ -206,6 +243,7 @@ export async function groveLiveFactory(options: OpenCodeLiveOptions): Promise<Li
     commandSeat: player,
     ...(options.validateCommand ? { validateCommand: options.validateCommand } : {}),
     timeoutMs, decisionIntervalMs, decisionIntervalTicks: 3 * TICKS_PER_SECOND, onStatus,
+    onReset: () => { open.resetBudget(); },
     createStrategy(onReview) {
       const seat = createSeat(open(), timeoutMs, false, onReview, player, mind);
       return {

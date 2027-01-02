@@ -413,6 +413,19 @@ describe('one household match', () => {
       expect(actedAfterStop.has(3)).toBe(false);
       expect(actedAfterStop.has(4)).toBe(true);
       expect(actedAfterStop.has(5)).toBe(false);
+
+      // With opt-in fallbackAiOnLiveFailure enabled, stopped/failed live seats cleanly
+      // fall back to built-in coopAiCommands instead of freezing (#461)!
+      match.fallbackAiOnLiveFailure = true;
+      const actedWithFallback = new Set<number>();
+      for (let i = 0; i < 30; i++) {
+        const msg = match.advance();
+        for (const cmd of msg.commands) actedWithFallback.add(cmd.player);
+      }
+      expect(actedWithFallback.has(1)).toBe(false);
+      expect(actedWithFallback.has(2)).toBe(false);
+      expect(actedWithFallback.has(3)).toBe(true);
+      expect(actedWithFallback.has(5)).toBe(true);
     } finally {
       c3.stop();
       c5.stop();

@@ -16,7 +16,8 @@
  *    - Compiles skills strictly as function bodies via `vm.compileFunction(..., { parsingContext })`
  *      so zero user code executes at compile time and wrapper breakouts are syntax errors.
  *    - Zero host functions or host prototypes ever cross into the VM context.
- * 3. Hard execution watchdog (`timeout: 5 ms` default on `INVOKE_SCRIPT.runInContext`):
+ * 3. Hard execution watchdog (`timeout: 15 ms` default on `INVOKE_SCRIPT.runInContext` so normal
+ *    Node GC pauses never disable 0.3 ms skills, while verifier enforces `2.5 ms` avgMs):
  *    - Skill exceptions and JSON serialization run INSIDE `__invokeSkill` under the VM
  *      timeout watchdog with getter-free error extraction; the host NEVER invokes
  *      `String(err)` or `String(rawResult)` on untrusted VM values.
@@ -42,7 +43,7 @@ import {
   type SkillObservationInput,
 } from './types';
 
-export const SKILL_HARD_TIMEOUT_MS = 5;
+export const SKILL_HARD_TIMEOUT_MS = 15;
 export const SKILL_SOFT_TIMEOUT_MS = 2;
 export const MAX_SKILL_CODE_CHARS = 16_384;
 export const MAX_SKILL_MEMORY_BYTES = 16 * 1024;
@@ -1087,7 +1088,7 @@ export function prepareSkillObservation(obs: SkillObservationInput): PreparedSki
 }
 
 export interface ExecuteSkillOptions {
-  /** Hard VM timeout in milliseconds (default 5 ms). */
+  /** Hard VM timeout in milliseconds (default 15 ms). */
   hardTimeoutMs?: number;
   /** Soft warning telemetry threshold in milliseconds (default 2 ms). */
   softTimeoutMs?: number;

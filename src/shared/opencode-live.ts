@@ -34,6 +34,10 @@ export interface OpenCodeLiveOptions {
   admissionSignal?: AbortSignal;
   /** Only the household host can authorize one fresh, billed cold retry. */
   reverify?: (signal: AbortSignal) => Promise<void>;
+  /** Optional match-start verification run once before the first outbound LLM call of a restarted match. */
+  beforeMatchSend?: (signal: AbortSignal) => Promise<void>;
+  /** Optional on-demand OAuth re-verification invoked only if an outbound LLM call fails with an auth error. */
+  onAuthError?: (signal: AbortSignal) => Promise<void>;
   /** Command seat for this live agent (#352, #457). Defaults to player 2. */
   player?: PlayerId;
   /** Exact model to use for the live agent. Must exist and be enabled chat. */
@@ -118,7 +122,7 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
   // Validate model once at factory time using snapshot
   await validateModel(client, snapshotModel, options.admissionSignal ?? new AbortController().signal);
 
-  // Single global budget, never reset across pause/restart
+  // Per-match request budget: persists across pause/resume, resets cleanly on match restart.
   let requestsUsed = 0;
 
   function checkBudget() {
@@ -126,7 +130,7 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
       throw new OpenCodeError('request-cap', 'Lifetime request cap exhausted');
     }
   }
-  return () => {
+  const open = () => {
     checkBudget();
     const matchController = new AbortController();
     const match = new MatchGrant(`live-match-${Date.now()}-${Math.random()}`, matchController.signal);
@@ -137,13 +141,37 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
       requestsUsed++;
       options.onRequest?.(requestsUsed);
     }
-    const { reverify } = options;
+    const { reverify, beforeMatchSend, onAuthError } = options;
+    const needsRecoveryWrapper = Boolean(reverify || beforeMatchSend || onAuthError);
+    let matchStartChecked = false;
     return {
-      client: reverify ? client.withColdRetry(async signal => {
-        checkBudget();
-        await reverify(signal);
-        signal.throwIfAborted();
-        claimRequest();
+      client: needsRecoveryWrapper ? client.withAuthRecovery({
+        ...(beforeMatchSend
+          ? {
+              beforeFirstSend: async signal => {
+                if (matchStartChecked) return;
+                await beforeMatchSend(signal);
+                matchStartChecked = true;
+              },
+            }
+          : {}),
+        ...(reverify
+          ? {
+              onColdModel: async signal => {
+                checkBudget();
+                await reverify(signal);
+                signal.throwIfAborted();
+                claimRequest();
+              },
+            }
+          : {}),
+        ...(onAuthError
+          ? {
+              onAuthError: async signal => {
+                await onAuthError(signal);
+              },
+            }
+          : {}),
       }) : client,
       model: snapshotModel, match, claimRequest,
       get remaining() { return lifetimeRequestCap - requestsUsed; },
@@ -153,6 +181,11 @@ export async function prepareOpenCodeLive(options: OpenCodeLiveOptions) {
       },
     };
   };
+  open.resetBudget = () => {
+    requestsUsed = 0;
+    options.onRequest?.(0);
+  };
+  return open;
 }
 
 /** Create controller options with a fresh grant per strategy. For seats 3..5
@@ -170,6 +203,7 @@ export async function opencodeLiveFactory(options: OpenCodeLiveOptions): Promise
   return {
     commandSeat: seatId,
     ...(options.validateCommand ? { validateCommand: options.validateCommand } : {}),
+    onReset: () => { open.resetBudget(); },
     createStrategy: () => {
       const seat = open();
       let lastReasoning: string | undefined;

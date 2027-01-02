@@ -15,7 +15,8 @@ import { LiveController, MAX_LIVE_COMMANDS, type LiveStrategy } from '../live-co
 import { LiveAiMindStore } from '../live-mind';
 import { SharedMatch } from '../match';
 import { validateCommandForState } from '../../protocol/validate';
-import { groveLiveFactory, groveLockstep } from './seat';
+import { groveLiveFactory, groveLockstep, liveOrder } from './seat';
+import { constructionScreen } from './sites';
 import { opposition } from './opposition';
 import { economy } from './eco';
 import { createPrompt } from './prompt';
@@ -158,7 +159,7 @@ describe('Grove on a shared live seat', () => {
     expect(await play()).toEqual(await play());
   });
 
-  it.each(['pause', 'restart', 'timeout', 'stop'])('drops a stale review on %s and drains the actual transport', async action => {
+  it.each(['pause', 'restart', 'stop'])('drops a stale review on %s and drains the actual transport', async action => {
     const { match, calls, controller, seats, request, advance, listModels } = await fixture(2);
     match.state.tick = 73; // Attach to an already running game.
     await request();
@@ -169,13 +170,6 @@ describe('Grove on a shared live seat', () => {
       controller.setActive(false);
       controller.setActive(true);
     } else if (action === 'restart') {
-      match.restart(374, 'arabia');
-    } else if (action === 'timeout') {
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(controller.failureReason).toBe('timeout');
-      controller.setActive(false);
-      controller.setActive(true);
-      expect(controller.failureReason).toBe('timeout');
       match.restart(374, 'arabia');
     } else controller.stop();
     expect(calls[0].signal.aborted).toBe(true);
@@ -201,11 +195,36 @@ describe('Grove on a shared live seat', () => {
     expect(listModels).toHaveBeenCalledOnce();
     calls[1].resolve(wire(OPENING));
     await seats[1].drain!();
+    // Restarting resets the per-match request budget cleanly so the new match can still run reviews (#461)!
     match.restart(375, 'arabia');
     await request();
-    expect(controller.failureReason).toBe('request-cap');
+    expect(controller.failureReason).toBeUndefined();
+    expect(calls).toHaveLength(3);
+  });
+
+  it('treats background review timeout and transient provider errors as non-fatal, keeping local Grove plan alive and retrying after backoff (#461)', async () => {
+    const { match, calls, controller, request, advance, onStatus } = await fixture(4);
+    const actor = militia(match);
+    match.state.tick = 20;
+    await request();
+    expect(calls).toHaveLength(1);
+    // Timeout on the background review MUST NOT fail the seat or stop local execution!
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(controller.failureReason).toBeUndefined();
+    expect(onStatus).toHaveBeenCalledWith({ phase: 'discarded', reason: 'timeout' });
+    // Local opening routine still executes uninterrupted during backoff (t = 4s < 1 + 10s).
+    match.state.tick = 80;
+    await request();
+    expect(advance()).toContainEqual({ kind: 'stop', player: 2, entityIds: [actor.id] });
+    expect(calls).toHaveLength(1);
+    // After 10s backoff (t = 12s >= 1 + 10s), review automatically retries and succeeds!
+    match.state.tick = 240;
+    await request();
     expect(calls).toHaveLength(2);
-    expect(advance()).toEqual([]);
+    calls[1].resolve(wire(push));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.reviewStatus).toEqual({ reviewsAccepted: 1, reviewsRejected: 0, reason: null });
+    expect(controller.failureReason).toBeUndefined();
   });
 
   it('counts only reviews, remembers damage while pending and schedules from the last review, not modulo', async () => {
@@ -257,8 +276,25 @@ describe('Grove on a shared live seat', () => {
     [new Error('private provider details'), 'request-failed'],
     [{ _tag: 'ProviderRequestError', reason: 'rate_limit' }, 'provider-rate-limit'],
     [{ _tag: 'ProviderRequestError', reason: 'other' }, 'provider-error'],
+  ] as const)('keeps local Grove routine alive on transient generation failure and retries after backoff (%#)', async (error, code) => {
+    const { calls, controller, request, advance, match, onStatus } = await fixture();
+    await request();
+    advance();
+    calls[0].reject(error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.failureReason).toBeUndefined();
+    expect(onStatus).toHaveBeenCalledWith({ phase: 'discarded', reason: code });
+    const actor = militia(match);
+    match.state.tick = 300; // 15s > 10s backoff
+    await request();
+    expect(calls).toHaveLength(2);
+    expect(advance()).toContainEqual({ kind: 'stop', player: 2, entityIds: [actor.id] });
+  });
+
+  it.each([
     [{ _tag: 'ModelNotFoundError' }, 'model-not-found'],
-  ] as const)('fails closed on generation failure without retries or built-in orders (%#)', async (error, code) => {
+    [{ _tag: 'ProviderRequestError', reason: 'authentication' }, 'provider-authentication'],
+  ] as const)('fails closed on unrecoverable terminal config/auth errors (%#)', async (error, code) => {
     const { calls, controller, request, advance, match } = await fixture();
     await request();
     calls[0].reject(error);
@@ -272,10 +308,19 @@ describe('Grove on a shared live seat', () => {
   });
 
   // All five measured Astra replies were bare. Exercise their exact payload
-  // with synthetic formatting wrappers, not a weakened version of the schema.
+  // with synthetic formatting wrappers (including bracketed notes/markdown),
+  // not a weakened version of the schema.
   const bare = '{"workerCap":26,"stance":"hold","investSmith":true,"gatherStone":false,"scout":"ring","wave":6,"development":"balanced","formation":"focus"}';
-  it.each([bare, `\`\`\`json\n${bare}\n\`\`\``, `My order:\n${bare}\nHold for now.`])(
-    'accepts exactly one order in a response (%#)', async text => {
+  it.each([
+    bare,
+    `\`\`\`json\n${bare}\n\`\`\``,
+    `My order:\n${bare}\nHold for now.`,
+    `[Seat 5 Plan]\n${bare}`,
+    `Note [Feudal]:\n\`\`\`json\n${bare}\n\`\`\`\n[End]`,
+    `[1] Order: ${bare} [ok]`,
+  ])(
+    'accepts exactly one order in a response, including bracketed notes/markdown outside JSON (%#)', async text => {
+      expect(liveOrder(text)).toEqual(OPENING);
       const { calls, controller, request, advance, match } = await fixture();
       await request();
       calls[0].resolve({ data: { text } });
@@ -307,11 +352,15 @@ describe('Grove on a shared live seat', () => {
       calls[1].resolve(wire(push));
       await vi.advanceTimersByTimeAsync(0);
       expect(controller.reviewStatus).toEqual({ reviewsAccepted: 1, reviewsRejected: 1, reason: null });
+      // Within the same match, cap=2 stops further reviews while local routine keeps running;
+      // match restart resets the per-match budget cleanly (#461).
+      match.state.tick = 240 * 20;
+      await request();
+      expect(calls).toHaveLength(2);
       match.restart(375, 'arabia');
       await request();
-      expect(controller.failureReason).toBe('request-cap');
-      expect(calls).toHaveLength(2);
-      expect(advance()).toEqual([]);
+      expect(controller.failureReason).toBeUndefined();
+      expect(calls).toHaveLength(3);
     });
 
   it('keeps the accepted order until three consecutive invalid replies, then stops the seat', async () => {
@@ -551,5 +600,12 @@ describe('Grove multi-seat (1..5), team opposition & Inca generalization (#457)'
     // Frozen Britons prompt stays free of Inca notes.
     const frozenPrompt = createPrompt(true)({ ...observe(state, 2), civilization: 'britons' }, null);
     expect(frozenPrompt).not.toContain('Inca civilization notes');
+
+    // constructionScreen aliases Inca settlement to a real 3x3 obstacle/geometry footprint (#461)
+    // so settlements block overlapping placements and check real clearance instead of radius 0.
+    const screen = constructionScreen(incaObsWithSettlement);
+    expect(screen.validSite('settlement', { x: 52, y: 40 })).toBe(false);
+    expect(screen.validSite('house', { x: 53, y: 40 })).toBe(false); // overlaps 3x3 settlement at (52, 40)
+    expect(screen.validSite('settlement', { x: 46, y: 46 })).toBe(true); // clear open grass
   });
 });
