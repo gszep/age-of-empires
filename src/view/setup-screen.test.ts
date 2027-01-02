@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mapChoices, validMatchSetup } from '../match-setup';
 import { createArmyGame } from '../sim/army-scenario';
 import { compileBattleAccountToGame, HASTINGS_1066_ACCOUNT, validateBattleAccount } from '../sim/battle-account';
 import { FALLBACK_RULES } from '../sim/data';
 import { applyCommand, stepGame } from '../sim/game';
 import {
+  SetupScreen,
   buildCoopSeats,
   buildLobbyLaunchPlan,
   detectQuickTeam,
+  formatLiveAiStrategy,
+  formatLobbyAiBadge,
   mapDimensionsText,
   mapSummaryText,
   quickTeamTemplate,
@@ -266,5 +269,179 @@ describe('AoE2:DE Unranked Game Lobby roster, quick teams, and launch validation
     });
     expect(errWonder.ok).toBe(false);
     if (!errWonder.ok) expect(errWonder.error).toMatch(/Wonder/i);
+  });
+});
+
+class MiniDomNode extends EventTarget {
+  id = '';
+  className = '';
+  value = '';
+  title = '';
+  hidden = false;
+  disabled = false;
+  open = false;
+  type = '';
+  placeholder = '';
+  textContent = '';
+  innerHTML = '';
+  style: Record<string, string> = {};
+  dataset: Record<string, string | undefined> = {};
+  attributes: Record<string, string> = {};
+  children: MiniDomNode[] = [];
+  options: MiniDomNode[] = [];
+
+  constructor(readonly tagName: string) { super(); }
+
+  append(...nodes: MiniDomNode[]): void {
+    for (const node of nodes) {
+      this.children.push(node);
+      if (this.tagName === 'select' && node.tagName === 'option') this.options.push(node);
+    }
+  }
+  replaceChildren(...nodes: MiniDomNode[]): void {
+    this.children = [];
+    this.options = [];
+    this.append(...nodes);
+  }
+  setAttribute(k: string, v: string): void { this.attributes[k] = v; }
+  getAttribute(k: string): string | null { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; }
+  all(): MiniDomNode[] { return [this, ...this.children.flatMap(c => c.all())]; }
+  querySelectorAll(selector: string): MiniDomNode[] {
+    return this.all().slice(1).filter(node => {
+      if (selector.startsWith('#')) return node.id === selector.slice(1);
+      if (selector.startsWith('.')) return node.className.split(/\s+/).includes(selector.slice(1));
+      if (selector.startsWith('[data-')) {
+        const key = selector.slice(6, -1).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+        return node.dataset[key] !== undefined;
+      }
+      return node.tagName.toLowerCase() === selector.toLowerCase();
+    });
+  }
+  querySelector(selector: string): MiniDomNode | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+describe('Unranked Lobby AI / Authorized Live LLM controller indicators (#457)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('formats Built-in AI vs server-authorized Live LLM badges accurately', () => {
+    expect(formatLiveAiStrategy('skill-coder')).toBe('Skill Coder');
+    expect(formatLiveAiStrategy('grove')).toBe('Grove');
+    expect(formatLiveAiStrategy('direct')).toBe('Direct');
+    expect(formatLiveAiStrategy(undefined)).toBe('Live');
+
+    expect(formatLobbyAiBadge(undefined)).toEqual({
+      kind: 'builtin',
+      label: 'Built-in AI',
+      title: expect.stringContaining('Local built-in'),
+    });
+
+    expect(formatLobbyAiBadge({ modelID: 'gemini-2.5-pro', strategy: 'skill-coder' })).toEqual({
+      kind: 'llm',
+      label: 'LLM · Skill Coder',
+      detail: 'gemini-2.5-pro',
+      title: expect.stringContaining('Server-authorized Live LLM'),
+    });
+
+    expect(formatLobbyAiBadge({ modelID: 'astra-live', strategy: 'grove', providerID: 'openai' })).toEqual({
+      kind: 'llm',
+      label: 'LLM · Grove',
+      detail: 'astra-live',
+      title: expect.stringContaining('openai/astra-live'),
+    });
+  });
+
+  it('renders honest Built-in AI vs Live LLM badges per seat without exposing client-side LLM bypass options', () => {
+    const parent = new MiniDomNode('div');
+    const slots = new MiniDomNode('div');
+    slots.id = 'setup-slots';
+    const activeCount = new MiniDomNode('span');
+    activeCount.id = 'lobby-active-count';
+    const llmCount = new MiniDomNode('span');
+    llmCount.id = 'lobby-llm-count';
+    llmCount.hidden = true;
+
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        const el = new MiniDomNode(tag);
+        if (tag === 'dialog') {
+          el.append(slots, activeCount, llmCount);
+        }
+        return el;
+      },
+    });
+    vi.stubGlobal('Option', class extends MiniDomNode {
+      constructor(label: string, value: string) {
+        super('option');
+        this.textContent = label;
+        this.value = value;
+      }
+    });
+
+    const setup = new SetupScreen(parent as unknown as HTMLElement, () => {});
+    setup.configureRoster({
+      choices: [{ id: 'britons', label: 'Britons' }, { id: 'inca', label: 'Inca' }],
+      seats: [
+        { id: 1, team: 1, civ: 'britons' },
+        { id: 2, team: 1, civ: 'britons' },
+        { id: 3, team: 2, civ: 'britons' },
+        { id: 4, team: 2, civ: 'inca' },
+      ],
+      enabled: true,
+      shared: false,
+      liveSeats: {
+        3: { modelID: 'gemini-2.5-pro', strategy: 'skill-coder' },
+        5: { modelID: 'astra-live', strategy: 'grove' },
+      },
+    });
+
+    const rows = slots.querySelectorAll('.setup-lobby-seat-row');
+    expect(rows).toHaveLength(5);
+
+    // Seat 1 = Host, Seat 2 = Built-in AI (solo, no liveSeats[2])
+    expect(rows[0].querySelector('.lobby-role-host')?.textContent).toBe('Host');
+    const seat2Badge = rows[1].querySelector('.lobby-ai-badge')!;
+    expect(seat2Badge.dataset.aiMode).toBe('builtin');
+    expect(seat2Badge.querySelector('.lobby-ai-badge-label')?.textContent).toBe('Built-in AI');
+
+    // Seat 3 = Active authorized Live LLM (Skill Coder)
+    const ctrl3 = rows[2].querySelector('#controller-3')!;
+    expect(ctrl3.options.map(o => o.value)).toEqual(['ai', 'closed']);
+    const seat3Badge = rows[2].querySelector('.lobby-ai-badge')!;
+    expect(seat3Badge.hidden).toBe(false);
+    expect(seat3Badge.dataset.aiMode).toBe('llm');
+    expect(seat3Badge.querySelector('.lobby-ai-badge-label')?.textContent).toBe('LLM · Skill Coder');
+    expect(seat3Badge.querySelector('.lobby-ai-badge-model')?.textContent).toBe('gemini-2.5-pro');
+
+    // Seat 4 = Active Built-in AI
+    const seat4Badge = rows[3].querySelector('.lobby-ai-badge')!;
+    expect(seat4Badge.hidden).toBe(false);
+    expect(seat4Badge.dataset.aiMode).toBe('builtin');
+    expect(seat4Badge.querySelector('.lobby-ai-badge-label')?.textContent).toBe('Built-in AI');
+
+    // Seat 5 = Closed slot hides its LLM badge until opened; header only counts active LLM seats
+    const seat5Badge = rows[4].querySelector('.lobby-ai-badge')!;
+    expect(seat5Badge.hidden).toBe(true);
+    expect(llmCount.hidden).toBe(false);
+    expect(llmCount.textContent).toBe('1 Live LLM');
+
+    // Opening Seat 5 via #controller-5 reveals its authorized LLM · Grove badge
+    const ctrl5 = rows[4].querySelector('#controller-5')!;
+    expect(ctrl5.options.map(o => o.value)).toEqual(['ai', 'closed']);
+    ctrl5.value = 'ai';
+    ctrl5.dispatchEvent(new Event('change'));
+    expect(seat5Badge.hidden).toBe(false);
+    expect(seat5Badge.querySelector('.lobby-ai-badge-label')?.textContent).toBe('LLM · Grove');
+    expect(seat5Badge.querySelector('.lobby-ai-badge-model')?.textContent).toBe('astra-live');
+    expect(llmCount.textContent).toBe('2 Live LLM');
+
+    // Clearing server liveSeats reverts all AI seats cleanly to Built-in AI
+    setup.setLiveSeats({});
+    expect(llmCount.hidden).toBe(true);
+    const updatedRows = slots.querySelectorAll('.setup-lobby-seat-row');
+    expect(updatedRows[2].querySelector('.lobby-ai-badge')?.dataset.aiMode).toBe('builtin');
   });
 });
