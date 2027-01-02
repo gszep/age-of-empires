@@ -455,8 +455,9 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
   group.add(outline.mesh);
   const annexes: Piece[] = [];
   const annexColors: Piece[] = [];
-  const key = profileArtKey(assets, entity.owner, entityKey(entity));
-  const imported = assets?.entities[key];
+  const baseKey = isGateKind(entity.kind) ? gateArtKey(entity) : entityKey(entity);
+  const imported = assets?.entities[profileArtKey(assets, entity.owner, baseKey)]
+    ?? assets?.entities[profileArtKey(assets, entity.owner, entityKey(entity))];
   let leap: Piece | undefined;
   if (imported?.atlases['leap']) {
     leap = makePiece();
