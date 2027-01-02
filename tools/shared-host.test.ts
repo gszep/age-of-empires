@@ -123,30 +123,35 @@ it('runs the real launcher, reserves P2, publishes only safe status and broadcas
   expect(await host.config()).toEqual(config('failed', 1));
   await p1.request({ type: 'settings', paused: true }, 'settings');
   expect(await host.config()).toEqual(config('failed', 1));
+  // #461: Match restart cleanly resets the per-match request budget and admits a fresh match request.
   await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
-  expect(await p1.wait('error')).toEqual(failure);
-  expect(await host.config()).toEqual(config('failed', 1));
-  expect(generateText).toHaveBeenCalledTimes(1);
+  await until('fresh match model request after restart', () => generateText.mock.calls.length === 2);
+  expect(await host.config()).toEqual(config('requesting', 1));
   expect(readFileSync(host.checkpoint, 'utf8')).not.toContain(secret);
 });
 
-it.each(['before join', 'mid-match', 'restart', 'route unavailable', 'model remapped'] as const)(
-  'revokes admission before generation and keeps P2 reserved: %s', async change => {
+it.each(['restart', 'restart-model-remapped', 'mid-match-auth-error'] as const)(
+  'revokes admission on match restart or auth error and keeps P2 reserved: %s', async change => {
     let revoked = false;
+    let calls = 0;
     const generateText = vi.fn<OpenCodeTransport['generateText']>(async ({ prompt }, signal) => {
-      if (change === 'restart') {
+      calls++;
+      if (change !== 'mid-match-auth-error') {
         // A real in-flight decision is cancelled by restart. Settle on abort
         // so the new generation has to obtain its own approval.
         await once(signal, 'abort');
         throw Error(secret);
       }
+      if (calls === 1) {
+        const time = Number(prompt.split('Decision time: ').at(-1));
+        return { data: { text: JSON.stringify({ type: 'commands', time, commands: [] }) } };
+      }
       revoked = true;
-      const time = Number(prompt.split('Decision time: ').at(-1));
-      return { data: { text: JSON.stringify({ type: 'commands', time, commands: [] }) } };
+      throw { _tag: 'ProviderRequestError', reason: 'authentication' };
     });
     const client = OpenCodeClient.withTransport({
       async listModels() {
-        const providerID = revoked && change === 'model remapped' ? 'anthropic' : 'openai';
+        const providerID = revoked && change === 'restart-model-remapped' ? 'anthropic' : 'openai';
         return { data: [{ providerID, id: 'test', enabled: true, type: 'chat' }] };
       },
       generateText,
@@ -154,26 +159,24 @@ it.each(['before join', 'mid-match', 'restart', 'route unavailable', 'model rema
     const host = await launch({ ...direct, MATCH_LIVE_LIMIT: '4' }, async () => ({
       client,
       async route(providerID) {
-        if (revoked && change === 'route unavailable') throw Error(secret);
         const connections = [{ type: 'credential', method: 'oauth', label: 'Pro personal' }];
         if (revoked) connections.push({ type: 'credential', method: 'key', label: `Pro ${secret}` });
         return { providerID, integrationID: providerID, disabled: false, integrations: [{ id: providerID, connections }] };
       },
     }));
-    revoked = change === 'before join';
     const p1 = await host.connect(1);
     await p1.request(join, 'snapshot');
-    if (change === 'restart') {
+    if (change !== 'mid-match-auth-error') {
       await until('first authorized generation', () => generateText.mock.calls.length === 1);
       revoked = true;
       await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
     }
     const failure = await p1.wait('error');
-    const reason = change === 'route unavailable' ? 'verification-unavailable' : 'route-refused';
+    const reason = 'route-refused';
     expect(failure).toEqual({ type: 'error', reason: `Live player 2: ${reason}` });
-    const used = change === 'before join' ? 0 : 1;
+    const expectedUsed = change === 'mid-match-auth-error' ? 2 : 1;
     expect((await host.config()).liveSeat).toEqual({
-      providerID: 'openai', modelID: 'test', strategy: 'direct', phase: 'failed', requestsUsed: used, requestLimit: 4,
+      providerID: 'openai', modelID: 'test', strategy: 'direct', phase: 'failed', requestsUsed: expectedUsed, requestLimit: 4,
       reviewsAccepted: 0, reviewsRejected: 0, reason,
     });
     const p2 = await host.connect(2);
@@ -183,10 +186,51 @@ it.each(['before join', 'mid-match', 'restart', 'route unavailable', 'model rema
     // Cross a built-in AI decision boundary with no commands or retries.
     await p1.wait('tick', tick => tick.tick > state.state.tick + 10);
     expect(p1.history.filter(p => p.type === 'tick' && p.commands.length)).toEqual([]);
-    expect(generateText).toHaveBeenCalledTimes(used);
+    expect(generateText).toHaveBeenCalledTimes(expectedUsed);
   });
 
-it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with pinned, revalidated reviews: %s', async mode => {
+it('recovers cleanly after a transient route outage on restart without sending unauthorized requests', async () => {
+  let unavailable = false;
+  let routeErrors = 0;
+  const generateText = vi.fn<OpenCodeTransport['generateText']>(async ({ prompt }, signal) => {
+    if (generateText.mock.calls.length === 1) {
+      await once(signal, 'abort');
+      throw Error(secret);
+    }
+    const time = Number(prompt.split('Decision time: ').at(-1));
+    return { data: { text: JSON.stringify({ type: 'commands', time, commands: [] }) } };
+  });
+  const client = OpenCodeClient.withTransport({
+    async listModels() { return { data: [{ providerID: 'openai', id: 'test', enabled: true, type: 'chat' }] }; },
+    generateText,
+  });
+  const host = await launch({ ...direct, MATCH_LIVE_LIMIT: '8' }, async () => ({
+    client,
+    async route(providerID) {
+      if (unavailable) { routeErrors++; throw Error(secret); }
+      return {
+        providerID,
+        integrationID: providerID,
+        disabled: false,
+        integrations: [{ id: providerID, connections: [{ type: 'credential', method: 'oauth', label: 'Pro personal' }] }],
+      };
+    },
+  }));
+  const p1 = await host.connect(1);
+  await p1.request(join, 'snapshot');
+  await until('first authorized generation', () => generateText.mock.calls.length === 1);
+  unavailable = true;
+  await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
+  await until('transient outage blocked send without fatal kill', () => routeErrors >= 3);
+  expect(generateText).toHaveBeenCalledTimes(1);
+  expect((await host.config()).liveSeat.phase).not.toBe('failed');
+  // Once the OpenCode service recovers, the seat resumes cleanly on its next decision.
+  unavailable = false;
+  await until('recovered generation after transient outage', () => generateText.mock.calls.length === 2);
+  expect((await host.config()).liveSeat.phase).not.toBe('failed');
+});
+
+it.each(['restart-reset', 'restart-revoked', 'malformed'] as const)('defaults to Grove with startup/restart OAuth verification and zero mid-match polling: %s', async mode => {
   let revoked = false;
   let checks = 0;
   let reply!: (response: unknown) => void;
@@ -204,48 +248,58 @@ it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with 
       return { providerID, integrationID: providerID, disabled: false, integrations: [{ id: providerID, connections }] };
     },
   }));
-  revoked = mode === 'before join';
+  const startupChecks = checks;
+  expect(startupChecks).toBeGreaterThanOrEqual(1);
   const p1 = await host.connect(1);
   const snapshot = await p1.request(join, 'snapshot');
   expect(playerFor(snapshot.state, 2).civilization).toBe('britons');
-  if (!revoked) {
-    await until('Grove strategic review', () => generateText.mock.calls.length === 1);
-    const [{ prompt, model }] = generateText.mock.calls[0];
-    expect(model).toEqual({ id: 'test', providerID: 'openai', variant: 'high' });
-    expect(prompt).toContain('choose the eight controls');
-    expect(prompt).toContain('Previous order: null');
-    await p1.request({ type: 'settings', speed: 5 }, 'settings');
-    await p1.wait('tick', packet => packet.commands.some(command => command.player === 2));
-    // A second routine runs while the review is still pending, without
-    // claiming a second request or blocking on a background drain.
-    await until('next policy routine', () => checks >= 3);
-    expect((await host.config()).liveSeat.requestsUsed).toBe(1);
-    revoked = mode === 'revoked';
-    reply({ data: { text: mode === 'malformed' ? secret : JSON.stringify(OPENING) } });
-    if (mode === 'cap') {
-      await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
-    }
-  }
-  const reason = mode === 'cap' ? 'request-cap' : mode === 'malformed' ? 'reply-invalid' : 'route-refused';
-  const used = mode === 'before join' ? 0 : 1;
+  await until('Grove strategic review', () => generateText.mock.calls.length === 1);
+  const [{ prompt, model }] = generateText.mock.calls[0];
+  expect(model).toEqual({ id: 'test', providerID: 'openai', variant: 'high' });
+  expect(prompt).toContain('choose the eight controls');
+  expect(prompt).toContain('Previous order: null');
+  await p1.request({ type: 'settings', speed: 5 }, 'settings');
+  const firstTick = await p1.wait('tick', packet => packet.commands.some(command => command.player === 2));
+  // Local Grove policy routines keep running across multiple 3-second boundaries
+  // without polling OpenCode OAuth route checks or claiming a second LLM request.
+  await p1.wait('tick', packet => packet.tick >= firstTick.tick + 120);
+  expect(checks).toBe(startupChecks);
+  expect((await host.config()).liveSeat.requestsUsed).toBe(1);
+  reply({ data: { text: mode === 'malformed' ? secret : JSON.stringify(OPENING) } });
+
   if (mode === 'malformed') {
     await until('invalid review counted without error banner', async () => (await host.config()).liveSeat.reviewsRejected === 1);
-    const check = checks;
-    await until('routine survives invalid review', () => checks >= check + 2);
+    const tickNow = (await p1.wait('tick')).tick;
+    await p1.wait('tick', packet => packet.tick >= tickNow + 80);
     const seat = (await host.config()).liveSeat;
     expect(seat.phase).not.toBe('failed');
     expect(seat).toEqual({ providerID: 'openai', modelID: 'test', strategy: 'grove', phase: seat.phase,
-      requestsUsed: 1, requestLimit: 1, reviewsAccepted: 0, reviewsRejected: 1, reason });
+      requestsUsed: 1, requestLimit: 1, reviewsAccepted: 0, reviewsRejected: 1, reason: 'reply-invalid' });
     expect(p1.history.some(p => p.type === 'error' && p.reason.includes('reply-invalid'))).toBe(false);
+    expect(checks).toBe(startupChecks);
     expect(generateText).toHaveBeenCalledOnce();
     return;
   }
-  expect(await p1.wait('error')).toEqual({ type: 'error', reason: `Live player 2: ${reason}` });
+
+  await until('first review accepted', async () => (await host.config()).liveSeat.reviewsAccepted === 1);
+  if (mode === 'restart-reset') {
+    // Match restart resets per-match budget and triggers one fresh startup-style re-verify before sending.
+    await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
+    await until('fresh match review after restart', () => generateText.mock.calls.length === 2);
+    expect(checks).toBeGreaterThan(startupChecks);
+    expect((await host.config()).liveSeat.requestsUsed).toBe(1);
+    return;
+  }
+
+  // mode === 'restart-revoked': revoking OAuth before match restart fails closed on the new match.
+  revoked = true;
+  await p1.request({ type: 'restart', map: 'arabia', seed: 374 }, 'snapshot');
+  expect(await p1.wait('error')).toEqual({ type: 'error', reason: 'Live player 2: route-refused' });
   expect((await host.config()).liveSeat).toEqual({
-    providerID: 'openai', modelID: 'test', strategy: 'grove', phase: 'failed', requestsUsed: used, requestLimit: 1,
-    reviewsAccepted: used, reviewsRejected: 0, reason,
+    providerID: 'openai', modelID: 'test', strategy: 'grove', phase: 'failed', requestsUsed: 1, requestLimit: 1,
+    reviewsAccepted: 1, reviewsRejected: 0, reason: 'route-refused',
   });
-  expect(generateText).toHaveBeenCalledTimes(used);
+  expect(generateText).toHaveBeenCalledTimes(1);
   const after = await p1.request({ type: 'resync' }, 'snapshot');
   await p1.wait('tick', packet => packet.settings.generation === after.settings.generation && packet.tick > after.state.tick + 10);
   expect(p1.history.filter(p => p.type === 'tick' && p.settings.generation === after.settings.generation && p.tick > after.state.tick && p.commands.length)).toEqual([]);
