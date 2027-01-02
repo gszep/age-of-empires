@@ -291,7 +291,7 @@ const MEM_TREE_LSA0_AFF = composeAffine(
 );
 const MEM_TREE_LSA0_P = MEM_TREE_LSA0_AFF.pPow;
 const MEM_TREE_LSA0_LUT = MEM_TREE_LSA0_AFF.lut;
-let memCurTick = -1;
+let memCurTick = Number.NaN;
 let memCurTickP = 0;
 const memCurTickLut = new Int32Array(256);
 
@@ -319,7 +319,6 @@ function ensureMemCurTickAffine(tick: number): void {
   memCurTick = tick;
 }
 
-const NATIVE_PROTO_GETTER = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')?.get;
 const OBJ_PROTO = Object.prototype;
 
 // Dynamic promoted affine caches for repeated JSON keys (`"key":`) & string values (`"val"`).
@@ -339,10 +338,6 @@ function isObjectPrototypeClean(): boolean {
   const proto = Object.prototype as Record<string, unknown>;
   for (let i = 0; i < PROTECTED_PROTO_KEYS.length; i++) {
     if (proto[PROTECTED_PROTO_KEYS[i]] !== undefined) return false;
-  }
-  if (NATIVE_PROTO_GETTER === undefined
-    || Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')?.get !== NATIVE_PROTO_GETTER) {
-    return false;
   }
   return true;
 }
@@ -1679,9 +1674,9 @@ function hashEntitiesSliceSorted(
         if (typeof id === 'number' && (id | 0) === id && id >= 0
           && pos !== null && typeof pos === 'object'
           && ord !== null && typeof ord === 'object' && ord.kind === 'idle'
-          && (e as unknown as { __proto__?: unknown }).__proto__ === objProto
-          && (pos as unknown as { __proto__?: unknown }).__proto__ === objProto
-          && (ord as unknown as { __proto__?: unknown }).__proto__ === objProto
+          && Object.getPrototypeOf(e) === objProto
+          && Object.getPrototypeOf(pos) === objProto
+          && Object.getPrototypeOf(ord) === objProto
           && (e as { toJSON?: unknown }).toJSON === undefined
           && (pos as { toJSON?: unknown }).toJSON === undefined
           && (ord as { toJSON?: unknown }).toJSON === undefined) {
@@ -1843,7 +1838,7 @@ function hashNonTreeMemorySorted(
         && typeof hp === 'number' && typeof maxHp === 'number'
         && typeof lsa === 'number' && typeof amount === 'number'
         && typeof resource === 'string' && typeof node === 'string'
-        && (rec as { __proto__?: unknown }).__proto__ === OBJ_PROTO
+        && Object.getPrototypeOf(rec) === OBJ_PROTO
         && rec.toJSON === undefined
         && checkMemGaiaKeysRawOrder(rec)) {
         const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
@@ -1861,7 +1856,7 @@ function hashNonTreeMemorySorted(
       if (typeof id === 'number' && (id | 0) === id && id >= 0
         && typeof owner === 'number' && typeof x === 'number' && typeof y === 'number'
         && typeof hp === 'number' && typeof maxHp === 'number' && typeof lsa === 'number'
-        && (rec as { __proto__?: unknown }).__proto__ === OBJ_PROTO
+        && Object.getPrototypeOf(rec) === OBJ_PROTO
         && rec.toJSON === undefined) {
         const amount = rec.amount;
         if (amount === undefined) {
@@ -2005,7 +2000,7 @@ function hashMemorySliceSorted(
         const lsa = rec.lastSeenAt;
         if (typeof id === 'number' && (id | 0) === id && id >= 0
           && typeof x === 'number' && typeof y === 'number' && typeof lsa === 'number'
-          && (rec as { __proto__?: unknown }).__proto__ === objProto && rec.toJSON === undefined
+          && Object.getPrototypeOf(rec) === objProto && rec.toJSON === undefined
           && checkMemGaiaKeysRawOrder(rec)) {
           h = Math.imul(h ^ 34, FNV_PRIME);
           if (idNum === id) {
@@ -2015,7 +2010,7 @@ function hashMemorySliceSorted(
             h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
             h = hashPosInt(h, id);
           }
-          if (lsa === memCurTick) {
+          if (lsa > 0 && lsa === memCurTick) {
             h = (Math.imul(h & ~255, memCurTickP) + memCurTickLut[h & 255]) | 0;
           } else if (lsa === 0) {
             h = (Math.imul(h & ~255, MEM_TREE_LSA0_P) + MEM_TREE_LSA0_LUT[h & 255]) | 0;

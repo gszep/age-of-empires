@@ -39,6 +39,52 @@ describe('transport-stable synchronization checksums', () => {
     expect(synchronizationHash(state)).not.toBe(original);
   });
 
+  it('guards tick-0 lastSeenAt=-1 and spoofed own non-enumerable __proto__ on memory & entity trees (#455)', () => {
+    const state = createGame(456);
+    const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const tree = addNode(state, 'tree', { x: tc1.position.x + 2.5, y: tc1.position.y + 0.5 });
+    updateVisibility(state);
+
+    // 1. `state.tick === 0` with `lastSeenAt === -1` must never collide with uninitialized memCurTick.
+    const mem1 = visibilityFor(state, 1).memory;
+    const realMemTree = mem1[tree.id]!;
+    expect(realMemTree).toBeDefined();
+    realMemTree.lastSeenAt = -1;
+    expect(synchronizationHash(state)).toBe(referenceSyncHash(state));
+    expect(checksumState(state)).toBe(checksumText(canonicalSnapshot(state)));
+    realMemTree.lastSeenAt = 0;
+
+    // 2. Own non-enumerable `__proto__: Object.prototype` on an object inheriting a memory tree must NOT bypass proto check.
+    const spoofedMem = Object.create(realMemTree) as typeof realMemTree;
+    Object.defineProperty(spoofedMem, '__proto__', { value: Object.prototype, enumerable: false, configurable: true });
+    mem1[tree.id] = spoofedMem;
+    expect(synchronizationHash(state)).toBe(referenceSyncHash(state));
+    expect(checksumState(state)).toBe(checksumText(canonicalSnapshot(state)));
+
+    // 3. Own non-enumerable `__proto__` getter must never execute during hashing.
+    let getterCalled = false;
+    const getterMem = Object.create(realMemTree) as typeof realMemTree;
+    Object.defineProperty(getterMem, '__proto__', {
+      get() { getterCalled = true; return Object.prototype; },
+      enumerable: false,
+      configurable: true,
+    });
+    mem1[tree.id] = getterMem;
+    expect(synchronizationHash(state)).toBe(referenceSyncHash(state));
+    expect(getterCalled).toBe(false);
+    mem1[tree.id] = realMemTree;
+
+    // 4. Own non-enumerable `__proto__: Object.prototype` on an object inheriting an entity tree must NOT bypass proto check.
+    const treeIdx = state.entities.indexOf(tree);
+    expect(treeIdx).toBeGreaterThanOrEqual(0);
+    const spoofedTree = Object.create(tree) as Entity;
+    Object.defineProperty(spoofedTree, '__proto__', { value: Object.prototype, enumerable: false, configurable: true });
+    state.entities[treeIdx] = spoofedTree;
+    expect(synchronizationHash(state)).toBe(referenceSyncHash(state));
+    expect(checksumState(state)).toBe(checksumText(canonicalSnapshot(state)));
+    state.entities[treeIdx] = tree;
+  });
+
   it('keeps current-tick/zero memory tree affines and canonical building/farm memory fast paths bit-identical (#455)', () => {
     const state = createGame(455);
     const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;

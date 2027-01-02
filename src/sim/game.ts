@@ -7358,33 +7358,31 @@ function stepGameBody(state: GameState): void {
       }
     }
     if (nonResNeedsSweep && !resNeedsSweep && useTrackedRes) {
-      const dirtyCountBefore = endCache.dirtyResources.length;
-      let blastKillIdx = -1;
+      let blastKills: { idx: number; entity: Entity }[] | undefined;
       for (let i = 0, len = endNonRes.length; i < len; i++) {
         const entity = endNonRes[i];
         if (!entity.dead && entity.hp <= 0) {
           const dBefore = endCache.dirtyResources.length;
           kill(state, entity);
           newlyDead = true;
-          if (endCache.dirtyResources.length > dBefore && blastKillIdx < 0) {
-            blastKillIdx = cacheGetIndexById(endCache, entity.id);
+          if (endCache.dirtyResources.length > dBefore) {
+            const killIdx = cacheGetIndexById(endCache, entity.id);
+            const dirty = endCache.dirtyResources;
+            for (let di = dBefore, dLen = dirty.length; di < dLen; di++) {
+              const r = dirty[di];
+              const rIdx = cacheGetIndexById(endCache, r.id);
+              if (rIdx > killIdx) (blastKills ??= []).push({ idx: rIdx, entity: r });
+            }
           }
         }
         if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) {
           expired = true;
         }
       }
-      if (endCache.dirtyResources.length > dirtyCountBefore) {
-        const dirty = endCache.dirtyResources;
-        const toKill: { idx: number; entity: Entity }[] = [];
-        for (let i = dirtyCountBefore, len = dirty.length; i < len; i++) {
-          const r = dirty[i];
-          const idx = cacheGetIndexById(endCache, r.id);
-          if (idx > blastKillIdx) toKill.push({ idx, entity: r });
-        }
-        if (toKill.length > 1) toKill.sort((a, b) => a.idx - b.idx);
-        for (let i = 0; i < toKill.length; i++) {
-          const entity = toKill[i].entity;
+      if (blastKills !== undefined) {
+        if (blastKills.length > 1) blastKills.sort((a, b) => a.idx - b.idx);
+        for (let i = 0; i < blastKills.length; i++) {
+          const entity = blastKills[i].entity;
           if (!entity.dead && (entity.hp <= 0 || (entity.amount ?? 0) <= 0)) {
             kill(state, entity);
             newlyDead = true;
