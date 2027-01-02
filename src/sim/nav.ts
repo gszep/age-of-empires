@@ -1854,6 +1854,20 @@ function steerUnits(state: GameState, units: Entity[], grid: UnitGrid, starts: S
       if (pairMode === 'obs') {
         const mover = solo!;
         const obs = mover === a ? b : a;
+        // If a plain move-ordered unit started this tick already adjacent to an
+        // idle stationary neighbour and its ordered step strictly increases
+        // separation (perpendicular or moving away), let it depart cleanly
+        // along its ordered heading without a sideways deflection kick.
+        if (mover.unit.order.kind === 'move' && !obs.taskWorking && !obs.working) {
+          const toObsX = obs.unit.position.x - mover.from.x;
+          const toObsY = obs.unit.position.y - mover.from.y;
+          const fromDistSq = toObsX * toObsX + toObsY * toObsY;
+          const departFloor = contact * 0.85;
+          if (fromDistSq >= departFloor * departFloor && fromDistSq < contact * contact
+            && squared > fromDistSq && toObsX * mover.dx + toObsY * mover.dy <= 0) {
+            continue;
+          }
+        }
         const sign = mover === a ? -1 : 1;
         const scale = gap / normal;
         mover.obsX += sign * nx * scale;
