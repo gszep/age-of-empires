@@ -15,7 +15,7 @@ import { observe } from './observe';
 import { buildingRulesFor, playerAttributeFor, unitRulesFor, withRulesCache } from './rules';
 import { calculateAllScores, calculateScore } from './score';
 import type { Entity, GameState, PlayerId, Point } from './types';
-import { isEntityVisible, lineOfSightOf, updateVisibility, type RememberedEntity } from './visibility';
+import { getSpatialEntities, isEntityVisible, lineOfSightOf, updateVisibility, type RememberedEntity } from './visibility';
 import { playerFor } from './army-teams';
 
 /** Reference `nearestFreeTile` matching the pre-optimization O(R^2) box ring scan. */
@@ -609,5 +609,81 @@ describe('nav bit-identical parity and performance', () => {
         expect(checksumState(state)).toBe(checksumState(coldPost));
       }
     }
+  });
+
+  it('migrates SpatialEntityIndex and NavGrid cleanly when tail resources expire in reverse order (rc-1, rc-2, rc-3) (#460)', () => {
+    const state = createGame(461, FALLBACK_RULES, undefined, 'black-forest');
+    state.solidResourceVersion = 2;
+    const land = terrainLayer(state, LAND_RESTRICTION, 1);
+
+    // Warm steady-step caches across ticks 1..3.
+    for (let i = 0; i < 3; i++) stepGame(state);
+
+    const initialSpatial = getSpatialEntities(state);
+    const rc = initialSpatial.resCount;
+    expect(rc).toBeGreaterThan(512);
+    const tailTrees = [
+      initialSpatial.resRefs[rc - 1]!,
+      initialSpatial.resRefs[rc - 2]!,
+      initialSpatial.resRefs[rc - 3]!,
+    ];
+
+    // Expire the last 3 indexed Gaia resources one per tick in reverse order
+    // (rc-1, then rc-2, then rc-3) so the fast path sees a tombstoned tail (-1).
+    for (const tree of tailTrees) {
+      tree.amount = 0;
+      tree.hp = 0;
+      tree.dead = true;
+      tree.decayTicks = 1;
+      invalidateSolidPiles(state, tree);
+      stepGame(state);
+      expect(state.entities.find(e => e.id === tree.id)).toBeUndefined();
+
+      // Compare live migrated caches against a completely cold JSON reload.
+      const cold = JSON.parse(JSON.stringify({ ...state, rules: undefined })) as GameState;
+      cold.rules = state.rules;
+      expect(checksumState(state)).toBe(checksumState(cold));
+
+      const liveSpatial = getSpatialEntities(state);
+      expect(liveSpatial).toBe(initialSpatial);
+      const coldSpatial = getSpatialEntities(cold);
+      // Every non-tombstoned resIndices entry must point to its exact Gaia resource.
+      let liveCount = 0;
+      for (let k = 0; k < liveSpatial.resCount; k++) {
+        const idx = liveSpatial.resIndices[k];
+        if (idx === -1) continue;
+        liveCount++;
+        const e = state.entities[idx];
+        expect(e).toBe(liveSpatial.resRefs[k]);
+        expect(e.owner).toBe(0);
+        expect(e.kind).toBe('resource');
+      }
+      expect(liveCount).toBe(coldSpatial.resCount);
+
+      // Every tile bucket in liveSpatial.tileHead must match coldSpatial's entity IDs.
+      const expiredTile = Math.floor(tree.position.y) * state.width + Math.floor(tree.position.x);
+      const idsAt = (sp: typeof liveSpatial, tile: number): number[] => {
+        const ids: number[] = [];
+        for (let k = sp.tileHead[tile]; k !== -1; k = sp.resNext[k]) {
+          ids.push(sp.resRefs[k]!.id);
+        }
+        return ids.sort((a, b) => a - b);
+      };
+      expect(idsAt(liveSpatial, expiredTile)).toEqual(idsAt(coldSpatial, expiredTile));
+      expect(idsAt(liveSpatial, expiredTile)).not.toContain(tree.id);
+
+      // NavGrid parity after tail-resource compaction.
+      expect(sharedEntityGrid(state, 1, land, false).blocked).toEqual(entityGrid(cold, -1, 1, land, false).blocked);
+      expect(sharedEntityGrid(state, 1, land, false).solidOnly).toEqual(entityGrid(cold, -1, 1, land, false).solidOnly);
+    }
+
+    // Step 10 more ticks and confirm ongoing checksum parity vs cold reload.
+    const coldAfter = JSON.parse(JSON.stringify({ ...state, rules: undefined })) as GameState;
+    coldAfter.rules = state.rules;
+    for (let i = 0; i < 10; i++) {
+      stepGame(state);
+      stepGame(coldAfter);
+    }
+    expect(checksumState(state)).toBe(checksumState(coldAfter));
   });
 });

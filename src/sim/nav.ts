@@ -881,7 +881,12 @@ export function migrateNavCachesOnCompaction(
 
   const rg = resourceGridCache.get(prevEntities);
   if (rg !== undefined && rg.entitiesLen === prevEntities.length) {
-    if (!resourceRemoved && (rg.resCount === 0 || rg.resIndices[rg.resCount - 1] < firstRemovedIdx)) {
+    let lastResIdx = -1;
+    const rgResIndices = rg.resIndices;
+    for (let k = rg.resCount - 1; k >= 0; k--) {
+      if (rgResIndices[k] !== -1) { lastResIdx = rgResIndices[k]; break; }
+    }
+    if (!resourceRemoved && lastResIdx < firstRemovedIdx) {
       let hasResTail = false;
       for (let i = firstRemovedIdx; i < nextLen; i++) {
         if (nextEntities[i].kind === 'resource') { hasResTail = true; break; }

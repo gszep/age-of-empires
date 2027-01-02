@@ -367,9 +367,18 @@ export function migrateSpatialEntityIndex(
   const nonResRefs = cached.nonResRefs;
   const nextLen = nextEntities.length;
 
-  // Fast path: all removed entities sit strictly after every indexed Gaia resource
-  // (unit garrisoning, unit/building corpse expiry).
-  if (rc === 0 || resIndices[rc - 1] < firstRemovedIdx) {
+  // Fast path: no removed Gaia resource and every remaining indexed Gaia resource
+  // sits strictly before `firstRemovedIdx` (unit garrisoning, corpse expiry).
+  let hasRemovedGaiaRes = false;
+  for (let i = 0; i < remCount; i++) {
+    const rem = removedEntities[i];
+    if (rem.owner === 0 && rem.kind === 'resource') { hasRemovedGaiaRes = true; break; }
+  }
+  let lastResIdx = -1;
+  for (let k = rc - 1; k >= 0; k--) {
+    if (resIndices[k] !== -1) { lastResIdx = resIndices[k]; break; }
+  }
+  if (!hasRemovedGaiaRes && lastResIdx < firstRemovedIdx) {
     for (let i = firstRemovedIdx; i < nextLen; i++) {
       const e = nextEntities[i];
       if (e.owner === 0 && e.kind === 'resource') return;

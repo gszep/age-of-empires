@@ -5536,6 +5536,7 @@ function applyDamage(
     const attacker = foundAttacker && !foundAttacker.dead ? foundAttacker : undefined;
     if (attacker && !sameSide(state, attacker.owner, target.owner)) {
       target.order = { kind: 'attack', targetId: attackerId };
+      invalidateAttackByTarget();
       target.activity = 'moving';
     }
   }
