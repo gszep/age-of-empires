@@ -297,8 +297,9 @@ describe('selection panel formatting and AoE2:DE layout (#415, #416)', () => {
     // widget geometry the panel places everything else by.
     const clip = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'Clipped')!;
     const progress = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'Progress')!;
+    const owner = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'ObjectOwnerNameCulture')!;
     const status = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'StatusLabel')!;
-    const below = detailBoxBelowProgress(clip, progress)!;
+    const below = detailBoxBelowProgress(clip, progress, owner)!;
     expect(html).toContain(
       `style="left:calc(${below.left}px * var(--ui-scale));top:calc(${below.top}px * var(--ui-scale));`
       + `width:calc(${below.width}px * var(--ui-scale));height:calc(${below.height}px * var(--ui-scale));"`
@@ -309,9 +310,12 @@ describe('selection panel formatting and AoE2:DE layout (#415, #416)', () => {
     // so 'Creating 63% / Trade Cart' and the rates line can never share one.
     expect(below.top).toBeGreaterThanOrEqual(status.top + status.height);
     expect(below.top).toBeGreaterThanOrEqual(progress.top + progress.height + 4 + 70);
-    // It spans to the Clipped right edge, wide enough that the long line fits
-    // where the 400 px stance box overflowed leftward into the status column.
-    expect(below.left + below.width).toBe(clip.left + clip.width);
+    // It ends at the owner label's right margin — inside the parchment, never
+    // at the Clipped edge, which runs on across the dark bezel (#437 QA) —
+    // and is still wide enough that the long line fits where the 400 px
+    // stance box overflowed leftward into the status column.
+    expect(below.left + below.width).toBe(owner.left + owner.width);
+    expect(below.left + below.width).toBeLessThan(clip.left + clip.width);
     expect(below.width).toBeGreaterThan(
       widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'ObjectOwnerStance')!.width,
     );
@@ -339,10 +343,14 @@ describe('selection panel formatting and AoE2:DE layout (#415, #416)', () => {
     expect(html).not.toContain('progress-label');
   });
 
-  it('insets the placed ObjectHealth number from the parchment left stone border (#437)', () => {
+  it('keeps the placed ObjectHealth number inside the parchment, clear of the stat column (#437)', () => {
     const css = readFileSync('src/view/style.css', 'utf8');
     const rule = css.match(/#selection-panel\.placed\s+\.object-hp\s*\{([^}]*)\}/);
     expect(rule).not.toBeNull();
-    expect(rule![1]).toContain('padding-left: calc(8px * var(--ui-scale))');
+    // A 4 px inset keeps the number under the HP bar; 28 px (not 32) keeps a
+    // 4-digit '4800/4800' clear of the stat rows that stack at x=200, even
+    // in the wider serif fallback of a failed font load (#437 QA).
+    expect(rule![1]).toContain('padding-left: calc(4px * var(--ui-scale))');
+    expect(rule![1]).toContain('font-size: calc(28px * var(--text-scale))');
   });
 });

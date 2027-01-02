@@ -515,14 +515,24 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   text-shadow: 0.08em 0 0 #000, -0.08em 0 0 #000, 0 0.08em 0 #000, 0 -0.08em 0 #000,
     0.06em 0.06em 0 #000, -0.06em -0.06em 0 #000, 0.06em -0.06em 0 #000, -0.06em 0.06em 0 #000;
 }
-/* Status details are right-aligned in their box; with a live progress the
-   line takes its own below-progress row (hud.ts `detailBoxBelowProgress`)
-   and keeps this alignment — the class is that row's hook (#437). */
+/* Status details are right-aligned in their box, as the reference draws the
+   stance row (`ObjectOwnerStance` is CentreRight-anchored). The below-progress
+   row is ours (#437): it starts at the Progress bar's left edge, so it
+   left-aligns there — right-aligned, its tail ran off the parchment's right
+   margin onto the dark bezel and `169/91` became unreadable (#437 1280x720
+   QA). The class is that row's hook; the box itself is bounded at the owner
+   line's right margin by hud.ts `detailBoxBelowProgress`. */
 #selection-panel.placed .object-detail { justify-content: flex-end; text-align: right; }
-/* ObjectHealth's box starts 65 reference px in, flush with the parchment's
-   left stone border; this inset keeps '1800/1800' clear of the carved
-   edge (#437). */
-#selection-panel.placed .object-hp { padding-left: calc(8px * var(--ui-scale)); }
+#selection-panel.placed .object-detail.below-progress { justify-content: flex-start; text-align: left; }
+/* ObjectHealth's box starts 65 reference px in — the carved left border in
+   the panel art ends at x≈33, so the number already clears it by ~32 px and
+   needs no inset of its own. What an inset costs is room on the right: the
+   stat rows stack down from ObjectStats' x=200, and a 4-digit `4800/4800`
+   at the old 32 px/8 px size — even in the wider serif fallback that serves
+   when the imported faces fail to load — reached that far. 28 px with a 4 px
+   inset keeps the number under the HP bar (x=72) and ≥12 reference px clear
+   of the 4th stat row's icon at every UI scale (#437 QA). */
+#selection-panel.placed .object-hp { padding-left: calc(4px * var(--ui-scale)); font-size: calc(28px * var(--text-scale)); }
 .portrait {
   position: relative;
   width: calc(120px * var(--ui-scale)); height: calc(120px * var(--ui-scale));

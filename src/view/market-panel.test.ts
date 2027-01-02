@@ -401,15 +401,19 @@ describe('AoE2:DE Market Buy/Sell panel, live dynamic prices, Guilds fee, and Sh
     // The exact line the playtest showed colliding with 'Creating 63%' now has
     // its own below-progress row.
     expect(html).toContain(`<div class="object-detail below-progress">${rates}</div>`);
-    // Placed below the Progress bar and the first queue row, reaching the
-    // Clipped right edge, so it never enters StatusLabel's band.
+    // Placed below the Progress bar and the first queue row, ending at the
+    // owner label's right margin — inside the parchment, never at the Clipped
+    // edge, which runs on across the dark bezel (#437 QA).
     const clip = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'Clipped')!;
     const progress = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'Progress')!;
+    const owner = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'ObjectOwnerNameCulture')!;
     const status = widgetBox(ui.layouts.commandpanel, 'BackgroundRight', 'StatusLabel')!;
-    const below = detailBoxBelowProgress(clip, progress)!;
+    const below = detailBoxBelowProgress(clip, progress, owner)!;
     expect(below.top).toBeGreaterThanOrEqual(status.top + status.height);
     expect(below.top).toBeGreaterThanOrEqual(progress.top + progress.height + 4 + 70);
-    expect(below.left + below.width).toBe(clip.left + clip.width);
+    expect(below.left + below.width).toBe(owner.left + owner.width);
+    expect(below.left + below.width).toBeLessThan(clip.left + clip.width);
+    expect(html).toContain('width:calc(780px * var(--ui-scale))');
     expect(html).toContain('top:calc(301px * var(--ui-scale))');
     expect(html).toContain('Creating 63%<br>Trade Cart');
     expect(html).not.toContain('left:calc(790px');

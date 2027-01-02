@@ -430,18 +430,30 @@ function placedBoxStyle(box: WidgetBox): string {
  * `Researching %` text also occupies — a long right-aligned line there (the
  * Market's live `Buy/Sell: ...` rates) runs straight across it. With a live
  * progress the line takes the row below the Progress bar and the first
- * queue row instead, spanning to the Clipped right edge so even the
- * longest detail fits its box. No widget geometry means the caller keeps
- * the reference's stance placement.
+ * queue row instead, left-aligned at the Progress bar's own left edge.
+ *
+ * The row's right edge stops at `ObjectOwnerNameCulture`'s right margin —
+ * where the reference's own owner line ends and the parchment's writing
+ * area ends with it — never at the Clipped edge, which runs on across the
+ * panel art's dark border bezel: a line right-aligned to that edge leaves
+ * the parchment and its tail (`169/91`) becomes unreadable (#437 1280x720
+ * QA). Without owner geometry the Clipped edge stays the only bound the
+ * data gives; degenerate owner boxes fall back to it too. No widget
+ * geometry at all means the caller keeps the reference's stance placement.
  */
 export function detailBoxBelowProgress(
   clip: WidgetBox | undefined, progress: WidgetBox | undefined,
+  owner: WidgetBox | undefined,
 ): WidgetBox | undefined {
   if (!clip || !progress) return undefined;
+  const clipRight = clip.left + clip.width;
+  const ownerRight = owner && owner.left + owner.width > progress.left
+    ? Math.min(owner.left + owner.width, clipRight)
+    : clipRight;
   return {
     left: progress.left,
     top: progress.top + progress.height + 4 + QUEUE_ROW_REFERENCE_PITCH + 2,
-    width: clip.left + clip.width - progress.left,
+    width: ownerRight - progress.left,
     height: 40,
   };
 }
@@ -2044,13 +2056,16 @@ export class Hud {
     // research bar where `StatusLabel` and `Progress` sit. While a progress is
     // showing the status detail takes its own row below the Progress bar
     // (#437): the stance row is the StatusLabel's, and a long right-aligned
-    // line there runs straight across `Creating %` / `Researching %`.
+    // line there runs straight across `Creating %` / `Researching %`. That
+    // row is bounded at the owner line's right margin — the Clipped edge
+    // runs on across the dark bezel (#437 QA).
     const at = (name: string): string => `class="placed-box" style="${this.placedStyle(name)}`;
     const detailWidget = info.ownerLabel ? 'ObjectOwnerStance' : 'ObjectOwnerNameCulture';
     const detailBox = info.details.length && info.progress
       ? detailBoxBelowProgress(
         widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Clipped'),
         widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'Progress'),
+        widgetBox(this.ui?.layouts.commandpanel, 'BackgroundRight', 'ObjectOwnerNameCulture'),
       )
       : undefined;
     const detailAt = detailBox
