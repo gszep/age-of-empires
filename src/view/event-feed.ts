@@ -36,6 +36,28 @@ const AGE_TECH_KEYS: ReadonlySet<string> = new Set([
   'imperial-age',
 ]);
 
+const INTERNAL_AUTO_TECH_KEY = /^(?:automatic(?:[-_\s]|$)|dat-tech-\d+$)/i;
+const INTERNAL_AUTO_TECH_NAME = /^Automatic\b/i;
+
+/**
+ * Filter internal/automatic DAT bonus technologies (such as `automatic-138` /
+ * `Automatic 138` granted by `activateAutomaticTechnologies`) from the
+ * player-facing `Research complete:` toast while preserving real player
+ * technologies (#463).
+ */
+export function isInternalAutomaticTech(
+  techKey: string,
+  techName?: string,
+  hasNamedTechnology = true,
+  isAutomaticBonusNode = false,
+): boolean {
+  const key = techKey.trim();
+  if (!key || INTERNAL_AUTO_TECH_KEY.test(key)) return true;
+  if (techName !== undefined && INTERNAL_AUTO_TECH_NAME.test(techName.trim())) return true;
+  if (!hasNamedTechnology && isAutomaticBonusNode) return true;
+  return false;
+}
+
 function playerLabel(
   player: PlayerId,
   viewer: PlayerId,
@@ -116,11 +138,23 @@ export class MatchEventFeedTracker {
     const own = playerFor(state, viewer);
     if (own) {
       const rules = rulesForPlayer(state, viewer);
+      const bonusNodes = rules.civilizationBonuses?.nodes;
       for (const techKey of own.researched) {
         if (this.knownOwnResearched.has(techKey)) continue;
         this.knownOwnResearched.add(techKey);
         if (AGE_TECH_KEYS.has(techKey)) continue;
-        const techName = rules.technologies[techKey]?.name ?? displayName(techKey);
+        const tech = rules.technologies[techKey];
+        let isAutoNode = false;
+        if (!tech && bonusNodes) {
+          for (const node of Object.values(bonusNodes)) {
+            if (node.key === techKey && node.automatic) { isAutoNode = true; break; }
+          }
+        }
+        // Check key & known name BEFORE displayName(), since internal keys like
+        // `automatic--2` contain consecutive hyphens that crash displayName().
+        if (isInternalAutomaticTech(techKey, tech?.name, tech !== undefined, isAutoNode)) continue;
+        const techName = tech?.name ?? displayName(techKey);
+        if (isInternalAutomaticTech(techKey, techName, tech !== undefined, isAutoNode)) continue;
         push('research', `Research complete: ${techName}`);
       }
     }

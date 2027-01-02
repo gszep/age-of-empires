@@ -190,6 +190,61 @@ export interface LobbyLiveSeatInfo {
 
 export type LobbyLiveSeatsMap = Partial<Record<number, LobbyLiveSeatInfo>>;
 
+export interface LobbyCivChoice {
+  id: string;
+  label: string;
+  deferred: boolean;
+}
+
+const SUPPORTED_LOBBY_CIV_IDS: ReadonlySet<string> = new Set([
+  'britons',
+  'incas',
+  'inca',
+  'open',
+]);
+
+/**
+ * Active supported civilizations in the current build (`Britons`, `Inca`, plus
+ * the `open` open-content fallback). All other loaded DAT civilizations remain
+ * deferred (#463).
+ */
+export function isSupportedLobbyCiv(civId: string): boolean {
+  return SUPPORTED_LOBBY_CIV_IDS.has(civId.trim().toLowerCase());
+}
+
+/** Label deferred civilizations clearly in the Unranked Lobby dropdown (#463). */
+export function formatLobbyCivLabel(choice: { id: string; label: string }): string {
+  if (isSupportedLobbyCiv(choice.id)) return choice.label;
+  if (/\((?:deferred|experimental)\)/i.test(choice.label)) return choice.label;
+  return `${choice.label} (Deferred)`;
+}
+
+/**
+ * Build the ordered civilization options for a lobby seat (#463):
+ * - Supported civilizations (`Britons`, `Inca`) appear first cleanly.
+ * - Deferred civilizations are clearly labeled `(Deferred)`.
+ * - Server-authorized Live LLM seats are restricted exclusively to supported
+ *   civilizations so players cannot assign an unsupported civ to a live LLM.
+ */
+export function lobbyCivChoicesForSeat(
+  choices: readonly { id: string; label: string }[],
+  isLiveLlmSeat: boolean,
+): LobbyCivChoice[] {
+  const supported: LobbyCivChoice[] = [];
+  const deferred: LobbyCivChoice[] = [];
+  for (const choice of choices) {
+    if (isSupportedLobbyCiv(choice.id)) {
+      supported.push({ id: choice.id, label: choice.label, deferred: false });
+    } else {
+      deferred.push({ id: choice.id, label: formatLobbyCivLabel(choice), deferred: true });
+    }
+  }
+  if (isLiveLlmSeat) {
+    return supported.length > 0 ? supported : deferred;
+  }
+  return [...supported, ...deferred];
+}
+
 export interface LobbyAiControllerBadge {
   kind: 'builtin' | 'llm';
   label: string;
@@ -319,6 +374,8 @@ export interface LobbyLaunchInput {
   populationLimit?: number;
   difficulty: CampaignDifficulty;
   selectedScenario?: PlayableCampaignEntry;
+  /** Optional server-authorized Live LLM seat map to fail-closed unsupported civs (#463). */
+  liveSeats?: LobbyLiveSeatsMap;
 }
 
 export type LobbyLaunchPlan =
@@ -357,6 +414,16 @@ export function buildLobbyLaunchPlan(input: LobbyLaunchInput): LobbyLaunchPlan {
   const team2 = active.filter(s => s.team === 2);
   if (team1.length === 0 || team2.length === 0) {
     return { ok: false, error: 'At least one active player is required on both Team 1 and Team 2.' };
+  }
+  if (input.liveSeats) {
+    for (const seat of active) {
+      if (input.liveSeats[seat.id]?.modelID?.trim() && !isSupportedLobbyCiv(seat.civ)) {
+        return {
+          ok: false,
+          error: `Seat ${seat.id} is a Live LLM seat and only supports Britons or Inca (got ${seat.civ}).`,
+        };
+      }
+    }
   }
 
   const scenario = input.selectedScenario && input.selectedScenario.account.map === input.map
@@ -989,6 +1056,7 @@ export class SetupScreen {
       populationLimit,
       difficulty,
       selectedScenario: this.selectedScenario,
+      liveSeats: this.liveSeats,
     });
     if (!plan.ok) this.showValidationError(plan.error);
     else this.clearValidationError();
@@ -1121,14 +1189,22 @@ export class SetupScreen {
       }
 
       // Col 4: Civilization dropdown
+      const isLiveLlmSeat = Boolean(this.liveSeats[seat.id]?.modelID?.trim());
+      const seatChoices = lobbyCivChoicesForSeat(choices, isLiveLlmSeat);
       const civSelect = document.createElement('select');
       civSelect.id = `civilization-${seat.id}`;
       civSelect.className = 'lobby-select lobby-civ-select';
       civSelect.setAttribute('aria-label', `Seat ${seat.id} civilization`);
-      for (const choice of choices) {
-        civSelect.append(new Option(choice.label, choice.id));
+      if (isLiveLlmSeat) {
+        civSelect.dataset.liveRestricted = 'true';
+        civSelect.title = 'Live LLM seats support Britons and Inca.';
       }
-      civSelect.value = choices.some(c => c.id === seat.civ) ? seat.civ : choices[0].id;
+      for (const choice of seatChoices) {
+        const opt = new Option(choice.label, choice.id);
+        if (choice.deferred) opt.dataset.deferred = 'true';
+        civSelect.append(opt);
+      }
+      civSelect.value = seatChoices.some(c => c.id === seat.civ) ? seat.civ : seatChoices[0].id;
       seat.civ = civSelect.value;
       civSelect.disabled = !this.setupEnabled || !seat.active;
       civSelect.addEventListener('change', () => {

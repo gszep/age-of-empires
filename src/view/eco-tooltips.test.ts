@@ -115,7 +115,46 @@ describe('AoE2:DE topbar resource-slot eco-breakdown hover tooltips', () => {
     const p1Tips = resourceSlotTooltips(state, 1);
     expect(p1Tips.gold).not.toContain('Relic');
     expect(p1Tips.gold).not.toContain('trade cart');
+    expect(p1Tips.gold).not.toContain('trade cog');
     expect(p1Tips.gold).not.toContain('carrying');
     expect(p1Tips.gold).toContain('0 miners');
+  });
+
+  it('includes owned Trade Cogs alongside miners, Trade Carts, and Relics in the Gold tooltip while excluding enemy/dead cogs (#463)', () => {
+    const state = createGame(463, FALLBACK_RULES);
+    playerFor(state, 1).gold = 250;
+    state.entities.push(
+      {
+        id: 9601, kind: 'trade-cart', owner: 1,
+        position: { x: 24, y: 10 }, hp: 70, maxHp: 70, radius: 0.4,
+        carrying: { kind: 'gold', amount: 22 },
+        activity: 'carrying', order: { kind: 'trade', targetId: 900 },
+      },
+      {
+        id: 9602, kind: 'trade-cog', owner: 1,
+        position: { x: 26, y: 10 }, hp: 80, maxHp: 80, radius: 0.5,
+        carrying: { kind: 'gold', amount: 18 },
+        activity: 'carrying', order: { kind: 'trade', targetId: 901 },
+      },
+      {
+        id: 9603, kind: 'trade-cog', owner: 1,
+        position: { x: 27, y: 10 }, hp: 80, maxHp: 80, radius: 0.5,
+        activity: 'moving', order: { kind: 'trade', targetId: 901 },
+      },
+      {
+        id: 9604, kind: 'trade-cog', owner: 1, dead: true,
+        position: { x: 28, y: 10 }, hp: 0, maxHp: 80, radius: 0.5,
+        activity: 'idle', order: { kind: 'idle' },
+      },
+      {
+        id: 9605, kind: 'trade-cog', owner: 2,
+        position: { x: 72, y: 70 }, hp: 80, maxHp: 80, radius: 0.5,
+        carrying: { kind: 'gold', amount: 99 },
+        activity: 'carrying', order: { kind: 'trade', targetId: 902 },
+      },
+    );
+
+    const tips = resourceSlotTooltips(state, 1);
+    expect(tips.gold).toBe('Gold: 250 — 0 miners (carrying 40) · 1 trade cart · 2 trade cogs');
   });
 });

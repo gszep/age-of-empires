@@ -233,6 +233,71 @@ describe('top-bar resource gatherer counters', () => {
     );
     expect(countResourceWorkers(unsorted, 1)).toEqual(bruteForceCountResourceWorkers(unsorted, 1));
   });
+
+  it('counts actively trading owned Trade Carts and Trade Cogs in Gold workers without double-counting, inflating villagers/idle, or leaking enemies (#463)', () => {
+    const state = createGame(463, FALLBACK_RULES);
+    state.entities = state.entities.filter(e => e.kind === 'town-center');
+    const goldNode = addNode(state, 'gold', { x: 24, y: 20 });
+
+    const miner = makeVillager(state.nextId++, {
+      activity: 'gathering',
+      order: { kind: 'gather', targetId: goldNode.id },
+    });
+    const makeTrader = (
+      kind: 'trade-cart' | 'trade-cog',
+      owner: 1 | 2,
+      overrides: Partial<Entity> = {},
+    ): Entity => ({
+      id: state.nextId++,
+      kind,
+      owner,
+      position: { x: 22, y: 22 },
+      hp: 70,
+      maxHp: 70,
+      radius: 0.4,
+      activity: 'moving',
+      order: { kind: 'trade', targetId: 999 },
+      ...overrides,
+    });
+
+    state.entities.push(
+      miner,
+      // Active outbound trade cart (empty, heading to ally market) -> +1 gold
+      makeTrader('trade-cart', 1, { activity: 'moving', order: { kind: 'trade', targetId: 500 } }),
+      // Active return trade cart (carrying gold + trade order) -> +1 gold (no double-count!)
+      makeTrader('trade-cart', 1, {
+        activity: 'carrying',
+        carrying: { kind: 'gold', amount: 34 },
+        order: { kind: 'trade', targetId: 500 },
+      }),
+      // Active trade cog -> +1 gold
+      makeTrader('trade-cog', 1, { activity: 'moving', order: { kind: 'trade', targetId: 501 } }),
+      // Returning trade cog carrying gold after order cleared -> +1 gold
+      makeTrader('trade-cog', 1, {
+        activity: 'carrying',
+        carrying: { kind: 'gold', amount: 28 },
+        order: { kind: 'idle' },
+      }),
+      // Idle trade cart & idle trade cog -> must NOT count toward gold, villagers, or idle!
+      makeTrader('trade-cart', 1, { activity: 'idle', order: { kind: 'idle' } }),
+      makeTrader('trade-cog', 1, { activity: 'idle', order: { kind: 'idle' } }),
+      // Dead trade cart -> must NOT count!
+      makeTrader('trade-cart', 1, { dead: true, hp: 0, order: { kind: 'trade', targetId: 500 } }),
+      // Enemy active trade cart & trade cog -> must NOT leak into player 1!
+      makeTrader('trade-cart', 2, { activity: 'moving', order: { kind: 'trade', targetId: 502 } }),
+      makeTrader('trade-cog', 2, { activity: 'moving', order: { kind: 'trade', targetId: 503 } }),
+    );
+
+    const p1 = countResourceWorkers(state, 1);
+    expect(p1.workers).toEqual({ wood: 0, food: 0, gold: 5, stone: 0 });
+    expect(p1.villagers).toBe(1);
+    expect(p1.idle).toBe(0);
+
+    const p2 = countResourceWorkers(state, 2);
+    expect(p2.workers).toEqual({ wood: 0, food: 0, gold: 2, stone: 0 });
+    expect(p2.villagers).toBe(0);
+    expect(p2.idle).toBe(0);
+  });
 });
 
 describe('multi-selection portrait tooltips and Ctrl/Shift click filtering', () => {
