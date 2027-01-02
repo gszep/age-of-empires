@@ -63,11 +63,18 @@ export interface SharedLiveSeatInfo {
   activeSkills?: () => string[] | undefined;
 }
 
+export interface LiveSeatOutboundSink {
+  onChatReply?: (text: string) => void;
+  onFlare?: (x: number, y: number) => void;
+}
+
 export interface SharedLiveSeatOptions extends LiveControllerOptions {
   seat?: SharedLiveSeatInfo;
   mind?: LiveAiMindStore;
   /** Explicit opt-in for the AI Mind status/prompt endpoints (`MATCH_LIVE_MIND=1`); otherwise they return 404. */
   liveMind?: boolean;
+  /** Optional server-bound outbound sink for LLM team chat replies & allied map flares (#457). */
+  outbound?: LiveSeatOutboundSink;
 }
 
 export interface SharedLiveOptions extends SharedLiveSeatOptions {
@@ -1040,6 +1047,31 @@ export function sharedMatchPlugin(
       for (const seat of PLAYER_IDS) {
         const option = seatOptions[seat];
         if (!option) continue;
+        if (option.outbound) {
+          option.outbound.onChatReply = (rawText: string) => {
+            if (!match || !isOccupied(match.state, seat)) return;
+            const text = sanitizeChatText(rawText);
+            if (!text) return;
+            const teamOf = (s: PlayerId) => teamOfSeat(match.state, s);
+            const senderTeam = teamOf(seat);
+            const audience = senderTeam !== undefined ? 'team' : 'all';
+            const chat: ChatWire = { from: seat, audience, text };
+            for (const [peer, peerSeat] of players) {
+              if (chatDeliveredTo({ seat, team: senderTeam }, audience, { seat: peerSeat, team: teamOf(peerSeat) })) {
+                send(peer, { type: 'chat', chat });
+              }
+            }
+          };
+          option.outbound.onFlare = (x: number, y: number) => {
+            if (!match || !isOccupied(match.state, seat)) return;
+            const coords = validateFlareCoords(x, y, match.state.width, match.state.height);
+            if (!coords) return;
+            const packet: HostMessage = { type: 'flare', player: seat, x: coords.x, y: coords.y };
+            for (const [peer, peerSeat] of players) {
+              if (sameSide(match.state, peerSeat, seat)) send(peer, packet);
+            }
+          };
+        }
         controllers[seat] = new LiveController({
           ...option,
           commandSeat: seat,

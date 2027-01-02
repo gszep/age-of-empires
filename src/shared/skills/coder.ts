@@ -990,6 +990,7 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
       '1) {"action":"compose","summary":"...","skills":[{"id":"...","priority":100,"enabled":true,"params":{}}],"chatReply":"..."}',
       '2) {"action":"author_skill","summary":"...","skill":{"id":"snake_case_id","name":"...","civs":["britons"],"tags":["..."],"description":"...","code":"const cmds=[]; ... return cmds;"},"activate":[...],"chatReply":"..."}',
       '3) {"action":"improve_skill","summary":"...","skillId":"...","rationale":"...","code":"const cmds=[]; ... return cmds;","activate":[...],"chatReply":"..."}',
+      'Always include a concise, natural "chatReply" (<= 140 chars) for team chat when answering an ally chat/flare, coordinating a push/defense, or reporting a newly authored/improved JS skill.',
     ].join('\n');
   }
 

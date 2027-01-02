@@ -561,4 +561,91 @@ describe('5-seat 3v2 multi-seat LLM host with allied chat & flare interrupt rout
       expect(p).not.toContain('secret bait');
     }
   });
+
+  it('broadcasts outbound LLM team chat & allied flares from Seat 3 to human teammates without cross-team leakage (#457)', async () => {
+    const root = mkdtempSync(resolve('/tmp', 'empires-live-outbound-'));
+    const checkpoint = resolve(root, 'match.json');
+    const outbound3: { onChatReply?: (text: string) => void; onFlare?: (x: number, y: number) => void } = {};
+    const outbound5: { onChatReply?: (text: string) => void; onFlare?: (x: number, y: number) => void } = {};
+    const seat3Opt = {
+      commandSeat: 3 as const,
+      decisionIntervalMs: 100,
+      createStrategy: () => ({ decide: () => [] }),
+      seat: { providerID: 'anthropic', modelID: 'claude-sonnet-5-6', strategy: 'skills', requestLimit: 20, requestsUsed: () => 0 },
+      outbound: outbound3,
+    };
+    const seat5Opt = {
+      commandSeat: 5 as const,
+      decisionIntervalMs: 100,
+      createStrategy: () => ({ decide: () => [] }),
+      seat: { providerID: 'openai', modelID: 'gpt-6.3-astra-fast', strategy: 'skills', requestLimit: 20, requestsUsed: () => 0 },
+      outbound: outbound5,
+    };
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 },
+      plugins: [sharedMatchPlugin(root, checkpoint, {
+        ...seat3Opt,
+        liveMind: true,
+        seats: { 3: seat3Opt, 5: seat5Opt },
+      })],
+    });
+    const peers: Peer[] = [];
+    cleanups.push(async () => {
+      for (const peer of peers) peer.socket.terminate();
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === 'string') throw new Error('Missing port');
+
+    const connect = async (player: 1 | 2) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}/__match/socket?player=${player}`);
+      const peer = new Peer(socket);
+      peers.push(peer);
+      await once(socket, 'open', { signal: AbortSignal.timeout(5000) });
+      await peer.request({ type: 'join', version: SHARED_VERSION }, 'snapshot');
+      return peer;
+    };
+
+    const one = await connect(1);
+    const two = await connect(2);
+
+    const twoReset = two.wait('snapshot');
+    await one.request({
+      type: 'restart-campaign',
+      account: ARABIA_COOP_3V2_ACCOUNT,
+      difficulty: 'standard',
+      seed: 457,
+    }, 'snapshot');
+    await twoReset;
+
+    // Enemy Seat 5 emits outbound team chat & flare -> MUST NOT reach Team 1 humans (Seats 1 & 2)!
+    outbound5.onChatReply?.('Enemy secret attack plan');
+    outbound5.onFlare?.(12, 14);
+
+    // Allied Seat 3 emits outbound team chat & flare -> MUST reach BOTH human teammates (Seats 1 & 2)!
+    const chat1P = one.wait('chat', p => p.chat.from === 3);
+    const chat2P = two.wait('chat', p => p.chat.from === 3);
+    const flare1P = one.wait('flare', p => p.player === 3);
+    const flare2P = two.wait('flare', p => p.player === 3);
+
+    outbound3.onChatReply?.('On my way with Longbowmen to hold the north ridge!');
+    outbound3.onFlare?.(44.5, 52.25);
+
+    const [chat1, chat2, flare1, flare2] = await Promise.all([chat1P, chat2P, flare1P, flare2P]);
+    expect(chat1.chat).toEqual({ from: 3, audience: 'team', text: 'On my way with Longbowmen to hold the north ridge!' });
+    expect(chat2.chat).toEqual(chat1.chat);
+    expect(flare1).toEqual({ type: 'flare', player: 3, x: 44.5, y: 52.25 });
+    expect(flare2).toEqual(flare1);
+
+    // Verify neither human received enemy Seat 5's chat or flare!
+    expect(one.history.some(m => m.type === 'chat' && m.chat.from === 5)).toBe(false);
+    expect(two.history.some(m => m.type === 'chat' && m.chat.from === 5)).toBe(false);
+    expect(one.history.some(m => m.type === 'flare' && m.player === 5)).toBe(false);
+    expect(two.history.some(m => m.type === 'flare' && m.player === 5)).toBe(false);
+  });
 });

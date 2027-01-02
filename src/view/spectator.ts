@@ -88,7 +88,7 @@ export function buildSpectatorHeaderModel(
   rows: readonly SpectatorSeatSummaryRow[],
   perspective: SpectatorPerspective,
   modeLabel: 'Spectator' | 'Replay',
-  liveSeats?: Partial<Record<1 | 2, SpectatorSeatAiStatus>>,
+  liveSeats?: Partial<Record<PlayerId, SpectatorSeatAiStatus>>,
 ): SpectatorHeaderModel {
   const buildSeat = (seat: 1 | 2): SpectatorSeatHeader => {
     const row = rows.find(entry => entry.number === seat);

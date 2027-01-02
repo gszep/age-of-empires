@@ -5,7 +5,7 @@ import { LiveAiMindStore } from './live-mind';
 import { opencodeLiveFactory, validateModel, type OpenCodeLiveOptions } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
 import { skillCommanderFactory } from './skills/coder';
-import type { SharedLiveOptions, SharedLiveSeatOptions } from './server';
+import type { LiveSeatOutboundSink, SharedLiveOptions, SharedLiveSeatOptions } from './server';
 import type { AuthorizedModelSeat } from './lobby-live';
 import type { Strategy } from '../headless/runner';
 import { PLAYER_IDS, type PlayerId } from '../sim/types';
@@ -61,6 +61,7 @@ export interface ParsedMultiLiveHost {
 export interface SkillStrategyFactoryOptions extends OpenCodeLiveOptions {
   player: PlayerId;
   skillLibraryPath?: string;
+  outbound?: LiveSeatOutboundSink;
 }
 
 export type SkillStrategyFactory = (options: SkillStrategyFactoryOptions) => Promise<LiveControllerOptions>;
@@ -345,7 +346,14 @@ export async function liveHostOptions(
       ? extra.skillStrategyFactory
       : (opts => skillCommanderFactory({
           ...opts,
+          fallbackBaseline: true,
           ...(opts.skillLibraryPath !== undefined ? { libraryPath: opts.skillLibraryPath } : {}),
+          ...(opts.outbound
+            ? {
+                onChatReply: text => { opts.outbound?.onChatReply?.(text); },
+                onFlare: flare => { opts.outbound?.onFlare?.(flare.x, flare.y); },
+              }
+            : {}),
           ...(opts.mind && 'updateSkills' in opts.mind && typeof (opts.mind as LiveAiMindStore).updateSkills === 'function'
             ? {
                 onSkillTelemetry: telemetry => {
@@ -406,6 +414,7 @@ export async function liveHostOptions(
     await checkRouteFor(seatConfig.model, service, undefined, true);
     const grove = seatConfig.strategy === 'grove';
     const skills = seatConfig.strategy === 'skills';
+    const outbound: LiveSeatOutboundSink | undefined = skills ? {} : undefined;
     let requestsUsed = 0;
     const mind = (enableMindHttp || attachInternalMind) ? new LiveAiMindStore({
       seat: player,
@@ -434,6 +443,7 @@ export async function liveHostOptions(
         return skillFactory!({
           ...baseOpts,
           player,
+          ...(outbound ? { outbound } : {}),
           ...(config.skillLibraryPath !== undefined ? { skillLibraryPath: config.skillLibraryPath } : {}),
         });
       }
@@ -480,6 +490,7 @@ export async function liveHostOptions(
         ...(grove ? { civilization: 'britons', civilizations: ['britons', 'incas', 'inca'] } : {}),
       },
       ...(mind ? { mind, ...(enableMindHttp ? { liveMind: true } : {}) } : {}),
+      ...(outbound ? { outbound } : {}),
     };
   };
 

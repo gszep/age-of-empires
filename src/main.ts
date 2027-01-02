@@ -1208,7 +1208,7 @@ function createHud(): Hud {
           hud.showMessage('Only Player 1 (host) can launch a shared co-op match');
           return false;
         }
-        if (Object.keys(shared.liveSeats).length > 0) {
+        if (shared.liveSeats[1] || shared.liveSeats[2]) {
           hud.showMessage('Live-agent hosts stay 1v1; use the household host for multi-seat co-op matches');
           return false;
         }
@@ -1284,7 +1284,10 @@ function createHud(): Hud {
   // rebuilt on hot reload.
   created.setQuitToStart(quitToStartAvailable(shared !== undefined),
     'the shared match keeps running for the other player');
-  created.setLiveAiEnabled(Boolean(shared?.liveSeat?.mind));
+  const hasLiveAiMind = Boolean(
+    shared?.liveSeat?.mind || Object.values(shared?.liveSeats ?? {}).some(seat => seat?.mind),
+  );
+  created.setLiveAiEnabled(hasLiveAiMind);
   created.techtree.onSelectCiv = civKey => {
     const tree = uiAssets?.techTrees?.[civKey];
     if (tree && uiAssets?.techTreeLayout) {
@@ -1319,6 +1322,17 @@ function configureMapMenu(target: Hud): void {
     team: (game.armies ? (teamOfSeat(game, seat) === 2 ? 2 : 1) : (seat === 2 ? 2 : 1)) as 1 | 2,
     civ: playerFor(game, seat).civilization,
   }));
+  const lobbyLiveSeats: Partial<Record<PlayerId, { modelID: string; providerID?: string; strategy?: string }>> = {};
+  for (const seat of [1, 2, 3, 4, 5] as const) {
+    const info = shared?.liveSeats?.[seat];
+    if (info?.modelID) {
+      lobbyLiveSeats[seat] = {
+        modelID: info.modelID,
+        ...(info.providerID ? { providerID: info.providerID } : {}),
+        ...(info.strategy ? { strategy: info.strategy } : {}),
+      };
+    }
+  }
   target.configureLobbyRoster({
     choices: civChoices,
     seats: activeSeats,
@@ -1326,6 +1340,7 @@ function configureMapMenu(target: Hud): void {
     shared: shared !== undefined,
     activeScenarioId: activeCampaign?.scenarioId,
     activeDifficulty: activeCampaign?.difficulty,
+    ...(Object.keys(lobbyLiveSeats).length > 0 ? { liveSeats: lobbyLiveSeats } : {}),
   });
   if (game.armies) target.setRestartUnavailable('army matches deal fixed rosters');
 }
@@ -3414,9 +3429,12 @@ function seatPresence(player: PlayerId) {
   const fallback = playerColorHex(assets, player) ?? SEAT_DOT_COLORS[player];
   // The shared client has labels for two humans, not controller identities.
   let name = `Player ${player}`;
-  const liveSeat = (player === 1 || player === 2) ? shared?.liveSeats?.[player] : undefined;
-  if (liveSeat) name = `${liveSeat.providerID}/${liveSeat.modelID}`;
-  else if (shared && player === 1) name = 'Ysgramor';
+  const liveSeat = shared?.liveSeats?.[player];
+  if (liveSeat) {
+    name = (player === 1 || player === 2)
+      ? `${liveSeat.providerID}/${liveSeat.modelID}`
+      : `P${player} · ${liveSeat.modelID}`;
+  } else if (shared && player === 1) name = 'Ysgramor';
   else if (shared && player === 2) name = 'Artemis';
   else if (!game.armies && player === 2) {
     const names = civ.computerNames ?? [];

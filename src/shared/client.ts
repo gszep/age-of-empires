@@ -45,6 +45,7 @@ export interface SharedLiveSeatInfo {
   mind?: boolean;
   providerID?: string;
   modelID?: string;
+  strategy?: string;
   phase?: string;
   requestsUsed?: number;
   requestLimit?: number;
@@ -56,14 +57,16 @@ interface SharedConfigReply {
   spectator?: boolean;
   agents?: number;
   liveSeat?: SharedLiveSeatStatus;
-  liveSeats?: Partial<Record<1 | 2, SharedLiveSeatStatus>>;
+  liveSeats?: Partial<Record<PlayerId, SharedLiveSeatStatus>>;
 }
 
-function extractLiveSeats(config: Partial<SharedConfigReply> | undefined): Partial<Record<1 | 2, SharedLiveSeatStatus>> {
-  const out: Partial<Record<1 | 2, SharedLiveSeatStatus>> = {};
-  if (config?.liveSeats?.[1]) out[1] = config.liveSeats[1];
-  if (config?.liveSeats?.[2]) out[2] = config.liveSeats[2];
-  else if (config?.liveSeat) out[2] = config.liveSeat;
+function extractLiveSeats(config: Partial<SharedConfigReply> | undefined): Partial<Record<PlayerId, SharedLiveSeatStatus>> {
+  const out: Partial<Record<PlayerId, SharedLiveSeatStatus>> = {};
+  for (const seat of [1, 2, 3, 4, 5] as const) {
+    const status = config?.liveSeats?.[seat];
+    if (status) out[seat] = status;
+  }
+  if (!out[2] && config?.liveSeat) out[2] = config.liveSeat;
   return out;
 }
 
@@ -97,7 +100,7 @@ export class SharedClient {
   settings!: MatchSettings;
   setup?: MatchSetup;
   connected = false;
-  liveSeats: Partial<Record<1 | 2, SharedLiveSeatStatus>> = {};
+  liveSeats: Partial<Record<PlayerId, SharedLiveSeatStatus>> = {};
   /** True when this client is a dual-agent (`agents=2`) spectator host viewer that may pause/restart. */
   readonly canControlPlayback: boolean;
   onSnapshot?: (state: GameState, changedMap: boolean) => void;
@@ -105,7 +108,7 @@ export class SharedClient {
   onNotice?: (notice: string) => void;
   /** Out-of-band chat lines as the relay routed them (#318). */
   onChat?: (chat: ChatWire) => void;
-  onLiveSeats?: (seats: Partial<Record<1 | 2, SharedLiveSeatStatus>>) => void;
+  onLiveSeats?: (seats: Partial<Record<PlayerId, SharedLiveSeatStatus>>) => void;
   onTributeApplied?: (tribute: { sender: PlayerId; recipient: PlayerId; transfers: readonly TributeTransfer[] }) => void;
   onFlare?: (flare: { player: PlayerId; x: number; y: number }) => void;
   private socket?: WebSocket;
