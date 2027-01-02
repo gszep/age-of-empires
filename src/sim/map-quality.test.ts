@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   asymmetryScore, metricAsymmetry, playerMetricPaths, summarize, worstSeeds,
   measureRoute, layoutSnapshot, variation, metricVariation, closestLayouts,
@@ -8,11 +9,16 @@ import {
 import { addNode, createGame, placementLegal } from './game';
 import { createArmyGame } from './army-scenario';
 import { checksumState } from './checksum';
-import { FALLBACK_RULES, groundAllows, restrictionOf } from './data';
-import { isOpenWater, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER } from './mapgen';
+import { FALLBACK_RULES, groundAllows, restrictionOf, rulesFromManifest, isUnit, isAnimal } from './data';
+import { armyWalkSteps, isOpenWater, selectArabiaBiome, TERRAIN_BEACH, TERRAIN_WATER } from './mapgen';
+import {
+  BLACK_FOREST_COOP_2V3_ACCOUNT, BLACK_FOREST_COOP_3V2_ACCOUNT, compileBattleAccountToGame,
+} from './battle-account';
+import { rulesForPlayer } from './civilizations';
+import { civHas } from './game';
 import { seedFrom } from './random';
 import { biomeOf } from '../view/scatter';
-import { buildNavGrid } from './nav';
+import { buildNavGrid, halfExtent } from './nav';
 import type { GameState, PlayerId } from './types';
 
 const kind = (within12: number, nearest: number | null): KindQuality =>
@@ -284,6 +290,156 @@ describe('five-seat army map quality across seeds (#374/#366)', () => {
         .not.toBe(checksumState(createArmyGame(5, FALLBACK_RULES, fiveSeats(), { map })));
     }
   }, 120_000);
+});
+
+describe('Black Forest co-op playtest opening gates (#432/#433/#435)', () => {
+  // Open-content geometry is always covered. Real civ rosters are additionally
+  // checked when available; malformed owned content must fail, not fall back.
+  const profiles = [{ name: 'open', rules: FALLBACK_RULES, fallbackCiv: true }];
+  if (existsSync('public/imported/aoe2/manifest.json')) profiles.push({
+    name: 'owned',
+    rules: rulesFromManifest(JSON.parse(readFileSync('public/imported/aoe2/manifest.json', 'utf8'))),
+    fallbackCiv: false,
+  });
+  const accounts = [BLACK_FOREST_COOP_2V3_ACCOUNT, BLACK_FOREST_COOP_3V2_ACCOUNT];
+  const wetSeeds = new Set([523, 524, 525, 530, 531]);
+
+  for (const profile of profiles) for (const account of accounts) {
+    it.each(Array.from({ length: 10 }, (_, i) => i + 523))(
+      `${profile.name} ${account.id} has fair reachable openings, legal rosters and usable ponds, seed %i`, seed => {
+        const options = { rules: profile.rules, fallbackCiv: profile.fallbackCiv, seed };
+        const { state } = compileBattleAccountToGame(account, options);
+        expect([state.width, state.height, state.mapgenVersion]).toEqual([200, 200, 5]);
+        expect(checksumState(state)).toBe(checksumState(compileBattleAccountToGame(account, options).state));
+        const quality = armyBoardQuality(state);
+        expect(quality.minSeparation).toBeGreaterThanOrEqual(45);
+        expect(quality.routes).toHaveLength(4);
+        expect(quality.routes.every(route => route.exists && (route.steps ?? 0) > 0),
+          `${profile.name} ${account.id} seed ${seed} exact spawn routes`).toBe(true);
+        const tcs = state.entities.filter(e => e.kind === 'town-center');
+        expect(tcs).toHaveLength(5);
+        const grid = buildNavGrid(state);
+        const tile = (at: { x: number; y: number }) => Math.floor(at.y) * state.width + Math.floor(at.x);
+        const neighbours = (index: number) => {
+          const x = index % state.width, y = Math.floor(index / state.width);
+          return [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]
+            .filter(([x, y]) => x >= 0 && y >= 0 && x < state.width && y < state.height)
+            .map(([x, y]) => y * state.width + x);
+        };
+        // All ten pairs, not just one cross-team representative: both allied
+        // arcs and every enemy clearing must remain reachable.
+        for (let a = 0; a < tcs.length; a++) for (let b = a + 1; b < tcs.length; b++) {
+          const route = measureRoute(grid, tcs[a].position, tcs[b].position);
+          expect(route.exists, `${tcs[a].owner}->${tcs[b].owner}`).toBe(true);
+          expect(route.steps).toBeGreaterThan(0);
+        }
+        for (const e of state.entities) {
+          expect(Number.isFinite(e.position.x) && Number.isFinite(e.position.y), `entity ${e.id}`).toBe(true);
+          expect(e.kind).not.toBe('militia');
+          if (isUnit(e.kind)) {
+            const rules = rulesForPlayer(state, e.owner);
+            expect(groundAllows(rules, restrictionOf(rules, e), state.terrain[tile(e.position)])).toBe(true);
+            if (e.owner) {
+              expect(rules.units[e.kind]).toBeDefined();
+              expect(civHas(state, e.owner, 'units',
+                rules.units[e.kind].treeUnitId ?? rules.units[e.kind].datId)).toBe(true);
+            }
+          }
+          if (e.kind === 'resource') {
+            const half = halfExtent(e);
+            for (let y = Math.floor(e.position.y - half.y); y < e.position.y + half.y; y++) {
+              for (let x = Math.floor(e.position.x - half.x); x < e.position.x + half.x; x++) {
+                const ground = state.terrain[y * state.width + x];
+                expect(e.node === 'shore-fish' ? isOpenWater(ground)
+                  : groundAllows(state.rules, restrictionOf(state.rules, e), ground), `${e.node} ${e.id}`).toBe(true);
+              }
+            }
+          }
+        }
+        const wet = wetSeeds.has(seed);
+        expect(state.entities.filter(e => e.node === 'shore-fish')).toHaveLength(wet ? 10 : 0);
+        if (!wet) expect(state.terrain.some(isOpenWater)).toBe(false);
+        expect(state.entities.filter(e => e.node === 'tree').length).toBeGreaterThan(state.terrain.length / 2);
+        for (const q of quality.seats) {
+          const seat = q.seat, tc = tcs.find(e => e.owner === seat)!;
+          const rules = rulesForPlayer(state, seat);
+          const label = `seat ${seat}`;
+          const k = q.kinds;
+          // Same distance/count bands for every seat, not literal per-seed
+          // resource coordinates. Walk distances include detours/work faces.
+          expect(k.berries.within20, label).toBeGreaterThanOrEqual(6);
+          expect(k.berries.within20, label).toBeLessThanOrEqual(8);
+          expect(k.gold.within30, label).toBeGreaterThanOrEqual(7);
+          expect(k.gold.within30, label).toBeLessThanOrEqual(15);
+          expect(k.gold.reachable, label).toBe(15);
+          expect(k.stone.within30, label).toBeGreaterThanOrEqual(5);
+          expect(k.stone.within30, label).toBeLessThanOrEqual(9);
+          expect(k.stone.reachable, label).toBe(9);
+          expect(k.sheep.within20, label).toBeGreaterThanOrEqual(4);
+          expect(k.sheep.reachable, label).toBe(8);
+          expect(k.boar.within30, label).toBe(2);
+          expect(k.deer.within30, label).toBe(4);
+          expect(q.forestEdge ?? Infinity, label).toBeLessThanOrEqual(34);
+          expect(k.straggler.within12, label).toBeGreaterThanOrEqual(5);
+          expect(placementLegal({ ...state, entities: state.entities.filter(e => e.id !== tc.id) },
+            'town-center', tc.position, 'x', seat).ok, label).toBe(true);
+          let houseSites = 0;
+          for (let dy = -8; dy <= 8; dy += 2) for (let dx = -8; dx <= 8; dx += 2) {
+            if (placementLegal(state, 'house', { x: tc.position.x + dx, y: tc.position.y + dy }, 'x', seat).ok) houseSites++;
+          }
+          expect(houseSites, `${label} buildable clearing`).toBeGreaterThanOrEqual(8);
+          const walk = armyWalkSteps(buildNavGrid(state, undefined, seat, rules.units.villager.terrainRestriction), tc.position);
+          for (const e of state.entities.filter(e => e.owner === seat && isUnit(e.kind))) {
+            expect(grid.blocked[tile(e.position)], `${label} unblocked start ${e.kind}`).toBe(0);
+            expect(walk[tile(e.position)], `${label} reachable starting ${e.kind}`).toBeGreaterThanOrEqual(0);
+          }
+          // Inca gets an additional owned llama, not replacement Gaia sheep.
+          // Both imported llama choices must be accepted (305 and 1963).
+          if (rules.civilization.key === 'incas' && (rules.units['dat-unit-305'] || rules.units['dat-unit-1963'])) {
+            const herd = state.entities.filter(e => e.owner === seat && isAnimal(e.kind, rules));
+            expect(herd.some(e => e.kind === 'dat-unit-305' || e.kind === 'dat-unit-1963'), label).toBe(true);
+          }
+          const pond = new Set(state.terrain.flatMap((ground, i) =>
+            isOpenWater(ground) && state.landIds![i] === seat ? [i] : []));
+          const fish = state.entities.filter(e => e.node === 'shore-fish' && state.landIds![tile(e.position)] === seat);
+          if (!wet) {
+            expect(pond.size, label).toBe(0);
+            expect(fish, label).toHaveLength(0);
+            continue;
+          }
+          expect(pond.size, label).toBeGreaterThanOrEqual(48);
+          expect(pond.size, label).toBeLessThanOrEqual(60);
+          expect(fish, label).toHaveLength(2);
+          const reached = new Set<number>(), queue = [...pond].slice(0, 1);
+          if (queue.length) reached.add(queue[0]);
+          for (let i = 0; i < queue.length; i++) for (const n of neighbours(queue[i])) {
+            if (pond.has(n) && !reached.has(n)) { reached.add(n); queue.push(n); }
+          }
+          expect(reached.size, `${label} one connected pond`).toBe(pond.size);
+          for (const f of fish) {
+            expect(reached.has(tile(f.position)), label).toBe(true);
+            expect(neighbours(tile(f.position)).some(n => !grid.blocked[n] && walk[n] >= 0),
+              `${label} reachable home-bank fish`).toBe(true);
+          }
+          // Search the whole expanded pond box at tile centres, not just
+          // four offsets from each fish: those miss perfectly legal shores.
+          const xs = [...pond].map(i => i % state.width), ys = [...pond].map(i => Math.floor(i / state.width));
+          let dockable = false;
+          for (let y = Math.max(1, Math.min(...ys) - 4); y <= Math.min(state.height - 2, Math.max(...ys) + 4) && !dockable; y++) {
+            for (let x = Math.max(1, Math.min(...xs) - 4); x <= Math.min(state.width - 2, Math.max(...xs) + 4); x++) {
+              if (!placementLegal(state, 'dock', { x: x + 0.5, y: y + 0.5 }, 'x', seat).ok) continue;
+              // A legal 3x3 dock must touch the SAME water component as
+              // both fish, rather than a disconnected nearby puddle.
+              for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+                dockable ||= reached.has((y + dy) * state.width + x + dx);
+              }
+              if (dockable) break;
+            }
+          }
+          expect(dockable, `${label} connected legal 3x3 dock`).toBe(true);
+        }
+      });
+  }
 });
 
 const player = (gold: number, forestEdge: number): PlayerQuality =>
