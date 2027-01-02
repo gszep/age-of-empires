@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { createServer } from 'vite';
-import { applyCommand, createGame, stepGame } from '../sim/game';
+import { addNode, applyCommand, createGame, stepGame } from '../sim/game';
 import { FALLBACK_RULES } from '../sim/data';
 import { checksumState } from '../sim/checksum';
 import { synchronizationHash } from './checksum';
@@ -26,7 +26,7 @@ import {
   type HostMessage,
 } from './protocol';
 import type { GameState } from '../sim/types';
-import { playerFor } from '../sim/army-teams';
+import { playerFor, visibilityFor } from '../sim/army-teams';
 
 const directories: string[] = [];
 function fixture() {
@@ -88,6 +88,99 @@ describe('lean snapshot wire codec & bit-packed visibility (#443)', () => {
     expect(wireState.terrain).toBeUndefined();
     expect(wireState.elevation).toBeUndefined();
     expect(wireState.landIds).toBeUndefined();
+  });
+
+  it('invalidates cached entity/memory chunks and pre-zeroed bit-array scratch on every adversarial mutation (#443)', () => {
+    const state = createGame(443, FALLBACK_RULES, undefined, 'windsor');
+    for (let i = 0; i < 6; i++) stepGame(state);
+    // Ensure >= 64 memory entries so chunked memory serialization executes on both Gaia & building entries.
+    const vis1 = visibilityFor(state, 1);
+    const trees = state.entities.filter(e => e.kind === 'resource' && e.node === 'tree');
+    expect(trees.length).toBeGreaterThanOrEqual(80);
+    for (let i = 0; i < 72; i++) {
+      const t = trees[i];
+      vis1.memory[t.id] = {
+        id: t.id, kind: t.kind, owner: t.owner, x: t.position.x, y: t.position.y,
+        hp: t.hp, maxHp: t.maxHp, lastSeenAt: state.tick,
+        resource: t.resourceKind, node: t.node, amount: t.amount,
+      };
+    }
+    const rulesJson = JSON.stringify(state.rules);
+    const assertExact = () => {
+      const { rules: _r, ...noRules } = state;
+      const got = serializeStateJson(state, state.rules, rulesJson, {
+        omitRules: true, omitStaticMap: false, packVisibility: false,
+      }).stateJson;
+      expect(got).toBe(JSON.stringify(noRules));
+    };
+
+    // Warm entity, memory, and bit-array caches.
+    assertExact();
+    assertExact();
+
+    // 1. Mutate cached resource amount, position, raw key order, extra prop, and prototype.
+    const targetTree = trees[40] as unknown as Record<string, unknown>;
+    targetTree.amount = 63.5;
+    assertExact();
+    const savedHp = targetTree.hp;
+    delete targetTree.hp;
+    targetTree.hp = savedHp; // Raw key insertion order changed!
+    assertExact();
+    targetTree.note = 'café';
+    assertExact();
+    delete targetTree.note;
+    const savedMaxHp = targetTree.maxHp;
+    delete targetTree.maxHp;
+    Object.setPrototypeOf(targetTree, { maxHp: savedMaxHp });
+    assertExact();
+    Object.setPrototypeOf(targetTree, Object.prototype);
+    targetTree.maxHp = savedMaxHp;
+    assertExact();
+
+    // 2. Mutate cached memory entry lastSeenAt, extra prop, raw key order, undefined value, and prototype.
+    const memKey = trees[10].id;
+    const memItem = vis1.memory[memKey] as unknown as Record<string, unknown>;
+    memItem.lastSeenAt = 9999;
+    assertExact();
+    memItem.extra = 'π';
+    assertExact();
+    delete memItem.extra;
+    const savedMemX = memItem.x;
+    delete memItem.x;
+    Object.setPrototypeOf(memItem, { x: savedMemX });
+    assertExact();
+    Object.setPrototypeOf(memItem, Object.prototype);
+    memItem.x = savedMemX;
+    (vis1.memory as unknown as Record<string, unknown>)[trees[11].id] = undefined;
+    assertExact();
+    delete (vis1.memory as unknown as Record<string, unknown>)[trees[11].id];
+
+    // 3. Exercise pre-zeroed bit-array scratch cleanup across mixed, small (<=16),
+    //    non-0/1 mid-array bailout, and subsequent all-zero arrays (zero stale byte leaks!).
+    const savedExplored = vis1.explored;
+    const savedVisible = vis1.visible;
+    for (const len of [0, 1, 15, 16, 17, 32, 33, 2048, 2065]) {
+      vis1.explored = Array.from({ length: len }, (_, i) => ((i * 7 + 3) % 3 === 0 ? 1 : 0));
+      vis1.visible = new Array(len).fill(0);
+      assertExact();
+      if (len >= 20) {
+        const poisoned: unknown[] = new Array(len).fill(1);
+        poisoned[len - 2] = 2; // Tail non-0/1 bailout
+        vis1.explored = poisoned as number[];
+        assertExact();
+        const midPoison: unknown[] = new Array(len).fill(1);
+        midPoison[10] = 0.5; // Mid-chunk non-0/1 bailout
+        vis1.explored = midPoison as number[];
+        assertExact();
+        // Immediately follow bailout with an all-zero array to prove scratch was cleanly reset!
+        vis1.explored = new Array(len).fill(0);
+        assertExact();
+      }
+    }
+    vis1.explored = savedExplored;
+    vis1.visible = savedVisible;
+    addNode(state, 'gold', { x: 15.5, y: 15.5 });
+    assertExact();
   });
 });
 

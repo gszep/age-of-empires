@@ -6,6 +6,8 @@ import { resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { createServer } from 'vite';
 import { createGame, stepGame } from '../sim/game';
+import { checksumState } from '../sim/checksum';
+import { synchronizationHash } from './checksum';
 import { SharedClient } from './client';
 import { sharedMatchPlugin, type SharedPacingOptions } from './server';
 import {
@@ -61,7 +63,7 @@ async function startHost(pacing?: SharedPacingOptions) {
     for (const s of sockets) s.terminate();
     await server.close();
   };
-  return { connect, close };
+  return { connect, close, port: address.port };
 }
 
 describe('shared multiplayer lockstep pacing and ready gate (#375)', () => {
@@ -250,6 +252,313 @@ describe('shared multiplayer lockstep pacing and ready gate (#375)', () => {
     } finally {
       vi.useRealTimers();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps pendingTicks bounded, orders responsive, and 0 resyncs over 400+ ticks under realistic Artemis↔Ysgramor LAN jitter (30ms RTT ± 15ms, 2.0x, 30ms pauses)', async () => {
+    const host = await startHost();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+
+    // Deterministic LCG for reproducible 30ms RTT ± 15ms jitter (one-way 15ms ± 7.5ms).
+    let rng = 0x51a7_0375;
+    const nextUnit = () => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      return rng / 0x1_0000_0000;
+    };
+    const nextOneWayMs = () => 7.5 + nextUnit() * 15; // [7.5, 22.5] ms -> [15, 45] ms RTT
+
+    let p2PausedUntil = 0;
+    let p2PauseCount = 0;
+    const wireHostHashes = new Map<number, string>();
+    const wireCommandsSeen: { tick: number; player: number; x: number; y: number }[] = [];
+
+    class LanJitterWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      onclose?: () => void;
+      onerror?: () => void;
+      private readonly raw: WebSocket;
+      private readonly isLanPeer: boolean;
+      private closed = false;
+      private sendTail = 0;
+      private recvTail = 0;
+      private readonly sendQueue: { deliverAt: number; data: string }[] = [];
+      private readonly recvQueue: { deliverAt: number; text: string }[] = [];
+      private sendTimer?: ReturnType<typeof setTimeout>;
+      private recvTimer?: ReturnType<typeof setTimeout>;
+
+      constructor(url: string | URL) {
+        const href = String(url);
+        this.isLanPeer = href.includes('player=2');
+        this.raw = new WebSocket(href);
+        this.raw.on('open', () => {
+          this.readyState = LanJitterWebSocket.OPEN;
+          if (!this.closed) this.onopen?.();
+        });
+        this.raw.on('message', bytes => {
+          const text = bytes.toString();
+          if (!this.isLanPeer) {
+            try {
+              const parsed = JSON.parse(text) as HostMessage;
+              if (parsed.type === 'tick') {
+                if (parsed.hash) wireHostHashes.set(parsed.tick, parsed.hash);
+                for (const cmd of parsed.commands) {
+                  if (cmd.kind === 'order' && cmd.target) {
+                    wireCommandsSeen.push({
+                      tick: parsed.tick, player: cmd.player, x: cmd.target.x, y: cmd.target.y,
+                    });
+                  }
+                }
+              }
+            } catch { /* ignore */ }
+          }
+          const now = performance.now();
+          const delay = this.isLanPeer ? nextOneWayMs() : 1;
+          const deliverAt = Math.max(this.recvTail, now + delay);
+          this.recvTail = deliverAt;
+          this.recvQueue.push({ deliverAt, text });
+          this.pumpRecv();
+        });
+        this.raw.on('close', () => {
+          this.readyState = 3;
+          if (!this.closed) this.onclose?.();
+        });
+        this.raw.on('error', () => {
+          if (!this.closed) this.onerror?.();
+        });
+      }
+
+      private pumpRecv(): void {
+        if (this.closed || this.recvTimer !== undefined || this.recvQueue.length === 0) return;
+        const now = performance.now();
+        const head = this.recvQueue[0];
+        const due = this.isLanPeer ? Math.max(head.deliverAt, p2PausedUntil) : head.deliverAt;
+        const wait = Math.max(0, due - now);
+        const id = setTimeout(() => {
+          timers.delete(id);
+          this.recvTimer = undefined;
+          if (this.closed) return;
+          while (!this.closed && this.recvQueue.length > 0) {
+            const cur = performance.now();
+            const next = this.recvQueue[0];
+            const nextDue = this.isLanPeer ? Math.max(next.deliverAt, p2PausedUntil) : next.deliverAt;
+            if (nextDue > cur + 0.5) break;
+            this.recvQueue.shift();
+            this.onmessage?.({ data: next.text });
+          }
+          this.pumpRecv();
+        }, wait);
+        timers.add(id);
+        this.recvTimer = id;
+      }
+
+      private pumpSend(): void {
+        if (this.closed || this.sendTimer !== undefined || this.sendQueue.length === 0) return;
+        const wait = Math.max(0, this.sendQueue[0].deliverAt - performance.now());
+        const id = setTimeout(() => {
+          timers.delete(id);
+          this.sendTimer = undefined;
+          if (this.closed) return;
+          while (!this.closed && this.sendQueue.length > 0) {
+            if (this.sendQueue[0].deliverAt > performance.now() + 0.5) break;
+            const next = this.sendQueue.shift()!;
+            if (this.raw.readyState === WebSocket.OPEN) this.raw.send(next.data);
+          }
+          this.pumpSend();
+        }, wait);
+        timers.add(id);
+        this.sendTimer = id;
+      }
+
+      send(data: string): void {
+        if (this.closed) return;
+        const now = performance.now();
+        const delay = this.isLanPeer ? nextOneWayMs() : 1;
+        const deliverAt = Math.max(this.sendTail, now + delay);
+        this.sendTail = deliverAt;
+        this.sendQueue.push({ deliverAt, data });
+        this.pumpSend();
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = 3;
+        if (this.recvTimer !== undefined) { clearTimeout(this.recvTimer); timers.delete(this.recvTimer); this.recvTimer = undefined; }
+        if (this.sendTimer !== undefined) { clearTimeout(this.sendTimer); timers.delete(this.sendTimer); this.sendTimer = undefined; }
+        this.raw.close();
+      }
+    }
+
+    vi.stubGlobal('location', { href: `http://127.0.0.1:${host.port}/`, protocol: 'http:' });
+    vi.stubGlobal('WebSocket', LanJitterWebSocket);
+
+    const p1 = new SharedClient(1, false, true, undefined, true);
+    const p2 = new SharedClient(2, false, true, undefined, true);
+    try {
+      await Promise.all([p1.connect(), p2.connect()]);
+      p1.markReady();
+      p2.markReady();
+
+      const speed2x = 3; // SHARED_SPEEDS[3] === 2.0x (25 ms/tick)
+      expect(SHARED_SPEEDS[speed2x]).toBe(2);
+      const maxLead = maxClientLeadTicks(speed2x);
+      p1.send({ type: 'settings', paused: false, speed: speed2x });
+
+      const v1 = p1.state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+      const v2 = p2.state.entities.find(e => e.owner === 2 && e.kind === 'villager')!;
+      expect(v1).toBeDefined();
+      expect(v2).toBeDefined();
+
+      interface SentOrder {
+        id: number;
+        player: 1 | 2;
+        unitId: number;
+        x: number;
+        y: number;
+        sentAt: number;
+        appliedAtP1?: number;
+        appliedAtP2?: number;
+      }
+      const orders: SentOrder[] = [];
+      let nextOrderTick = 20;
+      let nextPauseTick = 50;
+      let maxPendingP1 = 0;
+      let maxPendingP2 = 0;
+      let p1Hash400 = '';
+      let p2Hash400 = '';
+
+      const observeOrderApply = (client: SharedClient, isP1: boolean) => {
+        const now = performance.now();
+        if (isP1) maxPendingP1 = Math.max(maxPendingP1, client.pendingTicks);
+        else maxPendingP2 = Math.max(maxPendingP2, client.pendingTicks);
+        if (client.state.tick === 400) {
+          if (isP1) p1Hash400 = synchronizationHash(client.state);
+          else p2Hash400 = synchronizationHash(client.state);
+        }
+        for (const o of orders) {
+          if (isP1 && o.appliedAtP1 !== undefined) continue;
+          if (!isP1 && o.appliedAtP2 !== undefined) continue;
+          const ent = client.state.entities.find(e => e.id === o.unitId);
+          if (ent?.order.kind === 'move' && ent.order.target.x === o.x && ent.order.target.y === o.y) {
+            if (isP1) o.appliedAtP1 = now;
+            else o.appliedAtP2 = now;
+          }
+        }
+      };
+
+      const TARGET_TICKS = 415;
+      p1.onSettings = () => {
+        observeOrderApply(p1, true);
+        // Issue alternating right-click move commands from both seats every 30 ticks.
+        if (p1.state.tick >= nextOrderTick && p1.state.tick <= 390) {
+          const seq = orders.length;
+          const step = ((seq % 4) + 1) * 1.5;
+          const x1 = Math.max(4, Math.min(p1.state.width - 4, Math.round((v1.position.x + step) * 2) / 2));
+          const y1 = Math.max(4, Math.min(p1.state.height - 4, Math.round((v1.position.y + (seq % 2 ? 1.5 : -1.5)) * 2) / 2));
+          const x2 = Math.max(4, Math.min(p2.state.width - 4, Math.round((v2.position.x - step) * 2) / 2));
+          const y2 = Math.max(4, Math.min(p2.state.height - 4, Math.round((v2.position.y + (seq % 2 ? -1.5 : 1.5)) * 2) / 2));
+          const now = performance.now();
+          expect(p1.command({ kind: 'order', player: 1, entityIds: [v1.id], target: { x: x1, y: y1 } })).toEqual({ ok: true });
+          orders.push({ id: orders.length + 1, player: 1, unitId: v1.id, x: x1, y: y1, sentAt: now });
+          expect(p2.command({ kind: 'order', player: 2, entityIds: [v2.id], target: { x: x2, y: y2 } })).toEqual({ ok: true });
+          orders.push({ id: orders.length + 1, player: 2, unitId: v2.id, x: x2, y: y2, sentAt: now });
+          nextOrderTick += 30;
+        }
+      };
+      p2.onSettings = () => {
+        observeOrderApply(p2, false);
+        // Inject periodic 30ms client pauses on Artemis every 50 ticks (8 pauses across 400+ ticks).
+        if (p2.state.tick >= nextPauseTick && p2.state.tick <= 400) {
+          p2PausedUntil = Math.max(p2PausedUntil, performance.now() + 30);
+          p2PauseCount++;
+          nextPauseTick += 50;
+        }
+      };
+
+      const deadline = performance.now() + 22_000;
+      while ((p1.state.tick < TARGET_TICKS || p2.state.tick < TARGET_TICKS) && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(p1.state.tick).toBeGreaterThanOrEqual(TARGET_TICKS);
+      expect(p2.state.tick).toBeGreaterThanOrEqual(TARGET_TICKS);
+
+      // Pause cleanly and wait for both clients to drain to the exact same tick.
+      p1.send({ type: 'settings', paused: true });
+      const drainDeadline = performance.now() + 3_000;
+      while ((p1.pendingTicks > 0 || p2.pendingTicks > 0 || p1.state.tick !== p2.state.tick)
+        && performance.now() < drainDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      // 1. Both clients reached >= 415 ticks with 0 resyncs, 4+ verified host hash checks,
+      //    and bit-identical synchronizationHash & checksumState across host, p1, and p2.
+      expect(p1.state.tick).toBe(p2.state.tick);
+      expect(p1.stats.resyncs).toBe(0);
+      expect(p2.stats.resyncs).toBe(0);
+      expect(p1.stats.checks).toBeGreaterThanOrEqual(4);
+      expect(p2.stats.checks).toBeGreaterThanOrEqual(4);
+      expect(p2PauseCount).toBeGreaterThanOrEqual(7);
+      expect(wireHostHashes.get(400)).toBeDefined();
+      expect(p1Hash400).toBe(wireHostHashes.get(400));
+      expect(p2Hash400).toBe(wireHostHashes.get(400));
+      expect(synchronizationHash(p1.state)).toBe(synchronizationHash(p2.state));
+      expect(checksumState(p1.state)).toBe(checksumState(p2.state));
+
+      // 2. pendingTicks never grew unboundedly: strictly bounded within maxClientLeadTicks(2.0x).
+      expect(Math.max(maxPendingP1, p1.stats.maxQueuedTicks)).toBeLessThanOrEqual(maxLead);
+      expect(Math.max(maxPendingP2, p2.stats.maxQueuedTicks)).toBeLessThanOrEqual(maxLead);
+
+      // 3. Zero dropped orders, zero piled-up burst orders, and bounded low apply latency.
+      expect(orders.length).toBeGreaterThanOrEqual(20);
+      expect(wireCommandsSeen.length).toBe(orders.length);
+      const ordersPerPlayerTick = new Map<string, number>();
+      for (const seen of wireCommandsSeen) {
+        const key = `${seen.player}:${seen.tick}`;
+        ordersPerPlayerTick.set(key, (ordersPerPlayerTick.get(key) ?? 0) + 1);
+      }
+      expect(Math.max(...ordersPerPlayerTick.values())).toBe(1);
+
+      const p1Latencies = orders.filter(o => o.player === 1).map(o => {
+        expect(o.appliedAtP1).toBeDefined();
+        expect(o.appliedAtP2).toBeDefined();
+        return o.appliedAtP1! - o.sentAt;
+      });
+      const p2Latencies = orders.filter(o => o.player === 2).map(o => {
+        expect(o.appliedAtP1).toBeDefined();
+        expect(o.appliedAtP2).toBeDefined();
+        return o.appliedAtP2! - o.sentAt;
+      });
+      p1Latencies.sort((a, b) => a - b);
+      p2Latencies.sort((a, b) => a - b);
+      const p1MaxMs = p1Latencies[p1Latencies.length - 1];
+      const p2P50Ms = p2Latencies[p2Latencies.length >> 1];
+      const p2MaxMs = p2Latencies[p2Latencies.length - 1];
+      expect(p1MaxMs).toBeLessThan(300);
+      expect(p2P50Ms).toBeLessThan(200);
+      expect(p2MaxMs).toBeLessThan(400);
+      console.info(JSON.stringify({
+        test: '#375-lan-jitter',
+        ticks: p1.state.tick,
+        maxLead,
+        maxPendingP1: Math.max(maxPendingP1, p1.stats.maxQueuedTicks),
+        maxPendingP2: Math.max(maxPendingP2, p2.stats.maxQueuedTicks),
+        p2Pauses: p2PauseCount,
+        orders: orders.length,
+        p1MaxLatencyMs: +p1MaxMs.toFixed(1),
+        p2P50LatencyMs: +p2P50Ms.toFixed(1),
+        p2MaxLatencyMs: +p2MaxMs.toFixed(1),
+        resyncs: [p1.stats.resyncs, p2.stats.resyncs],
+        hash400: p1Hash400,
+      }));
+    } finally {
+      p1.close();
+      p2.close();
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+      vi.unstubAllGlobals();
+      await host.close();
     }
   });
 });

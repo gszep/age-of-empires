@@ -9,16 +9,30 @@ const NODE_KEYS = [
 const CANONICAL_MEM_GAIA_KEYS = [
   'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'lastSeenAt', 'resource', 'node', 'amount',
 ] as const;
-const MAX_SLOT_ID = 262_144;
+const PROTECTED_PROTO_KEYS = [
+  'toJSON', 'id', 'kind', 'owner', 'position', 'hp', 'maxHp', 'radius',
+  'activity', 'order', 'resourceKind', 'amount', 'node',
+  'x', 'y', 'lastSeenAt', 'resource', 'dead', 'buildProgress', 'hasGarrison',
+] as const;
 const GRID_CACHE_MIN_LENGTH = 256;
-const ARENA_CHUNK_SIZE = 262_144;
-const SCRATCH_SIZE = 4096;
 const AFFINE_PROMOTE_THRESHOLD = 16;
 const MAX_DYNAMIC_AFFINE_ENTRIES = 256;
-const MAX_TEMPLATE_ENTRIES = 256;
-const TEMPLATE_PROMOTE_THRESHOLD = 4;
-const scratchBytes = new Uint8Array(SCRATCH_SIZE);
 const numScratch = new Uint8Array(16);
+
+// Packed ASCII digit lookup tables (8 KB total, L1-resident):
+// DIG1000[n] packs 1..3 ASCII digits of n (0..999); DIG000[n] packs exact 3 zero-padded digits.
+const DIG1000 = new Int32Array(1000);
+const DIG000 = new Int32Array(1000);
+for (let n = 0; n < 1000; n++) {
+  const d0 = 48 + ((n / 100) | 0);
+  const rem = n % 100;
+  const d1 = 48 + ((rem / 10) | 0);
+  const d2 = 48 + (rem % 10);
+  DIG000[n] = d0 | (d1 << 8) | (d2 << 16);
+  if (n < 10) DIG1000[n] = d2;
+  else if (n < 100) DIG1000[n] = d1 | (d2 << 8);
+  else DIG1000[n] = d0 | (d1 << 8) | (d2 << 16);
+}
 
 // ---------------------------------------------------------------------------
 // Exact FNV-1a 32-bit affine block primitive (#443)
@@ -88,7 +102,7 @@ function repeatAffine(base: FnvAffine, count: number): FnvAffine {
   return acc!;
 }
 
-// Precomputed L1-resident affine tables for bit arrays (18 KB total, zero L2 pollution).
+// Precomputed L1-resident affine tables for bit arrays (4-bit LUT + power-of-2 zero/one run skips).
 const P8 = powPrime(8);   // 4 bits = 8 bytes ",b0,b1,b2,b3"
 const P16 = powPrime(16); // 8 bits = 16 bytes
 const P32 = powPrime(32); // 16 bits = 32 bytes
@@ -122,6 +136,9 @@ const ZERO8_LUT = composeLut256(BIT4_LUT, 0, P8, BIT4_LUT, 0);
 const ONE8_LUT = composeLut256(BIT4_LUT, 15 << 8, P8, BIT4_LUT, 15 << 8);
 const ZERO16_LUT = composeLut256(ZERO8_LUT, 0, P16, ZERO8_LUT, 0);
 const ONE16_LUT = composeLut256(ONE8_LUT, 0, P16, ONE8_LUT, 0);
+const P64 = Math.imul(P32, P32);
+const ZERO32_LUT = composeLut256(ZERO16_LUT, 0, P32, ZERO16_LUT, 0);
+const ONE32_LUT = composeLut256(ONE16_LUT, 0, P32, ONE16_LUT, 0);
 
 // Shared structural JSON affine blocks (tiny L1 footprint).
 const AFF_POINT_OPEN = makeAsciiAffine('{"x":');
@@ -129,10 +146,126 @@ const AFF_COMMA_Y = makeAsciiAffine(',"y":');
 const AFF_DOT5_COMMA_Y = makeAsciiAffine('.5,"y":');
 const AFF_DOT5_CLOSE = makeAsciiAffine('.5}');
 const AFF_RAW_ID = makeAsciiAffine('{"id":');
+const AFF_RAW_ID_COMMA = makeAsciiAffine(',{"id":');
 const AFF_RAW_RES_POS = makeAsciiAffine(',"kind":"resource","owner":0,"position":{"x":');
 const AFF_MEM_RAW_ID = makeAsciiAffine('":{"id":');
 const AFF_ORDER_IDLE = makeAsciiAffine('{"kind":"idle"}');
 const AFF_ORDER_GATHER = makeAsciiAffine('{"kind":"gather","targetId":');
+
+// Generic canonical Gaia resource structural affines (zero-alloc fallback for non-standard amounts/nodes).
+const AFF_GEN_NODE_S0 = makeAsciiAffine('{"activity":"idle","amount":');
+const AFF_GEN_NODE_S0_COMMA = makeAsciiAffine(',{"activity":"idle","amount":');
+const AFF_GEN_NODE_S1 = makeAsciiAffine(',"hp":');
+const AFF_GEN_NODE_S2 = makeAsciiAffine(',"id":');
+const AFF_GEN_NODE_S3 = makeAsciiAffine(',"kind":"resource","maxHp":');
+const AFF_GEN_NODE_S4 = makeAsciiAffine(',"node":');
+const AFF_GEN_NODE_S5 = makeAsciiAffine(',"order":{"kind":"idle"},"owner":0,"position":{"x":');
+const AFF_GEN_NODE_S6 = makeAsciiAffine('},"radius":');
+const AFF_GEN_NODE_S6_HALF = makeAsciiAffine('.5},"radius":');
+const AFF_GEN_NODE_S7 = makeAsciiAffine(',"resourceKind":');
+const AFF_GEN_NODE_R1 = makeAsciiAffine('},"hp":');
+const AFF_GEN_NODE_R1_HALF = makeAsciiAffine('.5},"hp":');
+const AFF_GEN_NODE_R2 = makeAsciiAffine(',"maxHp":');
+const AFF_GEN_NODE_R3 = makeAsciiAffine(',"radius":');
+const AFF_GEN_NODE_R4 = makeAsciiAffine(',"activity":"idle","order":{"kind":"idle"},"resourceKind":');
+const AFF_GEN_NODE_R5 = makeAsciiAffine(',"amount":');
+const AFF_GEN_NODE_R6 = makeAsciiAffine(',"node":');
+
+const AFF_GEN_MEM_S0 = makeAsciiAffine('":{"amount":');
+const AFF_GEN_MEM_S3 = makeAsciiAffine(',"kind":"resource","lastSeenAt":');
+const AFF_GEN_MEM_S5 = makeAsciiAffine(',"owner":0,"resource":');
+const AFF_GEN_MEM_S6 = makeAsciiAffine(',"x":');
+const AFF_GEN_MEM_R2 = makeAsciiAffine(',"kind":"resource","owner":0,"x":');
+const AFF_GEN_MEM_R3 = makeAsciiAffine(',"hp":');
+const AFF_GEN_MEM_R3_HALF = makeAsciiAffine('.5,"hp":');
+const AFF_GEN_MEM_R4 = makeAsciiAffine(',"lastSeenAt":');
+const AFF_GEN_MEM_R5 = makeAsciiAffine(',"resource":');
+
+// Precompiled zero-allocation affine templates for the 5 standard AoE2 Gaia resource shapes
+// (covers 99%+ of Black Forest / Windsor resources & fog-memory entries on both cold and warm hashes).
+interface StaticNodeAffine {
+  readonly s1: FnvAffine;
+  readonly s1Comma: FnvAffine;
+  readonly s2: FnvAffine;
+  readonly s3: FnvAffine;
+  readonly s3Half: FnvAffine;
+  readonly r3: FnvAffine;
+  readonly r3Half: FnvAffine;
+}
+
+function makeStaticNodeAffine(
+  amount: number, hp: number, maxHp: number, node: string, radius: number, resourceKind: string,
+): StaticNodeAffine {
+  const s1Text = `{"activity":"idle","amount":${amount},"hp":${hp},"id":`;
+  return {
+    s1: makeAsciiAffine(s1Text),
+    s1Comma: makeAsciiAffine(',' + s1Text),
+    s2: makeAsciiAffine(`,"kind":"resource","maxHp":${maxHp},"node":"${node}","order":{"kind":"idle"},"owner":0,"position":{"x":`),
+    s3: makeAsciiAffine(`},"radius":${radius},"resourceKind":"${resourceKind}"}`),
+    s3Half: makeAsciiAffine(`.5},"radius":${radius},"resourceKind":"${resourceKind}"}`),
+    r3: makeAsciiAffine(`},"hp":${hp},"maxHp":${maxHp},"radius":${radius},"activity":"idle","order":{"kind":"idle"},"resourceKind":"${resourceKind}","amount":${amount},"node":"${node}"}`),
+    r3Half: makeAsciiAffine(`.5},"hp":${hp},"maxHp":${maxHp},"radius":${radius},"activity":"idle","order":{"kind":"idle"},"resourceKind":"${resourceKind}","amount":${amount},"node":"${node}"}`),
+  };
+}
+
+const NODE_TPL_TREE_100 = makeStaticNodeAffine(100, 1, 1, 'tree', 0.5, 'wood');
+const NODE_TPL_GOLD_800 = makeStaticNodeAffine(800, 1, 1, 'gold', 0.5, 'gold');
+const NODE_TPL_STONE_350 = makeStaticNodeAffine(350, 1, 1, 'stone', 0.5, 'stone');
+const NODE_TPL_BERRIES_125 = makeStaticNodeAffine(125, 1, 1, 'berries', 0.5, 'food');
+const NODE_TPL_FISH_200 = makeStaticNodeAffine(200, 1, 1, 'shore-fish', 0.5, 'food');
+
+// Direct module-level constants for the hot tree/100/wood sorted fast path (zero object indirection).
+const TREE_S1C_P = NODE_TPL_TREE_100.s1Comma.pPow;
+const TREE_S1C_LUT = NODE_TPL_TREE_100.s1Comma.lut;
+const TREE_S2_P = NODE_TPL_TREE_100.s2.pPow;
+const TREE_S2_LUT = NODE_TPL_TREE_100.s2.lut;
+const TREE_S3_P = NODE_TPL_TREE_100.s3.pPow;
+const TREE_S3_LUT = NODE_TPL_TREE_100.s3.lut;
+const TREE_S3H_P = NODE_TPL_TREE_100.s3Half.pPow;
+const TREE_S3H_LUT = NODE_TPL_TREE_100.s3Half.lut;
+const DOT5_CY_P = AFF_DOT5_COMMA_Y.pPow;
+const DOT5_CY_LUT = AFF_DOT5_COMMA_Y.lut;
+const DOT5_CL_P = AFF_DOT5_CLOSE.pPow;
+const DOT5_CL_LUT = AFF_DOT5_CLOSE.lut;
+const COMMA_Y_P = AFF_COMMA_Y.pPow;
+const COMMA_Y_LUT = AFF_COMMA_Y.lut;
+
+interface StaticMemAffine {
+  readonly s1: FnvAffine;
+  readonly s2: FnvAffine;
+  readonly s3: FnvAffine;
+  readonly r2: FnvAffine;
+  readonly r3: FnvAffine;
+  readonly r3Half: FnvAffine;
+  readonly r4: FnvAffine;
+}
+
+function makeStaticMemAffine(
+  amount: number, hp: number, maxHp: number, node: string, resource: string,
+): StaticMemAffine {
+  return {
+    s1: makeAsciiAffine(`":{"amount":${amount},"hp":${hp},"id":`),
+    s2: makeAsciiAffine(`,"kind":"resource","lastSeenAt":`),
+    s3: makeAsciiAffine(`,"maxHp":${maxHp},"node":"${node}","owner":0,"resource":"${resource}","x":`),
+    r2: makeAsciiAffine(`,"kind":"resource","owner":0,"x":`),
+    r3: makeAsciiAffine(`,"hp":${hp},"maxHp":${maxHp},"lastSeenAt":`),
+    r3Half: makeAsciiAffine(`.5,"hp":${hp},"maxHp":${maxHp},"lastSeenAt":`),
+    r4: makeAsciiAffine(`,"resource":"${resource}","node":"${node}","amount":${amount}}`),
+  };
+}
+
+const MEM_TPL_TREE_100 = makeStaticMemAffine(100, 1, 1, 'tree', 'wood');
+const MEM_TPL_GOLD_800 = makeStaticMemAffine(800, 1, 1, 'gold', 'gold');
+const MEM_TPL_STONE_350 = makeStaticMemAffine(350, 1, 1, 'stone', 'stone');
+const MEM_TPL_BERRIES_125 = makeStaticMemAffine(125, 1, 1, 'berries', 'food');
+const MEM_TPL_FISH_200 = makeStaticMemAffine(200, 1, 1, 'shore-fish', 'food');
+
+const MEM_TREE_S1_P = MEM_TPL_TREE_100.s1.pPow;
+const MEM_TREE_S1_LUT = MEM_TPL_TREE_100.s1.lut;
+const MEM_TREE_S2_P = MEM_TPL_TREE_100.s2.pPow;
+const MEM_TREE_S2_LUT = MEM_TPL_TREE_100.s2.lut;
+const MEM_TREE_S3_P = MEM_TPL_TREE_100.s3.pPow;
+const MEM_TREE_S3_LUT = MEM_TPL_TREE_100.s3.lut;
 
 // Dynamic promoted affine caches for repeated JSON keys (`"key":`) & string values (`"val"`).
 const keyColonAffines = new Map<string, FnvAffine | number>();
@@ -145,6 +278,15 @@ const floatCacheVal = new Float64Array(FLOAT_CACHE_MASK + 1);
 const floatCacheStr: (string | undefined)[] = new Array(FLOAT_CACHE_MASK + 1);
 const floatBitF64 = new Float64Array(1);
 const floatBitU32 = new Uint32Array(floatBitF64.buffer);
+
+function isObjectPrototypeClean(): boolean {
+  for (const _ in Object.prototype) return false;
+  const proto = Object.prototype as Record<string, unknown>;
+  for (let i = 0; i < PROTECTED_PROTO_KEYS.length; i++) {
+    if (proto[PROTECTED_PROTO_KEYS[i]] !== undefined) return false;
+  }
+  return true;
+}
 
 /** Canonical snapshot of all dynamic authoritative state. */
 export function canonicalSnapshot(state: GameState): string {
@@ -187,33 +329,6 @@ function hashString(hash: number, text: string): number {
     h = Math.imul(h ^ text.charCodeAt(i), FNV_PRIME);
   }
   return h;
-}
-
-function hashByteSlice(hash: number, slice: ByteSlice): number {
-  let h = hash | 0;
-  const buf = slice.buf;
-  let i = slice.start;
-  const end = slice.end;
-  const end4 = i + ((end - i) & ~3);
-  for (; i < end4; i += 4) {
-    h = Math.imul(h ^ buf[i], FNV_PRIME);
-    h = Math.imul(h ^ buf[i + 1], FNV_PRIME);
-    h = Math.imul(h ^ buf[i + 2], FNV_PRIME);
-    h = Math.imul(h ^ buf[i + 3], FNV_PRIME);
-  }
-  for (; i < end; i++) {
-    h = Math.imul(h ^ buf[i], FNV_PRIME);
-  }
-  return h;
-}
-
-/** True when `text` needs zero JSON escaping and every UTF-16 code unit equals its ASCII byte. */
-function isSimpleAscii(text: string): boolean {
-  for (let i = 0, len = text.length; i < len; i++) {
-    const c = text.charCodeAt(i);
-    if (c < 32 || c >= 128 || c === 34 || c === 92) return false;
-  }
-  return true;
 }
 
 /** True when `k` is an ECMAScript canonical array index (`"0"`..`"4294967294"`). */
@@ -319,6 +434,7 @@ function sortedObjectKeysCached(obj: Record<string, unknown>): string[] {
   }
   return sorted;
 }
+
 /** Single-pass streaming JSON string FNV-1a with lazy affine promotion for repeated enum/identifier strings. */
 function hashJsonString(hash: number, text: string): number {
   const len = text.length;
@@ -392,64 +508,8 @@ function hashJsonKeyColon(hash: number, key: string): number {
   return Math.imul(h ^ 58, FNV_PRIME);
 }
 
-function hashPosInt(hash: number, n: number): number {
+function hashPosIntLarge(hash: number, n: number): number {
   let h = hash | 0;
-  if (n < 10) return Math.imul(h ^ (48 + n), FNV_PRIME);
-  if (n < 100) {
-    const t = (n * 0.1) | 0;
-    h = Math.imul(h ^ (48 + t), FNV_PRIME);
-    return Math.imul(h ^ (48 + n - t * 10), FNV_PRIME);
-  }
-  if (n < 1000) {
-    const q1 = (n * 0.01) | 0;
-    const r1 = n - q1 * 100;
-    const q2 = (r1 * 0.1) | 0;
-    h = Math.imul(h ^ (48 + q1), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q2), FNV_PRIME);
-    return Math.imul(h ^ (48 + r1 - q2 * 10), FNV_PRIME);
-  }
-  if (n < 10000) {
-    const q1 = (n * 0.001) | 0;
-    const r1 = n - q1 * 1000;
-    const q2 = (r1 * 0.01) | 0;
-    const r2 = r1 - q2 * 100;
-    const q3 = (r2 * 0.1) | 0;
-    h = Math.imul(h ^ (48 + q1), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q2), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q3), FNV_PRIME);
-    return Math.imul(h ^ (48 + r2 - q3 * 10), FNV_PRIME);
-  }
-  if (n < 100000) {
-    const q1 = (n / 10000) | 0;
-    const r1 = n - q1 * 10000;
-    const q2 = (r1 * 0.001) | 0;
-    const r2 = r1 - q2 * 1000;
-    const q3 = (r2 * 0.01) | 0;
-    const r3 = r2 - q3 * 100;
-    const q4 = (r3 * 0.1) | 0;
-    h = Math.imul(h ^ (48 + q1), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q2), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q3), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q4), FNV_PRIME);
-    return Math.imul(h ^ (48 + r3 - q4 * 10), FNV_PRIME);
-  }
-  if (n < 1000000) {
-    const q1 = (n / 100000) | 0;
-    const r1 = n - q1 * 100000;
-    const q2 = (r1 / 10000) | 0;
-    const r2 = r1 - q2 * 10000;
-    const q3 = (r2 * 0.001) | 0;
-    const r3 = r2 - q3 * 1000;
-    const q4 = (r3 * 0.01) | 0;
-    const r4 = r3 - q4 * 100;
-    const q5 = (r4 * 0.1) | 0;
-    h = Math.imul(h ^ (48 + q1), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q2), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q3), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q4), FNV_PRIME);
-    h = Math.imul(h ^ (48 + q5), FNV_PRIME);
-    return Math.imul(h ^ (48 + r4 - q5 * 10), FNV_PRIME);
-  }
   let len = 0;
   let v = n;
   while (v > 0) {
@@ -463,51 +523,32 @@ function hashPosInt(hash: number, n: number): number {
   return h;
 }
 
-/**
- * Pack 1..4 ASCII digits (`0..9999`) into a positive 31-bit Smi (`0x39393939 < 2^30`).
- * Returns 0 when `n` is outside `0..9999`.
- */
-function packDigits4(n: number): number {
-  if (n < 0 || n >= 10000) return 0;
-  if (n < 10) return 48 + n;
-  if (n < 100) {
-    const t = (n * 0.1) | 0;
-    return (48 + t) | ((48 + n - t * 10) << 8);
-  }
+function hashPosInt(hash: number, n: number): number {
+  let h = hash | 0;
   if (n < 1000) {
-    const q1 = (n * 0.01) | 0;
-    const r1 = n - q1 * 100;
-    const q2 = (r1 * 0.1) | 0;
-    return (48 + q1) | ((48 + q2) << 8) | ((48 + r1 - q2 * 10) << 16);
-  }
-  const q1 = (n * 0.001) | 0;
-  const r1 = n - q1 * 1000;
-  const q2 = (r1 * 0.01) | 0;
-  const r2 = r1 - q2 * 100;
-  const q3 = (r2 * 0.1) | 0;
-  return (48 + q1) | ((48 + q2) << 8) | ((48 + q3) << 16) | ((48 + r2 - q3 * 10) << 24);
-}
-
-/** Hash 1..4 pre-packed ASCII digits (`packDigits4` result) with zero divisions. */
-function hashPacked4(hash: number, p: number): number {
-  let h = Math.imul(hash ^ (p & 255), FNV_PRIME);
-  if (p > 255) {
-    h = Math.imul(h ^ ((p >>> 8) & 255), FNV_PRIME);
-    if (p > 65535) {
-      h = Math.imul(h ^ ((p >>> 16) & 255), FNV_PRIME);
-      if (p > 16777215) h = Math.imul(h ^ (p >>> 24), FNV_PRIME);
+    const p = DIG1000[n];
+    h = Math.imul(h ^ (p & 255), FNV_PRIME);
+    if (p > 255) {
+      h = Math.imul(h ^ ((p >>> 8) & 255), FNV_PRIME);
+      if (p > 65535) h = Math.imul(h ^ (p >>> 16), FNV_PRIME);
     }
+    return h;
   }
-  return h;
-}
-
-/** Extract packed ASCII digits for a half-integer's integer floor (`0 <= N < 10000`), else 0. */
-function halfIntPack(v: number): number {
-  if (v > 0 && v < 10000 && (v | 0) !== v) {
-    const doubled = v * 2;
-    if ((doubled | 0) === doubled) return packDigits4(doubled >>> 1);
+  if (n < 1000000) {
+    const hi = (n / 1000) | 0;
+    const lo = n - hi * 1000;
+    const p0 = DIG1000[hi];
+    h = Math.imul(h ^ (p0 & 255), FNV_PRIME);
+    if (p0 > 255) {
+      h = Math.imul(h ^ ((p0 >>> 8) & 255), FNV_PRIME);
+      if (p0 > 65535) h = Math.imul(h ^ (p0 >>> 16), FNV_PRIME);
+    }
+    const p1 = DIG000[lo];
+    h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+    h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+    return Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
   }
-  return 0;
+  return hashPosIntLarge(h, n);
 }
 
 function hashJsonNumber(hash: number, value: number): number {
@@ -520,11 +561,11 @@ function hashJsonNumber(hash: number, value: number): number {
       return hashPosInt(h, -value);
     }
   }
-  // Exact half-integers (e.g. tile-center path waypoints `123.5`): `value * 2` is exact in IEEE-754.
-  if (value > 0 && value < 1_000_000) {
-    const doubled = value * 2;
-    if ((doubled | 0) === doubled) {
-      h = hashPosInt(h, doubled >>> 1);
+  // Exact half-integers (e.g. tile-center path waypoints `123.5`): `value - (value | 0) === 0.5` is exact in IEEE-754.
+  if (value > 0 && value < 2147483647) {
+    const iv = value | 0;
+    if (value - iv === 0.5) {
+      h = hashPosInt(h, iv);
       h = Math.imul(h ^ 46, FNV_PRIME); // '.'
       return Math.imul(h ^ 53, FNV_PRIME); // '5'
     }
@@ -568,13 +609,13 @@ function hashJsonNumber(hash: number, value: number): number {
 function hashPointFast(hash: number, x: number, y: number): number {
   let h = (Math.imul(hash & ~255, AFF_POINT_OPEN.pPow) + AFF_POINT_OPEN.lut[hash & 255]) | 0;
   // Fast inline path for `.5` half-integer tile-center waypoints (`unit.path`).
-  if (x > 0 && x < 1_000_000 && (x | 0) !== x && y > 0 && y < 1_000_000 && (y | 0) !== y) {
-    const dx = x * 2;
-    const dy = y * 2;
-    if ((dx | 0) === dx && (dy | 0) === dy) {
-      h = hashPosInt(h, dx >>> 1);
+  if (x >= 0 && x < 2147483647 && y >= 0 && y < 2147483647) {
+    const ix = x | 0;
+    const iy = y | 0;
+    if (x - ix === 0.5 && y - iy === 0.5) {
+      h = hashPosInt(h, ix);
       h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
-      h = hashPosInt(h, dy >>> 1);
+      h = hashPosInt(h, iy);
       return (Math.imul(h & ~255, AFF_DOT5_CLOSE.pPow) + AFF_DOT5_CLOSE.lut[h & 255]) | 0;
     }
   }
@@ -745,67 +786,12 @@ function hashJsonValue(hash: number, value: unknown, sortedKeys: boolean): numbe
 }
 
 // ---------------------------------------------------------------------------
-// Contiguous byte arena for fallback cached ASCII slices (zero per-slot Uint8Array GC)
-// ---------------------------------------------------------------------------
-interface ByteArena {
-  buf: Uint8Array;
-  offset: number;
-}
-
-interface ByteSlice {
-  readonly buf: Uint8Array;
-  readonly start: number;
-  readonly end: number;
-}
-
-function createArena(): ByteArena {
-  return { buf: new Uint8Array(ARENA_CHUNK_SIZE), offset: 0 };
-}
-
-function allocSliceFromScratch(arena: ByteArena, len: number): ByteSlice {
-  if (len > ARENA_CHUNK_SIZE) {
-    const buf = new Uint8Array(len);
-    buf.set(scratchBytes.subarray(0, len), 0);
-    return { buf, start: 0, end: len };
-  }
-  if (arena.offset + len > arena.buf.length) {
-    arena.buf = new Uint8Array(ARENA_CHUNK_SIZE);
-    arena.offset = 0;
-  }
-  const start = arena.offset;
-  arena.offset = start + len;
-  arena.buf.set(scratchBytes.subarray(0, len), start);
-  return { buf: arena.buf, start, end: start + len };
-}
-
-function writeAscii(dst: Uint8Array, pos: number, text: string): number {
-  for (let i = 0, len = text.length; i < len; i++) {
-    dst[pos++] = text.charCodeAt(i);
-  }
-  return pos;
-}
-
-function writeNumberAscii(dst: Uint8Array, pos: number, value: number): number {
-  if (value === 0) { dst[pos++] = 48; return pos; }
-  if ((value | 0) === value && value > 0) {
-    let n = value;
-    let digits = 0;
-    while (n > 0) {
-      const q = (n / 10) | 0;
-      numScratch[digits++] = 48 + (n - q * 10);
-      n = q;
-    }
-    for (let i = digits - 1; i >= 0; i--) dst[pos++] = numScratch[i];
-    return pos;
-  }
-  return writeAscii(dst, pos, String(value));
-}
-
-// ---------------------------------------------------------------------------
 // Immutable map-grid cache (terrain, elevation, landIds) with affine & RLE acceleration
+// Supports uint8 cell values 0..255 (AoE2 terrain IDs include >= 100 such as 100).
 // ---------------------------------------------------------------------------
-const commaIntAffineCache: (FnvAffine | undefined)[] = new Array(100);
-const commaInt8AffineCache: (FnvAffine | undefined)[] = new Array(100);
+const commaIntAffineCache: (FnvAffine | undefined)[] = new Array(256);
+const commaInt4AffineCache: (FnvAffine | undefined)[] = new Array(256);
+const commaInt8AffineCache: (FnvAffine | undefined)[] = new Array(256);
 
 function getCommaIntAffine(v: number): FnvAffine {
   let aff = commaIntAffineCache[v];
@@ -816,10 +802,20 @@ function getCommaIntAffine(v: number): FnvAffine {
   return aff;
 }
 
+function getCommaInt4Affine(v: number): FnvAffine {
+  let aff = commaInt4AffineCache[v];
+  if (aff === undefined) {
+    aff = repeatAffine(getCommaIntAffine(v), 4);
+    commaInt4AffineCache[v] = aff;
+  }
+  return aff;
+}
+
 function getCommaInt8Affine(v: number): FnvAffine {
   let aff = commaInt8AffineCache[v];
   if (aff === undefined) {
-    aff = repeatAffine(getCommaIntAffine(v), 8);
+    const a4 = getCommaInt4Affine(v);
+    aff = composeAffine(a4, a4);
     commaInt8AffineCache[v] = aff;
   }
   return aff;
@@ -871,18 +867,11 @@ function hashIntArraySlow(hash: number, arr: readonly unknown[], sortedKeys: boo
   return Math.imul(h ^ 93, FNV_PRIME); // ']'
 }
 
-function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array): number {
-  const nRuns = runVals.length;
-  let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
-  const v0 = runVals[0];
-  if (v0 < 10) {
-    h = Math.imul(h ^ (48 + v0), FNV_PRIME);
-  } else {
-    const t = (v0 * 0.1) | 0;
-    h = Math.imul(h ^ (48 + t), FNV_PRIME);
-    h = Math.imul(h ^ (48 + v0 - t * 10), FNV_PRIME);
-  }
-  for (let r = 0; r < nRuns; r++) {
+function hashGridRunsSlice(
+  hash: number, runVals: Uint8Array, runCounts: Uint32Array, start: number, end: number,
+): number {
+  let h = hash | 0;
+  for (let r = start; r < end; r++) {
     const v = runVals[r];
     let cnt = r === 0 ? runCounts[0] - 1 : runCounts[r];
     if (cnt >= 8) {
@@ -894,6 +883,11 @@ function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array)
         cnt -= 8;
       }
     }
+    if (cnt >= 4) {
+      const aff4 = getCommaInt4Affine(v);
+      h = (Math.imul(h & ~255, aff4.pPow) + aff4.lut[h & 255]) | 0;
+      cnt -= 4;
+    }
     if (cnt > 0) {
       if (v < 10) {
         const d0 = 48 + v;
@@ -901,7 +895,7 @@ function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array)
           h = Math.imul(h ^ 44, FNV_PRIME);
           h = Math.imul(h ^ d0, FNV_PRIME);
         }
-      } else {
+      } else if (v < 100) {
         const t = (v * 0.1) | 0;
         const d0 = 48 + t;
         const d1 = 48 + (v - t * 10);
@@ -910,8 +904,33 @@ function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array)
           h = Math.imul(h ^ d0, FNV_PRIME);
           h = Math.imul(h ^ d1, FNV_PRIME);
         }
+      } else {
+        const q1 = (v * 0.01) | 0;
+        const r1 = v - q1 * 100;
+        const q2 = (r1 * 0.1) | 0;
+        const d0 = 48 + q1;
+        const d1 = 48 + q2;
+        const d2 = 48 + (r1 - q2 * 10);
+        for (let j = 0; j < cnt; j++) {
+          h = Math.imul(h ^ 44, FNV_PRIME);
+          h = Math.imul(h ^ d0, FNV_PRIME);
+          h = Math.imul(h ^ d1, FNV_PRIME);
+          h = Math.imul(h ^ d2, FNV_PRIME);
+        }
       }
     }
+  }
+  return h;
+}
+
+function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array): number {
+  const nRuns = runVals.length;
+  let h = Math.imul(hash ^ 91, FNV_PRIME); // '['
+  const v0 = runVals[0];
+  h = hashPosInt(h, v0);
+  for (let base = 0; base < nRuns; base += 256) {
+    const end = base + 256 < nRuns ? base + 256 : nRuns;
+    h = hashGridRunsSlice(h, runVals, runCounts, base, end);
   }
   return Math.imul(h ^ 93, FNV_PRIME); // ']'
 }
@@ -919,14 +938,14 @@ function hashGridRuns(hash: number, runVals: Uint8Array, runCounts: Uint32Array)
 function buildGridCacheEntry(arr: readonly unknown[]): Omit<GridCacheEntry, 'prefixInHash' | 'prefixOutHash' | 'hasPrefix'> | undefined {
   const len = arr.length;
   const vFirst = arr[0];
-  if (typeof vFirst !== 'number' || (vFirst | 0) !== vFirst || vFirst < 0 || vFirst >= 100) return undefined;
-  let byteLen = 2 + (vFirst < 10 ? 1 : 2); // '[' + vFirst + ']'
+  if (typeof vFirst !== 'number' || (vFirst | 0) !== vFirst || vFirst < 0 || vFirst >= 256) return undefined;
+  let byteLen = 2 + (vFirst < 10 ? 1 : vFirst < 100 ? 2 : 3); // '[' + vFirst + ']'
   let runs = 1;
   let prev = vFirst;
   for (let i = 1; i < len; i++) {
     const v = arr[i];
-    if (typeof v !== 'number' || (v | 0) !== v || v < 0 || v >= 100) return undefined;
-    byteLen += v < 10 ? 2 : 3; // ',' + digits
+    if (typeof v !== 'number' || (v | 0) !== v || v < 0 || v >= 256) return undefined;
+    byteLen += v < 10 ? 2 : v < 100 ? 3 : 4; // ',' + digits
     if (v !== prev) {
       runs++;
       prev = v;
@@ -961,9 +980,9 @@ function buildGridCacheEntry(arr: readonly unknown[]): Omit<GridCacheEntry, 'pre
   const i8 = len - 1;
   const totalPPow = powPrime(byteLen);
 
-  // Low-run immutable grids (e.g. `landIds` with 1 run, or flat `elevation`) compile into
-  // a single O(1) FnvAffine in <0.1ms via binary exponentiation -> 2ns on every live tick!
-  if (runs <= 64) {
+  // Low-run immutable grids (e.g. `landIds`, flat `elevation`) compile into
+  // a single O(1) FnvAffine via binary exponentiation -> 2ns on every live tick.
+  if (runs <= 128) {
     let aff = makeAsciiAffine('[' + String(runVals[0]));
     for (let r = 0; r < runs; r++) {
       const cnt = r === 0 ? runCounts[0] - 1 : runCounts[r];
@@ -1046,15 +1065,15 @@ function hashGridArray(hash: number, arr: unknown[], sortedKeys: boolean): numbe
 }
 
 // ---------------------------------------------------------------------------
-// Monomorphic zero-deopt affine 16x/4x bit-array FNV-1a hasher
-// (All-0/all-1 16-bit fast skips + L1 16KB 4-bit LUT -> 4.5x faster than byte-by-byte!)
+// Monomorphic zero-deopt affine 32x/16x/4x bit-array FNV-1a hasher
+// (32-bit all-0/all-1 fast skips + L1 16KB 4-bit LUT with V8 BCE-friendly for-loops)
 // ---------------------------------------------------------------------------
 let bitFailIndex = -1;
 let bitFailHash = 0;
 
-function hashBitArrayChunk16(hash: number, arr: readonly number[], end16: number): number {
+function hashBitArrayChunk16(hash: number, arr: readonly number[], start: number, end16: number): number {
   let h = hash | 0;
-  for (let i = 1; i < end16; i += 16) {
+  for (let i = start; i < end16; i += 16) {
     const a0 = arr[i], a1 = arr[i + 1], a2 = arr[i + 2], a3 = arr[i + 3];
     const a4 = arr[i + 4], a5 = arr[i + 5], a6 = arr[i + 6], a7 = arr[i + 7];
     const b0 = arr[i + 8], b1 = arr[i + 9], b2 = arr[i + 10], b3 = arr[i + 11];
@@ -1089,6 +1108,48 @@ function hashBitArrayChunk16(hash: number, arr: readonly number[], end16: number
   return h;
 }
 
+function hashBitArraySlice32(hash: number, arr: readonly number[], start: number, end32: number): number {
+  let h = hash | 0;
+  for (let i = start; i < end32; i += 32) {
+    if (arr[i] === 0 && arr[i + 1] === 0 && arr[i + 2] === 0 && arr[i + 3] === 0
+      && arr[i + 4] === 0 && arr[i + 5] === 0 && arr[i + 6] === 0 && arr[i + 7] === 0
+      && arr[i + 8] === 0 && arr[i + 9] === 0 && arr[i + 10] === 0 && arr[i + 11] === 0
+      && arr[i + 12] === 0 && arr[i + 13] === 0 && arr[i + 14] === 0 && arr[i + 15] === 0
+      && arr[i + 16] === 0 && arr[i + 17] === 0 && arr[i + 18] === 0 && arr[i + 19] === 0
+      && arr[i + 20] === 0 && arr[i + 21] === 0 && arr[i + 22] === 0 && arr[i + 23] === 0
+      && arr[i + 24] === 0 && arr[i + 25] === 0 && arr[i + 26] === 0 && arr[i + 27] === 0
+      && arr[i + 28] === 0 && arr[i + 29] === 0 && arr[i + 30] === 0 && arr[i + 31] === 0) {
+      h = (Math.imul(h & ~255, P64) + ZERO32_LUT[h & 255]) | 0;
+      continue;
+    }
+    if (arr[i] === 1 && arr[i + 1] === 1 && arr[i + 2] === 1 && arr[i + 3] === 1
+      && arr[i + 4] === 1 && arr[i + 5] === 1 && arr[i + 6] === 1 && arr[i + 7] === 1
+      && arr[i + 8] === 1 && arr[i + 9] === 1 && arr[i + 10] === 1 && arr[i + 11] === 1
+      && arr[i + 12] === 1 && arr[i + 13] === 1 && arr[i + 14] === 1 && arr[i + 15] === 1
+      && arr[i + 16] === 1 && arr[i + 17] === 1 && arr[i + 18] === 1 && arr[i + 19] === 1
+      && arr[i + 20] === 1 && arr[i + 21] === 1 && arr[i + 22] === 1 && arr[i + 23] === 1
+      && arr[i + 24] === 1 && arr[i + 25] === 1 && arr[i + 26] === 1 && arr[i + 27] === 1
+      && arr[i + 28] === 1 && arr[i + 29] === 1 && arr[i + 30] === 1 && arr[i + 31] === 1) {
+      h = (Math.imul(h & ~255, P64) + ONE32_LUT[h & 255]) | 0;
+      continue;
+    }
+    h = hashBitArrayChunk16(h, arr, i, i + 32);
+    if (bitFailIndex !== -1) return 0;
+  }
+  return h;
+}
+
+function hashBitArrayChunk32(hash: number, arr: readonly number[], end32: number): number {
+  let h = hash | 0;
+  // Slice into 2048-element chunks so V8 compiles cleanly without OSR exit deopts.
+  for (let base = 1; base < end32; base += 2048) {
+    const stop = base + 2048 < end32 ? base + 2048 : end32;
+    h = hashBitArraySlice32(h, arr, base, stop);
+    if (bitFailIndex !== -1) return 0;
+  }
+  return h;
+}
+
 function hashBitArraySlowFrom(hash: number, arr: readonly unknown[], startIndex: number, sortedKeys: boolean): number {
   let h = hash | 0;
   for (let i = startIndex, len = arr.length; i < len; i++) {
@@ -1113,17 +1174,30 @@ function hashBitArray(hash: number, arr: readonly unknown[], sortedKeys: boolean
   if (v0 !== 0 && v0 !== 1) return hashBitArraySlowFrom(h, arr, 0, sortedKeys);
   h = Math.imul(h ^ (48 + v0), FNV_PRIME);
   if (len > 1) {
-    const end16 = 1 + ((len - 1) & ~15);
-    if (end16 > 1) {
+    let pos = 1;
+    const end32 = 1 + ((len - 1) & ~31);
+    if (end32 > 1) {
       bitFailIndex = -1;
-      h = hashBitArrayChunk16(h, arr as readonly number[], end16);
+      h = hashBitArrayChunk32(h, arr as readonly number[], end32);
       if (bitFailIndex !== -1) {
         const idx = bitFailIndex;
         bitFailIndex = -1;
         return hashBitArraySlowFrom(bitFailHash, arr, idx, sortedKeys);
       }
+      pos = end32;
     }
-    for (let i = end16; i < len; i++) {
+    const end16 = 1 + ((len - 1) & ~15);
+    if (end16 > pos) {
+      bitFailIndex = -1;
+      h = hashBitArrayChunk16(h, arr as readonly number[], pos, end16);
+      if (bitFailIndex !== -1) {
+        const idx = bitFailIndex;
+        bitFailIndex = -1;
+        return hashBitArraySlowFrom(bitFailHash, arr, idx, sortedKeys);
+      }
+      pos = end16;
+    }
+    for (let i = pos; i < len; i++) {
       const v = arr[i];
       if (v !== 0 && v !== 1) return hashBitArraySlowFrom(h, arr, i, sortedKeys);
       h = Math.imul(h ^ 44, FNV_PRIME);
@@ -1134,1046 +1208,765 @@ function hashBitArray(hash: number, arr: readonly unknown[], sortedKeys: boolean
 }
 
 // ---------------------------------------------------------------------------
-// Static resource NodeSlot + Affine Template cache (99%+ Gaia resources)
+// Zero-allocation direct affine hashers for Gaia resource entities & fog memory (#443)
+//
+// Eliminates per-entity NodeSlot / RememberedSlot heap caches (22,600+ objects
+// on 5-seat Black Forest -> zero cold spike, zero GC pressure, zero L2/L3 cache
+// misses) while verifying exact own enumerable key order & plain prototypes.
 // ---------------------------------------------------------------------------
-interface NodeTemplate {
-  count: number;
-  readonly amount: number;
-  readonly hp: number;
-  readonly maxHp: number;
-  readonly node: string;
-  readonly radius: number;
-  readonly resourceKind: string;
-  s1?: FnvAffine;
-  s2?: FnvAffine;
-  s3?: FnvAffine;
-  s3Half?: FnvAffine;
-  r3?: FnvAffine;
-  r3Half?: FnvAffine;
+function selectStaticNodeTemplate(
+  amount: number, hp: number, maxHp: number, radius: number, resourceKind: string, node: string,
+): StaticNodeAffine | undefined {
+  if (hp !== 1 || maxHp !== 1 || radius !== 0.5) return undefined;
+  if (node === 'tree' && amount === 100 && resourceKind === 'wood') return NODE_TPL_TREE_100;
+  if (node === 'gold' && amount === 800 && resourceKind === 'gold') return NODE_TPL_GOLD_800;
+  if (node === 'stone' && amount === 350 && resourceKind === 'stone') return NODE_TPL_STONE_350;
+  if (node === 'berries' && amount === 125 && resourceKind === 'food') return NODE_TPL_BERRIES_125;
+  if (node === 'shore-fish' && amount === 200 && resourceKind === 'food') return NODE_TPL_FISH_200;
+  return undefined;
 }
 
-const nodeTemplates = new Map<string, NodeTemplate>();
-
-function getNodeTemplate(
-  amount: number, hp: number, maxHp: number, node: string, radius: number, resourceKind: string,
-): NodeTemplate | undefined {
-  const key = `${amount}|${hp}|${maxHp}|${node}|${radius}|${resourceKind}`;
-  let tpl = nodeTemplates.get(key);
-  if (tpl !== undefined) {
-    tpl.count++;
-    return tpl;
-  }
-  if (nodeTemplates.size >= MAX_TEMPLATE_ENTRIES) return undefined;
-  tpl = { count: 1, amount, hp, maxHp, node, radius, resourceKind };
-  nodeTemplates.set(key, tpl);
-  return tpl;
-}
-
-function ensureNodeTemplateSorted(tpl: NodeTemplate): boolean {
-  if (tpl.s1 !== undefined) return true;
-  if (tpl.count < TEMPLATE_PROMOTE_THRESHOLD) return false;
-  tpl.s1 = makeAsciiAffine(`{"activity":"idle","amount":${tpl.amount},"hp":${tpl.hp},"id":`);
-  tpl.s2 = makeAsciiAffine(`,"kind":"resource","maxHp":${tpl.maxHp},"node":"${tpl.node}","order":{"kind":"idle"},"owner":0,"position":{"x":`);
-  tpl.s3 = makeAsciiAffine(`},"radius":${tpl.radius},"resourceKind":"${tpl.resourceKind}"}`);
-  tpl.s3Half = makeAsciiAffine(`.5},"radius":${tpl.radius},"resourceKind":"${tpl.resourceKind}"}`);
-  return true;
-}
-
-function ensureNodeTemplateRaw(tpl: NodeTemplate): boolean {
-  if (tpl.r3 !== undefined) return true;
-  if (tpl.count < TEMPLATE_PROMOTE_THRESHOLD) return false;
-  tpl.r3 = makeAsciiAffine(`},"hp":${tpl.hp},"maxHp":${tpl.maxHp},"radius":${tpl.radius},"activity":"idle","order":{"kind":"idle"},"resourceKind":"${tpl.resourceKind}","amount":${tpl.amount},"node":"${tpl.node}"}`);
-  tpl.r3Half = makeAsciiAffine(`.5},"hp":${tpl.hp},"maxHp":${tpl.maxHp},"radius":${tpl.radius},"activity":"idle","order":{"kind":"idle"},"resourceKind":"${tpl.resourceKind}","amount":${tpl.amount},"node":"${tpl.node}"}`);
-  return true;
-}
-
-interface NodeSlot {
-  readonly entity: Entity;
-  readonly pos: object;
-  readonly ord: object;
-  readonly id: number;
-  readonly idPack: number;
-  readonly x: number;
-  readonly y: number;
-  readonly xHalfPack: number;
-  readonly yHalfPack: number;
-  readonly hp: number;
-  readonly maxHp: number;
-  readonly radius: number;
-  readonly amount: number;
-  readonly resourceKind: string;
-  readonly node: string;
-  readonly canonicalRawOrder: boolean;
-  readonly tpl: NodeTemplate | undefined;
-  raw?: ByteSlice;
-  sorted?: ByteSlice;
-}
-
-interface StateCache {
-  readonly slots: (NodeSlot | undefined)[];
-  readonly arena: ByteArena;
-}
-
-const stateCaches = new WeakMap<object, StateCache>();
-
-function nodeKeyBit(k: string): number {
-  switch (k) {
-    case 'id': return 1 << 0;
-    case 'kind': return 1 << 1;
-    case 'owner': return 1 << 2;
-    case 'position': return 1 << 3;
-    case 'hp': return 1 << 4;
-    case 'maxHp': return 1 << 5;
-    case 'radius': return 1 << 6;
-    case 'activity': return 1 << 7;
-    case 'order': return 1 << 8;
-    case 'resourceKind': return 1 << 9;
-    case 'amount': return 1 << 10;
-    case 'node': return 1 << 11;
-    default: return 0;
-  }
-}
-
-function checkNodeKeysExact(e: Entity, pos: { x: number; y: number }, ord: { kind: string }, requireRawOrder: boolean): 0 | 1 | 2 {
-  let kc = 0;
-  let exact = true;
-  let mask = 0;
-  for (const k in e) {
-    if (kc >= 12) return 0;
-    if (exact && k === NODE_KEYS[kc]) {
-      mask |= 1 << kc;
-      kc++;
-      continue;
-    }
-    if (requireRawOrder) return 0;
-    exact = false;
-    const bit = nodeKeyBit(k);
-    if (bit === 0 || (mask & bit) !== 0) return 0;
-    mask |= bit;
-    kc++;
-  }
-  if (kc !== 12 || mask !== 0xfff) return 0;
-  let pc = 0;
-  let posExact = true;
-  let pMask = 0;
-  for (const k in pos) {
-    if (pc >= 2) return 0;
-    if (k === 'x') { if (pc !== 0) posExact = false; pMask |= 1; }
-    else if (k === 'y') { if (pc !== 1) posExact = false; pMask |= 2; }
-    else return 0;
-    pc++;
-  }
-  if (pc !== 2 || pMask !== 3) return 0;
-  if (requireRawOrder && !posExact) return 0;
-  let oc = 0;
-  for (const k in ord) {
-    if (k !== 'kind' || oc > 0) return 0;
-    oc++;
-  }
-  if (oc !== 1) return 0;
-  return (exact && posExact) ? 2 : 1;
-}
-
-function validNodeSlot(e: Entity, slot: NodeSlot, sortedKeys: boolean): boolean {
-  if (e.amount !== slot.amount || e.hp !== slot.hp) return false;
-  if ((e as { dead?: unknown }).dead !== undefined) return false;
-  const pos = e.position, ord = e.order;
-  if (pos !== slot.pos || ord !== slot.ord) return false;
-  if (e.id !== slot.id || e.owner !== 0 || e.kind !== 'resource'
-    || e.maxHp !== slot.maxHp || e.radius !== slot.radius || e.activity !== 'idle'
-    || e.resourceKind !== slot.resourceKind || e.node !== slot.node
-    || pos.x !== slot.x || pos.y !== slot.y || ord.kind !== 'idle') return false;
-  if (Object.getPrototypeOf(e) !== Object.prototype
-    || Object.getPrototypeOf(pos) !== Object.prototype
-    || Object.getPrototypeOf(ord) !== Object.prototype) return false;
-  if ((e as { toJSON?: unknown }).toJSON !== undefined
-    || (pos as { toJSON?: unknown }).toJSON !== undefined
-    || (ord as { toJSON?: unknown }).toJSON !== undefined) return false;
-  if (sortedKeys) {
-    // Pigeonhole: all 12/2/1 distinct known own properties are verified non-undefined above.
-    let c = 0; for (const _ in e) c++; if (c !== 12) return false;
-    c = 0; for (const _ in pos) c++; if (c !== 2) return false;
-    c = 0; for (const _ in ord) c++; return c === 1;
-  }
-  return checkNodeKeysExact(e, pos, ord, true) === 2;
-}
-
-function hashNodeSlotSorted(hash: number, slot: NodeSlot, arena: ByteArena): number {
-  const tpl = slot.tpl;
-  if (tpl !== undefined && (tpl.s1 !== undefined || ensureNodeTemplateSorted(tpl))) {
-    const s1 = tpl.s1!, s2 = tpl.s2!;
-    let h = (Math.imul(hash & ~255, s1.pPow) + s1.lut[hash & 255]) | 0;
-    const idp = slot.idPack;
-    h = idp !== 0 ? hashPacked4(h, idp) : hashPosInt(h, slot.id);
-    h = (Math.imul(h & ~255, s2.pPow) + s2.lut[h & 255]) | 0;
-    const xhp = slot.xHalfPack;
-    const yhp = slot.yHalfPack;
-    if (xhp !== 0 && yhp !== 0) {
-      const s3h = tpl.s3Half!;
-      h = hashPacked4(h, xhp);
+function hashStaticNodeSorted(
+  hash: number, tpl: StaticNodeAffine, id: number, px: number, py: number, comma: boolean,
+): number {
+  const s1 = comma ? tpl.s1Comma : tpl.s1;
+  const s2 = tpl.s2;
+  let h = (Math.imul(hash & ~255, s1.pPow) + s1.lut[hash & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, s2.pPow) + s2.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      const s3h = tpl.s3Half;
+      h = hashPosInt(h, ix);
       h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
-      h = hashPacked4(h, yhp);
+      h = hashPosInt(h, iy);
       return (Math.imul(h & ~255, s3h.pPow) + s3h.lut[h & 255]) | 0;
     }
-    const s3 = tpl.s3!;
-    h = hashJsonNumber(h, slot.x);
-    h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
-    h = hashJsonNumber(h, slot.y);
-    return (Math.imul(h & ~255, s3.pPow) + s3.lut[h & 255]) | 0;
   }
-  const slice = slot.sorted ?? (slot.sorted = encodeNodeSorted(arena, slot));
-  return hashByteSlice(hash, slice);
+  const s3 = tpl.s3;
+  h = hashJsonNumber(h, px);
+  h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, py);
+  return (Math.imul(h & ~255, s3.pPow) + s3.lut[h & 255]) | 0;
 }
 
-function hashNodeSlotRaw(hash: number, slot: NodeSlot, arena: ByteArena): number {
-  const tpl = slot.tpl;
-  if (tpl !== undefined && (tpl.r3 !== undefined || ensureNodeTemplateRaw(tpl))) {
-    let h = (Math.imul(hash & ~255, AFF_RAW_ID.pPow) + AFF_RAW_ID.lut[hash & 255]) | 0;
-    const idp = slot.idPack;
-    h = idp !== 0 ? hashPacked4(h, idp) : hashPosInt(h, slot.id);
-    h = (Math.imul(h & ~255, AFF_RAW_RES_POS.pPow) + AFF_RAW_RES_POS.lut[h & 255]) | 0;
-    const xhp = slot.xHalfPack;
-    const yhp = slot.yHalfPack;
-    if (xhp !== 0 && yhp !== 0) {
-      const r3h = tpl.r3Half!;
-      h = hashPacked4(h, xhp);
+function hashStaticNodeRaw(
+  hash: number, tpl: StaticNodeAffine, id: number, px: number, py: number, comma: boolean,
+): number {
+  const open = comma ? AFF_RAW_ID_COMMA : AFF_RAW_ID;
+  let h = (Math.imul(hash & ~255, open.pPow) + open.lut[hash & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, AFF_RAW_RES_POS.pPow) + AFF_RAW_RES_POS.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      const r3h = tpl.r3Half;
+      h = hashPosInt(h, ix);
       h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
-      h = hashPacked4(h, yhp);
+      h = hashPosInt(h, iy);
       return (Math.imul(h & ~255, r3h.pPow) + r3h.lut[h & 255]) | 0;
     }
-    const r3 = tpl.r3!;
-    h = hashJsonNumber(h, slot.x);
-    h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
-    h = hashJsonNumber(h, slot.y);
-    return (Math.imul(h & ~255, r3.pPow) + r3.lut[h & 255]) | 0;
   }
-  const slice = slot.raw ?? (slot.raw = encodeNodeRaw(arena, slot));
-  return hashByteSlice(hash, slice);
+  const r3 = tpl.r3;
+  h = hashJsonNumber(h, px);
+  h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, py);
+  return (Math.imul(h & ~255, r3.pPow) + r3.lut[h & 255]) | 0;
 }
 
-function encodeNodeSorted(arena: ByteArena, slot: NodeSlot): ByteSlice {
-  let p = 0;
-  const d = scratchBytes;
-  p = writeAscii(d, p, '{"activity":"idle","amount":');
-  p = writeNumberAscii(d, p, slot.amount);
-  p = writeAscii(d, p, ',"hp":');
-  p = writeNumberAscii(d, p, slot.hp);
-  p = writeAscii(d, p, ',"id":');
-  p = writeNumberAscii(d, p, slot.id);
-  p = writeAscii(d, p, ',"kind":"resource","maxHp":');
-  p = writeNumberAscii(d, p, slot.maxHp);
-  p = writeAscii(d, p, ',"node":"');
-  p = writeAscii(d, p, slot.node);
-  p = writeAscii(d, p, '","order":{"kind":"idle"},"owner":0,"position":{"x":');
-  p = writeNumberAscii(d, p, slot.x);
-  p = writeAscii(d, p, ',"y":');
-  p = writeNumberAscii(d, p, slot.y);
-  p = writeAscii(d, p, '},"radius":');
-  p = writeNumberAscii(d, p, slot.radius);
-  p = writeAscii(d, p, ',"resourceKind":"');
-  p = writeAscii(d, p, slot.resourceKind);
-  p = writeAscii(d, p, '"}');
-  return allocSliceFromScratch(arena, p);
-}
-
-function encodeNodeRaw(arena: ByteArena, slot: NodeSlot): ByteSlice {
-  let p = 0;
-  const d = scratchBytes;
-  p = writeAscii(d, p, '{"id":');
-  p = writeNumberAscii(d, p, slot.id);
-  p = writeAscii(d, p, ',"kind":"resource","owner":0,"position":{"x":');
-  p = writeNumberAscii(d, p, slot.x);
-  p = writeAscii(d, p, ',"y":');
-  p = writeNumberAscii(d, p, slot.y);
-  p = writeAscii(d, p, '},"hp":');
-  p = writeNumberAscii(d, p, slot.hp);
-  p = writeAscii(d, p, ',"maxHp":');
-  p = writeNumberAscii(d, p, slot.maxHp);
-  p = writeAscii(d, p, ',"radius":');
-  p = writeNumberAscii(d, p, slot.radius);
-  p = writeAscii(d, p, ',"activity":"idle","order":{"kind":"idle"},"resourceKind":"');
-  p = writeAscii(d, p, slot.resourceKind);
-  p = writeAscii(d, p, '","amount":');
-  p = writeNumberAscii(d, p, slot.amount);
-  p = writeAscii(d, p, ',"node":"');
-  p = writeAscii(d, p, slot.node);
-  p = writeAscii(d, p, '"}');
-  return allocSliceFromScratch(arena, p);
-}
-
-function buildNodeSlot(e: Entity, sortedKeys: boolean): NodeSlot | undefined {
-  if (!e || typeof e !== 'object' || e.kind !== 'resource' || e.owner !== 0 || e.activity !== 'idle') return undefined;
-  if ((e as { dead?: unknown }).dead !== undefined) return undefined;
-  if (typeof e.resourceKind !== 'string' || typeof e.node !== 'string'
-    || typeof e.amount !== 'number' || !Number.isFinite(e.amount)
-    || typeof e.hp !== 'number' || !Number.isFinite(e.hp)
-    || typeof e.maxHp !== 'number' || !Number.isFinite(e.maxHp)
-    || typeof e.radius !== 'number' || !Number.isFinite(e.radius)
-    || !isSimpleAscii(e.resourceKind) || !isSimpleAscii(e.node)) return undefined;
-  const pos = e.position, ord = e.order;
-  if (!pos || typeof pos !== 'object' || !ord || typeof ord !== 'object' || ord.kind !== 'idle') return undefined;
-  if (typeof pos.x !== 'number' || !Number.isFinite(pos.x)
-    || typeof pos.y !== 'number' || !Number.isFinite(pos.y)) return undefined;
-  if (Object.getPrototypeOf(e) !== Object.prototype
-    || Object.getPrototypeOf(pos) !== Object.prototype
-    || Object.getPrototypeOf(ord) !== Object.prototype) return undefined;
-  if ((e as { toJSON?: unknown }).toJSON !== undefined
-    || (pos as { toJSON?: unknown }).toJSON !== undefined
-    || (ord as { toJSON?: unknown }).toJSON !== undefined) return undefined;
-  const keyStatus = checkNodeKeysExact(e, pos, ord, !sortedKeys);
-  if (keyStatus === 0) return undefined;
-  if (e.resourceKind.length + e.node.length > 512) return undefined;
-  const tpl = getNodeTemplate(e.amount, e.hp, e.maxHp, e.node, e.radius, e.resourceKind);
-  return {
-    entity: e,
-    pos,
-    ord,
-    id: e.id,
-    idPack: packDigits4(e.id),
-    x: pos.x,
-    y: pos.y,
-    xHalfPack: halfIntPack(pos.x),
-    yHalfPack: halfIntPack(pos.y),
-    hp: e.hp,
-    maxHp: e.maxHp,
-    radius: e.radius,
-    amount: e.amount,
-    resourceKind: e.resourceKind,
-    node: e.node,
-    canonicalRawOrder: keyStatus === 2,
-    tpl,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Remembered fog-memory cache (affine templates for Gaia resources + split ByteSlice fallback)
-// ---------------------------------------------------------------------------
-const MEM_BIT_AMOUNT = 1 << 0;
-const MEM_BIT_BUILD_PROGRESS = 1 << 1;
-const MEM_BIT_HAS_GARRISON = 1 << 2;
-const MEM_BIT_HP = 1 << 3;
-const MEM_BIT_ID = 1 << 4;
-const MEM_BIT_KIND = 1 << 5;
-const MEM_BIT_LAST_SEEN_AT = 1 << 6;
-const MEM_BIT_MAX_HP = 1 << 7;
-const MEM_BIT_NODE = 1 << 8;
-const MEM_BIT_OWNER = 1 << 9;
-const MEM_BIT_RESOURCE = 1 << 10;
-const MEM_BIT_X = 1 << 11;
-const MEM_BIT_Y = 1 << 12;
-
-/** Standard Gaia resource fog-memory mask (95%+ of remembered entries). */
-const MEM_MASK_GAIA_RES = MEM_BIT_AMOUNT | MEM_BIT_HP | MEM_BIT_ID | MEM_BIT_KIND
-  | MEM_BIT_LAST_SEEN_AT | MEM_BIT_MAX_HP | MEM_BIT_NODE | MEM_BIT_OWNER
-  | MEM_BIT_RESOURCE | MEM_BIT_X | MEM_BIT_Y;
-
-function rememberedKeyBit(k: string): number {
-  switch (k) {
-    case 'amount': return MEM_BIT_AMOUNT;
-    case 'buildProgress': return MEM_BIT_BUILD_PROGRESS;
-    case 'hasGarrison': return MEM_BIT_HAS_GARRISON;
-    case 'hp': return MEM_BIT_HP;
-    case 'id': return MEM_BIT_ID;
-    case 'kind': return MEM_BIT_KIND;
-    case 'lastSeenAt': return MEM_BIT_LAST_SEEN_AT;
-    case 'maxHp': return MEM_BIT_MAX_HP;
-    case 'node': return MEM_BIT_NODE;
-    case 'owner': return MEM_BIT_OWNER;
-    case 'resource': return MEM_BIT_RESOURCE;
-    case 'x': return MEM_BIT_X;
-    case 'y': return MEM_BIT_Y;
-    default: return 0;
-  }
-}
-
-interface MemGaiaTemplate {
-  count: number;
-  readonly amount: number;
-  readonly hp: number;
-  readonly maxHp: number;
-  readonly kind: string;
-  readonly node: string;
-  readonly owner: number;
-  readonly resource: string;
-  s1?: FnvAffine;
-  s2?: FnvAffine;
-  s3?: FnvAffine;
-  r2?: FnvAffine;
-  r3?: FnvAffine;
-  r3Half?: FnvAffine;
-  r4?: FnvAffine;
-}
-
-const memGaiaTemplates = new Map<string, MemGaiaTemplate>();
-
-function getMemGaiaTemplate(
-  amount: number, hp: number, maxHp: number, kind: string, node: string, owner: number, resource: string,
-): MemGaiaTemplate | undefined {
-  const key = `${amount}|${hp}|${maxHp}|${kind}|${node}|${owner}|${resource}`;
-  let tpl = memGaiaTemplates.get(key);
-  if (tpl !== undefined) {
-    tpl.count++;
-    return tpl;
-  }
-  if (memGaiaTemplates.size >= MAX_TEMPLATE_ENTRIES) return undefined;
-  tpl = { count: 1, amount, hp, maxHp, kind, node, owner, resource };
-  memGaiaTemplates.set(key, tpl);
-  return tpl;
-}
-
-function ensureMemTemplateSorted(tpl: MemGaiaTemplate): boolean {
-  if (tpl.s1 !== undefined) return true;
-  if (tpl.count < TEMPLATE_PROMOTE_THRESHOLD) return false;
-  tpl.s1 = makeAsciiAffine(`":{"amount":${tpl.amount},"hp":${tpl.hp},"id":`);
-  tpl.s2 = makeAsciiAffine(`,"kind":"${tpl.kind}","lastSeenAt":`);
-  tpl.s3 = makeAsciiAffine(`,"maxHp":${tpl.maxHp},"node":"${tpl.node}","owner":${tpl.owner},"resource":"${tpl.resource}","x":`);
-  return true;
-}
-
-function ensureMemTemplateRaw(tpl: MemGaiaTemplate): boolean {
-  if (tpl.r2 !== undefined) return true;
-  if (tpl.count < TEMPLATE_PROMOTE_THRESHOLD) return false;
-  tpl.r2 = makeAsciiAffine(`,"kind":"${tpl.kind}","owner":${tpl.owner},"x":`);
-  tpl.r3 = makeAsciiAffine(`,"hp":${tpl.hp},"maxHp":${tpl.maxHp},"lastSeenAt":`);
-  tpl.r3Half = makeAsciiAffine(`.5,"hp":${tpl.hp},"maxHp":${tpl.maxHp},"lastSeenAt":`);
-  tpl.r4 = makeAsciiAffine(`,"resource":"${tpl.resource}","node":"${tpl.node}","amount":${tpl.amount}}`);
-  return true;
-}
-
-function hasCanonicalMemGaiaRawOrder(item: Record<string, unknown>): boolean {
-  let idx = 0;
-  for (const k in item) {
-    if (idx >= 11 || k !== CANONICAL_MEM_GAIA_KEYS[idx]) return false;
-    idx++;
-  }
-  return idx === 11;
-}
-
-interface RememberedSlot {
-  readonly item: object;
-  readonly id: unknown;
-  readonly idPack: number;
-  readonly amount: unknown;
-  readonly hp: unknown;
-  readonly maxHp: unknown;
-  readonly x: unknown;
-  readonly y: unknown;
-  readonly xHalfPack: number;
-  readonly yHalfPack: number;
-  readonly owner: unknown;
-  readonly kind: unknown;
-  readonly resource: unknown;
-  readonly node: unknown;
-  readonly buildProgress: unknown;
-  readonly hasGarrison: unknown;
-  readonly mask: number;
-  readonly keyCount: number;
-  readonly hasLastSeenAt: boolean;
-  readonly keyStr: string;
-  readonly keyMatchesId: boolean;
-  readonly gaiaTpl: MemGaiaTemplate | undefined;
-  rawKeyOrder?: string;
-  sortedPre?: ByteSlice;
-  sortedPost?: ByteSlice;
-  rawPre?: ByteSlice;
-  rawPost?: ByteSlice;
-}
-
-const rememberedSlotCache = new WeakMap<object, RememberedSlot>();
-const memorySlotTables = new WeakMap<object, (RememberedSlot | undefined)[]>();
-const sharedMemoryArena = createArena();
-
-function hashRememberedGaiaSorted(hash: number, slot: RememberedSlot, tpl: MemGaiaTemplate, lsa: number): number {
-  const s1 = tpl.s1!, s2 = tpl.s2!, s3 = tpl.s3!;
-  const id = slot.id as number;
-  let h = Math.imul(hash ^ 34, FNV_PRIME); // '"'
-  const idp = slot.idPack;
-  if (slot.keyMatchesId) {
-    if (idp !== 0) {
-      h = hashPacked4(h, idp);
-      h = (Math.imul(h & ~255, s1.pPow) + s1.lut[h & 255]) | 0;
-      h = hashPacked4(h, idp);
+function hashGenericNodeSorted(
+  hash: number,
+  id: number, amount: number, hp: number, maxHp: number, radius: number,
+  resourceKind: string, node: string, px: number, py: number, comma: boolean,
+): number {
+  const s0 = comma ? AFF_GEN_NODE_S0_COMMA : AFF_GEN_NODE_S0;
+  let h = (Math.imul(hash & ~255, s0.pPow) + s0.lut[hash & 255]) | 0;
+  h = hashJsonNumber(h, amount);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S1.pPow) + AFF_GEN_NODE_S1.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, hp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S2.pPow) + AFF_GEN_NODE_S2.lut[h & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S3.pPow) + AFF_GEN_NODE_S3.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, maxHp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S4.pPow) + AFF_GEN_NODE_S4.lut[h & 255]) | 0;
+  h = hashJsonString(h, node);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S5.pPow) + AFF_GEN_NODE_S5.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      h = (Math.imul(h & ~255, AFF_GEN_NODE_S6_HALF.pPow) + AFF_GEN_NODE_S6_HALF.lut[h & 255]) | 0;
     } else {
-      h = hashPosInt(h, id);
-      h = (Math.imul(h & ~255, s1.pPow) + s1.lut[h & 255]) | 0;
-      h = hashPosInt(h, id);
+      h = hashJsonNumber(h, px);
+      h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+      h = hashJsonNumber(h, py);
+      h = (Math.imul(h & ~255, AFF_GEN_NODE_S6.pPow) + AFF_GEN_NODE_S6.lut[h & 255]) | 0;
     }
   } else {
-    h = hashString(h, slot.keyStr);
-    h = (Math.imul(h & ~255, s1.pPow) + s1.lut[h & 255]) | 0;
-    h = idp !== 0 ? hashPacked4(h, idp) : hashJsonNumber(h, id);
+    h = hashJsonNumber(h, px);
+    h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+    h = hashJsonNumber(h, py);
+    h = (Math.imul(h & ~255, AFF_GEN_NODE_S6.pPow) + AFF_GEN_NODE_S6.lut[h & 255]) | 0;
   }
+  h = hashJsonNumber(h, radius);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S7.pPow) + AFF_GEN_NODE_S7.lut[h & 255]) | 0;
+  h = hashJsonString(h, resourceKind);
+  return Math.imul(h ^ 125, FNV_PRIME);
+}
+
+function hashGenericNodeRaw(
+  hash: number,
+  id: number, amount: number, hp: number, maxHp: number, radius: number,
+  resourceKind: string, node: string, px: number, py: number, comma: boolean,
+): number {
+  const open = comma ? AFF_RAW_ID_COMMA : AFF_RAW_ID;
+  let h = (Math.imul(hash & ~255, open.pPow) + open.lut[hash & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, AFF_RAW_RES_POS.pPow) + AFF_RAW_RES_POS.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      h = (Math.imul(h & ~255, AFF_GEN_NODE_R1_HALF.pPow) + AFF_GEN_NODE_R1_HALF.lut[h & 255]) | 0;
+    } else {
+      h = hashJsonNumber(h, px);
+      h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+      h = hashJsonNumber(h, py);
+      h = (Math.imul(h & ~255, AFF_GEN_NODE_R1.pPow) + AFF_GEN_NODE_R1.lut[h & 255]) | 0;
+    }
+  } else {
+    h = hashJsonNumber(h, px);
+    h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+    h = hashJsonNumber(h, py);
+    h = (Math.imul(h & ~255, AFF_GEN_NODE_R1.pPow) + AFF_GEN_NODE_R1.lut[h & 255]) | 0;
+  }
+  h = hashJsonNumber(h, hp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R2.pPow) + AFF_GEN_NODE_R2.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, maxHp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R3.pPow) + AFF_GEN_NODE_R3.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, radius);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R4.pPow) + AFF_GEN_NODE_R4.lut[h & 255]) | 0;
+  h = hashJsonString(h, resourceKind);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R5.pPow) + AFF_GEN_NODE_R5.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, amount);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R6.pPow) + AFF_GEN_NODE_R6.lut[h & 255]) | 0;
+  h = hashJsonString(h, node);
+  return Math.imul(h ^ 125, FNV_PRIME);
+}
+
+function selectStaticMemTemplate(
+  amount: number, hp: number, maxHp: number, resource: string, node: string,
+): StaticMemAffine | undefined {
+  if (hp !== 1 || maxHp !== 1) return undefined;
+  if (node === 'tree' && amount === 100 && resource === 'wood') return MEM_TPL_TREE_100;
+  if (node === 'gold' && amount === 800 && resource === 'gold') return MEM_TPL_GOLD_800;
+  if (node === 'stone' && amount === 350 && resource === 'stone') return MEM_TPL_STONE_350;
+  if (node === 'berries' && amount === 125 && resource === 'food') return MEM_TPL_BERRIES_125;
+  if (node === 'shore-fish' && amount === 200 && resource === 'food') return MEM_TPL_FISH_200;
+  return undefined;
+}
+
+function hashStaticMemSorted(
+  hash: number, mk: string, tpl: StaticMemAffine, id: number, lsa: number, px: number, py: number,
+): number {
+  const s1 = tpl.s1, s2 = tpl.s2, s3 = tpl.s3;
+  let h = Math.imul(hash ^ 34, FNV_PRIME); // '"'
+  h = hashString(h, mk);
+  h = (Math.imul(h & ~255, s1.pPow) + s1.lut[h & 255]) | 0;
+  h = hashPosInt(h, id);
   h = (Math.imul(h & ~255, s2.pPow) + s2.lut[h & 255]) | 0;
   h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
   h = (Math.imul(h & ~255, s3.pPow) + s3.lut[h & 255]) | 0;
-  const xhp = slot.xHalfPack;
-  const yhp = slot.yHalfPack;
-  if (xhp !== 0 && yhp !== 0) {
-    h = hashPacked4(h, xhp);
-    h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
-    h = hashPacked4(h, yhp);
-    return (Math.imul(h & ~255, AFF_DOT5_CLOSE.pPow) + AFF_DOT5_CLOSE.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      return (Math.imul(h & ~255, AFF_DOT5_CLOSE.pPow) + AFF_DOT5_CLOSE.lut[h & 255]) | 0;
+    }
   }
-  h = hashJsonNumber(h, slot.x as number);
+  h = hashJsonNumber(h, px);
   h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
-  h = hashJsonNumber(h, slot.y as number);
-  return Math.imul(h ^ 125, FNV_PRIME); // '}'
+  h = hashJsonNumber(h, py);
+  return Math.imul(h ^ 125, FNV_PRIME);
 }
 
-function hashRememberedGaiaRaw(hash: number, slot: RememberedSlot, tpl: MemGaiaTemplate, lsa: number): number {
-  const r2 = tpl.r2!, r4 = tpl.r4!;
-  const id = slot.id as number;
+function hashStaticMemRaw(
+  hash: number, mk: string, tpl: StaticMemAffine, id: number, lsa: number, px: number, py: number,
+): number {
+  const r2 = tpl.r2, r4 = tpl.r4;
   let h = Math.imul(hash ^ 34, FNV_PRIME); // '"'
-  const idp = slot.idPack;
-  if (slot.keyMatchesId) {
-    if (idp !== 0) {
-      h = hashPacked4(h, idp);
-      h = (Math.imul(h & ~255, AFF_MEM_RAW_ID.pPow) + AFF_MEM_RAW_ID.lut[h & 255]) | 0;
-      h = hashPacked4(h, idp);
+  h = hashString(h, mk);
+  h = (Math.imul(h & ~255, AFF_MEM_RAW_ID.pPow) + AFF_MEM_RAW_ID.lut[h & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, r2.pPow) + r2.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      const r3h = tpl.r3Half;
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      h = (Math.imul(h & ~255, r3h.pPow) + r3h.lut[h & 255]) | 0;
     } else {
-      h = hashPosInt(h, id);
-      h = (Math.imul(h & ~255, AFF_MEM_RAW_ID.pPow) + AFF_MEM_RAW_ID.lut[h & 255]) | 0;
-      h = hashPosInt(h, id);
+      const r3 = tpl.r3;
+      h = hashJsonNumber(h, px);
+      h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+      h = hashJsonNumber(h, py);
+      h = (Math.imul(h & ~255, r3.pPow) + r3.lut[h & 255]) | 0;
     }
   } else {
-    h = hashString(h, slot.keyStr);
-    h = (Math.imul(h & ~255, AFF_MEM_RAW_ID.pPow) + AFF_MEM_RAW_ID.lut[h & 255]) | 0;
-    h = idp !== 0 ? hashPacked4(h, idp) : hashJsonNumber(h, id);
-  }
-  h = (Math.imul(h & ~255, r2.pPow) + r2.lut[h & 255]) | 0;
-  const xhp = slot.xHalfPack;
-  const yhp = slot.yHalfPack;
-  if (xhp !== 0 && yhp !== 0) {
-    const r3h = tpl.r3Half!;
-    h = hashPacked4(h, xhp);
-    h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
-    h = hashPacked4(h, yhp);
-    h = (Math.imul(h & ~255, r3h.pPow) + r3h.lut[h & 255]) | 0;
-  } else {
-    const r3 = tpl.r3!;
-    h = hashJsonNumber(h, slot.x as number);
+    const r3 = tpl.r3;
+    h = hashJsonNumber(h, px);
     h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
-    h = hashJsonNumber(h, slot.y as number);
+    h = hashJsonNumber(h, py);
     h = (Math.imul(h & ~255, r3.pPow) + r3.lut[h & 255]) | 0;
   }
   h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
   return (Math.imul(h & ~255, r4.pPow) + r4.lut[h & 255]) | 0;
 }
 
-function encodeRememberedSortedSplit(
-  keyStr: string, item: Record<string, unknown>, mask: number,
-): { pre: ByteSlice; post?: ByteSlice } | undefined {
-  let p = 0;
-  const d = scratchBytes;
-  d[p++] = 34; // '"'
-  p = writeAscii(d, p, keyStr);
-  d[p++] = 34; // '"'
-  d[p++] = 58; // ':'
-  d[p++] = 123; // '{'
-  let first = true;
-  let val: unknown;
-
-  if (mask & MEM_BIT_AMOUNT) {
-    val = item.amount;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"amount":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_BUILD_PROGRESS) {
-    val = item.buildProgress;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"buildProgress":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_HAS_GARRISON) {
-    val = item.hasGarrison;
-    if (typeof val !== 'boolean') return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, val ? '"hasGarrison":true' : '"hasGarrison":false');
-  }
-  if (mask & MEM_BIT_HP) {
-    val = item.hp;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"hp":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_ID) {
-    val = item.id;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"id":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_KIND) {
-    val = item.kind;
-    if (typeof val !== 'string' || val.length > 256 || !isSimpleAscii(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"kind":"'); p = writeAscii(d, p, val); d[p++] = 34;
-  }
-
-  let pre: ByteSlice | undefined;
-  if (mask & MEM_BIT_LAST_SEEN_AT) {
-    val = item.lastSeenAt;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"lastSeenAt":');
-    pre = allocSliceFromScratch(sharedMemoryArena, p);
-    p = 0;
-  }
-
-  if (mask & MEM_BIT_MAX_HP) {
-    val = item.maxHp;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"maxHp":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_NODE) {
-    val = item.node;
-    if (typeof val !== 'string' || val.length > 256 || !isSimpleAscii(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"node":"'); p = writeAscii(d, p, val); d[p++] = 34;
-  }
-  if (mask & MEM_BIT_OWNER) {
-    val = item.owner;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"owner":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_RESOURCE) {
-    val = item.resource;
-    if (typeof val !== 'string' || val.length > 256 || !isSimpleAscii(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"resource":"'); p = writeAscii(d, p, val); d[p++] = 34;
-  }
-  if (mask & MEM_BIT_X) {
-    val = item.x;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"x":'); p = writeNumberAscii(d, p, val);
-  }
-  if (mask & MEM_BIT_Y) {
-    val = item.y;
-    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-    if (!first) d[p++] = 44; first = false;
-    p = writeAscii(d, p, '"y":'); p = writeNumberAscii(d, p, val);
-  }
-
-  d[p++] = 125; // '}'
-  if (pre !== undefined) {
-    return { pre, post: allocSliceFromScratch(sharedMemoryArena, p) };
-  }
-  return { pre: allocSliceFromScratch(sharedMemoryArena, p) };
-}
-
-function encodeRememberedRawSplit(
-  keyStr: string, item: Record<string, unknown>,
-): { pre: ByteSlice; post?: ByteSlice } | undefined {
-  let p = 0;
-  const d = scratchBytes;
-  d[p++] = 34; // '"'
-  p = writeAscii(d, p, keyStr);
-  d[p++] = 34; // '"'
-  d[p++] = 58; // ':'
-  d[p++] = 123; // '{'
-  let first = true;
-  let pre: ByteSlice | undefined;
-
-  for (const k in item) {
-    const val = item[k];
-    if (val === undefined) return undefined;
-    if (!first) d[p++] = 44;
-    first = false;
-    d[p++] = 34;
-    p = writeAscii(d, p, k);
-    d[p++] = 34;
-    d[p++] = 58;
-    if (k === 'lastSeenAt') {
-      if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
-      pre = allocSliceFromScratch(sharedMemoryArena, p);
-      p = 0;
-      continue;
-    }
-    const t = typeof val;
-    if (t === 'number') {
-      if (!Number.isFinite(val)) return undefined;
-      p = writeNumberAscii(d, p, val as number);
-    } else if (t === 'string') {
-      if ((val as string).length > 256 || !isSimpleAscii(val as string)) return undefined;
-      d[p++] = 34;
-      p = writeAscii(d, p, val as string);
-      d[p++] = 34;
-    } else if (t === 'boolean') {
-      p = writeAscii(d, p, val ? 'true' : 'false');
-    } else {
-      return undefined;
-    }
-    if (p > SCRATCH_SIZE - 512) return undefined;
-  }
-  d[p++] = 125; // '}'
-  if (pre !== undefined) {
-    return { pre, post: allocSliceFromScratch(sharedMemoryArena, p) };
-  }
-  return { pre: allocSliceFromScratch(sharedMemoryArena, p) };
-}
-
-function rememberedStaticFieldsMatch(cached: RememberedSlot, item: Record<string, unknown>): boolean {
-  const mask = cached.mask;
-  if (mask === MEM_MASK_GAIA_RES) {
-    return cached.amount === item.amount
-      && cached.hp === item.hp
-      && cached.id === item.id
-      && cached.kind === item.kind
-      && cached.maxHp === item.maxHp
-      && cached.node === item.node
-      && cached.owner === item.owner
-      && cached.resource === item.resource
-      && cached.x === item.x
-      && cached.y === item.y;
-  }
-  if ((mask & MEM_BIT_AMOUNT) && cached.amount !== item.amount) return false;
-  if ((mask & MEM_BIT_BUILD_PROGRESS) && cached.buildProgress !== item.buildProgress) return false;
-  if ((mask & MEM_BIT_HAS_GARRISON) && cached.hasGarrison !== item.hasGarrison) return false;
-  if ((mask & MEM_BIT_HP) && cached.hp !== item.hp) return false;
-  if ((mask & MEM_BIT_ID) && cached.id !== item.id) return false;
-  if ((mask & MEM_BIT_KIND) && cached.kind !== item.kind) return false;
-  if ((mask & MEM_BIT_MAX_HP) && cached.maxHp !== item.maxHp) return false;
-  if ((mask & MEM_BIT_NODE) && cached.node !== item.node) return false;
-  if ((mask & MEM_BIT_OWNER) && cached.owner !== item.owner) return false;
-  if ((mask & MEM_BIT_RESOURCE) && cached.resource !== item.resource) return false;
-  if ((mask & MEM_BIT_X) && cached.x !== item.x) return false;
-  if ((mask & MEM_BIT_Y) && cached.y !== item.y) return false;
-  return true;
-}
-
-function hashRememberedSlotSplit(
-  hash: number, pre: ByteSlice, post: ByteSlice | undefined, lsa: number,
+function hashGenericMemSorted(
+  hash: number, mk: string,
+  id: number, amount: number, hp: number, maxHp: number, lsa: number,
+  resource: string, node: string, px: number, py: number,
 ): number {
-  let h = hashByteSlice(hash, pre);
-  if (post !== undefined) {
-    h = hashJsonNumber(h, lsa);
-    h = hashByteSlice(h, post);
+  let h = Math.imul(hash ^ 34, FNV_PRIME); // '"'
+  h = hashString(h, mk);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_S0.pPow) + AFF_GEN_MEM_S0.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, amount);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S1.pPow) + AFF_GEN_NODE_S1.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, hp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S2.pPow) + AFF_GEN_NODE_S2.lut[h & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_S3.pPow) + AFF_GEN_MEM_S3.lut[h & 255]) | 0;
+  h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R2.pPow) + AFF_GEN_NODE_R2.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, maxHp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_S4.pPow) + AFF_GEN_NODE_S4.lut[h & 255]) | 0;
+  h = hashJsonString(h, node);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_S5.pPow) + AFF_GEN_MEM_S5.lut[h & 255]) | 0;
+  h = hashJsonString(h, resource);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_S6.pPow) + AFF_GEN_MEM_S6.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      return (Math.imul(h & ~255, AFF_DOT5_CLOSE.pPow) + AFF_DOT5_CLOSE.lut[h & 255]) | 0;
+    }
   }
-  return h;
+  h = hashJsonNumber(h, px);
+  h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, py);
+  return Math.imul(h ^ 125, FNV_PRIME);
 }
 
-function hashRememberedEntry(
-  hash: number,
-  mk: string,
-  item: unknown,
-  memSlots: (RememberedSlot | undefined)[],
-  sortedKeys: boolean,
+function hashGenericMemRaw(
+  hash: number, mk: string,
+  id: number, amount: number, hp: number, maxHp: number, lsa: number,
+  resource: string, node: string, px: number, py: number,
 ): number {
-  if (item === null || typeof item !== 'object' || Array.isArray(item)
-    || Object.getPrototypeOf(item) !== Object.prototype
-    || typeof (item as { toJSON?: unknown }).toJSON === 'function') {
-    let h = hashJsonString(hash, mk);
-    h = Math.imul(h ^ 58, FNV_PRIME);
-    return hashJsonValue(h, item, sortedKeys);
-  }
-  const rec = item as Record<string, unknown>;
-
-  const rawId = rec.id;
-  const denseId = typeof rawId === 'number' && (rawId | 0) === rawId && rawId >= 0 && rawId < MAX_SLOT_ID
-    ? rawId : -1;
-  let cached = denseId >= 0 ? memSlots[denseId] : undefined;
-  if (cached === undefined || cached.item !== rec) {
-    cached = rememberedSlotCache.get(rec);
-    if (cached !== undefined && denseId >= 0) memSlots[denseId] = cached;
-  }
-
-  if (cached !== undefined && cached.keyStr === mk && rememberedStaticFieldsMatch(cached, rec)) {
-    let lsa = 0;
-    let lsaValid = true;
-    if (cached.hasLastSeenAt) {
-      const v = rec.lastSeenAt;
-      if (typeof v === 'number' && Number.isFinite(v)) lsa = v;
-      else lsaValid = false;
-    }
-    if (lsaValid) {
-      // Pigeonhole: all `cached.keyCount` distinct known own properties are verified non-undefined above.
-      let c = 0;
-      for (const _ in rec) c++;
-      if (c === cached.keyCount) {
-        if (sortedKeys) {
-          const tpl = cached.gaiaTpl;
-          if (tpl !== undefined && ensureMemTemplateSorted(tpl)) {
-            return hashRememberedGaiaSorted(hash, cached, tpl, lsa);
-          }
-          let pre = cached.sortedPre;
-          let post = cached.sortedPost;
-          if (pre === undefined) {
-            const enc = encodeRememberedSortedSplit(mk, rec, cached.mask);
-            if (enc === undefined) {
-              let h = hashJsonString(hash, mk);
-              h = Math.imul(h ^ 58, FNV_PRIME);
-              return hashJsonValue(h, rec, true);
-            }
-            pre = enc.pre;
-            post = enc.post;
-            cached.sortedPre = pre;
-            cached.sortedPost = post;
-          }
-          return hashRememberedSlotSplit(hash, pre, post, lsa);
-        }
-        const tpl = cached.gaiaTpl;
-        if (tpl !== undefined && hasCanonicalMemGaiaRawOrder(rec) && ensureMemTemplateRaw(tpl)) {
-          return hashRememberedGaiaRaw(hash, cached, tpl, lsa);
-        }
-        let order = '';
-        for (const k in rec) order += k + ',';
-        if (cached.rawPre !== undefined && cached.rawKeyOrder === order) {
-          return hashRememberedSlotSplit(hash, cached.rawPre, cached.rawPost, lsa);
-        }
-        if (cached.rawPre === undefined) {
-          const enc = encodeRememberedRawSplit(mk, rec);
-          if (enc !== undefined) {
-            cached.rawKeyOrder = order;
-            cached.rawPre = enc.pre;
-            cached.rawPost = enc.post;
-            return hashRememberedSlotSplit(hash, enc.pre, enc.post, lsa);
-          }
-        }
-      }
-    }
-  }
-
-  if (mk.length > 64 || !isSimpleAscii(mk)) {
-    let h = hashJsonString(hash, mk);
-    h = Math.imul(h ^ 58, FNV_PRIME);
-    return hashJsonValue(h, rec, sortedKeys);
-  }
-
-  // Slow build / verify all keys are known and defined (non-undefined ensures Pigeonhole soundness!).
-  let mask = 0;
-  let keyCount = 0;
-  let onlyKnownDefined = true;
-  for (const k in rec) {
-    const bit = rememberedKeyBit(k);
-    if (bit === 0 || rec[k] === undefined) { onlyKnownDefined = false; break; }
-    mask |= bit;
-    keyCount++;
-  }
-  if (!onlyKnownDefined) {
-    let h = hashJsonString(hash, mk);
-    h = Math.imul(h ^ 58, FNV_PRIME);
-    return hashJsonValue(h, rec, sortedKeys);
-  }
-
-  let gaiaTpl: MemGaiaTemplate | undefined;
-  if (mask === MEM_MASK_GAIA_RES) {
-    const amt = rec.amount, hp = rec.hp, id = rec.id, kind = rec.kind, lsaVal = rec.lastSeenAt;
-    const maxHp = rec.maxHp, node = rec.node, owner = rec.owner, resource = rec.resource, x = rec.x, y = rec.y;
-    if (typeof amt === 'number' && Number.isFinite(amt)
-      && typeof hp === 'number' && Number.isFinite(hp)
-      && typeof id === 'number' && Number.isFinite(id)
-      && typeof lsaVal === 'number' && Number.isFinite(lsaVal)
-      && typeof maxHp === 'number' && Number.isFinite(maxHp)
-      && typeof owner === 'number' && Number.isFinite(owner)
-      && typeof x === 'number' && Number.isFinite(x)
-      && typeof y === 'number' && Number.isFinite(y)
-      && typeof kind === 'string' && kind.length <= 256 && isSimpleAscii(kind)
-      && typeof node === 'string' && node.length <= 256 && isSimpleAscii(node)
-      && typeof resource === 'string' && resource.length <= 256 && isSimpleAscii(resource)) {
-      gaiaTpl = getMemGaiaTemplate(amt, hp, maxHp, kind, node, owner, resource);
-    }
-  }
-
-  const hasLastSeenAt = (mask & MEM_BIT_LAST_SEEN_AT) !== 0;
-  const lsa = hasLastSeenAt ? (rec.lastSeenAt as number) : 0;
-  const keyMatchesId = denseId >= 0 && mk === String(denseId);
-
-  if (gaiaTpl !== undefined) {
-    const slot: RememberedSlot = {
-      item: rec,
-      id: rec.id,
-      idPack: denseId >= 0 ? packDigits4(denseId) : 0,
-      amount: rec.amount,
-      hp: rec.hp,
-      maxHp: rec.maxHp,
-      x: rec.x,
-      y: rec.y,
-      xHalfPack: halfIntPack(rec.x as number),
-      yHalfPack: halfIntPack(rec.y as number),
-      owner: rec.owner,
-      kind: rec.kind,
-      resource: rec.resource,
-      node: rec.node,
-      buildProgress: undefined,
-      hasGarrison: undefined,
-      mask,
-      keyCount,
-      hasLastSeenAt: true,
-      keyStr: mk,
-      keyMatchesId,
-      gaiaTpl,
-    };
-    rememberedSlotCache.set(rec, slot);
-    if (denseId >= 0) memSlots[denseId] = slot;
-    if (sortedKeys && ensureMemTemplateSorted(gaiaTpl)) {
-      return hashRememberedGaiaSorted(hash, slot, gaiaTpl, lsa);
-    }
-    if (!sortedKeys && hasCanonicalMemGaiaRawOrder(rec) && ensureMemTemplateRaw(gaiaTpl)) {
-      return hashRememberedGaiaRaw(hash, slot, gaiaTpl, lsa);
-    }
-    const enc = sortedKeys ? encodeRememberedSortedSplit(mk, rec, mask) : encodeRememberedRawSplit(mk, rec);
-    if (enc === undefined) {
-      let h = hashJsonString(hash, mk);
-      h = Math.imul(h ^ 58, FNV_PRIME);
-      return hashJsonValue(h, rec, sortedKeys);
-    }
-    if (sortedKeys) {
-      slot.sortedPre = enc.pre;
-      slot.sortedPost = enc.post;
+  let h = Math.imul(hash ^ 34, FNV_PRIME); // '"'
+  h = hashString(h, mk);
+  h = (Math.imul(h & ~255, AFF_MEM_RAW_ID.pPow) + AFF_MEM_RAW_ID.lut[h & 255]) | 0;
+  h = hashPosInt(h, id);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_R2.pPow) + AFF_GEN_MEM_R2.lut[h & 255]) | 0;
+  if (px >= 0 && px < 2147483647 && py >= 0 && py < 2147483647) {
+    const ix = px | 0;
+    const iy = py | 0;
+    if (px - ix === 0.5 && py - iy === 0.5) {
+      h = hashPosInt(h, ix);
+      h = (Math.imul(h & ~255, AFF_DOT5_COMMA_Y.pPow) + AFF_DOT5_COMMA_Y.lut[h & 255]) | 0;
+      h = hashPosInt(h, iy);
+      h = (Math.imul(h & ~255, AFF_GEN_MEM_R3_HALF.pPow) + AFF_GEN_MEM_R3_HALF.lut[h & 255]) | 0;
     } else {
-      let rawKeyOrder = '';
-      for (const k in rec) rawKeyOrder += k + ',';
-      slot.rawKeyOrder = rawKeyOrder;
-      slot.rawPre = enc.pre;
-      slot.rawPost = enc.post;
+      h = hashJsonNumber(h, px);
+      h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+      h = hashJsonNumber(h, py);
+      h = (Math.imul(h & ~255, AFF_GEN_MEM_R3.pPow) + AFF_GEN_MEM_R3.lut[h & 255]) | 0;
     }
-    return hashRememberedSlotSplit(hash, enc.pre, enc.post, lsa);
+  } else {
+    h = hashJsonNumber(h, px);
+    h = (Math.imul(h & ~255, AFF_COMMA_Y.pPow) + AFF_COMMA_Y.lut[h & 255]) | 0;
+    h = hashJsonNumber(h, py);
+    h = (Math.imul(h & ~255, AFF_GEN_MEM_R3.pPow) + AFF_GEN_MEM_R3.lut[h & 255]) | 0;
   }
-
-  const enc = sortedKeys ? encodeRememberedSortedSplit(mk, rec, mask) : encodeRememberedRawSplit(mk, rec);
-  if (enc === undefined) {
-    let h = hashJsonString(hash, mk);
-    h = Math.imul(h ^ 58, FNV_PRIME);
-    return hashJsonValue(h, rec, sortedKeys);
-  }
-
-  let rawKeyOrder: string | undefined;
-  if (!sortedKeys) {
-    rawKeyOrder = '';
-    for (const k in rec) rawKeyOrder += k + ',';
-  }
-  const slot: RememberedSlot = {
-    item: rec,
-    id: (mask & MEM_BIT_ID) ? rec.id : undefined,
-    idPack: denseId >= 0 ? packDigits4(denseId) : 0,
-    amount: (mask & MEM_BIT_AMOUNT) ? rec.amount : undefined,
-    hp: (mask & MEM_BIT_HP) ? rec.hp : undefined,
-    maxHp: (mask & MEM_BIT_MAX_HP) ? rec.maxHp : undefined,
-    x: (mask & MEM_BIT_X) ? rec.x : undefined,
-    y: (mask & MEM_BIT_Y) ? rec.y : undefined,
-    xHalfPack: 0,
-    yHalfPack: 0,
-    owner: (mask & MEM_BIT_OWNER) ? rec.owner : undefined,
-    kind: (mask & MEM_BIT_KIND) ? rec.kind : undefined,
-    resource: (mask & MEM_BIT_RESOURCE) ? rec.resource : undefined,
-    node: (mask & MEM_BIT_NODE) ? rec.node : undefined,
-    buildProgress: (mask & MEM_BIT_BUILD_PROGRESS) ? rec.buildProgress : undefined,
-    hasGarrison: (mask & MEM_BIT_HAS_GARRISON) ? rec.hasGarrison : undefined,
-    mask,
-    keyCount,
-    hasLastSeenAt,
-    keyStr: mk,
-    keyMatchesId,
-    gaiaTpl: undefined,
-    rawKeyOrder,
-    ...(sortedKeys
-      ? { sortedPre: enc.pre, sortedPost: enc.post }
-      : { rawPre: enc.pre, rawPost: enc.post }),
-  };
-  rememberedSlotCache.set(rec, slot);
-  if (denseId >= 0) memSlots[denseId] = slot;
-  return hashRememberedSlotSplit(hash, enc.pre, enc.post, lsa);
+  h = hashJsonNumber(h, hp);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R2.pPow) + AFF_GEN_NODE_R2.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, maxHp);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_R4.pPow) + AFF_GEN_MEM_R4.lut[h & 255]) | 0;
+  h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+  h = (Math.imul(h & ~255, AFF_GEN_MEM_R5.pPow) + AFF_GEN_MEM_R5.lut[h & 255]) | 0;
+  h = hashJsonString(h, resource);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R6.pPow) + AFF_GEN_NODE_R6.lut[h & 255]) | 0;
+  h = hashJsonString(h, node);
+  h = (Math.imul(h & ~255, AFF_GEN_NODE_R5.pPow) + AFF_GEN_NODE_R5.lut[h & 255]) | 0;
+  h = hashJsonNumber(h, amount);
+  return Math.imul(h ^ 125, FNV_PRIME);
 }
 
 // ---------------------------------------------------------------------------
 // Dedicated section hashers (separate small functions -> zero V8 OSR bailouts)
 // ---------------------------------------------------------------------------
-function hashEntitiesArray(
-  hash: number,
-  val: readonly unknown[],
-  slots: (NodeSlot | undefined)[],
-  arena: ByteArena,
-  sortedKeys: boolean,
+function checkNodeKeysRawOrder(e: object, pos: object, ord: object): boolean {
+  let kc = 0;
+  for (const k in e) {
+    if (k !== NODE_KEYS[kc]) return false;
+    kc++;
+  }
+  if (kc !== 12) return false;
+  let pc = 0;
+  for (const k in pos) {
+    if (pc === 0 ? k !== 'x' : pc === 1 ? k !== 'y' : true) return false;
+    pc++;
+  }
+  if (pc !== 2) return false;
+  let oc = 0;
+  for (const k in ord) {
+    if (k !== 'kind' || oc > 0) return false;
+    oc++;
+  }
+  return oc === 1;
+}
+
+function checkMemGaiaKeysRawOrder(rec: object): boolean {
+  let kc = 0;
+  for (const k in rec) {
+    if (k !== CANONICAL_MEM_GAIA_KEYS[kc]) return false;
+    kc++;
+  }
+  return kc === 11;
+}
+
+function hashNonTreeEntitySorted(
+  hash: number, item: unknown, comma: boolean, protoClean: boolean,
 ): number {
-  let h = hashString(hash, '"entities":[');
-  for (let i = 0, n = val.length; i < n; i++) {
-    if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
-    const item = val[i];
-    if (item !== null && typeof item === 'object') {
-      const entity = item as Entity;
-      const id = entity.id;
-      if (typeof id === 'number' && (id | 0) === id && id >= 0 && id < MAX_SLOT_ID) {
-        const existing = slots[id];
-        if (existing !== undefined && entity === existing.entity && validNodeSlot(existing.entity, existing, sortedKeys)) {
-          if (sortedKeys) {
-            h = hashNodeSlotSorted(h, existing, arena);
-            continue;
-          }
-          if (existing.canonicalRawOrder) {
-            h = hashNodeSlotRaw(h, existing, arena);
-            continue;
-          }
-        } else {
-          const built = buildNodeSlot(entity, sortedKeys);
-          if (built !== undefined) {
-            slots[id] = built;
-            h = sortedKeys ? hashNodeSlotSorted(h, built, arena) : hashNodeSlotRaw(h, built, arena);
-            continue;
+  let h = hash | 0;
+  if (protoClean && item !== null && typeof item === 'object') {
+    const e = item as Entity;
+    if (e.kind === 'resource' && e.owner === 0 && e.activity === 'idle') {
+      const id = e.id;
+      const pos = e.position;
+      const ord = e.order;
+      const hp = e.hp;
+      const maxHp = e.maxHp;
+      const radius = e.radius;
+      const amount = e.amount;
+      const resourceKind = e.resourceKind;
+      const node = e.node;
+      const objProto = Object.prototype;
+      if (typeof id === 'number' && (id | 0) === id && id >= 0
+        && typeof hp === 'number' && typeof maxHp === 'number'
+        && typeof radius === 'number' && typeof amount === 'number'
+        && typeof resourceKind === 'string' && typeof node === 'string'
+        && pos !== null && typeof pos === 'object'
+        && ord !== null && typeof ord === 'object' && ord.kind === 'idle'
+        && typeof pos.x === 'number' && typeof pos.y === 'number'
+        && Object.getPrototypeOf(e) === objProto
+        && Object.getPrototypeOf(pos) === objProto
+        && Object.getPrototypeOf(ord) === objProto
+        && (e as { toJSON?: unknown }).toJSON === undefined
+        && (pos as { toJSON?: unknown }).toJSON === undefined
+        && (ord as { toJSON?: unknown }).toJSON === undefined) {
+        let c = 0; for (const _ in e) c++;
+        if (c === 12) {
+          c = 0; for (const _ in pos) c++;
+          if (c === 2) {
+            c = 0; for (const _ in ord) c++;
+            if (c === 1) {
+              const tpl = selectStaticNodeTemplate(amount, hp, maxHp, radius, resourceKind, node);
+              if (tpl !== undefined) return hashStaticNodeSorted(h, tpl, id, pos.x, pos.y, comma);
+              return hashGenericNodeSorted(h, id, amount, hp, maxHp, radius, resourceKind, node, pos.x, pos.y, comma);
+            }
           }
         }
       }
-      h = hashJsonValue(h, item, sortedKeys);
-    } else if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
-      h = hashString(h, 'null');
-    } else {
-      h = hashJsonValue(h, item, sortedKeys);
     }
+    if (comma) h = Math.imul(h ^ 44, FNV_PRIME);
+    return hashJsonValue(h, item, true);
   }
-  return Math.imul(h ^ 93, FNV_PRIME); // ']'
+  if (comma) h = Math.imul(h ^ 44, FNV_PRIME);
+  if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+    return hashString(h, 'null');
+  }
+  return hashJsonValue(h, item, true);
 }
 
-function hashMemoryObject(hash: number, pval: Record<string, unknown>, sortedKeys: boolean): number {
-  let h = hashString(hash, '"memory":{');
-  let memSlots = memorySlotTables.get(pval);
-  if (memSlots === undefined) {
-    memSlots = [];
-    memorySlotTables.set(pval, memSlots);
-  }
-  const memKeys = sortedKeys ? sortedObjectKeys(pval) : Object.keys(pval);
-  let firstMem = true;
-  for (let mi = 0, mlen = memKeys.length; mi < mlen; mi++) {
-    const mk = memKeys[mi];
-    const mval = pval[mk];
-    if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
-    if (!firstMem) h = Math.imul(h ^ 44, FNV_PRIME);
-    firstMem = false;
-    // Inline fast path for sorted Gaia resource remembered entries (95%+ of fog memory).
-    if (sortedKeys && mval !== null && typeof mval === 'object') {
-      const rec = mval as Record<string, unknown>;
-      const rawId = rec.id;
-      if (typeof rawId === 'number' && (rawId | 0) === rawId && rawId >= 0 && rawId < MAX_SLOT_ID) {
-        const cached = memSlots[rawId];
-        if (cached !== undefined && cached.item === rec && cached.mask === MEM_MASK_GAIA_RES
-          && cached.keyStr === mk && Object.getPrototypeOf(rec) === Object.prototype
-          && typeof rec.toJSON !== 'function'
-          && cached.amount === rec.amount && cached.hp === rec.hp && cached.id === rawId
-          && cached.kind === rec.kind && cached.maxHp === rec.maxHp && cached.node === rec.node
-          && cached.owner === rec.owner && cached.resource === rec.resource
-          && cached.x === rec.x && cached.y === rec.y) {
-          const lsa = rec.lastSeenAt;
-          if (typeof lsa === 'number' && Number.isFinite(lsa)) {
-            let c = 0;
-            for (const _ in rec) c++;
-            if (c === 11) {
-              const tpl = cached.gaiaTpl;
-              if (tpl !== undefined && (tpl.s1 !== undefined || ensureMemTemplateSorted(tpl))) {
-                h = hashRememberedGaiaSorted(h, cached, tpl, lsa);
-                continue;
+function hashEntitiesSliceSorted(
+  hash: number,
+  val: readonly unknown[],
+  start: number,
+  end: number,
+  protoClean: boolean,
+): number {
+  let h = hash | 0;
+  const objProto = Object.prototype;
+  for (let i = start; i < end; i++) {
+    const item = val[i];
+    if (protoClean && item !== null && typeof item === 'object') {
+      const e = item as Entity;
+      if (e.kind === 'resource' && e.owner === 0 && e.amount === 100 && e.hp === 1 && e.maxHp === 1
+        && e.radius === 0.5 && e.activity === 'idle' && e.node === 'tree' && e.resourceKind === 'wood') {
+        const id = e.id;
+        const pos = e.position;
+        const ord = e.order;
+        if (typeof id === 'number' && (id | 0) === id && id >= 0
+          && pos !== null && typeof pos === 'object'
+          && ord !== null && typeof ord === 'object' && ord.kind === 'idle'
+          && Object.getPrototypeOf(e) === objProto
+          && Object.getPrototypeOf(pos) === objProto
+          && Object.getPrototypeOf(ord) === objProto
+          && (e as { toJSON?: unknown }).toJSON === undefined
+          && (pos as { toJSON?: unknown }).toJSON === undefined
+          && (ord as { toJSON?: unknown }).toJSON === undefined) {
+          const px = pos.x;
+          const py = pos.y;
+          if (typeof px === 'number' && typeof py === 'number') {
+            let c = 0; for (const _ in e) c++;
+            if (c === 12) {
+              c = 0; for (const _ in pos) c++;
+              if (c === 2) {
+                c = 0; for (const _ in ord) c++;
+                if (c === 1) {
+                  h = (Math.imul(h & ~255, TREE_S1C_P) + TREE_S1C_LUT[h & 255]) | 0;
+                  h = hashPosInt(h, id);
+                  h = (Math.imul(h & ~255, TREE_S2_P) + TREE_S2_LUT[h & 255]) | 0;
+                  if (px >= 0 && px < 1000 && py >= 0 && py < 1000) {
+                    const ix = px | 0;
+                    const iy = py | 0;
+                    if (px - ix === 0.5 && py - iy === 0.5) {
+                      const p1 = DIG1000[ix];
+                      h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+                      if (p1 > 255) {
+                        h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+                        if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
+                      }
+                      h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
+                      const p2 = DIG1000[iy];
+                      h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
+                      if (p2 > 255) {
+                        h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
+                        if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
+                      }
+                      h = (Math.imul(h & ~255, TREE_S3H_P) + TREE_S3H_LUT[h & 255]) | 0;
+                      continue;
+                    }
+                  }
+                  h = hashJsonNumber(h, px);
+                  h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+                  h = hashJsonNumber(h, py);
+                  h = (Math.imul(h & ~255, TREE_S3_P) + TREE_S3_LUT[h & 255]) | 0;
+                  continue;
+                }
               }
             }
           }
         }
       }
     }
-    h = hashRememberedEntry(h, mk, mval, memSlots, sortedKeys);
+    h = hashNonTreeEntitySorted(h, item, true, protoClean);
+  }
+  return h;
+}
+
+function hashEntitiesArraySorted(
+  hash: number,
+  val: readonly unknown[],
+  protoClean: boolean,
+): number {
+  let h = hashString(hash, '"entities":[');
+  const n = val.length;
+  if (n > 0) {
+    // Handle index 0 once so every slice element (i >= 1) always emits a leading comma without branching.
+    h = hashNonTreeEntitySorted(h, val[0], false, protoClean);
+    // Slice into 512-entity batches so V8 TurboFan compiles the full slice without OSR exit deopts.
+    for (let base = 1; base < n; base += 512) {
+      const end = base + 512 < n ? base + 512 : n;
+      h = hashEntitiesSliceSorted(h, val, base, end, protoClean);
+    }
+  }
+  return Math.imul(h ^ 93, FNV_PRIME); // ']'
+}
+
+function hashEntitiesArrayRaw(
+  hash: number,
+  val: readonly unknown[],
+  protoClean: boolean,
+): number {
+  let h = hashString(hash, '"entities":[');
+  const objProto = Object.prototype;
+  for (let i = 0, n = val.length; i < n; i++) {
+    const item = val[i];
+    if (protoClean && item !== null && typeof item === 'object') {
+      const e = item as Entity;
+      if (e.kind === 'resource' && e.owner === 0 && e.activity === 'idle') {
+        const id = e.id;
+        const pos = e.position;
+        const ord = e.order;
+        const hp = e.hp;
+        const maxHp = e.maxHp;
+        const radius = e.radius;
+        const amount = e.amount;
+        const resourceKind = e.resourceKind;
+        const node = e.node;
+        if (typeof id === 'number' && (id | 0) === id && id >= 0
+          && typeof hp === 'number' && typeof maxHp === 'number'
+          && typeof radius === 'number' && typeof amount === 'number'
+          && typeof resourceKind === 'string' && typeof node === 'string'
+          && pos !== null && typeof pos === 'object'
+          && ord !== null && typeof ord === 'object' && ord.kind === 'idle'
+          && typeof pos.x === 'number' && typeof pos.y === 'number'
+          && Object.getPrototypeOf(e) === objProto
+          && Object.getPrototypeOf(pos) === objProto
+          && Object.getPrototypeOf(ord) === objProto
+          && (e as { toJSON?: unknown }).toJSON === undefined
+          && (pos as { toJSON?: unknown }).toJSON === undefined
+          && (ord as { toJSON?: unknown }).toJSON === undefined
+          && checkNodeKeysRawOrder(e, pos, ord)) {
+          const tpl = selectStaticNodeTemplate(amount, hp, maxHp, radius, resourceKind, node);
+          if (tpl !== undefined) {
+            h = hashStaticNodeRaw(h, tpl, id, pos.x, pos.y, i > 0);
+            continue;
+          }
+          h = hashGenericNodeRaw(h, id, amount, hp, maxHp, radius, resourceKind, node, pos.x, pos.y, i > 0);
+          continue;
+        }
+      }
+      if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
+      h = hashJsonValue(h, item, false);
+    } else {
+      if (i > 0) h = Math.imul(h ^ 44, FNV_PRIME);
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+        h = hashString(h, 'null');
+      } else {
+        h = hashJsonValue(h, item, false);
+      }
+    }
+  }
+  return Math.imul(h ^ 93, FNV_PRIME); // ']'
+}
+
+function hashNonTreeMemorySorted(
+  hash: number, mk: string, mval: unknown, allIndexKeys: boolean, protoClean: boolean,
+): number {
+  let h = hash | 0;
+  if (protoClean && allIndexKeys && mval !== null && typeof mval === 'object') {
+    const rec = mval as Record<string, unknown>;
+    if (rec.kind === 'resource' && rec.owner === 0) {
+      const id = rec.id;
+      const x = rec.x;
+      const y = rec.y;
+      const hp = rec.hp;
+      const maxHp = rec.maxHp;
+      const lsa = rec.lastSeenAt;
+      const resource = rec.resource;
+      const node = rec.node;
+      const amount = rec.amount;
+      if (typeof id === 'number' && (id | 0) === id && id >= 0
+        && typeof x === 'number' && typeof y === 'number'
+        && typeof hp === 'number' && typeof maxHp === 'number'
+        && typeof lsa === 'number' && typeof amount === 'number'
+        && typeof resource === 'string' && typeof node === 'string'
+        && Object.getPrototypeOf(rec) === Object.prototype
+        && rec.toJSON === undefined) {
+        let c = 0; for (const _ in rec) c++;
+        if (c === 11) {
+          const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
+          if (tpl !== undefined) return hashStaticMemSorted(h, mk, tpl, id, lsa, x, y);
+          return hashGenericMemSorted(h, mk, id, amount, hp, maxHp, lsa, resource, node, x, y);
+        }
+      }
+    }
+  }
+  if (allIndexKeys) {
+    h = Math.imul(h ^ 34, FNV_PRIME);
+    h = hashString(h, mk);
+    h = Math.imul(h ^ 34, FNV_PRIME);
+    h = Math.imul(h ^ 58, FNV_PRIME);
+  } else {
+    h = hashJsonString(h, mk);
+    h = Math.imul(h ^ 58, FNV_PRIME);
+  }
+  return hashJsonValue(h, mval, true);
+}
+
+let memFirstOut = true;
+
+function hashMemorySliceSorted(
+  hash: number,
+  pval: Record<string, unknown>,
+  memKeys: string[],
+  start: number,
+  end: number,
+  allIndexKeys: boolean,
+  protoClean: boolean,
+  firstMem: boolean,
+): number {
+  let h = hash | 0;
+  const objProto = Object.prototype;
+  let first = firstMem;
+  for (let mi = start; mi < end; mi++) {
+    const mk = memKeys[mi];
+    const mval = pval[mk];
+    if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
+    if (!first) h = Math.imul(h ^ 44, FNV_PRIME);
+    first = false;
+    if (protoClean && allIndexKeys && mval !== null && typeof mval === 'object') {
+      const rec = mval as Record<string, unknown>;
+      if (rec.kind === 'resource' && rec.owner === 0 && rec.amount === 100
+        && rec.hp === 1 && rec.maxHp === 1 && rec.node === 'tree' && rec.resource === 'wood') {
+        const id = rec.id;
+        const x = rec.x;
+        const y = rec.y;
+        const lsa = rec.lastSeenAt;
+        if (typeof id === 'number' && (id | 0) === id && id >= 0
+          && typeof x === 'number' && typeof y === 'number' && typeof lsa === 'number'
+          && Object.getPrototypeOf(rec) === objProto && rec.toJSON === undefined) {
+          let c = 0; for (const _ in rec) c++;
+          if (c === 11) {
+            h = Math.imul(h ^ 34, FNV_PRIME);
+            h = hashString(h, mk);
+            h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+            h = hashPosInt(h, id);
+            h = (Math.imul(h & ~255, MEM_TREE_S2_P) + MEM_TREE_S2_LUT[h & 255]) | 0;
+            h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+            h = (Math.imul(h & ~255, MEM_TREE_S3_P) + MEM_TREE_S3_LUT[h & 255]) | 0;
+            if (x >= 0 && x < 1000 && y >= 0 && y < 1000) {
+              const ix = x | 0;
+              const iy = y | 0;
+              if (x - ix === 0.5 && y - iy === 0.5) {
+                const p1 = DIG1000[ix];
+                h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+                if (p1 > 255) {
+                  h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+                  if (p1 > 65535) h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
+                }
+                h = (Math.imul(h & ~255, DOT5_CY_P) + DOT5_CY_LUT[h & 255]) | 0;
+                const p2 = DIG1000[iy];
+                h = Math.imul(h ^ (p2 & 255), FNV_PRIME);
+                if (p2 > 255) {
+                  h = Math.imul(h ^ ((p2 >>> 8) & 255), FNV_PRIME);
+                  if (p2 > 65535) h = Math.imul(h ^ (p2 >>> 16), FNV_PRIME);
+                }
+                h = (Math.imul(h & ~255, DOT5_CL_P) + DOT5_CL_LUT[h & 255]) | 0;
+                continue;
+              }
+            }
+            h = hashJsonNumber(h, x);
+            h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+            h = hashJsonNumber(h, y);
+            h = Math.imul(h ^ 125, FNV_PRIME);
+            continue;
+          }
+        }
+      }
+    }
+    h = hashNonTreeMemorySorted(h, mk, mval, allIndexKeys, protoClean);
+  }
+  memFirstOut = first;
+  return h;
+}
+
+function hashMemoryObjectSorted(
+  hash: number,
+  pval: Record<string, unknown>,
+  protoClean: boolean,
+): number {
+  let h = hashString(hash, '"memory":{');
+  const memKeys = sortedObjectKeys(pval);
+  const mlen = memKeys.length;
+  const allIndexKeys = mlen > 0 && isCanonicalArrayIndex(memKeys[mlen - 1]);
+  let firstMem = true;
+  for (let base = 0; base < mlen; base += 256) {
+    const end = base + 256 < mlen ? base + 256 : mlen;
+    h = hashMemorySliceSorted(h, pval, memKeys, base, end, allIndexKeys, protoClean, firstMem);
+    firstMem = memFirstOut;
   }
   return Math.imul(h ^ 125, FNV_PRIME); // '}'
 }
 
-function hashVisibilityObject(hash: number, val: Record<string, unknown>, sortedKeys: boolean): number {
+function hashMemoryObjectRaw(
+  hash: number,
+  pval: Record<string, unknown>,
+  protoClean: boolean,
+): number {
+  let h = hashString(hash, '"memory":{');
+  const memKeys = Object.keys(pval);
+  const mlen = memKeys.length;
+  const allIndexKeys = mlen > 0 && isCanonicalArrayIndex(memKeys[mlen - 1]);
+  const objProto = Object.prototype;
+  let firstMem = true;
+  for (let mi = 0; mi < mlen; mi++) {
+    const mk = memKeys[mi];
+    const mval = pval[mk];
+    if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
+    if (!firstMem) h = Math.imul(h ^ 44, FNV_PRIME);
+    firstMem = false;
+    if (protoClean && allIndexKeys && mval !== null && typeof mval === 'object') {
+      const rec = mval as Record<string, unknown>;
+      if (rec.kind === 'resource' && rec.owner === 0) {
+        const id = rec.id;
+        const x = rec.x;
+        const y = rec.y;
+        const hp = rec.hp;
+        const maxHp = rec.maxHp;
+        const lsa = rec.lastSeenAt;
+        const resource = rec.resource;
+        const node = rec.node;
+        const amount = rec.amount;
+        if (typeof id === 'number' && (id | 0) === id && id >= 0
+          && typeof x === 'number' && typeof y === 'number'
+          && typeof hp === 'number' && typeof maxHp === 'number'
+          && typeof lsa === 'number' && typeof amount === 'number'
+          && typeof resource === 'string' && typeof node === 'string'
+          && Object.getPrototypeOf(rec) === objProto
+          && rec.toJSON === undefined
+          && checkMemGaiaKeysRawOrder(rec)) {
+          const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
+          if (tpl !== undefined) {
+            h = hashStaticMemRaw(h, mk, tpl, id, lsa, x, y);
+            continue;
+          }
+          h = hashGenericMemRaw(h, mk, id, amount, hp, maxHp, lsa, resource, node, x, y);
+          continue;
+        }
+      }
+    }
+    if (allIndexKeys) {
+      h = Math.imul(h ^ 34, FNV_PRIME);
+      h = hashString(h, mk);
+      h = Math.imul(h ^ 34, FNV_PRIME);
+      h = Math.imul(h ^ 58, FNV_PRIME);
+    } else {
+      h = hashJsonString(h, mk);
+      h = Math.imul(h ^ 58, FNV_PRIME);
+    }
+    h = hashJsonValue(h, mval, false);
+  }
+  return Math.imul(h ^ 125, FNV_PRIME); // '}'
+}
+
+function hashVisibilityObject(
+  hash: number,
+  val: Record<string, unknown>,
+  sortedKeys: boolean,
+  protoClean: boolean,
+): number {
   let h = hashString(hash, '"visibility":{');
   const seatKeys = sortedKeys ? sortedObjectKeys(val) : Object.keys(val);
   let firstSeat = true;
@@ -2208,7 +2001,9 @@ function hashVisibilityObject(hash: number, val: Record<string, unknown>, sorted
       } else if (pk === 'memory' && isPlainObject(pval)) {
         if (!firstPv) h = Math.imul(h ^ 44, FNV_PRIME);
         firstPv = false;
-        h = hashMemoryObject(h, pval, sortedKeys);
+        h = sortedKeys
+          ? hashMemoryObjectSorted(h, pval, protoClean)
+          : hashMemoryObjectRaw(h, pval, protoClean);
       } else {
         if (!firstPv) h = Math.imul(h ^ 44, FNV_PRIME);
         firstPv = false;
@@ -2223,21 +2018,16 @@ function hashVisibilityObject(hash: number, val: Record<string, unknown>, sorted
 
 /**
  * Streaming FNV-1a over the canonical JSON snapshot (#386, #443).
- * Uses exact 32-bit FNV-1a low-byte affine tables for bit arrays, low-run/RLE
- * grids, repeated JSON keys/enums, and static Gaia resource & fog-memory
- * templates, guaranteeing 100% bit-identical hashes to `checksumText(JSON.stringify(...))`.
+ * Uses exact 32-bit FNV-1a low-byte affine tables for bit-array runs, RLE
+ * grids, repeated JSON keys/enums, and zero-allocation Gaia resource &
+ * fog-memory templates, guaranteeing 100% bit-identical hashes to
+ * `checksumText(JSON.stringify(...))`.
  */
 export function hashCanonicalState(state: GameState, sortedKeys: boolean): string {
   const { rules, ...dynamicState } = state;
   const top: Record<string, unknown> = { rulesOrigin: rules.origin, ...dynamicState };
   const keys = sortedKeys ? sortedObjectKeys(top) : Object.keys(top);
-
-  let cache = stateCaches.get(state);
-  if (!cache) {
-    cache = { slots: [], arena: createArena() };
-    stateCaches.set(state, cache);
-  }
-  const { slots, arena } = cache;
+  const protoClean = isObjectPrototypeClean();
 
   let hash = Math.imul(FNV_OFFSET ^ 123, FNV_PRIME); // '{'
   let firstTop = true;
@@ -2257,14 +2047,16 @@ export function hashCanonicalState(state: GameState, sortedKeys: boolean): strin
     if (key === 'entities' && isPlainArray(val)) {
       if (!firstTop) hash = Math.imul(hash ^ 44, FNV_PRIME);
       firstTop = false;
-      hash = hashEntitiesArray(hash, val, slots, arena, sortedKeys);
+      hash = sortedKeys
+        ? hashEntitiesArraySorted(hash, val, protoClean)
+        : hashEntitiesArrayRaw(hash, val, protoClean);
       continue;
     }
 
     if (key === 'visibility' && isPlainObject(val)) {
       if (!firstTop) hash = Math.imul(hash ^ 44, FNV_PRIME);
       firstTop = false;
-      hash = hashVisibilityObject(hash, val, sortedKeys);
+      hash = hashVisibilityObject(hash, val, sortedKeys, protoClean);
       continue;
     }
 
