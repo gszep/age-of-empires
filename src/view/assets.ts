@@ -396,6 +396,10 @@ export interface ContentAssets {
   /** Starts fetching a sprite page that `textures` lacks; a page lands in
    * the map when decoded. Absent in the tests, which fill the map themselves. */
   loadTexture?: (image: string) => void;
+  /** True when no lazy sprite fetches or paced GPU uploads are in flight. */
+  isTextureLoaderIdle?: () => boolean;
+  /** Soft VRAM cache budget in bytes for the active renderer/device policy. */
+  spriteCacheBudgetBytes?: number;
   /** Only lazy sprite pages; terrain, water and palette textures are pinned. */
   spriteResidency?: SpriteResidency;
   playerColors?: PlayerColors;
@@ -633,7 +637,8 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
     }
   }
   for (const particle of Object.values(manifest.particles ?? {})) indexAtlas(particle.atlas);
-  const spriteResidency = new SpriteResidency(textures, undefined, spriteCachePolicy(renderer));
+  const cachePolicy = spriteCachePolicy(renderer);
+  const spriteResidency = new SpriteResidency(textures, undefined, cachePolicy);
   // Bound per-frame GPU texture upload bursts (e.g. late-game lazy sprite page
   // loads such as 8-32 MiB BC1/BC4 or death-playercolor PNG sheets) so WebGPU
   // `writeTexture` / WebGL2 `texSubImage2D` never trigger multi-page pipeline
@@ -859,7 +864,10 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
     terrain, water: Object.keys(water).length ? water : undefined,
     shadows: manifest.shadows,
     foam: manifest.foam?.diag?.length ? manifest.foam : undefined,
-    textures, loadTexture, spriteResidency, playerColors, playerRamps, blends, particles: manifest.particles,
+    textures, loadTexture,
+    isTextureLoaderIdle: () => active === 0 && waiting.length === 0 && uploadPacer.isIdle,
+    spriteCacheBudgetBytes: cachePolicy.budgetBytes,
+    spriteResidency, playerColors, playerRamps, blends, particles: manifest.particles,
   };
 }
 
@@ -948,6 +956,11 @@ export class TextureUploadPacer {
     this.schedule = options.schedule ?? defaultFrameScheduler;
   }
 
+  /** True when no GPU texture uploads are queued or actively draining. */
+  get isIdle(): boolean {
+    return this.queue.length === 0 && !this.scheduled;
+  }
+
   enqueue(bytes: number, run: () => void | Promise<void>): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.queue.push({ bytes: Math.max(0, bytes), run, resolve, reject });
@@ -999,6 +1012,245 @@ export class TextureUploadPacer {
       this.scheduled = true;
       this.schedule(() => this.drain());
     }
+  }
+}
+
+/** Core Dark/Feudal buildings whose civ-specific sheets are small (0.04–4.4 MiB)
+ * and commonly appear on the first pan to an enemy or allied base. Animated
+ * windmills (`mill`, ~82 MiB uncompressed) are deliberately excluded. */
+export const PREWARM_CORE_BUILDING_KEYS = [
+  'town-center', 'house', 'barracks', 'lumber-camp', 'mining-camp',
+  'palisade-wall', 'palisade-gate', 'archery-range', 'blacksmith', 'market', 'watch-tower',
+] as const;
+
+export const PREWARM_CORE_UNIT_KEYS = [
+  'villager', 'villager-female', 'scout-cavalry', 'eagle-scout', 'militia', 'archer',
+] as const;
+
+export const PREWARM_CORE_RESOURCE_KEYS = [
+  'gold', 'stone', 'berries', 'boar', 'deer',
+] as const;
+
+const PREWARM_BUILDING_ATLAS_RE = /^(annex\d+-)?(idle|construction)(-feudal)?(-shadow|-playercolor)?$/;
+const PREWARM_UNIT_ATLAS_RE = /^(idle|walk)(-shadow|-playercolor)?$/;
+
+export interface PrewarmCandidate {
+  readonly image: string;
+  readonly bytes: number;
+  readonly priority: number;
+}
+
+export interface PrewarmOptions {
+  /** Skip single sprite pages larger than this estimated GPU byte size (default 8 MiB). */
+  maxPageBytes?: number;
+  /** Cap cumulative prewarmed GPU byte volume per match (default 48 MiB, or 24 MiB on <=512 MiB budget). */
+  maxTotalBytes?: number;
+}
+
+function estimatePageBytes(page: AtlasPage): number {
+  const pixels = (page.size[0] || 0) * (page.size[1] || 0);
+  return page.bc ? Math.ceil(pixels / 2) : pixels * 4;
+}
+
+/**
+ * Collect the bounded, prioritized set of cold Dark/Feudal sprite pages for
+ * the match's civilizations (caller passes non-local civilizations first so
+ * enemy/ally base buildings warm up before local Feudal upgrades).
+ * Purely deterministic and fog-of-war safe: depends only on the public lobby
+ * civilization list and already-loaded texture keys.
+ */
+export function collectMatchCivPrewarmPages(
+  assets: Pick<ContentAssets, 'entities' | 'textures' | 'spriteCacheBudgetBytes'>,
+  civilizations: readonly string[],
+  options: PrewarmOptions = {},
+): PrewarmCandidate[] {
+  const maxPageBytes = options.maxPageBytes ?? 8 * 1024 * 1024;
+  const lowVram = (assets.spriteCacheBudgetBytes ?? 1024 * 1024 * 1024) <= 512 * 1024 * 1024;
+  const maxTotalBytes = options.maxTotalBytes ?? (lowVram ? 24 * 1024 * 1024 : 48 * 1024 * 1024);
+
+  const uniqueCivs: string[] = [];
+  for (let i = 0; i < civilizations.length; i++) {
+    const civ = civilizations[i];
+    if (civ && !uniqueCivs.includes(civ)) uniqueCivs.push(civ);
+  }
+  if (uniqueCivs.length === 0) return [];
+
+  const seen = new Map<string, PrewarmCandidate>();
+  const considerAtlas = (atlas: Atlas | undefined, priority: number) => {
+    if (!atlas) return;
+    const pages = atlas.pages && atlas.pages.length > 0 ? atlas.pages : [atlas];
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      if (!page?.image || assets.textures.has(page.image)) continue;
+      const bytes = estimatePageBytes(page);
+      if (bytes <= 0 || bytes > maxPageBytes) continue;
+      const existing = seen.get(page.image);
+      if (!existing || priority < existing.priority) {
+        seen.set(page.image, { image: page.image, bytes, priority });
+      }
+    }
+  };
+  const resolveEntity = (civ: string, key: string): ImportedEntity | undefined =>
+    assets.entities[`civilizations/${civ}/${key}`] ?? assets.entities[key];
+
+  // Other players' civilizations (index 0..n-2 when local civ is appended last,
+  // or all civs when distinct) get top priority for Dark/Feudal base buildings.
+  for (let c = 0; c < uniqueCivs.length; c++) {
+    const civ = uniqueCivs[c];
+    const isLastCiv = uniqueCivs.length > 1 && c === uniqueCivs.length - 1;
+    const buildingPriority = isLastCiv ? 1 : 0;
+    const unitPriority = isLastCiv ? 3 : 2;
+    for (let k = 0; k < PREWARM_CORE_BUILDING_KEYS.length; k++) {
+      const imported = resolveEntity(civ, PREWARM_CORE_BUILDING_KEYS[k]);
+      if (!imported) continue;
+      const parts = imported.annexes?.length ? [imported, ...imported.annexes] : [imported];
+      for (let p = 0; p < parts.length; p++) {
+        const atlases = parts[p].atlases;
+        if (!atlases) continue;
+        for (const [atlasKey, atlas] of Object.entries(atlases)) {
+          if (PREWARM_BUILDING_ATLAS_RE.test(atlasKey)) considerAtlas(atlas, buildingPriority);
+        }
+      }
+    }
+    for (let k = 0; k < PREWARM_CORE_UNIT_KEYS.length; k++) {
+      const imported = resolveEntity(civ, PREWARM_CORE_UNIT_KEYS[k]);
+      if (!imported?.atlases) continue;
+      for (const [atlasKey, atlas] of Object.entries(imported.atlases)) {
+        if (PREWARM_UNIT_ATLAS_RE.test(atlasKey)) considerAtlas(atlas, unitPriority);
+      }
+    }
+  }
+
+  for (let k = 0; k < PREWARM_CORE_RESOURCE_KEYS.length; k++) {
+    const imported = assets.entities[PREWARM_CORE_RESOURCE_KEYS[k]];
+    if (!imported?.atlases) continue;
+    for (const [atlasKey, atlas] of Object.entries(imported.atlases)) {
+      if (PREWARM_UNIT_ATLAS_RE.test(atlasKey)) considerAtlas(atlas, 1);
+    }
+  }
+
+  const ordered = [...seen.values()].sort((a, b) =>
+    a.priority - b.priority || a.bytes - b.bytes || (a.image < b.image ? -1 : a.image > b.image ? 1 : 0));
+  const bounded: PrewarmCandidate[] = [];
+  let totalBytes = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i];
+    if (totalBytes + item.bytes > maxTotalBytes) continue;
+    bounded.push(item);
+    totalBytes += item.bytes;
+  }
+  return bounded;
+}
+
+export interface IdleSpritePrewarmerOptions extends PrewarmOptions {
+  /** Calm idle frames to wait after match start/reset before trickling pages (default 45). */
+  warmupDelayFrames?: number;
+  /** Minimum calm frames between speculative prewarm requests (default 2). */
+  minFrameInterval?: number;
+  /** Stop prewarming once SpriteResidency reaches this fraction of its soft budget (default 0.5). */
+  maxResidencyFraction?: number;
+}
+
+/**
+ * Gentle idle-frame sprite pre-warmer: once opening loads finish and both the
+ * texture fetch queue and `TextureUploadPacer` are idle, trickles at most one
+ * small enemy/match-civ base page per interval so panning to an enemy base
+ * avoids cold multi-hundred-millisecond upload spikes while never competing
+ * with visible on-demand pages.
+ */
+export class IdleSpritePrewarmer {
+  private readonly warmupDelayFrames: number;
+  private readonly minFrameInterval: number;
+  private readonly maxPageBytes?: number;
+  private readonly maxTotalBytes?: number;
+  private readonly maxResidencyFraction: number;
+  private lastAssets: ContentAssets | undefined;
+  private lastCivsRef: readonly string[] | undefined;
+  private lastCivKey = '';
+  private queue: PrewarmCandidate[] = [];
+  private cursor = 0;
+  private calmFrames = 0;
+  private cooldown = 0;
+  private _requestedCount = 0;
+
+  constructor(options: IdleSpritePrewarmerOptions = {}) {
+    this.warmupDelayFrames = Math.max(0, options.warmupDelayFrames ?? 45);
+    this.minFrameInterval = Math.max(0, options.minFrameInterval ?? 2);
+    this.maxPageBytes = options.maxPageBytes;
+    this.maxTotalBytes = options.maxTotalBytes;
+    this.maxResidencyFraction = options.maxResidencyFraction ?? 0.5;
+  }
+
+  get requestedCount(): number {
+    return this._requestedCount;
+  }
+
+  get remainingCount(): number {
+    return Math.max(0, this.queue.length - this.cursor);
+  }
+
+  reset(): void {
+    this.lastAssets = undefined;
+    this.lastCivsRef = undefined;
+    this.lastCivKey = '';
+    this.queue = [];
+    this.cursor = 0;
+    this.calmFrames = 0;
+    this.cooldown = 0;
+  }
+
+  step(
+    assets: ContentAssets | undefined,
+    civilizations: readonly string[],
+    calm = true,
+  ): string | undefined {
+    if (!calm || !assets?.loadTexture || civilizations.length === 0) return undefined;
+    if (assets.isTextureLoaderIdle && !assets.isTextureLoaderIdle()) return undefined;
+
+    if (this.lastAssets !== assets || this.lastCivsRef !== civilizations) {
+      const civKey = civilizations.join(',');
+      if (this.lastAssets !== assets || this.lastCivKey !== civKey) {
+        this.lastAssets = assets;
+        this.lastCivKey = civKey;
+        this.queue = collectMatchCivPrewarmPages(assets, civilizations, {
+          ...(this.maxPageBytes !== undefined ? { maxPageBytes: this.maxPageBytes } : {}),
+          ...(this.maxTotalBytes !== undefined ? { maxTotalBytes: this.maxTotalBytes } : {}),
+        });
+        this.cursor = 0;
+        this.calmFrames = 0;
+        this.cooldown = 0;
+      }
+      this.lastCivsRef = civilizations;
+    }
+
+    if (this.cursor >= this.queue.length) return undefined;
+
+    this.calmFrames++;
+    if (this.calmFrames <= this.warmupDelayFrames) return undefined;
+
+    if (this.cooldown > 0) {
+      this.cooldown--;
+      return undefined;
+    }
+
+    while (this.cursor < this.queue.length && assets.textures.has(this.queue[this.cursor].image)) {
+      this.cursor++;
+    }
+    if (this.cursor >= this.queue.length) return undefined;
+
+    const candidate = this.queue[this.cursor];
+    const budget = assets.spriteCacheBudgetBytes ?? 1024 * 1024 * 1024;
+    const residentBytes = assets.spriteResidency?.stats.bytes ?? 0;
+    if (residentBytes + candidate.bytes > budget * this.maxResidencyFraction) {
+      this.cursor = this.queue.length;
+      return undefined;
+    }
+
+    this.cursor++;
+    this.cooldown = this.minFrameInterval;
+    this._requestedCount++;
+    assets.loadTexture(candidate.image);
+    return candidate.image;
   }
 }
 

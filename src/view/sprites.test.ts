@@ -714,4 +714,47 @@ describe('trebuchet unpack and repack animations (#442)', () => {
     expect(view.packStage).toBe(0);
     expect(view.body.mesh.scale.y).toBeLessThan(repackStartH);
   });
+
+  it('tracks shadowVersion cleanly: burning flames do not falsely dirty shadows while texture loads and pose moves do', () => {
+    const assets = annexedAssets();
+    const tcArt = assets.entities['town-center'];
+    tcArt.atlases['idle-shadow'] = {
+      image: 'tc/idle-shadow.png', size: [4, 4], framesInFile: 1,
+      frames: [{ x: 0, y: 0, w: 4, h: 4, cx: 2, cy: 2 }],
+    };
+    tcArt.annexes![0].atlases['annex0-idle-shadow'] = {
+      image: 'tc/annex0-idle-shadow.png', size: [4, 4], framesInFile: 1,
+      frames: [{ x: 0, y: 0, w: 4, h: 4, cx: 2, cy: 2 }],
+    };
+    tcArt.damageStages = { idle: [{ percent: 25, flames: [{ effect: 'fire', offset: [0, -10] }] }] };
+    assets.particles = {
+      fire: {
+        atlas: {
+          image: 'fx/fire.png', size: [16, 4], framesInFile: 4,
+          frames: [0, 1, 2, 3].map(i => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+        },
+        loop: true, cycleSeconds: [0.4, 0.4], fadeInSeconds: 0.2, fadeOutSeconds: 0.2,
+      },
+    };
+    addTextures(assets.textures, ['tc/idle-shadow.png', 'tc/annex0-idle-shadow.png', 'fx/fire.png']);
+
+    const state = createGame(452);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    tc.hp = Math.floor(tc.maxHp * 0.5); // lit flame stage!
+    const view = createEntityView(assets, tc);
+    updateEntityView(view, assets, state, tc, 0);
+    const settledVer = view.shadowVersion ?? 0;
+    expect(settledVer).toBeGreaterThan(0);
+
+    // Flames advance across time on layer 0, while TC shadows on layer 1 remain unchanged.
+    for (const t of [0.1, 0.2, 0.3, 0.4, 0.5]) {
+      updateEntityView(view, assets, state, tc, t);
+      expect(view.shadowVersion).toBe(settledVer);
+    }
+
+    // Destroying the building retires both main and annex shadows -> bumps shadowVersion!
+    tc.dead = true;
+    updateEntityView(view, assets, state, tc, 0.6);
+    expect(view.shadowVersion).toBeGreaterThan(settledVer);
+  });
 });

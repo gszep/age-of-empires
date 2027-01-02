@@ -21,8 +21,187 @@ import {
   fallbackBuildingDamageTint,
 } from './damage-fx';
 import { contourLayerOrder, groundLayerOrder, projectileLayerOrder, rallyLayerOrder, spriteLayerOrder } from './render-order';
-import { worldToIso, isoDepth, TILE_H } from './iso';
+import { worldToIso, isoDepth, TILE_H, TILE_W } from './iso';
 import type { Entity, GameState, Point, Projectile, ReadonlyGameState, DeepReadonly } from '../sim/types';
+
+const HALF_TILE_W = TILE_W * 0.5;
+const HALF_TILE_H = TILE_H * 0.5;
+const SHADOW_TINT_DEFERRED = -1;
+
+export interface GroundShadowGateStats {
+  renders: number;
+  skips: number;
+  offscreenRenders: number;
+}
+
+export interface GroundShadowGate {
+  /** Force the next on-screen frame to re-render the ground-shadow pass. */
+  markDirty(): void;
+  /** Update the current scene shadow state version and animated-ground flag. */
+  setState(version: number, hasAnimatedGround?: boolean): void;
+  /** Bracket the main on-screen `renderer.render(scene, camera)` call so
+   * offscreen `/__debug` captures outside this bracket always render freshly
+   * regardless of Three.js's internal screen render target. */
+  beginOnScreenRender(): void;
+  endOnScreenRender(): void;
+  /** Read-only pass execution counters for tests and diagnostics. */
+  readonly stats: Readonly<GroundShadowGateStats>;
+  /** Restore the original PassNode.updateBefore hook. */
+  dispose(): void;
+}
+
+/**
+ * Dirty-gate the `buildingShadowPass` `PassNode` attached to `scene` so static
+ * ground + shadow render-target work is skipped on frames where camera,
+ * viewport, renderer, ground/water, scatter, static resources, and shadow
+ * views are unchanged. Offscreen readbacks (`renderer.getRenderTarget() !== null`,
+ * e.g. `/__debug` `pixels`/`edge`/`screenshot`) always execute freshly and arm
+ * a refresh for the next on-screen frame.
+ */
+export function attachGroundShadowDirtyGate(
+  scene: THREE.Scene,
+  camera: THREE.OrthographicCamera,
+): GroundShadowGate | undefined {
+  type PassNodeLike = THREE.Node & {
+    isPassNode?: boolean;
+    renderTarget: THREE.RenderTarget;
+    updateBefore(frame: THREE.NodeFrame): void;
+  };
+  let passNode: PassNodeLike | undefined;
+  for (let i = 0; i < scene.children.length && !passNode; i++) {
+    const child = scene.children[i];
+    if (!(child instanceof THREE.QuadMesh)) continue;
+    const mat = child.material as THREE.NodeMaterial | undefined;
+    mat?.fragmentNode?.traverse(node => {
+      if ((node as { isPassNode?: boolean }).isPassNode) {
+        passNode = node as PassNodeLike;
+      }
+    });
+  }
+  if (!passNode) return undefined;
+
+  const targetPass = passNode;
+  const originalUpdateBefore = targetPass.updateBefore.bind(targetPass);
+  const sizeScratch = new THREE.Vector2();
+  const stats: GroundShadowGateStats = { renders: 0, skips: 0, offscreenRenders: 0 };
+
+  let hasRendered = false;
+  let forceDirty = true;
+  let managedOnScreen = false;
+  let onScreenDepth = 0;
+  let sceneVersion = 0;
+  let lastRenderedVersion = -1;
+  let animatedGround = false;
+  let lastRenderer: unknown;
+  let lastWidth = -1;
+  let lastHeight = -1;
+  let lastPixelRatio = -1;
+  let lastCamX = NaN;
+  let lastCamY = NaN;
+  let lastCamZ = NaN;
+  let lastCamZoom = NaN;
+  let lastCamLeft = NaN;
+  let lastCamRight = NaN;
+  let lastCamTop = NaN;
+  let lastCamBottom = NaN;
+
+  targetPass.updateBefore = (frame: THREE.NodeFrame) => {
+    const renderer = frame.renderer as unknown as {
+      getRenderTarget(): THREE.RenderTarget | null;
+      getOutputRenderTarget(): (THREE.RenderTarget & { isXRRenderTarget?: boolean }) | null;
+      getPixelRatio(): number;
+      getSize(target: THREE.Vector2): THREE.Vector2;
+    };
+    const outputTarget = renderer.getOutputRenderTarget();
+    const activeTarget = renderer.getRenderTarget();
+    const isOffscreen = managedOnScreen
+      ? onScreenDepth === 0
+      : (activeTarget !== null && activeTarget !== outputTarget);
+    if (isOffscreen) {
+      originalUpdateBefore(frame);
+      forceDirty = true;
+      stats.renders++;
+      stats.offscreenRenders++;
+      return;
+    }
+
+    let width: number;
+    let height: number;
+    let pixelRatio: number;
+    if (outputTarget && outputTarget.isXRRenderTarget === true) {
+      pixelRatio = 1;
+      width = outputTarget.width;
+      height = outputTarget.height;
+    } else {
+      pixelRatio = renderer.getPixelRatio();
+      renderer.getSize(sizeScratch);
+      width = sizeScratch.width;
+      height = sizeScratch.height;
+    }
+
+    const camPos = camera.position;
+    const dirty = !hasRendered
+      || forceDirty
+      || animatedGround
+      || sceneVersion !== lastRenderedVersion
+      || renderer !== lastRenderer
+      || width !== lastWidth
+      || height !== lastHeight
+      || pixelRatio !== lastPixelRatio
+      || camPos.x !== lastCamX
+      || camPos.y !== lastCamY
+      || camPos.z !== lastCamZ
+      || camera.zoom !== lastCamZoom
+      || camera.left !== lastCamLeft
+      || camera.right !== lastCamRight
+      || camera.top !== lastCamTop
+      || camera.bottom !== lastCamBottom;
+
+    if (!dirty) {
+      stats.skips++;
+      return;
+    }
+
+    originalUpdateBefore(frame);
+    hasRendered = true;
+    forceDirty = false;
+    lastRenderedVersion = sceneVersion;
+    lastRenderer = renderer;
+    lastWidth = width;
+    lastHeight = height;
+    lastPixelRatio = pixelRatio;
+    lastCamX = camPos.x;
+    lastCamY = camPos.y;
+    lastCamZ = camPos.z;
+    lastCamZoom = camera.zoom;
+    lastCamLeft = camera.left;
+    lastCamRight = camera.right;
+    lastCamTop = camera.top;
+    lastCamBottom = camera.bottom;
+    stats.renders++;
+  };
+
+  return {
+    markDirty() {
+      forceDirty = true;
+    },
+    setState(version: number, hasAnimatedGround = false) {
+      sceneVersion = version;
+      animatedGround = hasAnimatedGround;
+    },
+    beginOnScreenRender() {
+      managedOnScreen = true;
+      onScreenDepth++;
+    },
+    endOnScreenRender() {
+      if (onScreenDepth > 0) onScreenDepth--;
+    },
+    stats,
+    dispose() {
+      targetPass.updateBefore = originalUpdateBefore;
+    },
+  };
+}
 
 /** Open-content player colours, used until the game palette is imported. */
 export const PLAYER_COLORS: Record<number, number> = { 0: 0xffffff, 1: 0x1a6cff, 2: 0xe02b2b };
@@ -59,6 +238,8 @@ interface Piece {
   /** For mask pieces (`makeMaskPiece`): 1 when bound to a BC4 `RED_RGTC1_Format`
    * texture (coverage in `.r`), 0 for an RGBA PNG/DataTexture mask (coverage in `.a`). */
   useRedUniform?: { value: number };
+  /** Cached hex tint last applied to `material.color` to skip redundant writes. */
+  lastTint?: number;
 }
 
 export interface EntityView {
@@ -73,7 +254,14 @@ export interface EntityView {
   patch?: THREE.Mesh;
   patchSlot?: string;
   patchOrigin?: string;
+  patchOriginX?: number;
+  patchOriginY?: number;
   patchTerrainSignature?: string;
+  patchTerrainHash?: number;
+  patchTerrainWidth?: number;
+  patchTerrainHeight?: number;
+  patchTerrainBlends?: boolean;
+  patchTint?: number;
   shadow: Piece;
   body: Piece;
   /** Contour drawn in the owner's colour while a building hides the unit. */
@@ -135,6 +323,13 @@ export interface EntityView {
   textureRefreshEvictions?: number;
   textureRefreshAt?: number;
   textureRefreshCount?: number;
+  /** Monotonic version incremented whenever any GROUND_SHADOW_LAYER piece
+   * (`shadow`, `annexShadows`, `layerShadows`, `patch`) changes visual state. */
+  shadowVersion?: number;
+  /** Last `shadowVersion` observed by the scene's ground-shadow dirty gate. */
+  syncedShadowVersion?: number;
+  /** Last `group.visible` observed by the scene's ground-shadow dirty gate. */
+  syncedGroupVisible?: boolean;
 }
 
 /**
@@ -428,35 +623,64 @@ export const WALL_JOINT = 2;
 export const WALL_POST = 4;
 
 export function wallShape(state: ReadonlyGameState, entity: Entity): number {
+  const candidates = typeof state.width === 'number' && typeof state.height === 'number'
+    ? getSpatialEntities(state).nonResRefs
+    : state.entities;
+  const ex = entity.position.x;
+  const ey = entity.position.y;
+  const owner = entity.owner;
+  const id = entity.id;
   if (entity.kind === 'stone-wall' || entity.kind === 'fortified-wall') {
     // Owned frames: x, y, post, screen-horizontal/vertical diagonal. Unlike
     // palisades, 4 is not a post (tools/probes/building_wall_art.py).
-    const axes = new Set<number>();
-    for (const [dx, dy, frame] of [[1, 0, 0], [0, 1, 1], [1, -1, 3], [1, 1, 4]]) {
-      for (const sign of [-1, 1]) {
-        const at = { x: entity.position.x + dx * sign, y: entity.position.y + dy * sign };
-        if (state.entities.some(other => !other.dead && other.id !== entity.id && other.owner === entity.owner
-          && isWallLineKind(other.kind)
-          && Math.abs(other.position.x - at.x) < (other.footprint?.x ?? other.radius)
-          && Math.abs(other.position.y - at.y) < (other.footprint?.y ?? other.radius))) axes.add(frame);
-      }
+    let mask = 0;
+    let firstFrame = WALL_JOINT;
+    let count = 0;
+    for (let i = 0, len = candidates.length; i < len; i++) {
+      const other = candidates[i];
+      if (other.dead || other.id === id || other.owner !== owner || !isWallLineKind(other.kind)) continue;
+      const rx = other.footprint?.x ?? other.radius;
+      const ry = other.footprint?.y ?? other.radius;
+      const ox = other.position.x;
+      const oy = other.position.y;
+      if ((mask & 1) === 0 && (
+        (Math.abs(ox - (ex + 1)) < rx && Math.abs(oy - ey) < ry)
+        || (Math.abs(ox - (ex - 1)) < rx && Math.abs(oy - ey) < ry)
+      )) { mask |= 1; firstFrame = 0; count++; if (count > 1) return WALL_JOINT; }
+      if ((mask & 2) === 0 && (
+        (Math.abs(ox - ex) < rx && Math.abs(oy - (ey + 1)) < ry)
+        || (Math.abs(ox - ex) < rx && Math.abs(oy - (ey - 1)) < ry)
+      )) { mask |= 2; firstFrame = 1; count++; if (count > 1) return WALL_JOINT; }
+      if ((mask & 4) === 0 && (
+        (Math.abs(ox - (ex + 1)) < rx && Math.abs(oy - (ey - 1)) < ry)
+        || (Math.abs(ox - (ex - 1)) < rx && Math.abs(oy - (ey + 1)) < ry)
+      )) { mask |= 4; firstFrame = 3; count++; if (count > 1) return WALL_JOINT; }
+      if ((mask & 8) === 0 && (
+        (Math.abs(ox - (ex + 1)) < rx && Math.abs(oy - (ey + 1)) < ry)
+        || (Math.abs(ox - (ex - 1)) < rx && Math.abs(oy - (ey - 1)) < ry)
+      )) { mask |= 8; firstFrame = 4; count++; if (count > 1) return WALL_JOINT; }
     }
-    return axes.size === 1 ? [...axes][0] : WALL_JOINT;
+    return count === 1 ? firstFrame : WALL_JOINT;
   }
   let alongX = false;
   let alongY = false;
-  for (const offset of [{ x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 }]) {
-    // A gate is part of the run it stands in, and it covers two tiles rather
-    // than sitting on one, so what is asked is whether it reaches this tile.
-    const at = { x: entity.position.x + offset.x, y: entity.position.y + offset.y };
-    const joined = state.entities.some(other => !other.dead && other.owner === entity.owner
-      && isWallLineKind(other.kind)
-      && Math.abs(other.position.x - at.x) < (other.footprint?.x ?? other.radius)
-      && Math.abs(other.position.y - at.y) < (other.footprint?.y ?? other.radius));
-    if (!joined) continue;
-    if (offset.x !== 0) alongX = true; else alongY = true;
+  for (let i = 0, len = candidates.length; i < len; i++) {
+    const other = candidates[i];
+    if (other.dead || other.owner !== owner || !isWallLineKind(other.kind)) continue;
+    const rx = other.footprint?.x ?? other.radius;
+    const ry = other.footprint?.y ?? other.radius;
+    const ox = other.position.x;
+    const oy = other.position.y;
+    if (!alongX && (
+      (Math.abs(ox - (ex + 1)) < rx && Math.abs(oy - ey) < ry)
+      || (Math.abs(ox - (ex - 1)) < rx && Math.abs(oy - ey) < ry)
+    )) alongX = true;
+    if (!alongY && (
+      (Math.abs(ox - ex) < rx && Math.abs(oy - (ey + 1)) < ry)
+      || (Math.abs(ox - ex) < rx && Math.abs(oy - (ey - 1)) < ry)
+    )) alongY = true;
+    if (alongX && alongY) return WALL_JOINT;
   }
-  if (alongX && alongY) return WALL_JOINT;
   if (alongX) return WALL_RUN_X;
   if (alongY) return WALL_RUN_Y;
   return WALL_POST;
@@ -745,7 +969,7 @@ export function gatherTargetResource(state: ReadonlyGameState, entity: Entity) {
   return gatherTarget(state, entity)?.resourceKind;
 }
 
-function bindTexture(piece: Piece, texture: THREE.Texture): void {
+function bindTexture(piece: Piece, texture: THREE.Texture): boolean {
   const material = piece.mesh.material as THREE.MeshBasicMaterial;
   if (piece.mapNode) {
     const nextRed = texture.format === THREE.RED_RGTC1_Format ? 1 : 0;
@@ -753,45 +977,83 @@ function bindTexture(piece: Piece, texture: THREE.Texture): void {
       piece.mapNode.value = texture;
       if (piece.useRedUniform) piece.useRedUniform.value = nextRed;
       material.needsUpdate = true;
+      return true;
     }
-  } else if (material.map !== texture) {
+    return false;
+  }
+  if (material.map !== texture) {
     material.map = texture;
     material.needsUpdate = true;
+    return true;
   }
+  return false;
 }
 
-function configureShadow(piece: Piece, assets: ContentAssets): void {
+function configureShadow(piece: Piece, assets: ContentAssets): boolean {
   const material = piece.mesh.material as THREE.MeshBasicMaterial;
   // The SLD mask already contains soft coverage. The old extra 0.55 multiplier
   // weakened it again; use the owned Default profile until biome grading lands.
-  material.opacity = assets.shadows?.strength ?? 1;
-  material.color.setRGB(...(assets.shadows?.color ?? [0, 0, 0]));
+  const opacity = assets.shadows?.strength ?? 1;
+  const color = assets.shadows?.color ?? DEFAULT_SHADOW_COLOR;
+  const r = color[0], g = color[1], b = color[2];
+  let changed = false;
+  if (material.opacity !== opacity) {
+    material.opacity = opacity;
+    changed = true;
+  }
+  if (material.color.r !== r || material.color.g !== g || material.color.b !== b) {
+    material.color.setRGB(r, g, b);
+    piece.lastTint = undefined;
+    changed = true;
+  }
+  return changed;
 }
 
-function refreshPieceTexture(piece: Piece | undefined, assets: ContentAssets, contour: boolean): boolean {
+function bumpShadowVersion(view: EntityView): void {
+  view.shadowVersion = (view.shadowVersion ?? 0) + 1;
+}
+
+function refreshPieceTexture(
+  piece: Piece | undefined,
+  assets: ContentAssets,
+  contour: boolean,
+  onVisualChange?: () => void,
+): boolean {
   if (!piece) return false;
   if (!piece.mesh.visible && !piece.pendingTexture && !contour) return false;
   const image = piece.textureImage ?? piece.pendingTexture;
   if (!image) return false;
   const texture = spriteTexture(assets, image);
   if (!texture) {
+    const wasVisible = piece.mesh.visible;
     piece.pendingTexture = image;
     piece.mesh.visible = false;
+    if (wasVisible) onVisualChange?.();
     return true;
   }
   const pending = !!piece.pendingTexture;
-  bindTexture(piece, texture);
+  const rebound = bindTexture(piece, texture);
   piece.pendingTexture = undefined;
   // Contour visibility belongs to updateOcclusion, not to a texture load.
-  if (pending && !contour) piece.mesh.visible = true;
+  if (pending && !contour) {
+    piece.mesh.visible = true;
+    onVisualChange?.();
+  } else if (rebound && piece.mesh.visible) {
+    onVisualChange?.();
+  }
   return false;
 }
 
-function refreshPieceList(pieces: readonly Piece[] | undefined, assets: ContentAssets, contour = false): boolean {
+function refreshPieceList(
+  pieces: readonly Piece[] | undefined,
+  assets: ContentAssets,
+  contour = false,
+  onVisualChange?: () => void,
+): boolean {
   if (!pieces || pieces.length === 0) return false;
   let hasPending = false;
   for (let i = 0; i < pieces.length; i++) {
-    if (refreshPieceTexture(pieces[i], assets, contour)) hasPending = true;
+    if (refreshPieceTexture(pieces[i], assets, contour, onVisualChange)) hasPending = true;
   }
   return hasPending;
 }
@@ -855,8 +1117,10 @@ export function refreshEntityTextures(view: EntityView, assets: ContentAssets | 
     }
   }
   let hasPending = false;
+  let shadowChanged = false;
+  const markShadowChanged = () => { shadowChanged = true; };
   if (refreshPieceTexture(view.body, assets, false)) hasPending = true;
-  if (refreshPieceTexture(view.shadow, assets, false)) hasPending = true;
+  if (refreshPieceTexture(view.shadow, assets, false, markShadowChanged)) hasPending = true;
   if (refreshPieceTexture(view.color, assets, false)) hasPending = true;
   if (refreshPieceTexture(view.damage, assets, false)) hasPending = true;
   if (refreshPieceTexture(view.leap, assets, false)) hasPending = true;
@@ -864,14 +1128,15 @@ export function refreshEntityTextures(view: EntityView, assets: ContentAssets | 
   if (refreshPieceTexture(view.packGhost?.color, assets, false)) hasPending = true;
   if (refreshPieceList(view.annexes, assets)) hasPending = true;
   if (refreshPieceList(view.annexColors, assets)) hasPending = true;
-  if (refreshPieceList(view.annexShadows, assets)) hasPending = true;
-  if (refreshPieceList(view.layerShadows, assets)) hasPending = true;
+  if (refreshPieceList(view.annexShadows, assets, false, markShadowChanged)) hasPending = true;
+  if (refreshPieceList(view.layerShadows, assets, false, markShadowChanged)) hasPending = true;
   if (refreshPieceList(view.layerOutlines, assets, true)) hasPending = true;
   if (refreshPieceList(view.layerDamage, assets)) hasPending = true;
   if (refreshPieceList(view.garrisonFlags, assets)) hasPending = true;
   if (refreshPieceList(view.garrisonColors, assets)) hasPending = true;
   if (refreshPieceList(view.flames, assets)) hasPending = true;
   if (refreshPieceTexture(view.outline, assets, true)) hasPending = true;
+  if (shadowChanged) bumpShadowVersion(view);
   recordTextureRefresh(view, assets, hasPending);
 }
 
@@ -932,16 +1197,108 @@ interface StaticResourcePoseCache {
 }
 const staticResourcePoseCache = new WeakMap<EntityView, StaticResourcePoseCache>();
 
+interface BoundPieceEntry {
+  readonly piece: Piece;
+  readonly image: string;
+  readonly texture: THREE.Texture;
+  readonly contour: boolean;
+}
+
+interface EntityPoseCache {
+  assets: ContentAssets;
+  ownerCiv: string | undefined;
+  importedKey: string;
+  imported: ImportedEntity;
+  animName: string;
+  shadowKey: string;
+  colorKey: string;
+  outlineKey: string;
+  damageKey: string;
+  animation: AnimationInfo;
+  bodyAtlas: Atlas;
+  shadowAtlas: Atlas | undefined;
+  colorAtlas: Atlas | undefined;
+  outlineAtlas: Atlas | undefined;
+  damageAtlas: Atlas | undefined;
+  animationLayers: ImportedEntity['animationLayers'];
+  annexes: ImportedEntity['annexes'];
+  damageStages: ImportedEntity['damageStages'];
+  bodyFrame: Atlas['frames'][number] | undefined;
+  bodyFw: number;
+  bodyFh: number;
+  outlineFrame: Atlas['frames'][number] | undefined;
+  outlineFw: number;
+  outlineFh: number;
+  entityId: number;
+  kind: Entity['kind'];
+  owner: Entity['owner'];
+  ownerAge: number;
+  matchSeed: number;
+  isUnit: boolean;
+  isBuilding: boolean;
+  isWall: boolean;
+  x: number;
+  y: number;
+  raise: number;
+  facing: number;
+  hp: number;
+  maxHp: number;
+  buildProgress: number | undefined;
+  gateState: Entity['gateState'];
+  unpacked: boolean | undefined;
+  fpX: number | undefined;
+  fpY: number | undefined;
+  convertedRules: Entity['convertedRules'];
+  activity: Entity['activity'];
+  orderKind: Entity['order']['kind'];
+  orderTargetId: number | undefined;
+  orderTargetRef: DeepReadonly<Entity> | undefined;
+  orderTargetKind: Entity['kind'] | undefined;
+  orderTargetResource: Entity['resourceKind'] | undefined;
+  orderTargetNode: Entity['node'] | undefined;
+  carryingKind: Entity['resourceKind'] | undefined;
+  carryingNode: Entity['node'] | undefined;
+  carryingTask: string | undefined;
+  attackCooldown: number | undefined;
+  attackWindup: number | undefined;
+  attackWeapon: Entity['attackWeapon'];
+  attackAnimation: Entity['attackAnimation'];
+  relicsLen: number;
+  swingBroken: boolean | undefined;
+  attackMotionVersion: number | undefined;
+  isTimedSwing: boolean;
+  frameSeconds: number;
+  framesPerDirection: number;
+  frameInDirection: number;
+  soundFrame: number;
+  soundPose: SoundPose | undefined;
+  bodyOpacity: number;
+  shadowStrength: number;
+  shadowR: number;
+  shadowG: number;
+  shadowB: number;
+  stateTick: number;
+  entitiesRef: readonly DeepReadonly<Entity>[];
+  entitiesLen: number;
+  nextId: number;
+  boundPieces: readonly BoundPieceEntry[];
+}
+const entityPoseCache = new WeakMap<EntityView, EntityPoseCache>();
+
 /** Called once when making a last-seen view. Dim RGB rather than opacity:
  * remembered trees keep their entire silhouette, with no terrain showing
  * through their trunks. Shadows and farm patches already receive ground fog. */
 export function dimFogSnapshot(view: EntityView): void {
   staticResourcePoseCache.delete(view);
+  entityPoseCache.delete(view);
   for (const piece of [view.body, view.color, view.outline, view.damage, view.leap,
     view.packGhost?.body, view.packGhost?.color,
     ...view.annexes, ...view.annexColors, ...(view.layerDamage ?? []),
     ...(view.garrisonFlags ?? []), ...(view.garrisonColors ?? []), ...view.flames]) {
-    if (piece) (piece.mesh.material as THREE.MeshBasicMaterial).color.multiplyScalar(1 - FOG_EXPLORED);
+    if (piece) {
+      (piece.mesh.material as THREE.MeshBasicMaterial).color.multiplyScalar(1 - FOG_EXPLORED);
+      piece.lastTint = undefined;
+    }
   }
   // Remembered fog snapshots are static until retired; freeze their matrices so
   // Three.js skips per-frame matrix traversal on hundreds of explored objects.
@@ -956,30 +1313,40 @@ export function applyFrame(
   position: Point,
   tint: number,
   groundHeightPixels = 0,
-): void {
+  offsetX = 0,
+  offsetY = 0,
+): boolean {
   const mesh = piece.mesh;
-  const iso = worldToIso(position.x, position.y);
-  // Reset even an empty frame: caller-applied layer offsets must never build
-  // up while a piece is hidden. Cold (nonempty) pages still get full geometry.
-  mesh.position.set(iso.x, iso.y + groundHeightPixels, 0);
+  const isoX = (position.y - position.x) * HALF_TILE_W;
+  const isoY = -(position.x + position.y) * HALF_TILE_H;
   const frame = atlas.frames[Math.min(frameIndex, atlas.frames.length - 1)];
   const page = frame && atlasPage(atlas, frame);
   // Shadow atlases hold zero-sized entries where a frame casts none.
   if (!page || !frame || frame.w === 0 || frame.h === 0) {
+    const wasVisible = mesh.visible;
     piece.pendingTexture = undefined;
     piece.textureImage = undefined;
     mesh.visible = false;
-    return;
+    // Reset even an empty frame: caller-applied layer offsets must never build
+    // up while a piece is hidden.
+    mesh.position.set(isoX, isoY + groundHeightPixels, 0);
+    return wasVisible;
   }
   const texture = spriteTexture(assets, page.image);
   piece.textureImage = page.image;
   piece.pendingTexture = texture ? undefined : page.image;
-  mesh.visible = !!texture;
+  const nextVisible = !!texture;
+  let changed = mesh.visible !== nextVisible;
+  mesh.visible = nextVisible;
   const meshMaterial = mesh.material as THREE.MeshBasicMaterial;
-  if (texture) bindTexture(piece, texture);
+  if (texture && bindTexture(piece, texture) && nextVisible) changed = true;
   // Geometry, UVs, tint and subsequent elevation/annex offsets must be fixed
   // even while the page is absent: cached fog views are not animated again.
-  meshMaterial.color.set(tint);
+  if (tint >= 0 && (piece.lastTint !== tint || meshMaterial.color.getHex() !== tint)) {
+    meshMaterial.color.set(tint);
+    piece.lastTint = tint;
+    if (nextVisible) changed = true;
+  }
   const [atlasWidth, atlasHeight] = page.size;
   // Half-texel inset: linear filtering samples across the frame edge, which
   // would drag in whichever neighbouring frame the packer placed alongside.
@@ -996,15 +1363,25 @@ export function applyFrame(
     uv.setXY(2, left, bottom);
     uv.setXY(3, right, bottom);
     uv.needsUpdate = true;
+    if (nextVisible) changed = true;
   }
   // The frame's pixels per screen unit: x2 art draws at half its size, and
   // its hotspot is halved with it.
   const scale = atlas.scale ?? 1;
   const w = frame.w / scale;
   const h = frame.h / scale;
-  mesh.scale.set(w, h, 1);
+  if (mesh.scale.x !== w || mesh.scale.y !== h || mesh.scale.z !== 1) {
+    mesh.scale.set(w, h, 1);
+    if (nextVisible) changed = true;
+  }
   // Anchor the hotspot at the entity ground position.
-  mesh.position.set(iso.x + w / 2 - frame.cx / scale, iso.y + groundHeightPixels - h / 2 + frame.cy / scale, 0);
+  const tx = isoX + w / 2 - frame.cx / scale + offsetX;
+  const ty = isoY + groundHeightPixels - h / 2 + frame.cy / scale + offsetY;
+  if (mesh.position.x !== tx || mesh.position.y !== ty || mesh.position.z !== 0) {
+    mesh.position.set(tx, ty, 0);
+    if (nextVisible) changed = true;
+  }
+  return changed;
 }
 
 /** Resolve the imported entity data for a given game entity (used by view effects to get particle definitions). */
@@ -1164,21 +1541,31 @@ export function updateFlagView(
   const atlas = flag?.atlases['idle'];
   const animation = flag?.animations['idle'];
   if (!assets || !atlas || !animation) {
+    if (view.group.visible && view.shadow.mesh.visible) bumpShadowVersion(view);
     view.group.visible = false;
     return;
   }
+  let shadowChanged = !view.group.visible;
   view.group.visible = true;
   const seconds = animation.frameSeconds > 0 ? animation.frameSeconds : 0.05;
   const frame = Math.floor(time / seconds) % Math.max(1, atlas.framesInFile);
   const depth = isoDepth(position.x, position.y);
   const shadowAtlas = flag?.atlases['idle-shadow'];
   if (shadowAtlas) {
-    applyFrame(view.shadow, assets, shadowAtlas, frame, position, 0x000000, groundHeightPixels);
-    view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
-    configureShadow(view.shadow, assets);
-  } else {
+    if (applyFrame(view.shadow, assets, shadowAtlas, frame, position, SHADOW_TINT_DEFERRED, groundHeightPixels)) {
+      shadowChanged = true;
+    }
+    const order = groundLayerOrder(500, depth);
+    if (view.shadow.mesh.renderOrder !== order) {
+      view.shadow.mesh.renderOrder = order;
+      if (view.shadow.mesh.visible) shadowChanged = true;
+    }
+    if (configureShadow(view.shadow, assets) && view.shadow.mesh.visible) shadowChanged = true;
+  } else if (view.shadow.mesh.visible) {
     view.shadow.mesh.visible = false;
+    shadowChanged = true;
   }
+  if (shadowChanged) bumpShadowVersion(view);
   // Over every sprite: the flag marks a point on the map, and a building
   // between the camera and that point must not swallow it.
   applyFrame(view.body, assets, atlas, frame, position, 0xffffff, groundHeightPixels);
@@ -1598,19 +1985,22 @@ export function styleGhostPatch(patch: THREE.Mesh, tint: number, opacity = 0.55,
 }
 
 /** Local terrain + elevation fingerprint for the farm patch & its 1-tile feather ring. */
-function farmPatchTerrainSignature(
+function farmPatchTerrainHash(
   state: ReadonlyGameState,
-  at: { x: number; y: number },
+  atX: number,
+  atY: number,
   half: number,
   hasBlends: boolean,
-): string {
+): number {
   const tiles = Math.max(1, Math.round(half * 2));
   const ring = hasBlends ? 1 : 0;
-  const minX = Math.floor(at.x) - ring - 1;
-  const maxX = Math.ceil(at.x) + tiles + ring;
-  const minY = Math.floor(at.y) - ring - 1;
-  const maxY = Math.ceil(at.y) + tiles + ring;
+  const minX = Math.floor(atX) - ring - 1;
+  const maxX = Math.ceil(atX) + tiles + ring;
+  const minY = Math.floor(atY) - ring - 1;
+  const maxY = Math.ceil(atY) + tiles + ring;
   let hash = ((state.width * 73856093) ^ (state.height * 19349663) ^ (hasBlends ? 0x9e3779b9 : 0)) >>> 0;
+  const terrain = state.terrain;
+  const elevation = state.elevation;
   for (let ty = minY; ty <= maxY; ty++) {
     for (let tx = minX; tx <= maxX; tx++) {
       if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) {
@@ -1618,12 +2008,12 @@ function farmPatchTerrainSignature(
         continue;
       }
       const idx = ty * state.width + tx;
-      const t = state.terrain[idx] ?? 0;
-      const e = Math.round((state.elevation?.[idx] ?? 0) * 1024);
+      const t = terrain[idx] ?? 0;
+      const e = Math.round((elevation?.[idx] ?? 0) * 1024);
       hash = (Math.imul(hash ^ ((t << 16) ^ e), 16777619)) >>> 0;
     }
   }
-  return `${state.width}x${state.height}:${hash}`;
+  return hash;
 }
 
 /** Farms swap between the construction stages, grown crops and spent fallow plots. */
@@ -1632,12 +2022,20 @@ function updateFarmView(
 ): void {
   const fallow = isDepletedFarm(entity);
   const slot = farmTerrainSlot(entity, assets?.terrain);
-  const at = { x: entity.position.x - entity.radius, y: entity.position.y - entity.radius };
-  const origin = `${at.x},${at.y}`;
-  const terrainSig = farmPatchTerrainSignature(state, at, entity.radius, Boolean(assets?.blends));
+  const atX = entity.position.x - entity.radius;
+  const atY = entity.position.y - entity.radius;
+  const hasBlends = Boolean(assets?.blends);
+  const terrainHash = farmPatchTerrainHash(state, atX, atY, entity.radius, hasBlends);
+  let patchChanged = false;
   // Placement previews move between receiving terrain families, and map/terrain/elevation
   // updates change corner lifts or blend masks. Rebuild whenever slot, origin or local terrain changes.
-  if (view.patchSlot !== slot || view.patchOrigin !== origin || view.patchTerrainSignature !== terrainSig) {
+  if (view.patchSlot !== slot
+    || view.patchOriginX !== atX
+    || view.patchOriginY !== atY
+    || view.patchTerrainHash !== terrainHash
+    || view.patchTerrainWidth !== state.width
+    || view.patchTerrainHeight !== state.height
+    || view.patchTerrainBlends !== hasBlends) {
     if (view.patch) {
       view.group.remove(view.patch);
       view.patch.geometry.dispose();
@@ -1648,22 +2046,51 @@ function updateFarmView(
     // The north corner in world tiles, so the patch samples its texture by
     // absolute position like the ground does and two farms side by side are
     // not the same picture twice.
-    view.patch = createTerrainPatch(assets, slot, entity.radius, at, state);
+    view.patch = createTerrainPatch(assets, slot, entity.radius, { x: atX, y: atY }, state);
     view.patchSlot = slot;
-    view.patchOrigin = origin;
-    view.patchTerrainSignature = terrainSig;
+    view.patchOriginX = atX;
+    view.patchOriginY = atY;
+    view.patchOrigin = `${atX},${atY}`;
+    view.patchTerrainHash = terrainHash;
+    view.patchTerrainWidth = state.width;
+    view.patchTerrainHeight = state.height;
+    view.patchTerrainBlends = hasBlends;
+    view.patchTerrainSignature = `${state.width}x${state.height}:${terrainHash}`;
+    view.patchTint = undefined;
     if (view.patch) view.group.add(view.patch);
+    patchChanged = true;
   }
-  if (!view.patch) return;
+  if (!view.patch) {
+    if (patchChanged) bumpShadowVersion(view);
+    return;
+  }
   // The patch vertices already carry the absolute terrain heights; anchor the
   // local geometry at its world origin without adding a centre lift again.
-  const iso = worldToIso(entity.position.x - entity.radius, entity.position.y - entity.radius);
-  view.patch.position.set(iso.x, iso.y, 0);
+  const isoX = (atY - atX) * HALF_TILE_W;
+  const isoY = -(atX + atY) * HALF_TILE_H;
+  if (view.patch.position.x !== isoX || view.patch.position.y !== isoY || view.patch.position.z !== 0) {
+    view.patch.position.set(isoX, isoY, 0);
+    patchChanged = true;
+  }
   // Sit below live/building farms (200) and ground fog (900) so neighbouring
   // crops cleanly overlap a spent border and explored fog dims fallow soil.
-  view.patch.renderOrder = groundLayerOrder(fallow ? 190 : 200, isoDepth(entity.position.x, entity.position.y));
-  applyPatchTint(view.patch, fallow && slot !== FALLOW_FARM_SLOT ? FALLOW_FARM_FALLBACK_TINT : 0xffffff);
-  view.patch.visible = !entity.dead || fallow;
+  const nextOrder = groundLayerOrder(fallow ? 190 : 200, isoDepth(entity.position.x, entity.position.y));
+  if (view.patch.renderOrder !== nextOrder) {
+    view.patch.renderOrder = nextOrder;
+    patchChanged = true;
+  }
+  const nextTint = fallow && slot !== FALLOW_FARM_SLOT ? FALLOW_FARM_FALLBACK_TINT : 0xffffff;
+  if (view.patchTint !== nextTint) {
+    applyPatchTint(view.patch, nextTint);
+    view.patchTint = nextTint;
+    patchChanged = true;
+  }
+  const nextVisible = !entity.dead || fallow;
+  if (view.patch.visible !== nextVisible) {
+    view.patch.visible = nextVisible;
+    patchChanged = true;
+  }
+  if (patchChanged) bumpShadowVersion(view);
 }
 
 function updateGarrisonFlags(
@@ -1721,15 +2148,157 @@ function updateGarrisonFlags(
   }
 }
 
-function retirePiece(piece: Piece): void {
+function retirePiece(piece: Piece): boolean {
+  const wasVisible = piece.mesh.visible;
   piece.mesh.visible = false;
   piece.pendingTexture = undefined;
   piece.textureImage = undefined;
+  return wasVisible;
 }
 
-function retirePieces(pieces: readonly Piece[] | undefined): void {
-  if (!pieces) return;
-  for (let i = 0; i < pieces.length; i++) retirePiece(pieces[i]);
+function retirePieces(pieces: readonly Piece[] | undefined): boolean {
+  if (!pieces) return false;
+  let hidVisible = false;
+  for (let i = 0; i < pieces.length; i++) {
+    if (retirePiece(pieces[i])) hidVisible = true;
+  }
+  return hidVisible;
+}
+
+function tryUpdateEntityPoseFast(
+  view: EntityView,
+  assets: ContentAssets,
+  state: ReadonlyGameState,
+  entity: Entity,
+  time: number,
+  hasGarrison: boolean,
+  position: Point,
+  raise: number,
+  facing: number,
+  motion: UnitMotion | undefined,
+): boolean {
+  const cached = entityPoseCache.get(view);
+  if (!cached || cached.assets !== assets || view.fallback || view.hasPendingTextures) return false;
+  if (entity.id !== cached.entityId || entity.kind !== cached.kind || entity.owner !== cached.owner) return false;
+  if (entity.dead || hasGarrison || view.garrisonFlags?.length) return false;
+  if (entity.packingTicks !== undefined && entity.packingTicks > 0) return false;
+  if (position.x !== cached.x || position.y !== cached.y || raise !== cached.raise) return false;
+  if ((state.matchSeed ?? 0) !== cached.matchSeed) return false;
+  const ownerAge = entity.owner === 0 ? 0 : state.players[entity.owner]?.age ?? 0;
+  if (ownerAge !== cached.ownerAge) return false;
+  if (assets.civilizationForOwner?.(entity.owner) !== cached.ownerCiv) return false;
+  if (entity.hp !== cached.hp || entity.maxHp !== cached.maxHp) return false;
+  if (entity.buildProgress !== cached.buildProgress || entity.gateState !== cached.gateState) return false;
+  if (entity.unpacked !== cached.unpacked) return false;
+  if (entity.footprint?.x !== cached.fpX || entity.footprint?.y !== cached.fpY) return false;
+  if (entity.convertedRules !== cached.convertedRules) return false;
+  if ((entity.relics?.length ?? 0) !== cached.relicsLen) return false;
+
+  if (cached.isWall) {
+    if (state.tick !== cached.stateTick || state.entities !== cached.entitiesRef
+      || state.entities.length !== cached.entitiesLen || state.nextId !== cached.nextId) {
+      return false;
+    }
+  }
+
+  if (cached.isUnit) {
+    if (facing !== cached.facing || motion?.translating || motion?.snapped) return false;
+    if (entity.activity !== cached.activity) return false;
+    if (entity.order.kind !== cached.orderKind) return false;
+    const orderTargetId = 'targetId' in entity.order ? entity.order.targetId : undefined;
+    if (orderTargetId !== cached.orderTargetId) return false;
+    if (orderTargetId !== undefined
+      && (cached.orderKind === 'gather' || cached.orderKind === 'build' || cached.orderKind === 'attack')) {
+      const target = findStateEntityById(state, orderTargetId);
+      if (target !== cached.orderTargetRef || target?.kind !== cached.orderTargetKind
+        || target?.resourceKind !== cached.orderTargetResource || target?.node !== cached.orderTargetNode) {
+        return false;
+      }
+    }
+    if (entity.carrying?.kind !== cached.carryingKind || entity.carrying?.node !== cached.carryingNode
+      || entity.carrying?.task !== cached.carryingTask) {
+      return false;
+    }
+    if (entity.attackCooldown !== cached.attackCooldown || entity.attackWindup !== cached.attackWindup
+      || entity.attackWeapon !== cached.attackWeapon || entity.attackAnimation !== cached.attackAnimation) {
+      return false;
+    }
+    if (state.attackMotionVersion !== cached.attackMotionVersion) return false;
+    if (view.swingBroken !== cached.swingBroken) return false;
+  }
+
+  if (cached.isTimedSwing) {
+    if (state.tick !== cached.stateTick) return false;
+  } else if (cached.frameSeconds > 0) {
+    const elapsed = time - (view.animationStartedAt ?? time);
+    if (elapsed < 0) return false;
+    const nextFrameInDir = Math.floor(elapsed / cached.frameSeconds) % cached.framesPerDirection;
+    if (nextFrameInDir !== cached.frameInDirection) return false;
+    if (cached.animation.frameSeconds > 0) {
+      const soundElapsed = time - (view.soundStartedAt ?? time);
+      if (soundElapsed < 0) return false;
+      const nextSoundFrame = Math.floor(soundElapsed / cached.animation.frameSeconds);
+      if (nextSoundFrame !== cached.soundFrame) return false;
+    }
+  }
+
+  const shadowStrength = assets.shadows?.strength ?? 1;
+  const shadowColor = assets.shadows?.color ?? DEFAULT_SHADOW_COLOR;
+  if (shadowStrength !== cached.shadowStrength
+    || shadowColor[0] !== cached.shadowR || shadowColor[1] !== cached.shadowG || shadowColor[2] !== cached.shadowB) {
+    return false;
+  }
+
+  const imported = cached.imported;
+  if (assets.entities[cached.importedKey] !== imported) return false;
+  if (imported.animations[cached.animName] !== cached.animation) return false;
+  if (imported.atlases[cached.animName] !== cached.bodyAtlas) return false;
+  if (imported.atlases[cached.shadowKey] !== cached.shadowAtlas) return false;
+  if (imported.atlases[cached.colorKey] !== cached.colorAtlas) return false;
+  if (imported.atlases[cached.outlineKey] !== cached.outlineAtlas) return false;
+  if (imported.atlases[cached.damageKey] !== cached.damageAtlas) return false;
+  if (imported.animationLayers !== cached.animationLayers || imported.annexes !== cached.annexes) return false;
+  if (imported.damageStages !== cached.damageStages) return false;
+  if (cached.bodyFrame && (cached.bodyFrame.w !== cached.bodyFw || cached.bodyFrame.h !== cached.bodyFh)) return false;
+  if (cached.outlineFrame && (cached.outlineFrame.w !== cached.outlineFw || cached.outlineFrame.h !== cached.outlineFh)) return false;
+
+  const bodyMat = view.body.mesh.material as THREE.MeshBasicMaterial;
+  if (bodyMat.color.r !== 1 || bodyMat.color.g !== 1 || bodyMat.color.b !== 1 || bodyMat.opacity !== cached.bodyOpacity) {
+    return false;
+  }
+
+  const residency = assets.spriteResidency;
+  const now = residency ? residency.currentTime() : 0;
+  const shouldTouch = residency !== undefined
+    && (view.textureRefreshResidency !== residency
+      || view.textureRefreshEvictions !== residency.evictionCount
+      || now - (view.textureRefreshAt ?? -Infinity) >= residency.touchIntervalMs);
+
+  const bound = cached.boundPieces;
+  const textures = assets.textures;
+  for (let i = 0, len = bound.length; i < len; i++) {
+    const entry = bound[i];
+    if (entry.piece.pendingTexture) return false;
+    const liveTex = textures.get(entry.image);
+    if (liveTex !== entry.texture) return false;
+    if (!entry.contour && !entry.piece.mesh.visible) return false;
+    if (shouldTouch) residency!.touch(entry.image);
+  }
+  if (shouldTouch) {
+    view.textureRefreshResidency = residency;
+    view.textureRefreshEvictions = residency!.evictionCount;
+    view.textureRefreshAt = now;
+  }
+
+  motion?.commit();
+  view.soundPose = cached.soundPose;
+  if (cached.isUnit) {
+    view.outline.mesh.visible = false;
+    if (view.layerOutlines) {
+      for (let i = 0; i < view.layerOutlines.length; i++) view.layerOutlines[i].mesh.visible = false;
+    }
+  }
+  return true;
 }
 
 function tryUpdateStaticResourceFast(
@@ -1821,11 +2390,17 @@ export function updateEntityView(
   let raise = interpolatedElevationAt(state, position.x, position.y) * ELEVATION_PIXELS;
   if (entity.kind === 'resource' && assets && !hasGarrison && !view.garrisonFlags?.length) {
     if (tryUpdateStaticResourceFast(view, assets, state, entity, raise, sample)) return;
+  } else if (entity.kind !== 'farm' && assets) {
+    if (tryUpdateEntityPoseFast(view, assets, state, entity, time, hasGarrison, position, raise, facing, motion)) {
+      return;
+    }
   }
+  entityPoseCache.delete(view);
   if (staticResourcePoseCache.delete(view) || !view.group.matrixWorldAutoUpdate) {
     setViewMatricesFrozen(view, false);
   }
   view.soundPose = undefined;
+  let shadowChanged = false;
   // A new animation may have no contour. Do not leave the previous animation
   // eligible for updateOcclusion to revive after its texture expires.
   const clearOutlines = () => {
@@ -1838,6 +2413,10 @@ export function updateEntityView(
       retirePiece(view.packGhost.color);
     }
   };
+  const retireAllExtraShadows = () => {
+    if (retirePieces(view.annexShadows)) shadowChanged = true;
+    if (retirePieces(view.layerShadows)) shadowChanged = true;
+  };
   const packing = packingProgress(state, entity);
   if (!packing) {
     view.packStage = undefined;
@@ -1845,23 +2424,25 @@ export function updateEntityView(
   }
   const coherentUnit = !!assets && !view.fallback && unit && !entity.dead;
   if (!coherentUnit) clearOutlines();
-  // Retire old annex masks even on early returns (missing death art). A late
-  // page must not revive one in a frozen construction/death snapshot.
-  retirePieces(view.annexShadows);
   retirePieces(view.layerDamage);
-  if (!coherentUnit) retirePieces(view.layerShadows);
   // Buildings can carry both annexes and extra graphic layers. Retire the
-  // previous pose's pieces/pending pages even when death has no body atlas.
+  // previous pose's body/colour pieces even when death has no body atlas.
+  // Shadow pieces are retired lazily per-slot (or on early return) so unchanged
+  // shadows never flicker visible -> false -> true and falsely dirty the pass.
   if (!coherentUnit) {
     retirePieces(view.annexes);
     retirePieces(view.annexColors);
   }
   updateGarrisonFlags(view, assets, state, entity, time, hasGarrison);
   if (entity.kind === 'farm') {
+    retireAllExtraShadows();
+    if (shadowChanged) bumpShadowVersion(view);
     updateFarmView(view, assets, state, entity);
     return;
   }
   if (view.fallback || !assets) {
+    retireAllExtraShadows();
+    if (shadowChanged) bumpShadowVersion(view);
     retirePackGhost();
     const iso = elevatedWorldToIso(state, position.x, position.y);
     const fallbackMaterial = view.body.mesh.material as THREE.MeshBasicMaterial;
@@ -1970,11 +2551,11 @@ export function updateEntityView(
     applyFrame(view.body, assets, deathEffect.atlas, frame, position, 0xffffff, raise);
     view.body.mesh.renderOrder = spriteLayerOrder(depth, 9);
     if (elapsed >= duration) view.body.mesh.visible = false;
-    for (const piece of [view.shadow, view.color, view.outline]) {
-      piece.mesh.visible = false;
-      piece.pendingTexture = undefined;
-      piece.textureImage = undefined;
-    }
+    if (retirePiece(view.shadow)) shadowChanged = true;
+    retirePiece(view.color);
+    retirePiece(view.outline);
+    retireAllExtraShadows();
+    if (shadowChanged) bumpShadowVersion(view);
     recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
     return;
   }
@@ -2102,12 +2683,13 @@ export function updateEntityView(
     // and leaves nothing (the DAT gives it no dying graphic at all), and
     // drawing its living self there is worse than drawing nothing (issue #12).
     if (entity.dead) {
-      for (const piece of [view.body, view.color, view.shadow, view.outline, ...view.annexes, ...view.annexColors,
-        ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
-        piece.mesh.visible = false;
-        piece.pendingTexture = undefined;
-        piece.textureImage = undefined;
+      if (retirePiece(view.shadow)) shadowChanged = true;
+      retireAllExtraShadows();
+      for (const piece of [view.body, view.color, view.outline, ...view.annexes, ...view.annexColors,
+        ...(view.layerOutlines ?? [])]) {
+        retirePiece(piece);
       }
+      if (shadowChanged) bumpShadowVersion(view);
       recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
       return;
     }
@@ -2128,7 +2710,14 @@ export function updateEntityView(
     animation = imported?.animations['idle'];
     atlas = imported?.atlases['idle'];
   }
-  if (!animation || !atlas) { clearOutlines(); view.body.mesh.visible = false; recordTextureRefresh(view, assets, hasAnyPendingTexture(view)); return; }
+  if (!animation || !atlas) {
+    clearOutlines();
+    retireAllExtraShadows();
+    if (shadowChanged) bumpShadowVersion(view);
+    view.body.mesh.visible = false;
+    recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
+    return;
+  }
 
   const stateKey = packFallback?.stateKey ?? `${choice.key}/${choice.name}`;
   if (view.animationState !== stateKey) {
@@ -2231,22 +2820,41 @@ export function updateEntityView(
       if (motion && view.poseAnimation) {
         const before = elevatedWorldToIso(state, motion.previous.x, motion.previous.y);
         const anchor = elevatedWorldToIso(state, position.x, position.y);
-        for (const piece of [view.body, view.color, view.shadow, view.outline,
-          view.packGhost?.body, view.packGhost?.color,
-          ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
-          if (!piece) continue;
-          piece.mesh.position.x += anchor.x - before.x;
-          piece.mesh.position.y += anchor.y - before.y;
+        const dx = anchor.x - before.x;
+        const dy = anchor.y - before.y;
+        if (dx !== 0 || dy !== 0) {
+          for (const piece of [view.body, view.color, view.shadow, view.outline,
+            view.packGhost?.body, view.packGhost?.color,
+            ...view.annexes, ...view.annexColors, ...(view.annexShadows ?? []), ...(view.layerShadows ?? []), ...(view.layerOutlines ?? [])]) {
+            if (!piece) continue;
+            piece.mesh.position.x += dx;
+            piece.mesh.position.y += dy;
+          }
+          if (view.shadow.mesh.visible
+            || view.annexShadows?.some(p => p.mesh.visible)
+            || view.layerShadows?.some(p => p.mesh.visible)) {
+            shadowChanged = true;
+          }
         }
       }
+      const nextShadowOrder = groundLayerOrder(500, depth);
       view.body.mesh.renderOrder = spriteLayerOrder(depth);
       view.color.mesh.renderOrder = spriteLayerOrder(depth, 1);
-      view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
+      if (view.shadow.mesh.renderOrder !== nextShadowOrder) {
+        view.shadow.mesh.renderOrder = nextShadowOrder;
+        if (view.shadow.mesh.visible) shadowChanged = true;
+      }
       view.outline.mesh.renderOrder = contourLayerOrder(depth);
       for (const [index, piece] of view.annexes.entries()) piece.mesh.renderOrder = spriteLayerOrder(depth, 2 + index * 2);
       for (const [index, piece] of view.annexColors.entries()) piece.mesh.renderOrder = spriteLayerOrder(depth, 3 + index * 2);
-      for (const piece of view.layerShadows ?? []) piece.mesh.renderOrder = groundLayerOrder(500, depth);
+      for (const piece of view.layerShadows ?? []) {
+        if (piece.mesh.renderOrder !== nextShadowOrder) {
+          piece.mesh.renderOrder = nextShadowOrder;
+          if (piece.mesh.visible) shadowChanged = true;
+        }
+      }
       for (const piece of view.layerOutlines ?? []) piece.mesh.renderOrder = contourLayerOrder(depth);
+      if (shadowChanged) bumpShadowVersion(view);
       return;
     }
     motion?.commit();
@@ -2270,16 +2878,20 @@ export function updateEntityView(
 
   // Imported shadow layer, anchored by its own hotspot like the body. Every
   // shadow draws below every body so entities never occlude each other's.
-  const shadowAtlas = imported?.atlases[`${choice.name}-shadow`];
+  const shadowAtlasKey = `${choice.name}-shadow`;
+  const shadowAtlas = imported?.atlases[shadowAtlasKey];
+  const shadowOrder = groundLayerOrder(500, depth);
   if (shadowAtlas && !entity.dead) {
-    // Mask sheets are neutral white, so the shadow asks for black here.
-    applyFrame(view.shadow, assets, shadowAtlas, frameIndex, position, 0x000000, raise);
-    view.shadow.mesh.renderOrder = groundLayerOrder(500, depth);
-    configureShadow(view.shadow, assets);
+    if (applyFrame(view.shadow, assets, shadowAtlas, frameIndex, position, SHADOW_TINT_DEFERRED, raise)) {
+      shadowChanged = true;
+    }
+    if (view.shadow.mesh.renderOrder !== shadowOrder) {
+      view.shadow.mesh.renderOrder = shadowOrder;
+      if (view.shadow.mesh.visible) shadowChanged = true;
+    }
+    if (configureShadow(view.shadow, assets) && view.shadow.mesh.visible) shadowChanged = true;
   } else {
-    view.shadow.mesh.visible = false;
-    view.shadow.pendingTexture = undefined;
-    view.shadow.textureImage = undefined;
+    if (retirePiece(view.shadow)) shadowChanged = true;
   }
 
   applyFrame(view.body, assets, atlas, frameIndex, position, tint, raise);
@@ -2384,7 +2996,6 @@ export function updateEntityView(
     view.annexes.push(piece); view.annexColors.push(colorPiece);
     view.group.add(piece.mesh, colorPiece.mesh);
   }
-  retirePieces(view.layerShadows);
   if (entity.kind === 'resource' && entity.owner === 0 && !entity.dead
     && !hasGarrison && !view.garrisonFlags?.length && animation.frameSeconds === 0
     && imported && !imported.animationLayers && !annexes.length && !leapAtlas
@@ -2459,43 +3070,54 @@ export function updateEntityView(
   // The town center's four annex pieces are upgraded by the same age
   // technology as the building itself, so each follows the same chain.
   const annexAge = isBuilding(entity.kind) ? ageChain(state, entity) : ['idle'];
-  for (const [index, piece] of view.annexes.entries()) {
+  let hasAnimatedExtraLayers = false;
+  for (let index = 0, len = view.annexes.length; index < len; index++) {
+    const piece = view.annexes[index];
     const shadowPiece = view.annexShadows?.[index];
+    const layerShadowPiece = view.layerShadows?.[index];
     const layerIndex = index - annexes.length;
     const layer = layerIndex >= 0 ? imported?.animationLayers?.[choice.name]?.[layerIndex + 1] : undefined;
     if (layerIndex >= 0) {
+      if (shadowPiece && retirePiece(shadowPiece)) shadowChanged = true;
       const colorPiece = view.annexColors[index];
       piece.mesh.visible = false;
       if (colorPiece) colorPiece.mesh.visible = false;
       const anim = layer && imported.animations[layer.animation];
       const sheet = layer && imported.atlases[layer.animation];
-      if (!layer || !anim || !sheet) continue;
+      if (!layer || !anim || !sheet) {
+        if (layerShadowPiece && retirePiece(layerShadowPiece)) shadowChanged = true;
+        continue;
+      }
+      if (anim.frameSeconds > 0 || anim.frames > 1) hasAnimatedExtraLayers = true;
       const frame = layerFrameIndex(anim, sheet, facing, swing ?? elapsed, !!entity.dead || swing !== undefined);
       const pieceOrder = layer.belowBody ? -2 : 2 + index * 2;
       const order = spriteLayerOrder(depth, pieceOrder);
-      applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise);
-      piece.mesh.position.x += layer.x;
-      piece.mesh.position.y -= layer.y;
+      applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise, layer.x, -layer.y);
       piece.mesh.renderOrder = order;
       (piece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
-      for (const [suffix, part, tint] of [
-        ['shadow', view.layerShadows![index], 0x000000],
-        ['outline', view.layerOutlines![index], view.outlineColor ?? 0xffffff],
-      ] as const) {
-        const maskSheet = imported.atlases[`${layer.animation}-${suffix}`];
-        if (suffix === 'shadow' && layer.shadow === false) continue;
-        if (!maskSheet || entity.dead || (suffix === 'outline' && view.outlineColor === undefined)) continue;
-        applyFrame(part, assets, maskSheet, frame, position, tint, raise);
-        part.mesh.position.x += layer.x; part.mesh.position.y -= layer.y;
-        if (suffix === 'shadow') {
-          part.mesh.renderOrder = groundLayerOrder(500, depth); configureShadow(part, assets);
-        } else { part.mesh.renderOrder = contourLayerOrder(depth); part.mesh.visible = false; }
+      const layerShadowSheet = imported.atlases[`${layer.animation}-shadow`];
+      if (layerShadowPiece && layer.shadow !== false && layerShadowSheet && !entity.dead) {
+        if (applyFrame(layerShadowPiece, assets, layerShadowSheet, frame, position, SHADOW_TINT_DEFERRED, raise, layer.x, -layer.y)) {
+          shadowChanged = true;
+        }
+        if (layerShadowPiece.mesh.renderOrder !== shadowOrder) {
+          layerShadowPiece.mesh.renderOrder = shadowOrder;
+          if (layerShadowPiece.mesh.visible) shadowChanged = true;
+        }
+        if (configureShadow(layerShadowPiece, assets) && layerShadowPiece.mesh.visible) shadowChanged = true;
+      } else if (layerShadowPiece) {
+        if (retirePiece(layerShadowPiece)) shadowChanged = true;
+      }
+      const layerOutlinePiece = view.layerOutlines?.[index];
+      const layerOutlineSheet = imported.atlases[`${layer.animation}-outline`];
+      if (layerOutlinePiece && layerOutlineSheet && !entity.dead && view.outlineColor !== undefined) {
+        applyFrame(layerOutlinePiece, assets, layerOutlineSheet, frame, position, view.outlineColor, raise, layer.x, -layer.y);
+        layerOutlinePiece.mesh.renderOrder = contourLayerOrder(depth);
+        layerOutlinePiece.mesh.visible = false;
       }
       const mask = imported.atlases[`${layer.animation}-playercolor`];
       if (colorPiece && mask && entity.owner !== 0) {
-        applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise);
-        colorPiece.mesh.position.x += layer.x;
-        colorPiece.mesh.position.y -= layer.y;
+        applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise, layer.x, -layer.y);
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);
         (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
       }
@@ -2503,13 +3125,13 @@ export function updateEntityView(
       const damage = view.layerDamage?.[index];
       const damageAtlas = imported.atlases[`${layer.animation}-damage`];
       if (damage && damageAtlas && lost > 0) {
-        applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000, raise);
-        damage.mesh.position.x += layer.x; damage.mesh.position.y -= layer.y;
+        applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000, raise, layer.x, -layer.y);
         damage.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1.5);
         (damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
       }
       continue;
     }
+    if (layerShadowPiece && retirePiece(layerShadowPiece)) shadowChanged = true;
     const annex = annexes[index];
     const annexName = annexAge.find(name => annex?.atlases[`annex${index}-${name}`]) ?? 'idle';
     const annexAtlas = annex?.atlases[`annex${index}-${annexName}`];
@@ -2517,7 +3139,7 @@ export function updateEntityView(
     if (!annex || !annexAtlas || entity.buildProgress !== undefined || entity.dead) {
       piece.mesh.visible = false;
       if (colorPiece) colorPiece.mesh.visible = false;
-      if (shadowPiece) shadowPiece.mesh.visible = false;
+      if (shadowPiece && retirePiece(shadowPiece)) shadowChanged = true;
       continue;
     }
     // Annex art is anchored by its own frame hotspot; the DAT misplacement
@@ -2543,12 +3165,155 @@ export function updateEntityView(
     // anchored by their own hotspot and drawn below every body.
     const annexShadowAtlas = annex.atlases[`annex${index}-${annexName}-shadow`];
     if (shadowPiece && annexShadowAtlas) {
-      applyFrame(shadowPiece, assets, annexShadowAtlas, 0, entity.position, 0x000000, raise);
-      shadowPiece.mesh.renderOrder = groundLayerOrder(500, depth);
-      configureShadow(shadowPiece, assets);
+      if (applyFrame(shadowPiece, assets, annexShadowAtlas, 0, entity.position, SHADOW_TINT_DEFERRED, raise)) {
+        shadowChanged = true;
+      }
+      if (shadowPiece.mesh.renderOrder !== shadowOrder) {
+        shadowPiece.mesh.renderOrder = shadowOrder;
+        if (shadowPiece.mesh.visible) shadowChanged = true;
+      }
+      if (configureShadow(shadowPiece, assets) && shadowPiece.mesh.visible) shadowChanged = true;
     } else if (shadowPiece) {
-      shadowPiece.mesh.visible = false;
+      if (retirePiece(shadowPiece)) shadowChanged = true;
     }
   }
-  recordTextureRefresh(view, assets, hasAnyPendingTexture(view));
+  if (view.annexShadows) {
+    for (let i = view.annexes.length; i < view.annexShadows.length; i++) {
+      if (retirePiece(view.annexShadows[i])) shadowChanged = true;
+    }
+  }
+  if (view.layerShadows) {
+    for (let i = view.annexes.length; i < view.layerShadows.length; i++) {
+      if (retirePiece(view.layerShadows[i])) shadowChanged = true;
+    }
+  }
+  if (shadowChanged) bumpShadowVersion(view);
+  const hasPending = hasAnyPendingTexture(view);
+  recordTextureRefresh(view, assets, hasPending);
+
+  // Cache settled living buildings and stationary same-frame units so unchanged
+  // animation frames skip chooseAnimation / wallShape / applyFrame / updateDamage.
+  if (!hasPending && !entity.dead && !packing && !packFallback
+    && entity.kind !== 'resource' && !hasGarrison && !view.garrisonFlags?.length
+    && (view.flameStage === undefined || view.flameStage < 0)
+    && !hasAnimatedExtraLayers && !imported?.animationLayers && !leapAtlas && imported) {
+    const boundPieces: BoundPieceEntry[] = [];
+    let allBound = true;
+    const collectBound = (p: Piece | undefined, contour = false) => {
+      if (!p || !p.textureImage) return;
+      if (!contour && !p.mesh.visible) return;
+      const tex = assets.textures.get(p.textureImage);
+      if (!tex) { allBound = false; return; }
+      boundPieces.push({ piece: p, image: p.textureImage, texture: tex, contour });
+    };
+    collectBound(view.body);
+    collectBound(view.shadow);
+    collectBound(view.color);
+    collectBound(view.damage);
+    collectBound(view.outline, true);
+    for (let i = 0; i < view.annexes.length; i++) collectBound(view.annexes[i]);
+    for (let i = 0; i < view.annexColors.length; i++) collectBound(view.annexColors[i]);
+    if (view.annexShadows) for (let i = 0; i < view.annexShadows.length; i++) collectBound(view.annexShadows[i]);
+    if (view.layerShadows) for (let i = 0; i < view.layerShadows.length; i++) collectBound(view.layerShadows[i]);
+    if (view.layerOutlines) for (let i = 0; i < view.layerOutlines.length; i++) collectBound(view.layerOutlines[i], true);
+    if (view.layerDamage) for (let i = 0; i < view.layerDamage.length; i++) collectBound(view.layerDamage[i]);
+
+    if (allBound) {
+      const building = isBuilding(entity.kind);
+      const wall = isWallKind(entity.kind);
+      const isStaticFrame = isVariantArt(entity, animation)
+        || (wall && choice.name === 'idle')
+        || choice.name === 'construction'
+        || (animation.frameSeconds === 0 && animation.frames <= 1);
+      const framesPerDirection = Math.max(1, animation.frames);
+      const frameSeconds = isStaticFrame ? 0 : (animation.frameSeconds > 0 ? animation.frameSeconds : 0.1);
+      const orderTargetId = 'targetId' in entity.order ? entity.order.targetId : undefined;
+      const orderTargetRef = orderTargetId !== undefined
+        && (entity.order.kind === 'gather' || entity.order.kind === 'build' || entity.order.kind === 'attack')
+        ? findStateEntityById(state, orderTargetId) : undefined;
+      const shadowColor = assets.shadows?.color ?? DEFAULT_SHADOW_COLOR;
+      const bodyFrame = atlas.frames[Math.min(frameIndex, atlas.frames.length - 1)];
+      const outlineFrame = outlineAtlas?.frames[Math.min(frameIndex, outlineAtlas.frames.length - 1)];
+      const damageKey = `${choice.name}-damage`;
+      entityPoseCache.set(view, {
+        assets,
+        ownerCiv: assets.civilizationForOwner?.(entity.owner),
+        importedKey: choice.key,
+        imported,
+        animName: choice.name,
+        shadowKey: shadowAtlasKey,
+        colorKey: `${choice.name}-playercolor`,
+        outlineKey: `${choice.name}-outline`,
+        damageKey,
+        animation,
+        bodyAtlas: atlas,
+        shadowAtlas,
+        colorAtlas,
+        outlineAtlas,
+        damageAtlas: imported.atlases[damageKey],
+        animationLayers: imported.animationLayers,
+        annexes: imported.annexes,
+        damageStages: imported.damageStages,
+        bodyFrame,
+        bodyFw: bodyFrame?.w ?? 0,
+        bodyFh: bodyFrame?.h ?? 0,
+        outlineFrame,
+        outlineFw: outlineFrame?.w ?? 0,
+        outlineFh: outlineFrame?.h ?? 0,
+        entityId: entity.id,
+        kind: entity.kind,
+        owner: entity.owner,
+        ownerAge: entity.owner === 0 ? 0 : state.players[entity.owner]?.age ?? 0,
+        matchSeed: salt,
+        isUnit: unit,
+        isBuilding: building,
+        isWall: wall,
+        x: position.x,
+        y: position.y,
+        raise,
+        facing,
+        hp: entity.hp,
+        maxHp: entity.maxHp,
+        buildProgress: entity.buildProgress,
+        gateState: entity.gateState,
+        unpacked: entity.unpacked,
+        fpX: entity.footprint?.x,
+        fpY: entity.footprint?.y,
+        convertedRules: entity.convertedRules,
+        activity: entity.activity,
+        orderKind: entity.order.kind,
+        orderTargetId,
+        orderTargetRef,
+        orderTargetKind: orderTargetRef?.kind,
+        orderTargetResource: orderTargetRef?.resourceKind,
+        orderTargetNode: orderTargetRef?.node,
+        carryingKind: entity.carrying?.kind,
+        carryingNode: entity.carrying?.node,
+        carryingTask: entity.carrying?.task,
+        attackCooldown: entity.attackCooldown,
+        attackWindup: entity.attackWindup,
+        attackWeapon: entity.attackWeapon,
+        attackAnimation: entity.attackAnimation,
+        relicsLen: entity.relics?.length ?? 0,
+        swingBroken: view.swingBroken,
+        attackMotionVersion: state.attackMotionVersion,
+        isTimedSwing: swing !== undefined,
+        frameSeconds,
+        framesPerDirection,
+        frameInDirection: frameIndex % framesPerDirection,
+        soundFrame,
+        soundPose: view.soundPose,
+        bodyOpacity: (view.body.mesh.material as THREE.MeshBasicMaterial).opacity,
+        shadowStrength: assets.shadows?.strength ?? 1,
+        shadowR: shadowColor[0],
+        shadowG: shadowColor[1],
+        shadowB: shadowColor[2],
+        stateTick: state.tick,
+        entitiesRef: state.entities,
+        entitiesLen: state.entities.length,
+        nextId: state.nextId,
+        boundPieces,
+      });
+    }
+  }
 }

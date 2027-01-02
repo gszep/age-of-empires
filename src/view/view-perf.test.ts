@@ -1,3 +1,4 @@
+import * as THREE from 'three/webgpu';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rendererPerfStats } from '../dev-debug';
 import { createArmyGame } from '../sim/army-scenario';
@@ -7,7 +8,14 @@ import { createGame, stepGame } from '../sim/game';
 import { visibilityFor } from '../sim/army-teams';
 import { updateVisibility } from '../sim/visibility';
 import type { Entity, GameState, PlayerId, ReadonlyGameState, ResourceKind, UnitKind } from '../sim/types';
-import { TextureUploadPacer, type ContentAssets, type ImportedTerrain } from './assets';
+import {
+  collectMatchCivPrewarmPages,
+  IdleSpritePrewarmer,
+  TextureUploadPacer,
+  type ContentAssets,
+  type ImportedTerrain,
+} from './assets';
+import { buildingShadowPass } from './building-shadows';
 import { Hud, type ProductionItem, type SelectionInfo } from './hud';
 import { isoDepth, worldToIso } from './iso';
 import {
@@ -39,12 +47,14 @@ import {
 } from './minimap';
 import { SpriteResidency } from './sprite-residency';
 import {
+  attachGroundShadowDirtyGate,
   createEntityView,
   dimFogSnapshot,
   playerColorHex,
   refreshEntityTextures,
   updateEntityView,
   updateOcclusion,
+  wallShape,
   type EntityView,
 } from './sprites';
 import { createStaticResources } from './static-resources';
@@ -1196,6 +1206,344 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
     frames.shift()!();
     expect(ran).toEqual(['s1', 's2', 's3', 'huge', 'after-huge']);
     expect(frames).toHaveLength(0);
+    expect(pacer.isIdle).toBe(true);
     await Promise.all([p1, p2, p3, p4, p5]);
+
+    // An oversized final upload leaves isIdle === true once drained so idle pre-warming never stalls.
+    const pHugeFinal = pacer.enqueue(12 * 1024 * 1024, () => { ran.push('huge-final'); clock += 0.5; });
+    expect(pacer.isIdle).toBe(false);
+    frames.shift()!();
+    await pHugeFinal;
+    expect(pacer.isIdle).toBe(true);
+  });
+
+  it('dirty-gates buildingShadowPass on camera, resize, building/resource/unit shadow changes, late texture ready, and /__debug readbacks', () => {
+    const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-640, 640, 400, -400, -1000, 1000);
+    const shadows = buildingShadowPass(scene, camera);
+    const gate = attachGroundShadowDirtyGate(scene, camera)!;
+    expect(gate).toBeDefined();
+
+    let passNode: (THREE.Node & { updateBefore(frame: THREE.NodeFrame): void }) | undefined;
+    const resolve = scene.children.find((c): c is THREE.QuadMesh => c instanceof THREE.QuadMesh)!;
+    (resolve.material as THREE.NodeMaterial).fragmentNode?.traverse(node => {
+      if ((node as { isPassNode?: boolean }).isPassNode) {
+        passNode = node as THREE.Node & { updateBefore(frame: THREE.NodeFrame): void };
+      }
+    });
+    expect(passNode).toBeDefined();
+
+    let actualRenderCalls = 0;
+    let width = 1280;
+    let height = 800;
+    let pixelRatio = 1;
+    let activeRenderTarget: THREE.RenderTarget | null = null;
+    const fakeRenderer = {
+      getOutputRenderTarget: () => null,
+      getPixelRatio: () => pixelRatio,
+      getSize: (v: THREE.Vector2) => v.set(width, height),
+      getRenderTarget: () => activeRenderTarget,
+      getMRT: () => null,
+      setRenderTarget: () => {},
+      setMRT: () => {},
+      render: () => { actualRenderCalls++; },
+    };
+    const renderFrame = () => passNode!.updateBefore({ renderer: fakeRenderer } as unknown as THREE.NodeFrame);
+
+    // First frame always renders; 59 unchanged frames skip 100%.
+    let version = 1;
+    gate.setState(version, false);
+    renderFrame();
+    for (let i = 0; i < 59; i++) renderFrame();
+    expect(actualRenderCalls).toBe(1);
+    expect(gate.stats.renders).toBe(1);
+    expect(gate.stats.skips).toBe(59);
+
+    // Camera pan -> immediate re-render, next identical frame skips.
+    camera.position.x += 48;
+    renderFrame();
+    renderFrame();
+    expect(actualRenderCalls).toBe(2);
+    expect(gate.stats.skips).toBe(60);
+
+    // Camera zoom -> immediate re-render.
+    camera.zoom = 1.25;
+    renderFrame();
+    expect(actualRenderCalls).toBe(3);
+
+    // Viewport resize -> immediate re-render.
+    width = 1920;
+    height = 1080;
+    renderFrame();
+    expect(actualRenderCalls).toBe(4);
+
+    // Building, unit, and late shadow texture mutations bump view.shadowVersion.
+    const assets = makeRichTerrainAssets();
+    assets.entities['town-center'].atlases['idle-shadow'] = atlas('tc/idle-shadow.png');
+    assets.entities['town-center'].atlases['idle-damage'] = atlas('tc/idle-damage.png');
+    addTextures(assets.textures, ['tc/idle-shadow.png', 'tc/idle-damage.png']);
+    const state = createGame(450);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const tcView = createEntityView(assets, tc);
+    updateEntityView(tcView, assets, state, tc, 0);
+    shadows.include(tcView);
+    const tcShadowVer0 = tcView.shadowVersion ?? 0;
+    expect(tcShadowVer0).toBeGreaterThan(0);
+
+    // Repeated unchanged building frame: shadowVersion stays identical -> pass skips!
+    updateEntityView(tcView, assets, state, tc, 0.5);
+    expect(tcView.shadowVersion).toBe(tcShadowVer0);
+    renderFrame();
+    expect(actualRenderCalls).toBe(4);
+
+    // Building construction/death changes shadow -> shadowVersion increments -> pass re-renders!
+    tc.buildProgress = 0.4;
+    updateEntityView(tcView, assets, state, tc, 1.0);
+    expect(tcView.shadowVersion).toBeGreaterThan(tcShadowVer0);
+    gate.setState(++version, false);
+    renderFrame();
+    expect(actualRenderCalls).toBe(5);
+
+    // Cold shadow texture landing on a remembered fog view bumps shadowVersion!
+    const tree = state.entities.find(e => e.kind === 'resource' && e.resourceKind === 'wood')!;
+    const treeShadowTex = assets.textures.get('tree/idle-shadow.png')!;
+    assets.textures.delete('tree/idle-shadow.png');
+    const fogTreeView = createEntityView(assets, tree);
+    updateEntityView(fogTreeView, assets, state, tree, 0);
+    dimFogSnapshot(fogTreeView);
+    const fogVerBefore = fogTreeView.shadowVersion ?? 0;
+    assets.textures.set('tree/idle-shadow.png', treeShadowTex);
+    refreshEntityTextures(fogTreeView, assets);
+    expect(fogTreeView.shadowVersion).toBeGreaterThan(fogVerBefore);
+    gate.setState(++version, false);
+    renderFrame();
+    expect(actualRenderCalls).toBe(6);
+
+    // StaticResourceLayer.shadowVersion stays constant on unchanged syncs and increments on shadow batch change.
+    const staticRes = createStaticResources(state, assets);
+    try {
+      const vp = computeViewportIsoBounds(worldToIso(tc.position.x, tc.position.y), 0.8, 1280, 800);
+      staticRes.sync(state, assets, 1, true, vp);
+      const srVer1 = staticRes.shadowVersion;
+      staticRes.sync(state, assets, 1, true, vp);
+      expect(staticRes.shadowVersion).toBe(srVer1);
+      // Panning static resource viewport changes visible shadow batches -> bumps shadowVersion!
+      const farVp = computeViewportIsoBounds(worldToIso(state.width - 5, state.height - 5), 0.8, 1280, 800);
+      staticRes.sync(state, assets, 1, true, farVp);
+      expect(staticRes.shadowVersion).toBeGreaterThan(srVer1);
+    } finally {
+      staticRes.dispose();
+    }
+
+    // Animated water in viewport forces per-frame re-render until scrolled out of view.
+    gate.setState(version, true);
+    renderFrame();
+    renderFrame();
+    expect(actualRenderCalls).toBe(8);
+    gate.setState(version, false);
+    renderFrame(); // still unchanged version after water left -> skips!
+    expect(actualRenderCalls).toBe(8);
+
+    // Offscreen /__debug pixel readback ALWAYS renders freshly AND forces next on-screen frame to refresh!
+    activeRenderTarget = new THREE.RenderTarget(64, 64);
+    renderFrame();
+    renderFrame();
+    expect(actualRenderCalls).toBe(10);
+    expect(gate.stats.offscreenRenders).toBe(2);
+    activeRenderTarget = null;
+    renderFrame(); // refreshes on-screen cache after offscreen readback
+    renderFrame(); // now cached again -> skips!
+    expect(actualRenderCalls).toBe(11);
+
+    // Managed on-screen bracketing skips even when Three r180 binds an internal screen RenderTarget,
+    // while unbracketed /__debug captures outside begin/endOnScreenRender still force fresh renders.
+    const internalScreenTarget = new THREE.RenderTarget(1280, 800);
+    activeRenderTarget = internalScreenTarget;
+    gate.beginOnScreenRender();
+    try { renderFrame(); } finally { gate.endOnScreenRender(); }
+    expect(actualRenderCalls).toBe(11); // skipped cleanly inside on-screen bracket!
+    renderFrame(); // outside bracket -> treated as /__debug offscreen readback!
+    expect(actualRenderCalls).toBe(12);
+    expect(gate.stats.offscreenRenders).toBe(3);
+    gate.beginOnScreenRender();
+    try { renderFrame(); } finally { gate.endOnScreenRender(); } // refreshes on-screen cache
+    gate.beginOnScreenRender();
+    try { renderFrame(); } finally { gate.endOnScreenRender(); } // skips again!
+    expect(actualRenderCalls).toBe(13);
+
+    gate.dispose();
+  });
+
+  it('fast-paths stationary buildings and same-frame units in updateEntityView with bit-identical pose parity and O(nonRes) wallShape', () => {
+    const assets = makeRichTerrainAssets();
+    assets.entities['town-center'].atlases['idle-shadow'] = atlas('tc/idle-shadow.png');
+    assets.entities['town-center'].animations['idle-feudal'] = assets.entities['town-center'].animations.idle;
+    assets.entities['town-center'].atlases['idle-feudal'] = atlas('tc/idle-feudal.png');
+    assets.entities['palisade-wall'] = {
+      category: 'building',
+      animations: { idle: { frames: 5, directions: 1, frameSeconds: 0, mirroringMode: 0 } },
+      atlases: {
+        idle: {
+          image: 'wall/idle.png',
+          size: [20, 4],
+          framesInFile: 5,
+          frames: [0, 1, 2, 3, 4].map(i => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+        },
+      },
+    };
+    addTextures(assets.textures, ['tc/idle-shadow.png', 'tc/idle-feudal.png', 'wall/idle.png']);
+
+    let clock = 0;
+    const residency = new SpriteResidency(assets.textures, () => clock);
+    const activeImages = [
+      'tc/idle.png', 'tc/idle-shadow.png', 'tc/annex0-idle.png', 'tc/annex0-idle-playercolor.png',
+      'villager/idle.png', 'villager/idle-shadow.png', 'villager/idle-playercolor.png', 'villager/idle-outline.png',
+    ] as const;
+    for (const img of activeImages) {
+      const tex = assets.textures.get(img)!;
+      tex.image = { width: 16, height: 16 };
+      residency.add(img, tex);
+    }
+    assets.spriteResidency = residency;
+
+    const state = createGame(451);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    villager.activity = 'idle';
+    villager.order = { kind: 'idle' };
+
+    const tcView = createEntityView(assets, tc);
+    const vilView = createEntityView(assets, villager);
+    updateEntityView(tcView, assets, state, tc, 0);
+    updateEntityView(vilView, assets, state, villager, 0);
+
+    const tcUvAttr = tcView.body.mesh.geometry.getAttribute('uv') as THREE.BufferAttribute;
+    const tcUvBefore = tcUvAttr.version;
+    const tcShadowVerBefore = tcView.shadowVersion;
+    const vilShadowVerBefore = vilView.shadowVersion;
+
+    // Stationary frames within the same animation frame hit fast path, keep residency alive,
+    // and never mutate UVs or shadowVersion.
+    clock = 130_000;
+    updateEntityView(tcView, assets, state, tc, 0.02);
+    updateEntityView(vilView, assets, state, villager, 0.02);
+    residency.sweep();
+    expect(residency.stats.evictions).toBe(0);
+    expect(tcUvAttr.version).toBe(tcUvBefore);
+    expect(tcView.shadowVersion).toBe(tcShadowVerBefore);
+    expect(vilView.shadowVersion).toBe(vilShadowVerBefore);
+
+    // Age up invalidates building fast-path immediately and matches a fresh view.
+    state.players[1]!.age = 1;
+    updateEntityView(tcView, assets, state, tc, 0.04);
+    const freshTc = createEntityView(assets, tc);
+    updateEntityView(freshTc, assets, state, tc, 0.04);
+    expect(tcView.animationState).toBe('town-center/idle-feudal');
+    expect(tcView.body.textureImage).toBe(freshTc.body.textureImage);
+
+    // Unit movement invalidates unit fast-path immediately and bumps shadowVersion.
+    villager.position = { x: villager.position.x + 0.5, y: villager.position.y };
+    villager.activity = 'moving';
+    state.tick++;
+    updateEntityView(vilView, assets, state, villager, 0.10);
+    expect(vilView.shadowVersion).toBeGreaterThan(vilShadowVerBefore!);
+
+    // O(nonRes) wallShape matches exact neighbor connectivity even on a 6,000-entity board.
+    const w0: Entity = {
+      id: state.nextId++, kind: 'palisade-wall', owner: 1,
+      position: { x: 20.5, y: 20.5 }, hp: 250, maxHp: 250, radius: 0.5,
+      activity: 'idle', order: { kind: 'idle' },
+    };
+    const wX: Entity = { ...w0, id: state.nextId++, position: { x: 21.5, y: 20.5 } };
+    const wY: Entity = { ...w0, id: state.nextId++, position: { x: 20.5, y: 21.5 } };
+    state.entities.push(w0);
+    while (state.entities.length < 6000) {
+      state.entities.push({
+        id: state.nextId++, kind: 'resource', owner: 0,
+        position: { x: 1.5, y: 1.5 }, hp: 1, maxHp: 1, radius: 0.4,
+        activity: 'idle', order: { kind: 'idle' }, resourceKind: 'wood', node: 'tree', amount: 100,
+      });
+    }
+    expect(wallShape(state, w0)).toBe(4); // lone post
+    state.entities.push(wX);
+    state.tick++;
+    expect(wallShape(state, w0)).toBe(0); // run-x
+    state.entities.push(wY);
+    state.tick++;
+    expect(wallShape(state, w0)).toBe(2); // corner joint
+  });
+
+  it('trickle-prewarms enemy-civ core Dark/Feudal base sheets only during calm idle frames within VRAM caps', () => {
+    const assets = fakeAssets();
+    const tinySheet = (image: string, w = 256, h = 256, bc = true) => ({
+      image,
+      size: [w, h] as [number, number],
+      framesInFile: 1,
+      frames: [{ x: 0, y: 0, w, h, cx: w / 2, cy: h / 2 }],
+      ...(bc ? { bc: { image: `${image}.bc1`, format: 'bc1' as const } } : {}),
+    });
+    const still = { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 };
+    assets.entities['civilizations/incas/town-center'] = {
+      category: 'building',
+      animations: { idle: still, 'idle-feudal': still },
+      atlases: {
+        idle: tinySheet('civilizations/incas/town-center/idle.png'),
+        'idle-shadow': tinySheet('civilizations/incas/town-center/idle-shadow.png'),
+        'idle-feudal': tinySheet('civilizations/incas/town-center/idle-feudal.png'),
+      },
+    };
+    assets.entities['civilizations/incas/house'] = {
+      category: 'building',
+      animations: { idle: still },
+      atlases: { idle: tinySheet('civilizations/incas/house/idle.png') },
+    };
+    // Oversized sheet (> 8 MiB) must be excluded from speculative prewarming.
+    assets.entities['civilizations/incas/barracks'] = {
+      category: 'building',
+      animations: { idle: still },
+      atlases: {
+        idle: tinySheet('civilizations/incas/barracks/huge-uncompressed.png', 2048, 2048, false),
+      },
+    };
+    assets.entities['civilizations/britons/house'] = {
+      category: 'building',
+      animations: { idle: still },
+      atlases: { idle: tinySheet('civilizations/britons/house/idle.png') },
+    };
+
+    const candidates = collectMatchCivPrewarmPages(assets, ['incas', 'britons']);
+    const images = candidates.map(c => c.image);
+    // Enemy civ (`incas`) buildings precede local civ (`britons`), and oversized >8 MiB sheet is skipped.
+    expect(images).toContain('civilizations/incas/town-center/idle.png');
+    expect(images).toContain('civilizations/incas/town-center/idle-feudal.png');
+    expect(images).toContain('civilizations/incas/house/idle.png');
+    expect(images).not.toContain('civilizations/incas/barracks/huge-uncompressed.png');
+    expect(images.indexOf('civilizations/incas/house/idle.png'))
+      .toBeLessThan(images.indexOf('civilizations/britons/house/idle.png'));
+
+    let loaderIdle = false;
+    const loaded: string[] = [];
+    assets.isTextureLoaderIdle = () => loaderIdle;
+    assets.loadTexture = image => { loaded.push(image); };
+    assets.spriteCacheBudgetBytes = 512 * 1024 * 1024;
+
+    const prewarmer = new IdleSpritePrewarmer({ warmupDelayFrames: 2, minFrameInterval: 1 });
+    // Busy loader -> zero speculative requests.
+    for (let i = 0; i < 5; i++) expect(prewarmer.step(assets, ['incas', 'britons'], true)).toBeUndefined();
+    expect(loaded).toHaveLength(0);
+
+    // Calm & idle: waits warmupDelayFrames (2), then trickles 1 page every (minFrameInterval + 1) frames.
+    loaderIdle = true;
+    expect(prewarmer.step(assets, ['incas', 'britons'], true)).toBeUndefined();
+    expect(prewarmer.step(assets, ['incas', 'britons'], true)).toBeUndefined();
+    const first = prewarmer.step(assets, ['incas', 'britons'], true);
+    expect(first).toBe(images[0]);
+    expect(loaded).toEqual([images[0]]);
+    // Next frame respects cooldown interval (1 frame).
+    expect(prewarmer.step(assets, ['incas', 'britons'], true)).toBeUndefined();
+    const second = prewarmer.step(assets, ['incas', 'britons'], true);
+    expect(second).toBe(images[1]);
+    // Non-calm frame (e.g. heavy frame hitch or paused) yields immediately.
+    expect(prewarmer.step(assets, ['incas', 'britons'], false)).toBeUndefined();
   });
 });
