@@ -16,6 +16,20 @@ export const HP_COLOR_LOW = 0xe74c3c;
 export const BUILD_PROGRESS_COLOR = 0xf5d76e;
 export const GARRISON_PIP_COLOR = 0xfff4d2;
 
+/** Minimum vertical HP-bar clearance (iso px above ground hotspot) for tall
+ * completed structures whose ground radius vastly understates their sprite top
+ * (Britons + Inca towers, outposts, and castles, #466). */
+export const TALL_ENTITY_MIN_OFFSET_Y: Partial<Record<Entity['kind'], number>> = {
+  'watch-tower': 212,
+  'guard-tower': 218,
+  keep: 238,
+  'bombard-tower': 238,
+  outpost: 130,
+  castle: 318,
+};
+export const UNPACKED_TREBUCHET_MIN_OFFSET_Y = 124;
+const SPRITE_TOP_PADDING = 8;
+
 export interface StatusBarSpec {
   width: number;
   hpFraction: number;
@@ -47,6 +61,7 @@ export function computeStatusBar(
   selected: boolean,
   hovered = false,
   showAllBars = false,
+  spriteTopY?: number,
 ): StatusBarSpec | undefined {
   if (entity.dead || entity.kind === 'resource') return undefined;
   const maxHp = Number.isFinite(entity.maxHp) ? entity.maxHp : 0;
@@ -71,9 +86,18 @@ export function computeStatusBar(
   const width = Math.round(building
     ? Math.max(36, Math.min(76, radius * 26))
     : Math.max(24, Math.min(38, radius * 44)));
-  const offsetY = building
+  const baseOffsetY = building
     ? Math.round(Math.max(44, Math.min(110, radius * 34)))
     : 34;
+  const tallClearance = !incomplete
+    ? (entity.kind === 'trebuchet' && entity.unpacked
+      ? UNPACKED_TREBUCHET_MIN_OFFSET_Y
+      : (TALL_ENTITY_MIN_OFFSET_Y[entity.kind] ?? 0))
+    : 0;
+  const measuredTop = spriteTopY !== undefined && Number.isFinite(spriteTopY) && spriteTopY > 0
+    ? Math.round(spriteTopY + SPRITE_TOP_PADDING)
+    : 0;
+  const offsetY = Math.max(baseOffsetY, tallClearance, measuredTop);
 
   return {
     width,
@@ -137,6 +161,7 @@ export class StatusBarOverlay {
     revealMap = false,
     hoveredId?: number,
     showAllBars = false,
+    spriteTopOf?: (entity: Entity) => number | undefined,
   ): void {
     const selected = new Set(selectedIds);
     let used = 0;
@@ -156,6 +181,7 @@ export class StatusBarOverlay {
         selected.has(entity.id),
         hoveredId === entity.id,
         showAllBars,
+        spriteTopOf?.(entity),
       );
       if (!spec) continue;
 

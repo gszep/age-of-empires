@@ -526,3 +526,161 @@ describe('how far gone a carcass looks', () => {
     }
   });
 });
+
+describe('monk heal/convert, continuous warship sails, and villager carrying-task precedence (#466)', () => {
+  it('plays and loops monk/attack while healing or converting (P1-2)', () => {
+    const assets = fakeAssets();
+    const makeSheet = (image: string, count: number): Atlas => ({
+      image, size: [count * 4, 4], framesInFile: count,
+      frames: Array.from({ length: count }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+    });
+    addTextures(assets.textures, ['monk/idle.png', 'monk/attack.png', 'monk/death.png']);
+    assets.entities.monk = {
+      category: 'unit',
+      animations: {
+        idle: { frames: 4, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+        attack: { frames: 10, directions: 1, frameSeconds: 0.05, mirroringMode: 0 },
+        death: { frames: 4, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeSheet('monk/idle.png', 4),
+        attack: makeSheet('monk/attack.png', 10),
+        death: makeSheet('monk/death.png', 4),
+      },
+    };
+
+    const state = createGame(466);
+    const monk: Entity = {
+      id: state.nextId++, kind: 'monk', owner: 1, position: { x: 25, y: 25 },
+      hp: 30, maxHp: 30, radius: 0.2, activity: 'healing', order: { kind: 'heal', targetId: 1 },
+    };
+    state.entities.push(monk);
+    expect(chooseAnimation(state, monk)).toEqual({ key: 'monk', name: 'attack' });
+
+    const view = createEntityView(assets, monk);
+    view.swingBroken = true; // Must never downgrade healing/converting monks to idle!
+    updateEntityView(view, assets, state, monk, 0);
+    expect(view.animationState).toBe('monk/attack');
+    expect(view.frameIndex).toBe(0);
+    updateEntityView(view, assets, state, monk, 0.25);
+    expect(view.animationState).toBe('monk/attack');
+    expect(view.frameIndex).toBe(5);
+
+    monk.activity = 'converting';
+    monk.order = { kind: 'convert', targetId: 2 };
+    expect(chooseAnimation(state, monk)).toEqual({ key: 'monk', name: 'attack' });
+    updateEntityView(view, assets, state, monk, 0.55);
+    expect(view.animationState).toBe('monk/attack');
+    expect(view.frameIndex).toBe(1); // loops smoothly past frame 9!
+  });
+
+  it('clocks multi-frame warship sail layers continuously across idle <-> attack transitions without resetting to frame 0 (P1-3)', () => {
+    const assets = fakeAssets();
+    const makeSheet = (image: string, count: number): Atlas => ({
+      image, size: [count * 4, 4], framesInFile: count,
+      frames: Array.from({ length: count }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+    });
+    const images = ['ship/idle.png', 'ship/attack.png', 'ship/sail.png', 'ship/death.png', 'ship/death-sail.png'];
+    addTextures(assets.textures, images);
+    assets.entities['fire-ship'] = {
+      category: 'unit',
+      animations: {
+        idle: { frames: 1, directions: 1, frameSeconds: 0.15, mirroringMode: 0 },
+        attack: { frames: 1, directions: 1, frameSeconds: 0.15, mirroringMode: 0 },
+        'idle-layer-1': { frames: 30, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+        'attack-layer-1': { frames: 30, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+        death: { frames: 5, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+        'death-layer-1': { frames: 10, directions: 1, frameSeconds: 0.1, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeSheet('ship/idle.png', 1),
+        attack: makeSheet('ship/attack.png', 1),
+        'idle-layer-1': makeSheet('ship/sail.png', 30),
+        'attack-layer-1': makeSheet('ship/sail.png', 30),
+        death: makeSheet('ship/death.png', 5),
+        'death-layer-1': makeSheet('ship/death-sail.png', 10),
+      },
+      animationLayers: {
+        idle: [{ animation: 'idle', x: 0, y: 0 }, { animation: 'idle-layer-1', x: 0, y: -10 }],
+        attack: [{ animation: 'attack', x: 0, y: 0 }, { animation: 'attack-layer-1', x: 0, y: -10 }],
+        death: [{ animation: 'death', x: 0, y: 0 }, { animation: 'death-layer-1', x: 0, y: -10 }],
+      },
+    };
+
+    const state = createGame(466);
+    const ship: Entity = {
+      id: state.nextId++, kind: 'fire-ship', owner: 1, position: { x: 20, y: 20 },
+      hp: 120, maxHp: 120, radius: 0.5, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities.push(ship);
+    const view = createEntityView(assets, ship);
+    const sailFrameOf = () => {
+      const u0 = view.annexes[0].mesh.geometry.getAttribute('uv').getX(0);
+      return Math.round((u0 * 120 - 0.5) / 4);
+    };
+
+    // Idle at t=1.05 -> sail frame 10.
+    updateEntityView(view, assets, state, ship, 1.05);
+    expect(view.animationState).toBe('fire-ship/idle');
+    expect(sailFrameOf()).toBe(10);
+
+    // Begin firing at t=1.15 (swing = 0.00): hull enters attack, sails MUST continue at frame 11 (NOT reset to 0!).
+    ship.activity = 'attacking';
+    ship.attackWindup = 1;
+    state.tick = 23;
+    updateEntityView(view, assets, state, ship, 1.15);
+    expect(view.animationState).toBe('fire-ship/attack');
+    expect(sailFrameOf()).toBe(11);
+
+    // Mid-attack at t=1.25 (swing = 0.05): sails advance smoothly to frame 12.
+    ship.attackWindup = undefined;
+    ship.attackCooldown = 4;
+    state.tick = 25;
+    updateEntityView(view, assets, state, ship, 1.25);
+    expect(sailFrameOf()).toBe(12);
+
+    // Attack clip ends -> switches back to idle at t=1.35 (resets view.animationStartedAt): sails continue at frame 13!
+    ship.activity = 'idle';
+    ship.attackCooldown = undefined;
+    updateEntityView(view, assets, state, ship, 1.35);
+    expect(view.animationState).toBe('fire-ship/idle');
+    expect(sailFrameOf()).toBe(13);
+
+    // Dead ship death-layer clamps at terminal frame (9) instead of looping continuously.
+    ship.dead = true;
+    ship.hp = 0;
+    updateEntityView(view, assets, state, ship, 5.0);
+    updateEntityView(view, assets, state, ship, 9.0);
+    const deathU0 = view.annexes[0].mesh.geometry.getAttribute('uv').getX(0);
+    expect(Math.round((deathU0 * 40 - 0.5) / 4)).toBe(9);
+  });
+
+  it('preserves villager carried resource task variant when ordered to a farm until drop-off (P2-3)', () => {
+    const state = createGame(466);
+    const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const farm: Entity = {
+      id: state.nextId++, kind: 'farm', owner: 1, resourceKind: 'food', amount: 175,
+      position: { x: villager.position.x + 2, y: villager.position.y },
+      hp: 480, maxHp: 480, radius: 1.5, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities.push(farm);
+
+    for (const [resourceKind, task] of [
+      ['wood', 'lumberjack'],
+      ['gold', 'goldminer'],
+      ['stone', 'stonemason'],
+    ] as const) {
+      villager.order = { kind: 'gather', targetId: farm.id };
+      villager.activity = 'carrying';
+      villager.carrying = { kind: resourceKind, amount: 5, task };
+      expect(chooseAnimation(state, villager)).toEqual({ key: `villager-${task}`, name: 'carry' });
+    }
+
+    // Once dropped off (or carrying empty), villager targeting the farm becomes a farmer.
+    villager.carrying = undefined;
+    villager.activity = 'moving';
+    expect(chooseAnimation(state, villager)).toEqual({ key: 'villager-farmer', name: 'walk' });
+    villager.activity = 'gathering';
+    expect(chooseAnimation(state, villager)).toEqual({ key: 'villager-farmer', name: 'work' });
+  });
+});

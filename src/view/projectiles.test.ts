@@ -137,4 +137,47 @@ describe('composite projectile flight (#297)', () => {
     expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(4);
     expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(2);
   });
+
+  it('tracks arc pitch on flaming arrows (mirroringMode = 24 with non-zero frameSeconds) instead of tumbling (P1-7, #466)', () => {
+    const assets = fixture();
+    assets.textures.set('fire-arrow', new THREE.Texture());
+    assets.textures.set('boulder', new THREE.Texture());
+    const elevenWidths = Array.from({ length: 11 }, (_, i) => 6 + i * 2);
+    assets.entities['dat-projectile-522'] = {
+      category: 'projectile',
+      projectile: { arc: 0.15 },
+      animations: { idle: { frames: 11, directions: 1, frameSeconds: 0.0465, mirroringMode: 24 } },
+      atlases: { idle: atlas('fire-arrow', elevenWidths) },
+    };
+    assets.entities['trebuchet-rock'] = {
+      category: 'projectile',
+      projectile: { arc: 0.65 },
+      animations: { idle: { frames: 11, directions: 1, frameSeconds: 0.0155, mirroringMode: 0 } },
+      atlases: { idle: atlas('boulder', elevenWidths) },
+    };
+
+    const arrowView = createProjectileView();
+    // At a fixed point in the arc (progress=0.05 -> climbing), advancing wall time must NOT tumble the arrow.
+    const climbingFrames = [0, 0.0465, 0.1, 0.25, 0.9].map(t => {
+      updateProjectileView(arrowView, assets, { x: 10, y: 10 }, 0, 0.05, 12, 1.5, 'dat-projectile-522', t);
+      return arrowView.frameIndex!;
+    });
+    expect(new Set(climbingFrames).size).toBe(1);
+
+    // Along the flight arc (0.05 climb -> 0.50 apex -> 0.95 dive), pitch progresses monotonically from upward to downward.
+    const arcFrames = [0.05, 0.5, 0.95].map(progress => {
+      updateProjectileView(arrowView, assets, { x: 10, y: 10 }, 0, progress, 12, 1.5, 'dat-projectile-522', 0.1);
+      return arrowView.frameIndex!;
+    });
+    expect(arcFrames[0]).toBeLessThan(arcFrames[1]);
+    expect(arcFrames[1]).toBeLessThan(arcFrames[2]);
+
+    // Meanwhile a tumbling rock (mirroringMode = 0, frameSeconds > 0) still rotates with wall time!
+    const rockView = createProjectileView();
+    const rockFrames = [0, 0.031, 0.062].map(t => {
+      updateProjectileView(rockView, assets, { x: 10, y: 10 }, 0, 0.5, 12, 9.5, 'trebuchet-rock', t);
+      return rockView.frameIndex!;
+    });
+    expect(new Set(rockFrames).size).toBe(3);
+  });
 });

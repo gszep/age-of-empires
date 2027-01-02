@@ -711,7 +711,7 @@ function specialistCases(): { civ: 'britons' | 'incas'; kind: UnitKind; cases: U
         },
       },
       {
-        label: 'mends a wounded ally', expectName: 'idle',
+        label: 'mends a wounded ally', expectName: 'attack',
         stage: (state, actor) => {
           const target = spawnUnit(state, 'militia', actor.owner as 1 | 2);
           target.hp = target.maxHp / 2;
@@ -720,7 +720,7 @@ function specialistCases(): { civ: 'britons' | 'incas'; kind: UnitKind; cases: U
         },
       },
       {
-        label: 'preaches at a stranger', expectName: 'idle',
+        label: 'preaches at a stranger', expectName: 'attack',
         stage: (state, actor) => {
           const target = spawnUnit(state, 'militia', actor.owner === 1 ? 2 : 1);
           actor.order = { kind: 'convert', targetId: target.id };
