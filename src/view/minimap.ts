@@ -107,6 +107,274 @@ const FOG_QUAD_UNEXPLORED = packFogQuad(0, 0, 0, 0);
 const FOG_QUAD_REMEMBERED = packFogQuad(1, 1, 1, 1);
 const FOG_QUAD_VISIBLE = packFogQuad(2, 2, 2, 2);
 
+const FOG_BLOCK_UNEXPLORED = 0;
+const FOG_BLOCK_REMEMBERED = 1;
+const FOG_BLOCK_VISIBLE = 2;
+const FOG_BLOCK_MIXED = 3;
+const DIRTY_TILE_CAP = 4096;
+
+interface TerrainDiffResult {
+  changed: boolean;
+  dirtyTilesCount: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function writeMinimapTilePixel(
+  pixels32: Uint32Array,
+  index: number,
+  fogState: number,
+  terrain: readonly number[],
+  lut: Uint32Array,
+  hasShades: Uint8Array,
+  reliefShades: Uint8Array | undefined,
+  palette: Map<number, ImportedTerrain>,
+  state: ReadonlyGameState,
+  width: number,
+  mode: MinimapColorMode,
+): void {
+  if (fogState === FOG_STATE_UNEXPLORED) {
+    pixels32[index] = UNEXPLORED_WORD;
+    return;
+  }
+  const remembered = fogState === FOG_STATE_REMEMBERED ? 1 : 0;
+  const t = terrain[index] ?? 0;
+  if (t >= 0 && t < TERRAIN_LUT_CAP) {
+    const shade = reliefShades && hasShades[t] ? reliefShades[index] : 1;
+    pixels32[index] = lut[(t * 3 + shade) * 2 + remembered];
+    return;
+  }
+  const slot = palette.get(t);
+  const tx = index % width;
+  const ty = (index - tx) / width;
+  const baseColor = (slot && reliefColor(state, tx, ty, slot))
+    ?? (t === 1 ? WATER : t === 24 ? ROAD : t === 10 ? FOREST : IN_SIGHT);
+  const colorModed = minimapTerrainColor(baseColor, mode) ?? UNEXPLORED;
+  const factor = remembered ? REMEMBERED_FACTOR : 1;
+  pixels32[index] = packMinimapRgba(colorModed[0] * factor, colorModed[1] * factor, colorModed[2] * factor);
+}
+
+/** Tight, closure-free 6-arg scanner over 16-tile fog blocks so V8 TurboFan
+ * keeps `explored`, `visible`, `blockState`, and `fog32` in registers (~0.19 ms
+ * on 392x392 Windsor). Returns the number of changed block indices written to
+ * `dirtyBlocks` (or -1 if `dirtyBlocks` overflows). */
+function scanDirtyFogBlocks(
+  explored: readonly number[],
+  visible: readonly number[],
+  fog32: Int32Array,
+  blockState: Uint8Array,
+  blocks: number,
+  dirtyBlocks: Int32Array,
+): number {
+  let count = 0;
+  const cap = dirtyBlocks.length;
+  for (let b = 0, i = 0; b < blocks; b++, i += 16) {
+    const st = blockState[b];
+    if (st === FOG_BLOCK_UNEXPLORED) {
+      if ((explored[i] | explored[i + 1] | explored[i + 2] | explored[i + 3]
+        | explored[i + 4] | explored[i + 5] | explored[i + 6] | explored[i + 7]
+        | explored[i + 8] | explored[i + 9] | explored[i + 10] | explored[i + 11]
+        | explored[i + 12] | explored[i + 13] | explored[i + 14] | explored[i + 15]) === 0) {
+        continue;
+      }
+    } else if (st === FOG_BLOCK_REMEMBERED) {
+      if ((visible[i] | visible[i + 1] | visible[i + 2] | visible[i + 3]
+        | visible[i + 4] | visible[i + 5] | visible[i + 6] | visible[i + 7]
+        | visible[i + 8] | visible[i + 9] | visible[i + 10] | visible[i + 11]
+        | visible[i + 12] | visible[i + 13] | visible[i + 14] | visible[i + 15]) === 0
+        && (explored[i] & explored[i + 1] & explored[i + 2] & explored[i + 3]
+        & explored[i + 4] & explored[i + 5] & explored[i + 6] & explored[i + 7]
+        & explored[i + 8] & explored[i + 9] & explored[i + 10] & explored[i + 11]
+        & explored[i + 12] & explored[i + 13] & explored[i + 14] & explored[i + 15]) === 1) {
+        continue;
+      }
+    } else if (st === FOG_BLOCK_VISIBLE) {
+      if ((visible[i] & visible[i + 1] & visible[i + 2] & visible[i + 3]
+        & visible[i + 4] & visible[i + 5] & visible[i + 6] & visible[i + 7]
+        & visible[i + 8] & visible[i + 9] & visible[i + 10] & visible[i + 11]
+        & visible[i + 12] & visible[i + 13] & visible[i + 14] & visible[i + 15]
+        & explored[i] & explored[i + 1] & explored[i + 2] & explored[i + 3]
+        & explored[i + 4] & explored[i + 5] & explored[i + 6] & explored[i + 7]
+        & explored[i + 8] & explored[i + 9] & explored[i + 10] & explored[i + 11]
+        & explored[i + 12] & explored[i + 13] & explored[i + 14] & explored[i + 15]) === 1) {
+        continue;
+      }
+    } else {
+      const qBase = b << 2;
+      let diff = false;
+      for (let k = 0; k < 4; k++) {
+        const idx = i + (k << 2);
+        const f0 = explored[idx] !== 1 ? 0 : (visible[idx] === 1 ? 2 : 1);
+        const f1 = explored[idx + 1] !== 1 ? 0 : (visible[idx + 1] === 1 ? 2 : 1);
+        const f2 = explored[idx + 2] !== 1 ? 0 : (visible[idx + 2] === 1 ? 2 : 1);
+        const f3 = explored[idx + 3] !== 1 ? 0 : (visible[idx + 3] === 1 ? 2 : 1);
+        if (fog32[qBase + k] !== (f0 | (f1 << 8) | (f2 << 16) | (f3 << 24))) {
+          diff = true;
+          break;
+        }
+      }
+      if (!diff) continue;
+    }
+    if (count >= 0) {
+      if (count < cap) dirtyBlocks[count++] = b;
+      else count = -1;
+    }
+  }
+  return count;
+}
+
+/** Update pixels, block summaries, dirty rect, and dirty tile list ONLY for
+ * blocks flagged by `scanDirtyFogBlocks` (typically ~10 of 9,604 blocks). */
+function applyDirtyFogBlocks(
+  explored: readonly number[],
+  visible: readonly number[],
+  fogBytes: Uint8Array,
+  fog32: Int32Array,
+  blockState: Uint8Array,
+  pixels32: Uint32Array,
+  terrain: readonly number[],
+  lut: Uint32Array,
+  hasShades: Uint8Array,
+  reliefShades: Uint8Array | undefined,
+  palette: Map<number, ImportedTerrain>,
+  state: ReadonlyGameState,
+  width: number,
+  height: number,
+  mode: MinimapColorMode,
+  dirtyBlocks: Int32Array,
+  dirtyBlockCount: number,
+  dirtyTiles: Int32Array,
+  out: TerrainDiffResult,
+): void {
+  const total = width * height;
+  const blocks = total >>> 4;
+  let changed = false;
+  let dirtyCount = 0;
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  const dirtyCap = dirtyTiles.length;
+
+  const visitBlock = (b: number) => {
+    const i = b << 4;
+    const qBase = b << 2;
+    let blockChanged = false;
+    for (let k = 0; k < 4; k++) {
+      const idx = i + (k << 2);
+      const f0 = explored[idx] !== 1 ? 0 : (visible[idx] === 1 ? 2 : 1);
+      const f1 = explored[idx + 1] !== 1 ? 0 : (visible[idx + 1] === 1 ? 2 : 1);
+      const f2 = explored[idx + 2] !== 1 ? 0 : (visible[idx + 2] === 1 ? 2 : 1);
+      const f3 = explored[idx + 3] !== 1 ? 0 : (visible[idx + 3] === 1 ? 2 : 1);
+      const w = f0 | (f1 << 8) | (f2 << 16) | (f3 << 24);
+      const prev = fog32[qBase + k];
+      if (prev !== w) {
+        fog32[qBase + k] = w;
+        blockChanged = true;
+        if ((prev & 0xff) !== f0) {
+          writeMinimapTilePixel(pixels32, idx, f0, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+          const tx = idx % width;
+          const ty = (idx - tx) / width;
+          if (tx < minX) minX = tx;
+          if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty;
+          if (ty > maxY) maxY = ty;
+          if (dirtyCount >= 0) dirtyCount = dirtyCount < dirtyCap ? (dirtyTiles[dirtyCount] = idx, dirtyCount + 1) : -1;
+        }
+        if (((prev >>> 8) & 0xff) !== f1) {
+          const idx1 = idx + 1;
+          writeMinimapTilePixel(pixels32, idx1, f1, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+          const tx = idx1 % width;
+          const ty = (idx1 - tx) / width;
+          if (tx < minX) minX = tx;
+          if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty;
+          if (ty > maxY) maxY = ty;
+          if (dirtyCount >= 0) dirtyCount = dirtyCount < dirtyCap ? (dirtyTiles[dirtyCount] = idx1, dirtyCount + 1) : -1;
+        }
+        if (((prev >>> 16) & 0xff) !== f2) {
+          const idx2 = idx + 2;
+          writeMinimapTilePixel(pixels32, idx2, f2, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+          const tx = idx2 % width;
+          const ty = (idx2 - tx) / width;
+          if (tx < minX) minX = tx;
+          if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty;
+          if (ty > maxY) maxY = ty;
+          if (dirtyCount >= 0) dirtyCount = dirtyCount < dirtyCap ? (dirtyTiles[dirtyCount] = idx2, dirtyCount + 1) : -1;
+        }
+        if (((prev >>> 24) & 0xff) !== f3) {
+          const idx3 = idx + 3;
+          writeMinimapTilePixel(pixels32, idx3, f3, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+          const tx = idx3 % width;
+          const ty = (idx3 - tx) / width;
+          if (tx < minX) minX = tx;
+          if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty;
+          if (ty > maxY) maxY = ty;
+          if (dirtyCount >= 0) dirtyCount = dirtyCount < dirtyCap ? (dirtyTiles[dirtyCount] = idx3, dirtyCount + 1) : -1;
+        }
+      }
+    }
+    if (blockChanged) {
+      changed = true;
+      const w0 = fog32[qBase], w1 = fog32[qBase + 1], w2 = fog32[qBase + 2], w3 = fog32[qBase + 3];
+      if ((w0 | w1 | w2 | w3) === 0) blockState[b] = FOG_BLOCK_UNEXPLORED;
+      else if (w0 === FOG_QUAD_REMEMBERED && w1 === FOG_QUAD_REMEMBERED
+        && w2 === FOG_QUAD_REMEMBERED && w3 === FOG_QUAD_REMEMBERED) blockState[b] = FOG_BLOCK_REMEMBERED;
+      else if (w0 === FOG_QUAD_VISIBLE && w1 === FOG_QUAD_VISIBLE
+        && w2 === FOG_QUAD_VISIBLE && w3 === FOG_QUAD_VISIBLE) blockState[b] = FOG_BLOCK_VISIBLE;
+      else blockState[b] = FOG_BLOCK_MIXED;
+    }
+  };
+
+  if (dirtyBlockCount < 0) {
+    for (let b = 0; b < blocks; b++) visitBlock(b);
+  } else {
+    for (let d = 0; d < dirtyBlockCount; d++) visitBlock(dirtyBlocks[d]);
+  }
+  for (let i = blocks << 4; i < total; i++) {
+    const f = explored[i] !== 1 ? 0 : (visible[i] === 1 ? 2 : 1);
+    if (fogBytes[i] !== f) {
+      fogBytes[i] = f;
+      writeMinimapTilePixel(pixels32, i, f, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+      const tx = i % width;
+      const ty = (i - tx) / width;
+      if (tx < minX) minX = tx;
+      if (tx > maxX) maxX = tx;
+      if (ty < minY) minY = ty;
+      if (ty > maxY) maxY = ty;
+      if (dirtyCount >= 0) dirtyCount = dirtyCount < dirtyCap ? (dirtyTiles[dirtyCount] = i, dirtyCount + 1) : -1;
+      changed = true;
+    }
+  }
+  out.changed = changed;
+  out.dirtyTilesCount = dirtyCount;
+  out.minX = minX;
+  out.maxX = maxX;
+  out.minY = minY;
+  out.maxY = maxY;
+}
+
+function hashMinimapResource(
+  id: number,
+  x: number,
+  y: number,
+  kind: string | undefined,
+  node: string | undefined,
+): number {
+  const qx = Math.round(x * 1024);
+  const qy = Math.round(y * 1024);
+  const kc = kind ? kind.charCodeAt(0) : 0;
+  const nc = node ? (node.charCodeAt(0) | (node.charCodeAt(node.length - 1) << 8)) : 0;
+  return Math.imul(id, 2654435761)
+    ^ Math.imul(qx + 1, 2246822519)
+    ^ Math.imul(qy + 1, 3266489917)
+    ^ Math.imul((kc << 16) | nc, 668265263);
+}
+
 function reliefColor(state: ReadonlyGameState, x: number, y: number, slot: ImportedTerrain) {
   return slot.minimapShades?.[minimapReliefShade(state, x, y)] ?? slot.minimapColor;
 }
@@ -188,10 +456,21 @@ export class Minimap {
    * `drawImage` under the matrix that reproduces it exactly.
    */
   private tiles?: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; image: ImageData; pixels32: Uint32Array };
-  /** Per-tile fog state mirror (0=unexplored, 1=remembered, 2=visible) so steady
-   * frames diff 4 tiles per Int32 compare and skip `putImageData` when unchanged. */
+  /** Per-tile fog state mirror (0=unexplored, 1=remembered, 2=visible) plus a
+   * compact 16-tile block summary so steady/live frames skip unexplored spans
+   * in 16-tile chunks and upload only the changed dirty rect via `putImageData`. */
   private fogBytes?: Uint8Array;
   private fog32?: Int32Array;
+  private fogBlockState?: Uint8Array;
+  private dirtyBlocks = new Int32Array(1024);
+  private dirtyTiles = new Int32Array(DIRTY_TILE_CAP);
+  private diffResult: TerrainDiffResult = { changed: false, dirtyTilesCount: 0, minX: 0, maxX: -1, minY: 0, maxY: -1 };
+  private resTileMark?: Uint8Array;
+  private resTileMarkSize = 0;
+  private lastTerrainState?: ReadonlyGameState;
+  private lastTerrainTick = -1;
+  private lastTerrainVisibleRef?: readonly number[];
+  private lastTerrainExploredRef?: readonly number[];
   /** Precomputed elevation relief shade (0 | 1 | 2) per tile, rebuilt only when elevation changes. */
   private reliefShades?: Uint8Array;
   private reliefSource?: ReadonlyGameState['elevation'];
@@ -220,11 +499,29 @@ export class Minimap {
   private liveResources: DeepReadonly<Entity>[] = [];
   private liveResourceTiles = new Int32Array(0);
   private liveNonResources: DeepReadonly<Entity>[] = [];
+  private hasSpecialLiveResources = false;
+  private visibleLiveRes: DeepReadonly<Entity>[] = [];
+  private lastLiveResState?: ReadonlyGameState;
+  private lastLiveResTick = -1;
+  private lastLiveResEntitiesRef?: ReadonlyGameState['entities'];
+  private lastLiveResEntitiesLen = -1;
+  private lastLiveResPlayer?: PlayerId;
+  private lastLiveResReveal?: boolean;
+  private lastLiveResVisRef?: readonly number[];
+  private lastLiveResCount = 0;
+  private lastLiveResHash = 0;
   private rememberedNonRes: NonNullable<ReturnType<typeof visibilityFor>['memory'][number]>[] = [];
+  private lastMemState?: ReadonlyGameState;
+  private lastMemPlayer?: PlayerId;
+  private lastMemReveal?: boolean;
+  private lastMemRef?: ReturnType<typeof visibilityFor>['memory'];
+  private lastMemVisRef?: readonly number[];
+  private lastMemResCount = 0;
+  private lastMemResHash = 0;
 
   /** Cached offscreen static-resource dot layer (live visible + fog-remembered
-   * trees/gold/stone/berries), invalidated only when visibility, live/remembered
-   * resources, assets, or display dimensions change. */
+   * trees/gold/stone/berries), invalidated only when the combined set of visible
+   * and remembered resource dots, assets, or display dimensions change. */
   private resourceLayer?: { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; width: number; height: number };
   private resourceLayerHasDots = false;
   private resCacheValid = false;
@@ -237,10 +534,8 @@ export class Minimap {
   private resCacheTerrainAssets?: ContentAssets['terrain'];
   private resCacheNodesRules?: ReadonlyGameState['rules']['nodes'];
   private resCacheElevationRef?: ReadonlyGameState['elevation'];
-  private resCacheLiveCount = -1;
-  private resCacheLiveHash = 0;
-  private resCacheMemCount = -1;
-  private resCacheMemHash = 0;
+  private resCacheTotalCount = -1;
+  private resCacheTotalHash = 0;
 
   colorMode: MinimapColorMode = 'color';
   filter: MinimapFilter = 'all';
@@ -375,10 +670,21 @@ export class Minimap {
           grown.set(this.liveResourceTiles);
           this.liveResourceTiles = grown;
         }
+        const height = state.height;
+        const total = width * height;
+        const mark = this.resTileMark && this.resTileMarkSize === total ? this.resTileMark : undefined;
         for (let i = this.cachedEntitiesLen; i < len; i++) {
           const e = entities[i];
           if (e.kind === 'resource') {
-            this.liveResourceTiles[this.liveResources.length] = Math.floor(e.position.y) * width + Math.floor(e.position.x);
+            const tx = Math.floor(e.position.x);
+            const ty = Math.floor(e.position.y);
+            const tile = ty * width + tx;
+            if (e.owner !== 0 || tx < 0 || ty < 0 || tx >= width || ty >= height) {
+              this.hasSpecialLiveResources = true;
+            } else if (mark !== undefined) {
+              mark[tile] = 1;
+            }
+            this.liveResourceTiles[this.liveResources.length] = tile;
             this.liveResources.push(e);
           } else {
             this.liveNonResources.push(e);
@@ -392,6 +698,7 @@ export class Minimap {
     }
     this.liveResources.length = 0;
     this.liveNonResources.length = 0;
+    this.hasSpecialLiveResources = false;
     let resCount = 0;
     for (let i = 0; i < len; i++) {
       if (entities[i].kind === 'resource') resCount++;
@@ -399,11 +706,28 @@ export class Minimap {
     if (this.liveResourceTiles.length < resCount) {
       this.liveResourceTiles = new Int32Array(Math.max(resCount, 64));
     }
+    const height = state.height;
+    const total = width * height;
+    if (!this.resTileMark || this.resTileMark.length < total) {
+      this.resTileMark = new Uint8Array(total);
+    } else {
+      this.resTileMark.fill(0, 0, total);
+    }
+    this.resTileMarkSize = total;
+    const mark = this.resTileMark;
     let r = 0;
     for (let i = 0; i < len; i++) {
       const e = entities[i];
       if (e.kind === 'resource') {
-        this.liveResourceTiles[r++] = Math.floor(e.position.y) * width + Math.floor(e.position.x);
+        const tx = Math.floor(e.position.x);
+        const ty = Math.floor(e.position.y);
+        const tile = ty * width + tx;
+        if (e.owner !== 0 || tx < 0 || ty < 0 || tx >= width || ty >= height) {
+          this.hasSpecialLiveResources = true;
+        } else {
+          mark[tile] = 1;
+        }
+        this.liveResourceTiles[r++] = tile;
         this.liveResources.push(e);
       } else {
         this.liveNonResources.push(e);
@@ -416,12 +740,33 @@ export class Minimap {
     this.cachedLastEntity = last;
   }
 
+  private pushDirtyTile(count: number, tile: number): number {
+    if (count < 0 || count >= this.dirtyTiles.length) return -1;
+    this.dirtyTiles[count] = tile;
+    return count + 1;
+  }
+
+  private syncFogBlockStates(total: number): void {
+    const blockState = this.fogBlockState!;
+    const fog32 = this.fog32!;
+    const blocks = total >>> 4;
+    for (let b = 0, q = 0; b < blocks; b++, q += 4) {
+      const w0 = fog32[q], w1 = fog32[q + 1], w2 = fog32[q + 2], w3 = fog32[q + 3];
+      if ((w0 | w1 | w2 | w3) === 0) blockState[b] = FOG_BLOCK_UNEXPLORED;
+      else if (w0 === FOG_QUAD_REMEMBERED && w1 === FOG_QUAD_REMEMBERED
+        && w2 === FOG_QUAD_REMEMBERED && w3 === FOG_QUAD_REMEMBERED) blockState[b] = FOG_BLOCK_REMEMBERED;
+      else if (w0 === FOG_QUAD_VISIBLE && w1 === FOG_QUAD_VISIBLE
+        && w2 === FOG_QUAD_VISIBLE && w3 === FOG_QUAD_VISIBLE) blockState[b] = FOG_BLOCK_VISIBLE;
+      else blockState[b] = FOG_BLOCK_MIXED;
+    }
+  }
+
   private terrain(
     state: ReadonlyGameState,
     reveal: boolean,
     assets?: ContentAssets,
     visibility = visibilityFor(state, this.player),
-  ): { canvas: HTMLCanvasElement; fogChanged: boolean; reliefShades: Uint8Array | undefined } {
+  ): { canvas: HTMLCanvasElement; fogChanged: boolean; dirtyTilesCount: number; reliefShades: Uint8Array | undefined } {
     const { width, height } = state;
     const total = width * height;
     let resized = false;
@@ -440,6 +785,8 @@ export class Minimap {
       this.fogBytes = new Uint8Array(total);
       this.fogBytes.fill(FOG_STATE_INVALID);
       this.fog32 = new Int32Array(this.fogBytes.buffer, this.fogBytes.byteOffset, total >>> 2);
+      this.fogBlockState = new Uint8Array(total >>> 4);
+      this.fogBlockState.fill(FOG_BLOCK_MIXED);
       resized = true;
     }
 
@@ -455,15 +802,28 @@ export class Minimap {
       || this.lastTerrainWidth !== width
       || this.lastTerrainHeight !== height;
 
+    const { explored, visible } = visibility;
+
+    // Steady/paused same-tick fast path for live games (`tick > 1`):
+    // visibility arrays only change on simulation ticks, so repeated HUD/camera
+    // redraws on the same tick skip the full tile-grid diff scan completely.
+    if (!fullRedraw && state.tick > 1 && state.tick === this.lastTerrainTick
+      && this.lastTerrainState === state
+      && this.lastTerrainVisibleRef === visible
+      && this.lastTerrainExploredRef === explored) {
+      return { canvas: this.tiles.canvas, fogChanged: false, dirtyTilesCount: 0, reliefShades };
+    }
+
     const pixels32 = this.tiles.pixels32;
     const fogBytes = this.fogBytes!;
     const fog32 = this.fog32!;
-    const { explored, visible } = visibility;
+    const blockState = this.fogBlockState!;
 
     // Track fog transitions independently of `noterrain` so the cached resource
     // layer still invalidates when tiles enter or leave sight in No Terrain mode.
     if (mode === 'noterrain') {
       let fogChanged = false;
+      let dirtyTilesCount = fullRedraw ? -1 : 0;
       if (reveal) {
         const quads = total >>> 2;
         for (let q = 0; q < quads; q++) {
@@ -478,6 +838,10 @@ export class Minimap {
             fogChanged = true;
           }
         }
+        if (fogChanged) {
+          blockState.fill(FOG_BLOCK_VISIBLE);
+          dirtyTilesCount = -1;
+        }
       } else {
         const quads = total >>> 2;
         for (let q = 0, i = 0; q < quads; q++, i += 4) {
@@ -486,7 +850,14 @@ export class Minimap {
           const f2 = explored[i + 2] !== 1 ? 0 : (visible[i + 2] === 1 ? 2 : 1);
           const f3 = explored[i + 3] !== 1 ? 0 : (visible[i + 3] === 1 ? 2 : 1);
           const word = (f0 | (f1 << 8) | (f2 << 16) | (f3 << 24));
-          if (fog32[q] !== word) {
+          const prev = fog32[q];
+          if (prev !== word) {
+            if (dirtyTilesCount >= 0) {
+              if ((prev & 0xff) !== f0) dirtyTilesCount = this.pushDirtyTile(dirtyTilesCount, i);
+              if (((prev >>> 8) & 0xff) !== f1) dirtyTilesCount = this.pushDirtyTile(dirtyTilesCount, i + 1);
+              if (((prev >>> 16) & 0xff) !== f2) dirtyTilesCount = this.pushDirtyTile(dirtyTilesCount, i + 2);
+              if (((prev >>> 24) & 0xff) !== f3) dirtyTilesCount = this.pushDirtyTile(dirtyTilesCount, i + 3);
+            }
             fog32[q] = word;
             fogChanged = true;
           }
@@ -496,13 +867,19 @@ export class Minimap {
           if (fogBytes[i] !== f) {
             fogBytes[i] = f;
             fogChanged = true;
+            if (dirtyTilesCount >= 0) dirtyTilesCount = this.pushDirtyTile(dirtyTilesCount, i);
           }
         }
+        if (fogChanged) this.syncFogBlockStates(total);
       }
       if (fullRedraw) {
         pixels32.fill(UNEXPLORED_WORD);
         this.tiles.context.putImageData(this.tiles.image, 0, 0);
       }
+      this.lastTerrainState = state;
+      this.lastTerrainTick = state.tick;
+      this.lastTerrainVisibleRef = visible;
+      this.lastTerrainExploredRef = explored;
       this.lastTerrainRef = state.terrain;
       this.lastTerrainElevationRef = state.elevation;
       this.lastTerrainAssets = assets?.terrain;
@@ -511,7 +888,7 @@ export class Minimap {
       this.lastTerrainPlayer = this.player;
       this.lastTerrainWidth = width;
       this.lastTerrainHeight = height;
-      return { canvas: this.tiles.canvas, fogChanged, reliefShades };
+      return { canvas: this.tiles.canvas, fogChanged, dirtyTilesCount, reliefShades };
     }
 
     const palette = this.terrainColors(assets);
@@ -520,36 +897,22 @@ export class Minimap {
     const hasShades = this.terrainHasShades;
     const { terrain } = state;
 
-    const writeTile = (index: number, fogState: number) => {
-      if (fogState === FOG_STATE_UNEXPLORED) {
-        pixels32[index] = UNEXPLORED_WORD;
-        return;
-      }
-      const remembered = fogState === FOG_STATE_REMEMBERED ? 1 : 0;
-      const t = terrain[index] ?? 0;
-      if (t >= 0 && t < TERRAIN_LUT_CAP) {
-        const shade = reliefShades && hasShades[t] ? reliefShades[index] : 1;
-        pixels32[index] = lut[(t * 3 + shade) * 2 + remembered];
-      } else {
-        const slot = palette.get(t);
-        const tx = index % width;
-        const ty = (index - tx) / width;
-        const baseColor = (slot && reliefColor(state, tx, ty, slot))
-          ?? (t === 1 ? WATER : t === 24 ? ROAD : t === 10 ? FOREST : IN_SIGHT);
-        const colorModed = minimapTerrainColor(baseColor, mode) ?? UNEXPLORED;
-        const factor = remembered ? REMEMBERED_FACTOR : 1;
-        pixels32[index] = packMinimapRgba(colorModed[0] * factor, colorModed[1] * factor, colorModed[2] * factor);
-      }
-    };
-
     let fogChanged = false;
     let pixelsChanged = fullRedraw;
+    let dirtyTilesCount = fullRedraw ? -1 : 0;
+    let dirtyMinX = width;
+    let dirtyMaxX = -1;
+    let dirtyMinY = height;
+    let dirtyMaxY = -1;
 
     if (fullRedraw) {
       if (reveal) {
         fogBytes.fill(FOG_STATE_VISIBLE);
+        blockState.fill(FOG_BLOCK_VISIBLE);
         fogChanged = true;
-        for (let index = 0; index < total; index++) writeTile(index, FOG_STATE_VISIBLE);
+        for (let index = 0; index < total; index++) {
+          writeMinimapTilePixel(pixels32, index, FOG_STATE_VISIBLE, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
+        }
       } else {
         fogChanged = true;
         for (let index = 0; index < total; index++) {
@@ -557,101 +920,48 @@ export class Minimap {
             ? FOG_STATE_UNEXPLORED
             : (visible[index] === 1 ? FOG_STATE_VISIBLE : FOG_STATE_REMEMBERED);
           fogBytes[index] = f;
-          writeTile(index, f);
+          writeMinimapTilePixel(pixels32, index, f, terrain, lut, hasShades, reliefShades, palette, state, width, mode);
         }
+        this.syncFogBlockStates(total);
       }
     } else if (!reveal) {
-      // Fast incremental diff: compare 4 tiles per Int32 word (8 tiles per loop)
-      // and only touch terrain/LUT/pixels32 for tiles whose fog state flipped.
-      const quads = total >>> 2;
-      const quads2 = quads & ~1;
-      let q = 0;
-      let i = 0;
-      for (; q < quads2; q += 2, i += 8) {
-        const e0 = explored[i], e1 = explored[i + 1], e2 = explored[i + 2], e3 = explored[i + 3];
-        const e4 = explored[i + 4], e5 = explored[i + 5], e6 = explored[i + 6], e7 = explored[i + 7];
-        if ((e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) === 0) {
-          if ((fog32[q] | fog32[q + 1]) !== 0) {
-            fog32[q] = FOG_QUAD_UNEXPLORED;
-            fog32[q + 1] = FOG_QUAD_UNEXPLORED;
-            pixels32[i] = UNEXPLORED_WORD;
-            pixels32[i + 1] = UNEXPLORED_WORD;
-            pixels32[i + 2] = UNEXPLORED_WORD;
-            pixels32[i + 3] = UNEXPLORED_WORD;
-            pixels32[i + 4] = UNEXPLORED_WORD;
-            pixels32[i + 5] = UNEXPLORED_WORD;
-            pixels32[i + 6] = UNEXPLORED_WORD;
-            pixels32[i + 7] = UNEXPLORED_WORD;
-            fogChanged = true;
-            pixelsChanged = true;
-          }
-          continue;
-        }
-        const v0 = visible[i], v1 = visible[i + 1], v2 = visible[i + 2], v3 = visible[i + 3];
-        const v4 = visible[i + 4], v5 = visible[i + 5], v6 = visible[i + 6], v7 = visible[i + 7];
-        if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) === 0 && (e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
-          if (fog32[q] !== FOG_QUAD_REMEMBERED || fog32[q + 1] !== FOG_QUAD_REMEMBERED) {
-            fog32[q] = FOG_QUAD_REMEMBERED;
-            fog32[q + 1] = FOG_QUAD_REMEMBERED;
-            for (let k = 0; k < 8; k++) writeTile(i + k, FOG_STATE_REMEMBERED);
-            fogChanged = true;
-            pixelsChanged = true;
-          }
-          continue;
-        }
-        if ((v0 & v1 & v2 & v3 & v4 & v5 & v6 & v7 & e0 & e1 & e2 & e3 & e4 & e5 & e6 & e7) === 1) {
-          if (fog32[q] !== FOG_QUAD_VISIBLE || fog32[q + 1] !== FOG_QUAD_VISIBLE) {
-            fog32[q] = FOG_QUAD_VISIBLE;
-            fog32[q + 1] = FOG_QUAD_VISIBLE;
-            for (let k = 0; k < 8; k++) writeTile(i + k, FOG_STATE_VISIBLE);
-            fogChanged = true;
-            pixelsChanged = true;
-          }
-          continue;
-        }
-        const f0 = e0 !== 1 ? 0 : (v0 === 1 ? 2 : 1);
-        const f1 = e1 !== 1 ? 0 : (v1 === 1 ? 2 : 1);
-        const f2 = e2 !== 1 ? 0 : (v2 === 1 ? 2 : 1);
-        const f3 = e3 !== 1 ? 0 : (v3 === 1 ? 2 : 1);
-        const w0 = f0 | (f1 << 8) | (f2 << 16) | (f3 << 24);
-        if (fog32[q] !== w0) {
-          fog32[q] = w0;
-          writeTile(i, f0);
-          writeTile(i + 1, f1);
-          writeTile(i + 2, f2);
-          writeTile(i + 3, f3);
+      const blocks = total >>> 4;
+      const dirtyBlockCount = scanDirtyFogBlocks(explored, visible, fog32, blockState, blocks, this.dirtyBlocks);
+      if (dirtyBlockCount !== 0 || (total & 15) !== 0) {
+        const res = this.diffResult;
+        applyDirtyFogBlocks(
+          explored, visible, fogBytes, fog32, blockState, pixels32, terrain,
+          lut, hasShades, reliefShades, palette, state, width, height, mode,
+          this.dirtyBlocks, dirtyBlockCount, this.dirtyTiles, res,
+        );
+        if (res.changed) {
           fogChanged = true;
           pixelsChanged = true;
-        }
-        const f4 = e4 !== 1 ? 0 : (v4 === 1 ? 2 : 1);
-        const f5 = e5 !== 1 ? 0 : (v5 === 1 ? 2 : 1);
-        const f6 = e6 !== 1 ? 0 : (v6 === 1 ? 2 : 1);
-        const f7 = e7 !== 1 ? 0 : (v7 === 1 ? 2 : 1);
-        const w1 = f4 | (f5 << 8) | (f6 << 16) | (f7 << 24);
-        if (fog32[q + 1] !== w1) {
-          fog32[q + 1] = w1;
-          writeTile(i + 4, f4);
-          writeTile(i + 5, f5);
-          writeTile(i + 6, f6);
-          writeTile(i + 7, f7);
-          fogChanged = true;
-          pixelsChanged = true;
-        }
-      }
-      for (; i < total; i++) {
-        const f = explored[i] !== 1 ? 0 : (visible[i] === 1 ? 2 : 1);
-        if (fogBytes[i] !== f) {
-          fogBytes[i] = f;
-          writeTile(i, f);
-          fogChanged = true;
-          pixelsChanged = true;
+          dirtyTilesCount = res.dirtyTilesCount;
+          dirtyMinX = res.minX;
+          dirtyMaxX = res.maxX;
+          dirtyMinY = res.minY;
+          dirtyMaxY = res.maxY;
         }
       }
     }
 
     if (pixelsChanged) {
-      this.tiles.context.putImageData(this.tiles.image, 0, 0);
+      if (fullRedraw || dirtyMaxX < dirtyMinX || dirtyMaxY < dirtyMinY) {
+        this.tiles.context.putImageData(this.tiles.image, 0, 0);
+      } else {
+        this.tiles.context.putImageData(
+          this.tiles.image, 0, 0,
+          dirtyMinX, dirtyMinY,
+          dirtyMaxX - dirtyMinX + 1,
+          dirtyMaxY - dirtyMinY + 1,
+        );
+      }
     }
+    this.lastTerrainState = state;
+    this.lastTerrainTick = state.tick;
+    this.lastTerrainVisibleRef = visible;
+    this.lastTerrainExploredRef = explored;
     this.lastTerrainRef = state.terrain;
     this.lastTerrainElevationRef = state.elevation;
     this.lastTerrainAssets = assets?.terrain;
@@ -660,7 +970,7 @@ export class Minimap {
     this.lastTerrainPlayer = this.player;
     this.lastTerrainWidth = width;
     this.lastTerrainHeight = height;
-    return { canvas: this.tiles.canvas, fogChanged, reliefShades };
+    return { canvas: this.tiles.canvas, fogChanged, dirtyTilesCount, reliefShades };
   }
 
   private toCanvas(state: ReadonlyGameState, x: number, y: number): { x: number; y: number } {
@@ -725,7 +1035,7 @@ export class Minimap {
     const halfW = canvasW / 2;
     const scaleX = canvasW / (width + height);
     const scaleY = canvasH / (width + height);
-    const { canvas: terrainCanvas, fogChanged, reliefShades } = this.terrain(state, reveal, assets, visibility);
+    const { canvas: terrainCanvas, dirtyTilesCount, reliefShades } = this.terrain(state, reveal, assets, visibility);
     ctx.save();
     ctx.setTransform(-scaleX, scaleY, scaleX, scaleY, halfW, 0);
     ctx.drawImage(terrainCanvas, 0, 0);
@@ -739,54 +1049,144 @@ export class Minimap {
     // Collect remembered non-resources (~50 buildings) once while computing a
     // fast signature over remembered resources so the static resource canvas
     // stays cached across steady frames without re-stroking thousands of trees.
+    // On live/paused frames where zero tiles changed visibility (`dirtyTilesCount === 0`),
+    // fog privacy guarantees hidden memory entries are unchanged.
     const rememberedNonRes = this.rememberedNonRes;
-    rememberedNonRes.length = 0;
-    let memResCount = 0;
-    let memResHash = 0;
-    if (!reveal) {
-      const memory = visibility.memory;
-      for (const key in memory) {
-        const remembered = memory[key];
-        if (!remembered) continue;
-        const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
-        if (visibleTiles[index] === 1) continue;
-        if (remembered.kind === 'resource') {
-          memResCount++;
-          memResHash ^= Math.imul(remembered.id, 2654435761) ^ Math.imul(index + 1, 2246822519);
-        } else {
-          rememberedNonRes.push(remembered);
+    const reuseMemory = state.tick > 1
+      && dirtyTilesCount === 0
+      && this.lastMemState === state
+      && this.lastMemPlayer === player
+      && this.lastMemReveal === reveal
+      && this.lastMemRef === visibility.memory
+      && this.lastMemVisRef === visibleTiles;
+    let memResCount = this.lastMemResCount;
+    let memResHash = this.lastMemResHash;
+    if (!reuseMemory) {
+      rememberedNonRes.length = 0;
+      memResCount = 0;
+      memResHash = 0;
+      if (!reveal) {
+        const memVals = Object.values(visibility.memory);
+        for (let i = 0, len = memVals.length; i < len; i++) {
+          const remembered = memVals[i];
+          if (!remembered) continue;
+          const rx = remembered.x;
+          const ry = remembered.y;
+          const index = (ry >= 0 ? (ry | 0) : Math.floor(ry)) * width
+            + (rx >= 0 ? (rx | 0) : Math.floor(rx));
+          if (visibleTiles[index] === 1) continue;
+          if (remembered.kind === 'resource') {
+            memResCount++;
+            memResHash ^= hashMinimapResource(remembered.id, rx, ry, remembered.resource, remembered.node);
+          } else {
+            rememberedNonRes.push(remembered);
+          }
         }
       }
+      this.lastMemState = state;
+      this.lastMemPlayer = player;
+      this.lastMemReveal = reveal;
+      this.lastMemRef = visibility.memory;
+      this.lastMemVisRef = visibleTiles;
+      this.lastMemResCount = memResCount;
+      this.lastMemResHash = memResHash;
     }
 
     // Layer 1 (cached offscreen): static trees & resources (live visible +
-    // remembered). Invalidated only when fog, resource set/count/positions,
-    // assets, or display dimensions change; dynamic units/buildings draw on top.
+    // remembered). Invalidated only when the combined visible∪remembered
+    // resource dot set, assets, or display dimensions change; dynamic units
+    // and buildings draw on top.
     if (filter === 'all') {
       const liveResources = this.liveResources;
       const liveResourceTiles = this.liveResourceTiles;
-      let liveResCount = 0;
-      let liveResHash = 0;
-      if (reveal) {
-        for (let i = 0, len = liveResources.length; i < len; i++) {
-          const entity = liveResources[i];
-          if (entity.dead) continue;
-          liveResCount++;
-          liveResHash ^= Math.imul(entity.id, 2654435761) ^ Math.imul(liveResourceTiles[i] + 1, 2246822519);
-        }
-      } else {
-        for (let i = 0, len = liveResources.length; i < len; i++) {
-          const entity = liveResources[i];
-          if (entity.dead) continue;
-          const tile = liveResourceTiles[i];
-          if (entity.owner !== player && visibleTiles[tile] !== 1) continue;
-          liveResCount++;
-          liveResHash ^= Math.imul(entity.id, 2654435761) ^ Math.imul(tile + 1, 2246822519);
+      let liveResCount = this.lastLiveResCount;
+      let liveResHash = this.lastLiveResHash;
+
+      let canReuseLiveRes = state.tick > 1
+        && this.lastLiveResState === state
+        && this.lastLiveResEntitiesRef === state.entities
+        && this.lastLiveResEntitiesLen === state.entities.length
+        && this.lastLiveResPlayer === player
+        && this.lastLiveResReveal === reveal
+        && this.lastLiveResVisRef === visibleTiles;
+
+      if (canReuseLiveRes && state.tick !== this.lastLiveResTick) {
+        if (reveal || this.hasSpecialLiveResources || dirtyTilesCount < 0) {
+          canReuseLiveRes = false;
+        } else {
+          if (dirtyTilesCount > 0) {
+            const mark = this.resTileMark;
+            const dirtyTiles = this.dirtyTiles;
+            if (!mark || this.resTileMarkSize !== width * height) {
+              canReuseLiveRes = false;
+            } else {
+              for (let d = 0; d < dirtyTilesCount; d++) {
+                if (mark[dirtyTiles[d]] !== 0) {
+                  canReuseLiveRes = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (canReuseLiveRes) {
+            const visLive = this.visibleLiveRes;
+            for (let k = 0, vLen = visLive.length; k < vLen; k++) {
+              if (visLive[k].dead) {
+                canReuseLiveRes = false;
+                break;
+              }
+            }
+          }
         }
       }
 
+      if (!canReuseLiveRes) {
+        liveResCount = 0;
+        liveResHash = 0;
+        const visLive = this.visibleLiveRes;
+        visLive.length = 0;
+        if (reveal) {
+          for (let i = 0, len = liveResources.length; i < len; i++) {
+            const entity = liveResources[i];
+            if (entity.dead) continue;
+            liveResCount++;
+            liveResHash ^= hashMinimapResource(
+              entity.id, entity.position.x, entity.position.y, entity.resourceKind, entity.node,
+            );
+          }
+        } else {
+          for (let i = 0, len = liveResources.length; i < len; i++) {
+            const entity = liveResources[i];
+            if (entity.dead) continue;
+            const tile = liveResourceTiles[i];
+            if (entity.owner !== player && visibleTiles[tile] !== 1) continue;
+            visLive.push(entity);
+            liveResCount++;
+            liveResHash ^= hashMinimapResource(
+              entity.id, entity.position.x, entity.position.y, entity.resourceKind, entity.node,
+            );
+          }
+        }
+        this.lastLiveResState = state;
+        this.lastLiveResTick = state.tick;
+        this.lastLiveResEntitiesRef = state.entities;
+        this.lastLiveResEntitiesLen = state.entities.length;
+        this.lastLiveResPlayer = player;
+        this.lastLiveResReveal = reveal;
+        this.lastLiveResVisRef = visibleTiles;
+        this.lastLiveResCount = liveResCount;
+        this.lastLiveResHash = liveResHash;
+      } else {
+        this.lastLiveResTick = state.tick;
+      }
+
+      // Live visible and non-visible remembered resources draw identical dots;
+      // unifying their count and hash avoids repainting the entire offscreen
+      // forest layer when a scout walks past a tree (visible <-> remembered).
+      const totalResCount = liveResCount + memResCount;
+      const totalResHash = liveResHash ^ memResHash;
+
       const needsResourceRebuild = !this.resCacheValid
-        || fogChanged
         || this.resCacheWidth !== canvasW
         || this.resCacheHeight !== canvasH
         || this.resCacheBoardW !== width
@@ -796,13 +1196,11 @@ export class Minimap {
         || this.resCacheTerrainAssets !== assets?.terrain
         || this.resCacheNodesRules !== state.rules.nodes
         || this.resCacheElevationRef !== state.elevation
-        || this.resCacheLiveCount !== liveResCount
-        || this.resCacheLiveHash !== liveResHash
-        || this.resCacheMemCount !== memResCount
-        || this.resCacheMemHash !== memResHash;
+        || this.resCacheTotalCount !== totalResCount
+        || this.resCacheTotalHash !== totalResHash;
 
       if (needsResourceRebuild) {
-        const hasAnyRes = liveResCount > 0 || memResCount > 0;
+        const hasAnyRes = totalResCount > 0;
         if (!hasAnyRes) {
           if (this.resourceLayer && this.resourceLayerHasDots) {
             this.resourceLayer.context.clearRect(0, 0, this.resourceLayer.width, this.resourceLayer.height);
@@ -885,10 +1283,9 @@ export class Minimap {
             drawResDot(pos.x, pos.y, resolveResourceDotColor(entity.resourceKind, entity.node, pos.x, pos.y));
           }
           if (!reveal && memResCount > 0) {
-            const memory = visibility.memory;
-            for (const key in memory) {
-              if (!Object.hasOwn(memory, key)) continue;
-              const remembered = memory[key];
+            const memVals = Object.values(visibility.memory);
+            for (let i = 0, len = memVals.length; i < len; i++) {
+              const remembered = memVals[i];
               if (!remembered || remembered.kind !== 'resource') continue;
               const index = Math.floor(remembered.y) * width + Math.floor(remembered.x);
               if (visibleTiles[index] === 1) continue;
@@ -907,10 +1304,8 @@ export class Minimap {
         this.resCacheTerrainAssets = assets?.terrain;
         this.resCacheNodesRules = state.rules.nodes;
         this.resCacheElevationRef = state.elevation;
-        this.resCacheLiveCount = liveResCount;
-        this.resCacheLiveHash = liveResHash;
-        this.resCacheMemCount = memResCount;
-        this.resCacheMemHash = memResHash;
+        this.resCacheTotalCount = totalResCount;
+        this.resCacheTotalHash = totalResHash;
       }
 
       if (this.resourceLayerHasDots && this.resourceLayer) {

@@ -4,6 +4,7 @@
  */
 import { isAnimal } from '../sim/data';
 import type { DeepReadonly, Entity, PlayerId, ReadonlyGameState, ResourceKind } from '../sim/types';
+import { getSpatialEntities, type SpatialEntityIndex } from '../sim/visibility';
 
 export interface EcoWorkerCounts {
   workers: Record<ResourceKind, number>;
@@ -17,11 +18,89 @@ export interface SelectionMemberModifiers {
   shiftKey?: boolean;
 }
 
-function activeGatherResource(state: ReadonlyGameState, entity: DeepReadonly<Entity>): ResourceKind | undefined {
+interface ResIdLookupCache {
+  sorted: boolean;
+  firstId: number;
+  byId?: Map<number, DeepReadonly<Entity>>;
+}
+
+const spatialResIdCache = new WeakMap<SpatialEntityIndex, ResIdLookupCache>();
+
+function findSpatialResourceById(
+  spatial: SpatialEntityIndex,
+  targetId: number,
+  requireAlive: boolean,
+): DeepReadonly<Entity> | undefined {
+  const resCount = spatial.resCount;
+  if (resCount === 0) return undefined;
+  const resRefs = spatial.resRefs;
+  let cache = spatialResIdCache.get(spatial);
+  if (cache === undefined) {
+    let sorted = true;
+    let prevId = resRefs[0].id;
+    for (let i = 1; i < resCount; i++) {
+      const id = resRefs[i].id;
+      if (id <= prevId) {
+        sorted = false;
+        break;
+      }
+      prevId = id;
+    }
+    if (sorted) {
+      cache = { sorted: true, firstId: resRefs[0].id };
+    } else {
+      const byId = new Map<number, DeepReadonly<Entity>>();
+      for (let i = 0; i < resCount; i++) {
+        const e = resRefs[i];
+        if (!byId.has(e.id)) byId.set(e.id, e);
+      }
+      cache = { sorted: false, firstId: resRefs[0].id, byId };
+    }
+    spatialResIdCache.set(spatial, cache);
+  }
+
+  if (cache.sorted) {
+    // O(1) direct-offset probe when resource IDs are dense/contiguous.
+    const guess = targetId - cache.firstId;
+    if (guess >= 0 && guess < resCount) {
+      const direct = resRefs[guess];
+      if (direct.id === targetId) return requireAlive && direct.dead ? undefined : direct;
+    }
+    // O(log N) binary search across strictly ascending Gaia resource IDs.
+    let lo = 0;
+    let hi = resCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cand = resRefs[mid];
+      const id = cand.id;
+      if (id === targetId) return requireAlive && cand.dead ? undefined : cand;
+      if (id < targetId) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return undefined;
+  }
+
+  const found = cache.byId!.get(targetId);
+  if (!found) return undefined;
+  if (!requireAlive || !found.dead) return found;
+  for (let i = 0; i < resCount; i++) {
+    const e = resRefs[i];
+    if (e.id === targetId && !e.dead) return e;
+  }
+  return undefined;
+}
+
+function activeGatherResource(
+  state: ReadonlyGameState,
+  entity: DeepReadonly<Entity>,
+  spatial: SpatialEntityIndex,
+  nonResById: Map<number, DeepReadonly<Entity>> | undefined,
+  nonResLiveById: Map<number, DeepReadonly<Entity>> | undefined,
+): ResourceKind | undefined {
   const { order } = entity;
   if (order.kind === 'gather') {
     const targetId = order.targetId;
-    const target = state.entities.find(e => e.id === targetId);
+    const target = nonResById?.get(targetId) ?? findSpatialResourceById(spatial, targetId, false);
     if (target?.resourceKind) return target.resourceKind;
     if (target && isAnimal(target.kind, state.rules)) return 'food';
     return entity.carrying?.kind ?? entity.lastResource;
@@ -29,7 +108,7 @@ function activeGatherResource(state: ReadonlyGameState, entity: DeepReadonly<Ent
   // Hunters shooting deer/boar/sheep use an attack order before harvesting the carcass.
   if (order.kind === 'attack' && order.targetId !== undefined) {
     const targetId = order.targetId;
-    const target = state.entities.find(e => e.id === targetId && !e.dead);
+    const target = nonResLiveById?.get(targetId) ?? findSpatialResourceById(spatial, targetId, true);
     if (target && (target.resourceKind === 'food' || isAnimal(target.kind, state.rules))) {
       return 'food';
     }
@@ -53,27 +132,73 @@ export function countResourceWorkers(state: ReadonlyGameState, player: PlayerId)
   let villagers = 0;
   let idle = 0;
 
+  const spatial = getSpatialEntities(state);
+  const nonRes = spatial.nonResRefs;
+
   const countGarrisoned = (entities: readonly DeepReadonly<Entity>[]) => {
-    for (const host of entities) {
+    for (let i = 0, len = entities.length; i < len; i++) {
+      const host = entities[i];
       if (host.dead || !host.garrison?.length) continue;
-      for (const member of host.garrison) {
+      const garrison = host.garrison;
+      for (let j = 0, gLen = garrison.length; j < gLen; j++) {
+        const member = garrison[j];
         if (!member.dead && member.owner === player && member.kind === 'villager') {
           villagers += 1;
         }
       }
-      countGarrisoned(host.garrison);
+      countGarrisoned(garrison);
     }
   };
-  countGarrisoned(state.entities);
 
-  for (const entity of state.entities) {
-    if (entity.owner !== player || entity.dead || entity.kind !== 'villager') continue;
+  let pendingLookup: DeepReadonly<Entity>[] | undefined;
+
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
+    if (entity.dead) continue;
+    if (entity.garrison?.length) {
+      const garrison = entity.garrison;
+      for (let j = 0, gLen = garrison.length; j < gLen; j++) {
+        const member = garrison[j];
+        if (!member.dead && member.owner === player && member.kind === 'villager') {
+          villagers += 1;
+        }
+      }
+      countGarrisoned(garrison);
+    }
+    if (entity.owner !== player || entity.kind !== 'villager') continue;
     villagers += 1;
-    const resource = activeGatherResource(state, entity);
-    if (resource) {
-      workers[resource] += 1;
-    } else if (entity.order.kind === 'idle') {
+    const order = entity.order;
+    if (order.kind === 'gather' || (order.kind === 'attack' && order.targetId !== undefined)) {
+      (pendingLookup ??= []).push(entity);
+    } else if (entity.activity === 'carrying' && entity.carrying?.kind) {
+      workers[entity.carrying.kind] += 1;
+    } else if (order.kind === 'idle') {
       idle += 1;
+    }
+  }
+
+  if (pendingLookup !== undefined) {
+    let nonResById: Map<number, DeepReadonly<Entity>> | undefined;
+    let nonResLiveById: Map<number, DeepReadonly<Entity>> | undefined;
+    const rules = state.rules;
+    for (let i = 0, len = nonRes.length; i < len; i++) {
+      const e = nonRes[i];
+      if (e.resourceKind === undefined && !isAnimal(e.kind, rules)) continue;
+      if (nonResById === undefined) nonResById = new Map();
+      if (!nonResById.has(e.id)) nonResById.set(e.id, e);
+      if (!e.dead) {
+        if (nonResLiveById === undefined) nonResLiveById = new Map();
+        if (!nonResLiveById.has(e.id)) nonResLiveById.set(e.id, e);
+      }
+    }
+    for (let i = 0, len = pendingLookup.length; i < len; i++) {
+      const entity = pendingLookup[i];
+      const resource = activeGatherResource(state, entity, spatial, nonResById, nonResLiveById);
+      if (resource) {
+        workers[resource] += 1;
+      } else if (entity.order.kind === 'idle') {
+        idle += 1;
+      }
     }
   }
 

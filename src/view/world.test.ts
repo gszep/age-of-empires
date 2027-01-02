@@ -888,6 +888,105 @@ describe('meshes that lie on the ground', () => {
     }
   });
 
+  it('coalesces high-frequency live-tick GPU fog uploads while staying immediate on force, same-tick, pause, and trailing flush', () => {
+    const state = createGame(11);
+    state.width = 16;
+    state.height = 16;
+    const size = 256;
+    state.terrain = new Array(size).fill(0);
+    state.elevation = new Array(size).fill(0);
+    const vis = visibilityFor(state, 1);
+    vis.visible = new Array(size).fill(0);
+    vis.explored = new Array(size).fill(0);
+
+    let clock = 0;
+    let scheduledCb: (() => void) | undefined;
+    let canceled = 0;
+    const fog = createFog(state, 1, {
+      minUploadIntervalMs: 100,
+      now: () => clock,
+      schedule: cb => {
+        scheduledCb = cb;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      cancelSchedule: () => {
+        canceled++;
+        scheduledCb = undefined;
+      },
+    });
+    try {
+      const flags = fog.texture.image.data as Uint8Array;
+      const v0 = fog.texture.version;
+
+      // Live 60Hz ticks (16ms apart): ticks 1..5 within 100ms coalesce without uploading.
+      for (let t = 1; t <= 5; t++) {
+        clock = t * 16;
+        state.tick = t;
+        vis.explored[t] = 1;
+        vis.visible[t] = 1;
+        fog.update(state);
+      }
+      expect(fog.texture.version).toBe(v0);
+      expect(scheduledCb).toBeDefined();
+
+      // Tick 6 crosses 100ms -> cancels trailing timer, packs all accumulated tiles, and uploads once.
+      clock = 100;
+      state.tick = 6;
+      vis.explored[6] = 1;
+      vis.visible[6] = 1;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 1);
+      expect(canceled).toBe(1);
+      expect(flags[6 * 2]).toBe(255);
+      expect(flags[1 * 2]).toBe(255);
+
+      // Tick 7 at +16ms coalesces; pausing mid-window lets the trailing timer flush fresh fog.
+      clock = 116;
+      state.tick = 7;
+      vis.explored[7] = 1;
+      vis.visible[7] = 1;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 1);
+      expect(scheduledCb).toBeDefined();
+
+      clock = 200;
+      scheduledCb!();
+      expect(fog.texture.version).toBe(v0 + 2);
+      expect(flags[7 * 2]).toBe(255);
+
+      // Explicit force updates immediately even 1ms after an upload.
+      clock = 201;
+      state.tick = 8;
+      vis.explored[8] = 1;
+      vis.visible[8] = 1;
+      fog.update(state, true);
+      expect(fog.texture.version).toBe(v0 + 3);
+      expect(flags[8 * 2]).toBe(255);
+
+      // Same-tick mutation (e.g. unit test / paused inspection) updates immediately too.
+      clock = 202;
+      vis.visible[8] = 0;
+      fog.update(state);
+      expect(fog.texture.version).toBe(v0 + 4);
+      expect(flags[8 * 2]).toBe(0);
+
+      // Scheduling a trailing flush then disposing cancels the timer cleanly.
+      clock = 210;
+      state.tick = 9;
+      vis.explored[9] = 1;
+      fog.update(state);
+      expect(scheduledCb).toBeDefined();
+      const canceledBeforeDispose = canceled;
+      fog.dispose();
+      expect(canceled).toBe(canceledBeforeDispose + 1);
+      expect(scheduledCb).toBeUndefined();
+    } finally {
+      fog.mesh.geometry.dispose();
+      (fog.mesh.material as THREE.Material).dispose();
+      fog.dispose();
+    }
+  });
+
   it('smoothly fades diagonal shore water corners to 0 while keeping open-water interior opaque (#431)', () => {
     expect(shoreWaterAlpha(0)).toBe(0);
     expect(shoreWaterAlpha(SHORE_EDGE_INNER)).toBe(0);

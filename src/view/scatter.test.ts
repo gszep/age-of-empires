@@ -275,4 +275,87 @@ describe('the aesthetic scatter', () => {
     expect(shadowBatch.mapNode.value).toBe(bc4Shadow);
     expect(shadowBatch.redChannelUniform?.value).toBe(1);
   });
+
+  it('coalesces high-rate live-tick scatter rescans while staying immediate on force, pending textures, fallow changes, and trailing flush', () => {
+    const state = createGame(3);
+    state.terrain.fill(0);
+    state.entities = [];
+    const slot = ground(1000); slot.scatter![0].centered = true;
+    const textures = new Map<string, THREE.Texture>([
+      ['grass.png', new THREE.Texture()],
+      ['grass-shadow.png', new THREE.Texture()],
+    ]);
+    const assets: ContentAssets = {
+      entities: { grass: { category: 'decoration', animations: {}, atlases: {
+        idle: { image: 'grass.png', size: [16, 16], framesInFile: 1, frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] },
+        'idle-shadow': { image: 'grass-shadow.png', size: [16, 16], framesInFile: 1, frames: [{ x: 0, y: 0, w: 8, h: 8, cx: 4, cy: 4 }] },
+      } } },
+      terrain: { ground: slot },
+      ages: [],
+      skins: new Map(),
+      textures,
+      playerRamps: new Map(),
+    };
+    const scatter = createScatter(state, assets);
+    const bodyBatch = (scatter.children.find(c => !c.userData.shadow)!.userData.scatterBatch as ScatterBatchData);
+    const vis = visibilityFor(state, 1);
+    vis.explored.fill(0);
+    vis.visible.fill(0);
+
+    let clock = 0;
+    let trailingCb: (() => void) | undefined;
+    const opts = () => ({
+      minSyncIntervalMs: 100,
+      now: () => clock,
+      schedule: (cb: () => void) => {
+        trailingCb = cb;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      cancelSchedule: () => { trailingCb = undefined; },
+    });
+
+    // Initial sync: immediate.
+    vis.explored[0] = 1; vis.visible[0] = 1;
+    fillScatter(scatter, assets, state, 1, false, undefined, undefined, opts());
+    const v0 = bodyBatch.shadeAttr.version;
+    expect(findInstance(scatter, 0, false)!.shade).toBe(1);
+
+    // Live ticks 1..5 within 100ms coalesce (no aShade GPU buffer upload).
+    for (let t = 1; t <= 5; t++) {
+      clock = t * 16;
+      state.tick = t;
+      vis.explored[t] = 1; vis.visible[t] = 1;
+      fillScatter(scatter, assets, state, 1, false, undefined, undefined, opts());
+    }
+    expect(bodyBatch.shadeAttr.version).toBe(v0);
+    expect(trailingCb).toBeDefined();
+
+    // Crossing 100ms flushes all accumulated explored tiles in one upload.
+    clock = 100;
+    state.tick = 6;
+    vis.explored[6] = 1; vis.visible[6] = 1;
+    fillScatter(scatter, assets, state, 1, false, undefined, undefined, opts());
+    expect(bodyBatch.shadeAttr.version).toBe(v0 + 1);
+    expect(findInstance(scatter, 6, false)!.shade).toBe(1);
+
+    // Pausing mid-window lets the trailing timer flush tile 7 cleanly.
+    clock = 116;
+    state.tick = 7;
+    vis.explored[7] = 1; vis.visible[7] = 1;
+    fillScatter(scatter, assets, state, 1, false, undefined, undefined, opts());
+    expect(bodyBatch.shadeAttr.version).toBe(v0 + 1);
+    expect(trailingCb).toBeDefined();
+    clock = 200;
+    trailingCb!();
+    expect(bodyBatch.shadeAttr.version).toBe(v0 + 2);
+    expect(findInstance(scatter, 7, false)!.shade).toBe(1);
+
+    // Explicit force updates immediately even 1ms later.
+    clock = 201;
+    state.tick = 8;
+    vis.explored[8] = 1; vis.visible[8] = 1;
+    fillScatter(scatter, assets, state, 1, false, undefined, undefined, { ...opts(), force: true });
+    expect(bodyBatch.shadeAttr.version).toBe(v0 + 3);
+    expect(findInstance(scatter, 8, false)!.shade).toBe(1);
+  });
 });

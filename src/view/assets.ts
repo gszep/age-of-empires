@@ -634,7 +634,16 @@ export async function loadContentAssets(renderer?: BcRenderer, search = globalTh
   }
   for (const particle of Object.values(manifest.particles ?? {})) indexAtlas(particle.atlas);
   const spriteResidency = new SpriteResidency(textures, undefined, spriteCachePolicy(renderer));
-  const uploadPacer = new TextureUploadPacer();
+  // Bound per-frame GPU texture upload bursts (e.g. late-game lazy sprite page
+  // loads such as 8-32 MiB BC1/BC4 or death-playercolor PNG sheets) so WebGPU
+  // `writeTexture` / WebGL2 `texSubImage2D` never trigger multi-page pipeline
+  // stalls during live ticks while still keeping startup loads responsive.
+  const uploadPacer = new TextureUploadPacer({
+    maxMsPerFrame: 2,
+    maxBytesPerFrame: 4 * 1024 * 1024,
+    maxTasksPerFrame: 2,
+    oversizeCooldownFrames: 1,
+  });
   const canPreuploadPng = hasGpuUploadBackend(renderer);
   const loader = new THREE.TextureLoader();
   const jobs: Promise<void>[] = [];
@@ -881,6 +890,12 @@ export interface UploadPacerOptions {
   maxMsPerFrame?: number;
   /** Stop starting more GPU uploads in a frame once this byte volume is queued. */
   maxBytesPerFrame?: number;
+  /** Maximum number of texture upload tasks started in a single animation frame. */
+  maxTasksPerFrame?: number;
+  /** Extra animation frames to wait after an oversized (`> maxBytesPerFrame`)
+   * single-page upload before starting the next queued upload so the GPU queue
+   * drains without back-to-back multi-frame stalls. */
+  oversizeCooldownFrames?: number;
   now?: () => number;
   schedule?: (cb: () => void) => void;
 }
@@ -912,18 +927,23 @@ function defaultFrameScheduler(cb: () => void): void {
 
 /** Per-frame GPU texture upload pacer. Guarantees at least one upload per frame
  * so huge atlases never starve, then defers remaining work to the next frame
- * once either the CPU-time (4 ms) or byte-volume (16 MiB) budget is reached. */
+ * once the CPU-time, byte-volume, or per-frame page-count budget is reached. */
 export class TextureUploadPacer {
   private queue: UploadTask[] = [];
   private scheduled = false;
+  private cooldownFramesRemaining = 0;
   private maxMsPerFrame: number;
   private maxBytesPerFrame: number;
+  private maxTasksPerFrame: number;
+  private oversizeCooldownFrames: number;
   private now: () => number;
   private schedule: (cb: () => void) => void;
 
   constructor(options: UploadPacerOptions = {}) {
     this.maxMsPerFrame = options.maxMsPerFrame ?? 4;
     this.maxBytesPerFrame = options.maxBytesPerFrame ?? 16 * 1024 * 1024;
+    this.maxTasksPerFrame = options.maxTasksPerFrame ?? Infinity;
+    this.oversizeCooldownFrames = Math.max(0, options.oversizeCooldownFrames ?? 0);
     this.now = options.now ?? (() => performance.now());
     this.schedule = options.schedule ?? defaultFrameScheduler;
   }
@@ -940,11 +960,22 @@ export class TextureUploadPacer {
 
   private drain(): void {
     this.scheduled = false;
+    if (this.cooldownFramesRemaining > 0 && this.queue.length > 0) {
+      this.cooldownFramesRemaining--;
+      this.scheduled = true;
+      this.schedule(() => this.drain());
+      return;
+    }
     const start = this.now();
     let uploadedBytes = 0;
     let count = 0;
     while (this.queue.length > 0) {
-      if (count > 0 && (this.now() - start >= this.maxMsPerFrame || uploadedBytes >= this.maxBytesPerFrame)) {
+      if (count > 0 && (
+        count >= this.maxTasksPerFrame
+        || this.now() - start >= this.maxMsPerFrame
+        || uploadedBytes >= this.maxBytesPerFrame
+        || uploadedBytes + this.queue[0].bytes > this.maxBytesPerFrame
+      )) {
         break;
       }
       const task = this.queue.shift()!;
@@ -960,6 +991,9 @@ export class TextureUploadPacer {
       } catch (error) {
         task.reject(error);
       }
+    }
+    if (this.oversizeCooldownFrames > 0 && uploadedBytes > this.maxBytesPerFrame) {
+      this.cooldownFramesRemaining = this.oversizeCooldownFrames;
     }
     if (this.queue.length > 0 && !this.scheduled) {
       this.scheduled = true;

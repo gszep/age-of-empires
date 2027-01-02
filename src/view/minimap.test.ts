@@ -483,4 +483,75 @@ describe('minimap offscreen terrain & static-resource caching (#438)', () => {
     expect(c.displayFillRects).toBe(150);
     expect(c.displayDrawImageCalls).toBe(2);
   });
+
+  it('uses tight dirty rects on incremental putImageData and skips resource-layer rebuilds on non-resource fog or visible<->remembered tree transitions', () => {
+    const putRects: { w: number; h: number }[] = [];
+    let offscreenFillRects = 0;
+    const makeCtx = (isDisplay: boolean) => ({
+      fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1,
+      clearRect() {}, save() {}, restore() {}, setTransform() {}, drawImage() {},
+      beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, stroke() {}, arc() {},
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData(img: ImageData, _dx: number, _dy: number, _dirtyX?: number, _dirtyY?: number, dirtyW?: number, dirtyH?: number) {
+        putRects.push({ w: dirtyW ?? img.width, h: dirtyH ?? img.height });
+      },
+      fillRect() { if (!isDisplay) offscreenFillRects++; },
+    });
+    vi.stubGlobal('document', { createElement: () => ({ width: 0, height: 0, getContext: () => makeCtx(false) }) });
+    const canvas = { width: 240, height: 130, getContext: () => makeCtx(true) } as unknown as HTMLCanvasElement;
+
+    const state = createGame(439);
+    state.width = 64;
+    state.height = 64;
+    state.terrain = new Array(64 * 64).fill(0);
+    state.elevation = new Array(64 * 64).fill(0);
+    const vis = visibilityFor(state, 1);
+    vis.explored = new Array(64 * 64).fill(0);
+    vis.visible = new Array(64 * 64).fill(0);
+    vis.memory = {};
+
+    const tree: Entity = {
+      id: 100, kind: 'resource', owner: 0, resourceKind: 'wood', node: 'tree', amount: 100,
+      position: { x: 10.5, y: 10.5 }, hp: 1, maxHp: 1, radius: 0.4, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities = [tree];
+    vis.explored[10 * 64 + 10] = 1;
+    vis.visible[10 * 64 + 10] = 1;
+    state.tick = 10;
+
+    const map = new Minimap(canvas, 1);
+    map.draw(state, { x: 32, y: 32 }, { w: 20, h: 15 });
+    expect(putRects).toEqual([{ w: 64, h: 64 }]);
+    expect(offscreenFillRects).toBe(1);
+
+    // 1) Open grass tile enters sight at next tick: tight 1x1 dirty rect, ZERO resource layer rebuild!
+    putRects.length = 0;
+    offscreenFillRects = 0;
+    state.tick = 16;
+    vis.explored[40 * 64 + 42] = 1;
+    vis.visible[40 * 64 + 42] = 1;
+    map.draw(state, { x: 32, y: 32 }, { w: 20, h: 15 });
+    expect(putRects).toEqual([{ w: 1, h: 1 }]);
+    expect(offscreenFillRects).toBe(0);
+
+    // 2) Tree transitions from visible -> remembered (same dot): tight 1x1 terrain rect, ZERO resource rebuild!
+    putRects.length = 0;
+    offscreenFillRects = 0;
+    state.tick = 22;
+    vis.visible[10 * 64 + 10] = 0;
+    vis.memory[tree.id] = {
+      id: tree.id, kind: 'resource', owner: 0, x: tree.position.x, y: tree.position.y,
+      hp: 1, maxHp: 1, resource: 'wood', node: 'tree', amount: 100, lastSeenAt: 16,
+    };
+    map.draw(state, { x: 32, y: 32 }, { w: 20, h: 15 });
+    expect(putRects).toEqual([{ w: 1, h: 1 }]);
+    expect(offscreenFillRects).toBe(0);
+
+    // 3) Paused same-tick redraw: zero putImageData and zero resource rebuilds!
+    putRects.length = 0;
+    offscreenFillRects = 0;
+    map.draw(state, { x: 34, y: 32 }, { w: 20, h: 15 });
+    expect(putRects).toEqual([]);
+    expect(offscreenFillRects).toBe(0);
+  });
 });
