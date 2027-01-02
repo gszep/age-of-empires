@@ -1109,7 +1109,8 @@ export function resolveUnitOrder(state: GameState, entity: Entity, target: Point
     return { kind: 'drop', targetId: targetEntity.id, ...(resume !== undefined ? { resumeId: resume } : {}) };
   } else if (targetEntity && canGarrison(state, entity, targetEntity)) {
     return { kind: 'garrison', targetId: targetEntity.id };
-  } else if (targetEntity && hostileTarget(state, entity.owner, targetEntity.owner) && armed) {
+  } else if (targetEntity && hostileTarget(state, entity.owner, targetEntity.owner) && armed
+    && !(ecoPlaytestV20(state) && isLivingHerdable(state, targetEntity))) {
     return { kind: 'attack', targetId: targetEntity.id };
   }
   return { kind: 'move', target: { ...target } };
@@ -1195,7 +1196,8 @@ export function planContextCommand(
     targetId: targetEntity && targetEntity.id !== units[0].id ? targetEntity.id : undefined,
     ...(queue ? { queue: true } : {}),
     ...(boardRam ? { boardRam: true } : {}) };
-  const hostile = targetEntity !== undefined && hostileTarget(state, player, targetEntity.owner);
+  const hostile = targetEntity !== undefined && hostileTarget(state, player, targetEntity.owner)
+    && !(ecoPlaytestV20(state) && isLivingHerdable(state, targetEntity));
   const towers = own.filter(e => canShoot(state, e)
     && (hostile || trainableUnitsAt(state, player, e.kind as BuildingKind).length === 0));
   if (towers.length) return { kind: 'order', player, entityIds: towers.map(e => e.id), target,
@@ -1480,11 +1482,13 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
       // or gathering may name another friendly army. Reject the whole group
       // before cancelling windups or appending to any queue.
       if (targetEntity.owner !== command.player && sameSide(state, command.player, targetEntity.owner)) {
+        const alliedHerdable = ecoPlaytestV20(state) && isLivingHerdable(state, targetEntity);
         for (const actor of ownedSelected) {
           if (canShoot(state, actor)) return rejected('cannot attack an ally');
           if (!isUnit(actor.kind)) continue;
           const order = resolveUnitOrder(state, actor, command.target, targetEntity);
-          if (order.kind !== 'heal' && order.kind !== 'repair' && order.kind !== 'trade' && order.kind !== 'gather') {
+          if (order.kind !== 'heal' && order.kind !== 'repair' && order.kind !== 'trade' && order.kind !== 'gather'
+            && !(alliedHerdable && order.kind === 'move')) {
             return rejected('cannot attack an ally');
           }
         }
@@ -1565,6 +1569,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
         // in a queue it will never execute swallowed the order instead.
         entity.orderQueue = undefined;
         entity.order = targetEntity && hostileTarget(state, entity.owner, targetEntity.owner)
+          && !(ecoPlaytestV20(state) && isLivingHerdable(state, targetEntity))
           ? { kind: 'attack', targetId: targetEntity.id }
           : { kind: 'idle' };
       } else if (command.queue && entity.order.kind !== 'idle' && entity.order.kind !== 'auto-scout') {
@@ -1578,6 +1583,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
         // anything to it: pointing at the ground releases it back to
         // picking its own targets.
         entity.order = targetEntity && hostileTarget(state, entity.owner, targetEntity.owner)
+          && !(ecoPlaytestV20(state) && isLivingHerdable(state, targetEntity))
           ? { kind: 'attack', targetId: targetEntity.id }
           : { kind: 'idle' };
       } else {
@@ -2508,6 +2514,27 @@ function isHerdableKind(state: GameState, owner: Entity['owner'], kind: Entity['
     }
   }
   return false;
+}
+
+/** Whether `entity` is a living herdable animal (never a slaughtered carcass,
+ * huntable, regular unit, or building). Shared by sim targeting and UI cues. */
+export function isLivingHerdable(
+  state: ReadonlyGameState,
+  entity: Pick<Entity, 'dead' | 'owner' | 'kind'>,
+): boolean {
+  return !entity.dead && isHerdableKind(state as GameState, entity.owner, entity.kind);
+}
+
+function animalRulesFor(state: GameState, owner: Entity['owner'], kind: Entity['kind']) {
+  const own = rulesForPlayer(state, owner).units[kind as AnimalKind];
+  if (own) return own;
+  if (state.rules.civilizations) {
+    for (const civ of Object.values(state.rules.civilizations)) {
+      const unit = civ.units[kind as AnimalKind];
+      if (unit) return unit;
+    }
+  }
+  return undefined;
 }
 
 function nextToWork(
@@ -4986,7 +5013,8 @@ function findNearestAutomaticTarget(state: GameState, entity: Entity): Entity | 
   const candidates = nonResourcesOf(state);
   for (let i = 0, len = candidates.length; i < len; i++) {
     const candidate = candidates[i];
-    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
+    if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)
+      || (ecoPlaytestV20(state) && isLivingHerdable(state, candidate))) continue;
     if (rules.unpacked && (candidate.hp <= 0 || !isBuilding(candidate.kind)
       || !isEntityVisible(state, entity.owner as PlayerId, candidate)
       || !inRange(entity, candidate, .35 + rules.unpacked.range)
@@ -5126,7 +5154,8 @@ function updateTower(state: GameState, entity: Entity): void {
     const ex = entity.position.x, ey = entity.position.y;
     for (let i = 0, len = candidates.length; i < len; i++) {
       const candidate = candidates[i];
-      if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)) continue;
+      if (candidate.dead || !hostileTarget(state, entity.owner, candidate.owner)
+        || (ecoPlaytestV20(state) && isLivingHerdable(state, candidate))) continue;
       // Buildings are valid targets too, but a unit in range is the live threat,
       // so units outrank them however close the building is.
       if (target && isUnit(target.kind) && !isUnit(candidate.kind)) continue;
@@ -5889,38 +5918,81 @@ const ANIMAL_INTERVAL = 5; // ticks; huntable AI and legacy claim cadence
 function updateAnimals(state: GameState, candidates: readonly Entity[] = state.entities): void {
   const animalTick = state.tick % ANIMAL_INTERVAL === 0;
   if (!state.herdClaimVersion && !animalTick) return;
+  const v20 = ecoPlaytestV20(state);
   const animals: Entity[] = [];
   const units: Entity[] = [];
+  const guards: Entity[] = [];
   for (let i = 0, len = candidates.length; i < len; i++) {
     const entity = candidates[i];
-    if (entity.dead || entity.kind === 'resource' || !isUnit(entity.kind)) continue;
-    if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner))) animals.push(entity);
-    else if (entity.owner !== 0 && !armySeat(state, entity.owner)?.defeated) units.push(entity);
+    if (entity.dead || entity.kind === 'resource') continue;
+    if (isUnit(entity.kind)) {
+      if (isAnimal(entity.kind, rulesForPlayer(state, entity.owner)) || (v20 && isHerdableKind(state, entity.owner, entity.kind))) {
+        animals.push(entity);
+      } else if (entity.owner !== 0 && !armySeat(state, entity.owner)?.defeated) {
+        units.push(entity);
+        if (v20) guards.push(entity);
+      }
+    } else if (v20 && entity.owner !== 0 && isBuilding(entity.kind)
+      && entity.buildProgress === undefined && entity.kind !== 'farm'
+      && entity.kind !== 'fish-trap' && !isWallLineKind(entity.kind)
+      && !armySeat(state, entity.owner)?.defeated) {
+      guards.push(entity);
+    }
   }
-  if (!animals.length || !units.length) return;
+  if (!animals.length || (!units.length && !guards.length)) return;
   for (const animal of animals) {
     if (animal.order.kind === 'attack') continue;
-    const rules = rulesForPlayer(state, animal.owner).units[animal.kind as AnimalKind];
+    const rules = animalRulesFor(state, animal.owner, animal.kind);
+    if (!rules) continue;
     const newGaiaClaim = !!state.herdClaimVersion && animal.owner === 0 && rules.herdRange !== undefined;
     if (!newGaiaClaim && !animalTick) continue;
     // Keep herdRange untouched for old recordings (fallback 2.5, imported LOS).
     // New geometry is inferred: Gaia sheep DAT LOS3 + collision_size_x0.3.
     const claimRange = rules.herdRange === undefined ? undefined
       : newGaiaClaim ? rules.lineOfSight + animal.radius : rules.herdRange;
-    let nearest: Entity | undefined;
-    let nearestDistance = Infinity;
-    let claimant: PlayerId | 0 = 0;
-    let contested = false;
-    for (const other of units) {
-      const d = distance(other.position, animal.position);
-      if (d < nearestDistance) { nearest = other; nearestDistance = d; }
-      if (claimRange !== undefined && d <= claimRange) {
-        if (claimant && !sameSide(state, other.owner, claimant)) contested = true;
-        claimant = (newGaiaClaim && claimant
-          ? Math.min(claimant, other.owner) : other.owner) as PlayerId;
-      }
-    }
     if (rules.herdRange !== undefined) {
+      if (v20) {
+        // Authentic AoE2 unguarded herdable capture (#447): any living herdable
+        // (Gaia, enemy, OR allied) flips to the sole other player with a living
+        // non-animal unit or completed non-farm/non-wall building in range when
+        // the current owner has none nearby. Defended or multi-player-contested
+        // owned herds keep their owner and orders; Gaia simultaneous ties retain
+        // #330's deterministic lowest-slot ruling.
+        let ownerPresent = false;
+        let otherClaimant: PlayerId | 0 = 0;
+        let otherContested = false;
+        for (let i = 0, len = guards.length; i < len; i++) {
+          const other = guards[i];
+          const reach = isBuilding(other.kind)
+            ? claimRange! + Math.max(0, other.radius - 1)
+            : claimRange!;
+          if (distance(other.position, animal.position) > reach) continue;
+          if (animal.owner !== 0 && other.owner === animal.owner) {
+            ownerPresent = true;
+            break;
+          }
+          if (otherClaimant && otherClaimant !== other.owner) otherContested = true;
+          otherClaimant = (newGaiaClaim && otherClaimant
+            ? Math.min(otherClaimant, other.owner) : other.owner) as PlayerId;
+        }
+        if (!ownerPresent && otherClaimant && (!otherContested || newGaiaClaim)) {
+          seatValue(state.players, otherClaimant);
+          animal.owner = otherClaimant;
+          becomeIdle(animal);
+          if (animal.orderQueue) animal.orderQueue = undefined;
+        }
+        continue;
+      }
+      let claimant: PlayerId | 0 = 0;
+      let contested = false;
+      for (let i = 0, len = units.length; i < len; i++) {
+        const other = units[i];
+        if (distance(other.position, animal.position) <= claimRange!) {
+          if (claimant && !sameSide(state, other.owner, claimant)) contested = true;
+          claimant = (newGaiaClaim && claimant
+            ? Math.min(claimant, other.owner) : other.owner) as PlayerId;
+        }
+      }
       // Resolve contested Gaia claims, but do not steal a defended herd or
       // cancel its owner's move order every tick. Ownership remembers the
       // earlier claimant; the minimum slot above only breaks an unclaimed tie.
@@ -5931,6 +6003,13 @@ function updateAnimals(state: GameState, candidates: readonly Entity[] = state.e
         becomeIdle(animal);
       }
       continue;
+    }
+    let nearest: Entity | undefined;
+    let nearestDistance = Infinity;
+    for (let i = 0, len = units.length; i < len; i++) {
+      const other = units[i];
+      const d = distance(other.position, animal.position);
+      if (d < nearestDistance) { nearest = other; nearestDistance = d; }
     }
     // A startled deer hops a short way and then grazes again for a quarter of
     // a minute. Running for as long as anything stands near it — which is what

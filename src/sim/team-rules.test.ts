@@ -207,10 +207,13 @@ it('keeps a hostile out of a gate’s doorway while an ally crosses straight thr
   expect(contested.blocked(1, true)).toBe(true);
 });
 
-it('does not steal friendly herds or abandoned farms; trade still needs a different owner', () => {
+it('allows collecting unguarded allied herds while guarding defended ones and refusing allied farm seizure; trade still needs a different owner', () => {
   const s = game();
-  const sheep = spawn(s, 2, 'sheep', 60);
+  const unguardedSheep = spawn(s, 2, 'sheep', 60);
+  const guardedSheep = spawn(s, 2, 'sheep', 40);
+  spawn(s, 2, 'villager', 41);
   const worker = spawn(s, 1, 'villager', 61);
+  spawn(s, 1, 'scout-cavalry', 39);
   const farm = addStartingEntity(s, 'farm', 2, { x: 64, y: 60 }, s.rules.buildings.farm);
   farm.amount = 50;
   expect(applyCommand(s, order(worker, farm)).ok).toBe(false);
@@ -219,7 +222,8 @@ it('does not steal friendly herds or abandoned farms; trade still needs a differ
   expect(applyCommand(s, order(cart, market)).ok).toBe(true);
   expect(cart.order.kind).toBe('trade');
   advance(s, 10);
-  expect(sheep.owner).toBe(2);
+  expect(unguardedSheep.owner).toBe(1);
+  expect(guardedSheep.owner).toBe(2);
   expect(farm.owner).toBe(2);
 });
 

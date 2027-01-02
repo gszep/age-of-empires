@@ -11,7 +11,7 @@
  */
 import { hostileTarget, isOccupied, sameSide } from '../sim/army-teams';
 import { isUnit } from '../sim/data';
-import { isCarcass, resolveUnitOrder } from '../sim/game';
+import { isCarcass, isLivingHerdable, resolveUnitOrder } from '../sim/game';
 import type { Entity, GameState, PlayerId, Point, ReadonlyGameState } from '../sim/types';
 import { isTileVisible } from '../sim/visibility';
 import type { PointerOrderMode } from './move-feedback';
@@ -162,7 +162,7 @@ export function resolveOrderFlashIntent(
   target?: Entity,
   mode: PointerOrderMode = {},
 ): Omit<TargetFlashTriggerInput, 'startedAt'> | undefined {
-  if (target && hostileTarget(state, player, target.owner)) {
+  if (target && hostileTarget(state, player, target.owner) && !isLivingHerdable(state, target)) {
     return { orderKind: 'attack', entityId: target.id };
   }
   for (const actor of selection) {

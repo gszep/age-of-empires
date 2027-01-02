@@ -4,7 +4,7 @@ import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
-import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isLivingHerdable, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
 import { createArmyGame } from './sim/army-scenario';
 import { buildCoopSeats, soloArmyAiCommands } from './view/setup-screen';
@@ -2433,7 +2433,8 @@ function contextOrder(point: Point, mode: PointerOrderMode = {}): void {
     }
     return;
   }
-  const hostile = target !== undefined && hostileTarget(game, localPlayer, target.owner);
+  const hostile = target !== undefined && hostileTarget(game, localPlayer, target.owner)
+    && !isLivingHerdable(game, target);
   const isMove = !hostile && ((command.kind === 'order' && command.boardRam === true)
     || !target || (target.kind !== 'resource' && target.kind !== 'farm'
     && target.buildProgress === undefined && !selection.some(e => isRepairable(game, e, target))));

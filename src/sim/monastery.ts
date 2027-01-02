@@ -32,7 +32,8 @@ export function canConvert(state: GameState, monk: Entity, target: Entity): bool
   if (target.dead || !hostileTarget(state, monk.owner, target.owner) || monk.relics?.length
     || !unitRulesForEntity(state, monk).convert) return false;
   if (isUnit(target.kind)) {
-    if (unitRulesForEntity(state, target).conversionImmune) return false;
+    const targetRules = unitRulesForEntity(state, target);
+    if (targetRules.conversionImmune || targetRules.herdRange !== undefined) return false;
   } else if (isBuilding(target.kind)) {
     const rules = buildingRulesForEntity(state, target);
     const task = taskFor(state, monk, target);

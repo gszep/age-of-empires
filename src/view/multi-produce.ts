@@ -8,7 +8,7 @@
 import { hasSeat, hostileTarget } from '../sim/army-teams';
 import { rulesForPlayer } from '../sim/civilizations';
 import { isBuilding, isUnit } from '../sim/data';
-import { TRAINING_QUEUE_LIMIT, queuedCount, trainableUnitsAt } from '../sim/game';
+import { TRAINING_QUEUE_LIMIT, isLivingHerdable, queuedCount, trainableUnitsAt } from '../sim/game';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, Point, UnitKind } from '../sim/types';
 
 /**
@@ -97,7 +97,8 @@ export function planMultiBuildingRallyCommands(
   if (!own.length) return [];
   if (own.some(e => isUnit(e.kind))) return [];
 
-  const hostile = targetEntity !== undefined && hostileTarget(state, owner, targetEntity.owner);
+  const hostile = targetEntity !== undefined && hostileTarget(state, owner, targetEntity.owner)
+    && !isLivingHerdable(state, targetEntity);
   const hasTowerOrder = own.some(
     e => canBuildingShoot(state, e)
       && (hostile || trainableUnitsAt(state, owner, e.kind as BuildingKind).length === 0),

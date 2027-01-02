@@ -41,7 +41,7 @@ function spawnUnit(state: GameState, kind: UnitKind, owner: PlayerId, x: number,
 }
 
 describe('boar luring, sheep claiming, and carcass decay audit', () => {
-  it('claims Gaia sheep deterministically, respects allied co-op ownership, and defends contested herds', () => {
+  it('claims Gaia sheep deterministically, transfers unguarded allied herds, and defends guarded herds', () => {
     const civ = FALLBACK_RULES.civilization.key;
     const state = createArmyGame(1201, FALLBACK_RULES, [
       { id: 1, team: 1, civ },
@@ -57,17 +57,21 @@ describe('boar luring, sheep claiming, and carcass decay audit', () => {
     stepGame(state);
     expect(sheep.owner).toBe(1);
 
-    // Allied co-op teammate (seat 2 on team 1) walking beside player 1's sheep does NOT steal it.
-    scout1.position = { x: 10, y: 10 };
-    spawnUnit(state, 'scout-cavalry', 2, 41, 40);
+    // Allied co-op teammate (seat 2 on team 1) walking beside player 1's sheep does NOT steal while seat 1 guards it.
+    const scout2 = spawnUnit(state, 'scout-cavalry', 2, 41, 40);
     for (let i = 0; i < 10; i++) stepGame(state);
     expect(sheep.owner).toBe(1);
 
-    // Contested defended sheep: enemy seat 3 walks up while owner seat 1 is also right next to it -> stays player 1.
-    scout1.position = { x: 39.5, y: 40 };
+    // Once seat 1's guard leaves range, allied teammate seat 2 collects the unguarded sheep (#447).
+    scout1.position = { x: 10, y: 10 };
+    for (let i = 0; i < 10; i++) stepGame(state);
+    expect(sheep.owner).toBe(2);
+
+    // Contested defended sheep: enemy seat 3 walks up while owner seat 2 is also right next to it -> stays player 2.
     const enemy3 = spawnUnit(state, 'scout-cavalry', 3, 40.5, 40);
     for (let i = 0; i < 10; i++) stepGame(state);
-    expect(sheep.owner).toBe(1);
+    expect(sheep.owner).toBe(2);
+    expect(scout2.dead).toBeFalsy();
 
     // Contested Gaia sheep (both seat 1 and seat 3 in range on tick 1): deterministic lowest seat (1) wins.
     const contestedGaia = spawnAnimal(state, 'sheep', 60, 60, 0);
