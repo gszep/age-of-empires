@@ -30,6 +30,10 @@ export const EXPECTED_BYTES = {
 export const DE_MENU_COORDS_1920x1200 = {
   singlePlayer: [368, 400],
   skirmish: [730, 764],
+  p1CivButton: [922, 450],
+  civSearchBox: [180, 210],
+  civFirstMatchTile: [631, 315],
+  civConfirm: [658, 1070],
   locationButton: [1510, 442],
   mapStyleDropdown: [1375, 272],
   mapStyleCustom: [1350, 365],
@@ -362,6 +366,7 @@ function parseArgs(argv) {
     timeoutSec: 360,
     screenshotsDir: '',
     script: '',
+    p1Civ: '',
     skipAutoExit: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -374,6 +379,7 @@ function parseArgs(argv) {
     else if (a === '--timeout-sec') opts.timeoutSec = Number(argv[++i]);
     else if (a === '--screenshots-dir') opts.screenshotsDir = argv[++i];
     else if (a === '--script') opts.script = argv[++i];
+    else if (a === '--p1-civ') opts.p1Civ = argv[++i];
     else if (a === '--skip-auto-exit') opts.skipAutoExit = true;
     else if (!a.startsWith('-')) opts.stem = a;
     else throw new Error(`Unknown flag: ${a}`);
@@ -444,9 +450,17 @@ async function main() {
   await sleep(1500);
   captureShot(opts.display, shot('01-main-menu'));
 
-  // 2. Navigate strictly private Single Player -> Skirmish -> Custom -> <stem>Host -> Start Game.
+  // 2. Navigate strictly private Single Player -> Skirmish -> optional P1 Civ -> Custom -> <stem>Host -> Start Game.
   await clickAt(opts.display, wid, c.singlePlayer, geom, 1500);
   await clickAt(opts.display, wid, c.skirmish, geom, 2000);
+  if (opts.p1Civ) {
+    await clickAt(opts.display, wid, c.p1CivButton, geom, 1200);
+    await clickAt(opts.display, wid, c.civSearchBox, geom, 300);
+    xdo(['type', '--delay', '35', opts.p1Civ], opts.display);
+    await sleep(600);
+    await clickAt(opts.display, wid, c.civFirstMatchTile, geom, 500);
+    await clickAt(opts.display, wid, c.civConfirm, geom, 1000);
+  }
   await clickAt(opts.display, wid, c.locationButton, geom, 1200);
   await clickAt(opts.display, wid, c.mapStyleDropdown, geom, 800);
   await clickAt(opts.display, wid, c.mapStyleCustom, geom, 1000);

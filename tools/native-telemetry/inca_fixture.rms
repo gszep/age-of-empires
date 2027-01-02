@@ -1,0 +1,123 @@
+/* Private single-player Dark Age Inca opening telemetry fixture (#322, #349).
+ * Used as --host-rms with OEL322IncaProbe.xs via run_private_probe.mjs or
+ * x11_menu_driver.mjs (--p1-civ Incas).
+ *
+ * Standard 1v1 Dark Age opening on flat Arabia-like GRASS terrain:
+ *   - 1 Town Center per player (triggers Inca Andean TC & automatic free Llama
+ *     via engine Tech 730)
+ *   - Standard starting Villagers (omitting number_of_objects uses the civ's
+ *     exact Dark Age starting villager count: 3 for Inca)
+ *   - 1 starting Scout (built-in SCOUT = 448; AoE2:DE transforms this into
+ *     Inca's Champi Scout 2550 via civ bonus Tech 70)
+ *   - Arabia-like flat opening resources (4 straggler trees, 6 forage bushes,
+ *     7 gold mines, 5 stone mines) with ZERO RMS-placed Gaia livestock so any
+ *     Llama (305/1963) observed is 100% the engine-granted Inca civ bonus. */
+<PLAYER_SETUP>
+random_placement
+
+<LAND_GENERATION>
+base_terrain GRASS
+
+create_player_lands
+{
+  terrain_type GRASS
+  land_percent 50
+  base_size 18
+  other_zone_avoidance_distance 14
+}
+
+<OBJECTS_GENERATION>
+#const OEL_GOLD 66
+#const OEL_STONE 102
+#const OEL_FORAGE 59
+#const OEL_TREE 349
+
+create_object TOWN_CENTER
+{
+  set_place_for_every_player
+  max_distance_to_players 0
+  actor_area 10
+  actor_area_radius 4
+}
+
+create_object VILLAGER
+{
+  set_place_for_every_player
+  min_distance_to_players 5
+  max_distance_to_players 6
+  temp_min_distance_group_placement 1
+  actor_area 20
+  actor_area_radius 1
+}
+
+create_object SCOUT
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 7
+  max_distance_to_players 9
+  temp_min_distance_group_placement 1
+  avoid_actor_area 10
+  avoid_actor_area 20
+  actor_area 30
+  actor_area_radius 1
+}
+
+create_object OEL_TREE
+{
+  number_of_objects 4
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 4
+  max_distance_to_players 6
+  temp_min_distance_group_placement 2
+  avoid_actor_area 10
+  avoid_actor_area 20
+  avoid_actor_area 30
+}
+
+create_object OEL_FORAGE
+{
+  number_of_objects 6
+  group_placement_radius 2
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 10
+  max_distance_to_players 13
+  min_distance_group_placement 3
+  avoid_actor_area 10
+  actor_area 40
+  actor_area_radius 4
+}
+
+create_object OEL_GOLD
+{
+  number_of_objects 7
+  group_placement_radius 2
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 12
+  max_distance_to_players 16
+  min_distance_group_placement 3
+  avoid_actor_area 10
+  avoid_actor_area 40
+  actor_area 41
+  actor_area_radius 4
+}
+
+create_object OEL_STONE
+{
+  number_of_objects 5
+  group_placement_radius 2
+  set_tight_grouping
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 18
+  min_distance_group_placement 3
+  avoid_actor_area 10
+  avoid_actor_area 40
+  avoid_actor_area 41
+}
