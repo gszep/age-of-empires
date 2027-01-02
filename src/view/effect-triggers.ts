@@ -1,6 +1,7 @@
 /** View-only O(non-resource entities + researched technologies) feedback diff. */
 import type { Entity, GameState, PlayerId, Point } from '../sim/types';
 import { isUnit } from '../sim/data';
+import { activeProductionKind } from '../sim/game';
 import { scannerSpatialIndex } from './cues';
 import type { ImportedEntity } from './assets';
 
@@ -54,7 +55,7 @@ export function detectEffectTriggers(
     const visible = inSight && !entity.dead;
     const current: SnapshotEntity = {
       owner: entity.owner, visible, position: { ...entity.position },
-      researching: visible ? entity.researching?.tech : undefined,
+      researching: visible && activeProductionKind(entity) === 'research' ? entity.researching?.tech : undefined,
       glow: visible ? imported?.researchingEffect : undefined,
     };
     snapshot.entities.set(entity.id, current);

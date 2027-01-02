@@ -4,7 +4,7 @@ import './view/style.css';
 import { exampleAiCommands } from './sim/ai';
 import { garrisonCount } from './sim/garrison';
 import { observe } from './sim/observe';
-import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
+import { FARM_RESEED_QUEUE_LIMIT, TRAINING_QUEUE_LIMIT, activeProductionKind, applyCommand as applyLocalCommand, buildingFootprint, canAttackMove, canAutoScout, canRamBoardUnit, civHas, gameTimeSeconds, isCarcass, isRamCarrier, isRepairable, placementLegal, queuedCount, shortfall, stepGame, trainableUnitsAt, rulesForPlayer, offersFarmReseed } from './sim/game';
 import { trySoloLaunch } from './launch-game';
 import { createArmyGame } from './sim/army-scenario';
 import { buildCoopSeats, soloArmyAiCommands } from './view/setup-screen';
@@ -3263,7 +3263,7 @@ function resourceStatus(): ResourceStatus {
   const nonRes = getSpatialEntities(game).nonResRefs;
   for (let i = 0, len = nonRes.length; i < len; i++) {
     const entity = nonRes[i];
-    if (entity.owner !== localPlayer || !entity.researching) continue;
+    if (entity.owner !== localPlayer || !entity.researching || activeProductionKind(entity) !== 'research') continue;
     const tech = rules.technologies[entity.researching.tech as TechKey];
     if (tech?.grantsAge === undefined) continue;
     const total = tech.researchSeconds / TICK_SECONDS;
@@ -3330,22 +3330,33 @@ function productionItems(): ProductionItem[] {
   for (let i = 0, len = nonRes.length; i < len; i++) {
     const entity = nonRes[i];
     if (entity.owner !== localPlayer || entity.dead) continue;
+    const activeKind = activeProductionKind(entity);
     if (entity.researching) {
-      const tech = playerRules(localPlayer).technologies[entity.researching.tech as TechKey];
-      if (tech) items.push({ producer: entity.id, name: tech.name,
-        icon: hud.iconFor('Techs', tech.iconId, localPlayer),
-        fraction: Math.floor(100 * (1 - entity.researching.remainingTicks * TICK_SECONDS
-          / Math.max(TICK_SECONDS, researchSecondsFor(game, localPlayer, entity.researching.tech)))) / 100,
-        blocked: false });
+      const researchKeys = [entity.researching.tech, ...(entity.researchQueue ?? [])];
+      for (const [index, key] of researchKeys.entries()) {
+        const tech = playerRules(localPlayer).technologies[key as TechKey];
+        if (!tech) continue;
+        const isActive = index === 0 && activeKind === 'research';
+        items.push({
+          producer: entity.id,
+          name: tech.name,
+          icon: hud.iconFor('Techs', tech.iconId, localPlayer),
+          fraction: isActive ? Math.floor(100 * (1 - entity.researching.remainingTicks * TICK_SECONDS
+            / Math.max(TICK_SECONDS, researchSecondsFor(game, localPlayer, entity.researching.tech)))) / 100 : 0,
+          blocked: false,
+          ...(isActive ? {} : { pending: true }),
+        });
+      }
     }
     if (!entity.training) continue;
     for (const [index, kind] of [entity.training.kind, ...(entity.trainingQueue ?? [])].entries()) {
       const unit = unitRulesFor(game, localPlayer, kind);
+      const isActive = index === 0 && activeKind === 'train';
       items.push({ producer: entity.id, kind, name: displayName(kind), icon: hud.iconFor('Units', importedEntity(kind)?.iconId, localPlayer),
-        fraction: index ? 0 : Math.floor(100 * (1 - entity.training.remainingTicks * TICK_SECONDS
-          / (trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds))) / 100,
-        blocked: index === 0 && entity.training.remainingTicks <= 0 && self.population + unit.popCost > self.populationCap,
-        pending: index > 0, count: 1 });
+        fraction: isActive ? Math.floor(100 * (1 - entity.training.remainingTicks * TICK_SECONDS
+          / (trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds))) / 100 : 0,
+        blocked: isActive && entity.training.remainingTicks <= 0 && self.population + unit.popCost > self.populationCap,
+        pending: !isActive, count: 1 });
     }
   }
   return items;
@@ -3440,11 +3451,12 @@ function selectionInfo(): SelectionInfo | undefined {
   const ownerRow = entity.owner !== 0 ? scoreRows().find(row => row.number === entity.owner) : undefined;
   const ownerLabel = formatOwnerCultureLabel(ownerRow?.name, rules.civilization.displayName ?? rules.civilization.name);
   const ownerColor = ownerRow?.textColor;
+  const activeKind = entity.owner === localPlayer ? activeProductionKind(entity) : undefined;
   let progress: SelectionInfo['progress'];
   if (entity.buildProgress !== undefined) {
     const stage = constructionStage(entity.buildProgress);
     progress = { label: stage.hudLabel, fraction: stage.fraction };
-  } else if (entity.owner === localPlayer && entity.researching) {
+  } else if (activeKind === 'research' && entity.researching) {
     const tech = rules.technologies[entity.researching.tech as TechKey];
     const totalSeconds = researchSecondsFor(game, entity.owner as PlayerId, entity.researching.tech);
     const status = formatQueueItemStatus(entity.researching, totalSeconds);
@@ -3453,7 +3465,7 @@ function selectionInfo(): SelectionInfo | undefined {
       name: tech.name,
       fraction: status.fraction,
     };
-  } else if (entity.owner === localPlayer && entity.training) {
+  } else if (activeKind === 'train' && entity.training) {
     const unit = unitRulesFor(game, entity.owner, entity.training.kind);
     const totalSeconds = trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds;
     const status = formatQueueItemStatus(entity.training, totalSeconds);
@@ -3476,6 +3488,8 @@ function selectionInfo(): SelectionInfo | undefined {
     trainingQueue: !isSpectatorMode() && entity.owner === localPlayer && (entity.training || entity.researching || reseedQueued > 0) && selection.length === 1 ? {
       buildingId: entity.id,
       cancelLabel: messages.stopCreating ?? 'Click to stop creating this unit.',
+      ...(activeKind ? { activeKind } : {}),
+      ...(entity.productionQueue?.length ? { order: [...entity.productionQueue] } : {}),
       entries: (entity.training ? [entity.training.kind, ...(entity.trainingQueue ?? [])] : []).map(kind => ({
         kind,
         name: displayName(kind),

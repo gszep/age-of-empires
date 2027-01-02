@@ -66,8 +66,10 @@ describe.each(modes)('%s naval roster (#97)', (_mode, rules) => {
     const fire = add('fire-galley', 1, { x: 25.5, y: 20.5 });
     const hulk = add('hulk', 1, { x: 28.5, y: 20.5 });
     galley.hp -= 17;
-    for (let i = 0; i < 3; i++) expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'galley' }).ok).toBe(true);
+    // Queue Warships ahead of two galleys in the shared building queue (#456):
+    // both waiting galleys must promote in place the moment Warships completes.
     expect(applyCommand(state, { kind: 'research', player: 1, buildingId: dock.id, tech: 'warships' }).ok).toBe(true);
+    for (let i = 0; i < 2; i++) expect(applyCommand(state, { kind: 'train', player: 1, buildingId: dock.id, unit: 'galley' }).ok).toBe(true);
     until(state, () => playerFor(state, 1).researched.includes('warships'));
     expect(galley.kind).toBe('war-galley');
     expect(galley.maxHp - galley.hp).toBe(17);

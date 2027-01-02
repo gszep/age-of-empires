@@ -210,6 +210,14 @@ export interface Entity {
   researchQueue?: string[];
   /** Original paid prices, aligned with the waiting queue; legacy entries may be absent. */
   researchQueueCosts?: (Cost | undefined)[];
+  /**
+   * Shared FIFO production order (#456) when a building holds both unit
+   * training and technology research at the same time: each entry is `'train'`
+   * or `'research'`, aligned in order with `[training, ...trainingQueue]` and
+   * `[researching, ...researchQueue]`. Only index 0 advances on each tick.
+   * Omitted when a building holds only units or only technologies.
+   */
+  productionQueue?: ('train' | 'research')[];
   rally?: { target: Point; targetId?: number };
   attackCooldown?: number; // ticks until a new swing may start
   attackWindup?: number; // ticks until the started swing releases damage

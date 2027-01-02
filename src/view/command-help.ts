@@ -18,7 +18,7 @@ import {
 } from '../sim/data';
 import { rulesForPlayer } from '../sim/civilizations';
 import { buildingRulesFor } from '../sim/rules';
-import { civHas, shortfall, unmetBuildingPrerequisites } from '../sim/game';
+import { TRAINING_QUEUE_LIMIT, activeProductionKind, civHas, productionQueuedCount, shortfall, unmetBuildingPrerequisites } from '../sim/game';
 import { researchCostFor, researchSecondsFor, technologyRequirementsMet } from '../sim/technologies';
 import type { BuildingKind, Entity, GameState, PlayerId, PlayerState, ResourceKind } from '../sim/types';
 import { costLabel, displayName } from './names';
@@ -601,10 +601,15 @@ export function evaluateResearchCommand(
     return { visible: false, canResearch: false, status: 'unavailable', isNextAge: false };
   }
 
-  const building = ownedCompleted.find(e => !e.researching) ?? ownedCompleted[0];
+  const building = ownedCompleted.find(e => !e.researching && !e.training)
+    ?? ownedCompleted.find(e => !e.researching && productionQueuedCount(e) < TRAINING_QUEUE_LIMIT)
+    ?? ownedCompleted.find(e => productionQueuedCount(e) < TRAINING_QUEUE_LIMIT)
+    ?? ownedCompleted[0];
   const cost = researchCostFor(state, owner, techKey);
 
-  const activeHolder = state.entities.find(e => !e.dead && e.owner === owner && e.researching?.tech === techKey);
+  const activeHolder = state.entities.find(
+    e => !e.dead && e.owner === owner && e.researching?.tech === techKey && activeProductionKind(e) === 'research',
+  );
   if (activeHolder) {
     if (!isNextAge) return { visible: false, canResearch: false, status: 'researching', building, cost, tech, isNextAge };
     const totalTicks = Math.max(1, researchSecondsFor(state, owner, techKey) / TICK_SECONDS);
@@ -622,7 +627,12 @@ export function evaluateResearchCommand(
     };
   }
 
-  const queuedHolder = state.entities.find(e => !e.dead && e.owner === owner && e.researchQueue?.includes(techKey));
+  const queuedHolder = state.entities.find(
+    e => !e.dead && e.owner === owner && (
+      e.researchQueue?.includes(techKey)
+      || (e.researching?.tech === techKey && activeProductionKind(e) !== 'research')
+    ),
+  );
   if (queuedHolder) {
     if (!isNextAge) return { visible: false, canResearch: false, status: 'queued', building, cost, tech, isNextAge };
     return {
