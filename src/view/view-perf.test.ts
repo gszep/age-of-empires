@@ -7,7 +7,7 @@ import { createGame, stepGame } from '../sim/game';
 import { visibilityFor } from '../sim/army-teams';
 import { updateVisibility } from '../sim/visibility';
 import type { Entity, GameState, PlayerId, ReadonlyGameState, ResourceKind, UnitKind } from '../sim/types';
-import type { ContentAssets, ImportedTerrain } from './assets';
+import { TextureUploadPacer, type ContentAssets, type ImportedTerrain } from './assets';
 import { Hud, type ProductionItem, type SelectionInfo } from './hud';
 import { isoDepth, worldToIso } from './iso';
 import {
@@ -1156,5 +1156,46 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
     } finally {
       staticWindsor.dispose();
     }
+  });
+
+  it('bounds late-game texture upload bursts by page count and oversize cooldown frames without starving progress', async () => {
+    let clock = 0;
+    const frames: (() => void)[] = [];
+    const pacer = new TextureUploadPacer({
+      maxMsPerFrame: 2,
+      maxBytesPerFrame: 4 * 1024 * 1024,
+      maxTasksPerFrame: 2,
+      oversizeCooldownFrames: 1,
+      now: () => clock,
+      schedule: cb => { frames.push(cb); },
+    });
+    const ran: string[] = [];
+    const p1 = pacer.enqueue(1 * 1024 * 1024, () => { ran.push('s1'); clock += 0.2; });
+    const p2 = pacer.enqueue(1 * 1024 * 1024, () => { ran.push('s2'); clock += 0.2; });
+    const p3 = pacer.enqueue(1 * 1024 * 1024, () => { ran.push('s3'); clock += 0.2; });
+    const p4 = pacer.enqueue(12 * 1024 * 1024, () => { ran.push('huge'); clock += 0.5; });
+    const p5 = pacer.enqueue(1 * 1024 * 1024, () => { ran.push('after-huge'); clock += 0.2; });
+
+    // Frame 1: s1 + s2 hit maxTasksPerFrame=2 (even though <2ms and <4 MiB).
+    frames.shift()!();
+    expect(ran).toEqual(['s1', 's2']);
+
+    // Frame 2: s3 runs, then huge (12 MiB) defers because 1 + 12 MiB > 4 MiB budget.
+    frames.shift()!();
+    expect(ran).toEqual(['s1', 's2', 's3']);
+
+    // Frame 3: huge runs alone (guaranteed progress at count===0) and arms 1 cooldown frame.
+    frames.shift()!();
+    expect(ran).toEqual(['s1', 's2', 's3', 'huge']);
+
+    // Frame 4: cooldown frame lets GPU drain huge 12 MiB upload without back-to-back stall.
+    frames.shift()!();
+    expect(ran).toEqual(['s1', 's2', 's3', 'huge']);
+
+    // Frame 5: after-huge uploads cleanly and queue drains.
+    frames.shift()!();
+    expect(ran).toEqual(['s1', 's2', 's3', 'huge', 'after-huge']);
+    expect(frames).toHaveLength(0);
+    await Promise.all([p1, p2, p3, p4, p5]);
   });
 });

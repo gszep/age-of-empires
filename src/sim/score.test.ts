@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, isBuilding } from './data';
 import { applyCommand, createGame, stepGame, unitRulesFor, buildingRulesFor, useLegacyTrebuchetTargeting } from './game';
-import { calculateScore, resourceValue, assetScore, useLegacyScore } from './score';
+import { calculateAllScores, calculateScore, resourceValue, assetScore, useLegacyScore } from './score';
 import { useLegacyPacking } from './packing';
 import { useLegacySiphons } from './fire-charge';
 import { observe } from './observe';
@@ -314,5 +314,50 @@ describe('manual-derived public score (#139)', () => {
     const value = assetScore(s, enemy), before = score(s).military;
     attack(s, tower, enemy);
     expect(score(s).military - before).toBeCloseTo(value);
+  });
+
+  it('caches explored sums per (exploredRef, tick) with exact unrolled tail sums and zero GameState mutation', () => {
+    const s = fixture();
+    // Non-multiple-of-8 board size exercises the 8-way unrolled sum + scalar tail.
+    s.width = 53;
+    s.height = 41;
+    const area = s.width * s.height;
+    const vis1 = visibilityFor(s, 1);
+    const vis2 = visibilityFor(s, 2);
+    vis1.explored = Array.from({ length: area }, (_, i) => (i % 3 === 0 ? 1 : 0));
+    vis2.explored = Array.from({ length: area }, (_, i) => (i % 5 === 0 ? 1 : 0));
+    s.tick = 42;
+
+    const hashBefore = synchronizationHash(s);
+    const expectedExp1 = vis1.explored.reduce((a, b) => a + b, 0);
+    const expectedExp2 = vis2.explored.reduce((a, b) => a + b, 0);
+
+    const all1 = calculateAllScores(s);
+    const single1 = calculateScore(s, 1);
+    const single2 = calculateScore(s, 2);
+    expect(all1[1]).toEqual(single1);
+    expect(all1[2]).toEqual(single2);
+    expect(single1.technology).toBe(expectedExp1 * 1000 / area);
+    expect(single2.technology).toBe(expectedExp2 * 1000 / area);
+    expect(synchronizationHash(s)).toBe(hashBefore);
+
+    // Commands on the same tick that spend stockpiles still update economy immediately
+    // while reusing cached explored tile sums cleanly.
+    playerFor(s, 1).wood += 500;
+    const afterWood = calculateScore(s, 1);
+    expect(afterWood.economy - single1.economy).toBeCloseTo(50, 10);
+    expect(afterWood.technology).toBe(single1.technology);
+
+    // Advancing tick or replacing / filling explored invalidates the cache immediately.
+    s.tick = 43;
+    vis1.explored[10] = 1;
+    const afterTick = calculateScore(s, 1);
+    expect(afterTick.technology).toBe((expectedExp1 + 1) * 1000 / area);
+
+    vis1.explored.fill(1);
+    expect(calculateScore(s, 1).technology).toBe(1000);
+
+    vis1.explored = new Array(area).fill(0);
+    expect(calculateScore(s, 1).technology).toBe(0);
   });
 });

@@ -165,12 +165,26 @@ export interface ScatterBatchData {
   readonly tiles: Int32Array;
   /** Terrain slot id for DAT terrain plants, or -1 for RMS aesthetic scatter. */
   readonly terrainIds: Int32Array;
+  /** True when at least one instance in this batch is a DAT terrain plant (`terrainIds[j] >= 0`). */
+  readonly hasTerrainPlants: boolean;
   readonly keys: readonly string[];
   readonly uvRectAttr: THREE.InstancedBufferAttribute;
   readonly shadeAttr: THREE.InstancedBufferAttribute;
   readonly mapNode: { value: THREE.Texture };
   readonly redChannelUniform?: { value: number };
 }
+
+export interface FillScatterOptions {
+  /** Force an immediate rescan, bypassing live-tick coalescing. */
+  force?: boolean;
+  /** Minimum wall-clock interval (ms) between live-tick scatter rescans. Defaults to 100 ms. */
+  minSyncIntervalMs?: number;
+  now?: () => number;
+  schedule?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelSchedule?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export const DEFAULT_SCATTER_SYNC_INTERVAL_MS = 100;
 
 interface ScatterEntry {
   key: string;
@@ -359,7 +373,7 @@ export function createScatter(state: ReadonlyGameState, assets: ContentAssets | 
     mesh.userData.tile = tiles[0];
     if (firstTerrainId >= 0) mesh.userData.terrainId = firstTerrainId;
     mesh.userData.scatterBatch = {
-      page, shadow, count, tiles, terrainIds, keys, uvRectAttr, shadeAttr,
+      page, shadow, count, tiles, terrainIds, hasTerrainPlants: firstTerrainId >= 0, keys, uvRectAttr, shadeAttr,
       mapNode: sheet,
       ...(redChannelUniform ? { redChannelUniform } : {}),
     } satisfies ScatterBatchData;
@@ -394,55 +408,105 @@ function acquireCoverStamp(size: number): number {
   return coverStamp;
 }
 
-/** Whole scenery sprites obey their anchor tile's visibility, just like
- * resource entities. Ground fog no longer doubles as a screen-space cutout.
- * Returns true while any explored scatter sprite still awaits a texture page. */
-export function fillScatter(
-  group: THREE.Group, assets: ContentAssets | undefined, state: ReadonlyGameState,
-  player: PlayerId = 1, reveal = false,
-  extraCovered?: readonly { x: number; y: number; radius: number }[],
-  nonResourceEntities?: readonly { kind: Entity['kind']; dead?: boolean; owner: Entity['owner']; position: { x: number; y: number }; radius: number; footprint?: { x: number; y: number } }[],
+interface ScatterSyncState {
+  assets: ContentAssets;
+  state: ReadonlyGameState;
+  player: PlayerId;
+  reveal: boolean;
+  visibleRef: readonly number[];
+  exploredRef: readonly number[];
+  terrainRef: readonly number[];
+  extraCoveredLen: number;
+  lastTick: number;
+  lastSyncAt: number;
+  lastPending: boolean;
+  trailingTimer?: ReturnType<typeof setTimeout>;
+  cancelSchedule?: (id: ReturnType<typeof setTimeout>) => void;
+  pendingArgs?: {
+    assets: ContentAssets;
+    state: ReadonlyGameState;
+    player: PlayerId;
+    reveal: boolean;
+    extraCovered?: readonly { x: number; y: number; radius: number }[];
+    nonResourceEntities?: readonly { kind: Entity['kind']; dead?: boolean; owner: Entity['owner']; position: { x: number; y: number }; radius: number; footprint?: { x: number; y: number } }[];
+    now: () => number;
+  };
+}
+
+const scatterSyncCache = new WeakMap<THREE.Group, ScatterSyncState>();
+
+function applyFillScatter(
+  group: THREE.Group,
+  assets: ContentAssets,
+  state: ReadonlyGameState,
+  player: PlayerId,
+  reveal: boolean,
+  extraCovered: readonly { x: number; y: number; radius: number }[] | undefined,
+  nonResourceEntities: readonly { kind: Entity['kind']; dead?: boolean; owner: Entity['owner']; position: { x: number; y: number }; radius: number; footprint?: { x: number; y: number } }[] | undefined,
+  now: number,
+  syncState: ScatterSyncState | undefined,
 ): boolean {
-  if (!assets) return false;
   const visibility = visibilityFor(state, player);
   const width = state.width;
   const height = state.height;
+  const children = group.children;
+  const childCount = children.length;
+
+  let anyTerrainPlants = false;
+  for (let i = 0; i < childCount; i++) {
+    const ud = children[i].userData;
+    const batch = ud.scatterBatch as ScatterBatchData | undefined;
+    if (batch ? batch.hasTerrainPlants : ud.terrainId !== undefined) {
+      anyTerrainPlants = true;
+      break;
+    }
+  }
+
   // Cover plants under known foundations/farms without leaking unseen enemy
   // construction or demolition through a change in remembered decoration.
   let stamp = 0;
-  const cover = (x: number, y: number, rx: number, ry: number) => {
-    if (stamp === 0) stamp = acquireCoverStamp(width * height);
-    const minY = Math.max(0, Math.floor(y - ry));
-    const maxY = Math.min(height, Math.ceil(y + ry));
-    const minX = Math.max(0, Math.floor(x - rx));
-    const maxX = Math.min(width, Math.ceil(x + rx));
-    for (let ty = minY; ty < maxY; ty++) {
-      const row = ty * width;
-      for (let tx = minX; tx < maxX; tx++) coverMarks[row + tx] = stamp;
+  if (anyTerrainPlants) {
+    const cover = (x: number, y: number, rx: number, ry: number) => {
+      if (stamp === 0) stamp = acquireCoverStamp(width * height);
+      const minY = Math.max(0, Math.floor(y - ry));
+      const maxY = Math.min(height, Math.ceil(y + ry));
+      const minX = Math.max(0, Math.floor(x - rx));
+      const maxX = Math.min(width, Math.ceil(x + rx));
+      for (let ty = minY; ty < maxY; ty++) {
+        const row = ty * width;
+        for (let tx = minX; tx < maxX; tx++) coverMarks[row + tx] = stamp;
+      }
+    };
+    const nonRes = nonResourceEntities ?? getSpatialEntities(state).nonResRefs;
+    const visTiles = visibility.visible;
+    for (let i = 0, len = nonRes.length; i < len; i++) {
+      const entity = nonRes[i];
+      if (!isBuilding(entity.kind) || entity.dead) continue;
+      const { x, y } = entity.position;
+      if (!reveal && entity.owner !== player && !visTiles[Math.floor(y) * width + Math.floor(x)]) continue;
+      cover(x, y, entity.footprint?.x ?? entity.radius, entity.footprint?.y ?? entity.radius);
     }
-  };
-  const nonRes = nonResourceEntities ?? getSpatialEntities(state).nonResRefs;
-  for (let i = 0, len = nonRes.length; i < len; i++) {
-    const entity = nonRes[i];
-    if (!isBuilding(entity.kind) || entity.dead) continue;
-    const { x, y } = entity.position;
-    if (!reveal && entity.owner !== player && !visibility.visible[Math.floor(y) * width + Math.floor(x)]) continue;
-    cover(x, y, entity.footprint?.x ?? entity.radius, entity.footprint?.y ?? entity.radius);
-  }
-  if (!reveal) {
-    const memory = visibility.memory;
-    for (const key in memory) {
-      if (!Object.hasOwn(memory, key)) continue;
-      const remembered = memory[key];
-      if (!remembered || !isBuilding(remembered.kind) || visibility.visible[Math.floor(remembered.y) * width + Math.floor(remembered.x)]) continue;
-      const radius = rulesForPlayer(state, remembered.owner).buildings[remembered.kind].radius;
-      cover(remembered.x, remembered.y, radius, radius);
+    if (!reveal) {
+      const memVals = Object.values(visibility.memory);
+      const rulesByOwner: (ReturnType<typeof rulesForPlayer> | undefined)[] = [];
+      for (let i = 0, len = memVals.length; i < len; i++) {
+        const remembered = memVals[i];
+        if (!remembered || !isBuilding(remembered.kind) || visTiles[Math.floor(remembered.y) * width + Math.floor(remembered.x)]) continue;
+        const owner = remembered.owner;
+        let rules = rulesByOwner[owner];
+        if (!rules) {
+          rules = rulesForPlayer(state, owner);
+          rulesByOwner[owner] = rules;
+        }
+        const radius = rules.buildings[remembered.kind].radius;
+        cover(remembered.x, remembered.y, radius, radius);
+      }
     }
-  }
-  if (extraCovered) {
-    for (let i = 0, len = extraCovered.length; i < len; i++) {
-      const plot = extraCovered[i];
-      cover(plot.x, plot.y, plot.radius, plot.radius);
+    if (extraCovered) {
+      for (let i = 0, len = extraCovered.length; i < len; i++) {
+        const plot = extraCovered[i];
+        cover(plot.x, plot.y, plot.radius, plot.radius);
+      }
     }
   }
 
@@ -455,43 +519,113 @@ export function fillScatter(
   const terrain = state.terrain;
   const dimShade = 1 - FOG_EXPLORED;
 
-  for (let i = 0, len = group.children.length; i < len; i++) {
-    const child = group.children[i];
+  for (let i = 0; i < childCount; i++) {
+    const child = children[i];
     const ud = child.userData;
     const batch = ud.scatterBatch as ScatterBatchData | undefined;
     if (batch) {
       const mesh = child as THREE.InstancedMesh;
-      const { count, tiles, terrainIds, shadeAttr, shadow, page, mapNode, redChannelUniform } = batch;
+      const { count, tiles, terrainIds, hasTerrainPlants, shadeAttr, shadow, page, mapNode, redChannelUniform } = batch;
       const shades = shadeAttr.array as Float32Array;
       let anyVisible = false;
       let lastVisible = -1;
       let firstVisibleTile = -1;
       let dirty = false;
 
-      for (let j = 0; j < count; j++) {
-        const tile = tiles[j];
-        let nextShade = 0;
-        if (reveal || explored[tile]) {
-          const tId = terrainIds[j];
-          if (tId < 0 || ((stamp === 0 || coverMarks[tile] !== stamp) && tId === terrain[tile])) {
-            nextShade = shadow || reveal || visible[tile] ? 1 : dimShade;
-            if (!anyVisible) {
-              anyVisible = true;
-              firstVisibleTile = tile;
+      if (!hasTerrainPlants) {
+        if (reveal) {
+          if (count > 0) {
+            anyVisible = true;
+            firstVisibleTile = tiles[0];
+            lastVisible = count - 1;
+            for (let j = 0; j < count; j++) {
+              if (shades[j] !== 1) {
+                shades[j] = 1;
+                dirty = true;
+              }
             }
-            lastVisible = j;
+          }
+        } else if (shadow) {
+          for (let j = 0; j < count; j++) {
+            const tile = tiles[j];
+            const nextShade = explored[tile] ? 1 : 0;
+            if (nextShade !== 0) {
+              if (!anyVisible) {
+                anyVisible = true;
+                firstVisibleTile = tile;
+              }
+              lastVisible = j;
+            }
+            if (shades[j] !== nextShade) {
+              shades[j] = nextShade;
+              dirty = true;
+            }
+          }
+        } else {
+          for (let j = 0; j < count; j++) {
+            const tile = tiles[j];
+            let nextShade = 0;
+            if (explored[tile]) {
+              nextShade = visible[tile] ? 1 : dimShade;
+              if (!anyVisible) {
+                anyVisible = true;
+                firstVisibleTile = tile;
+              }
+              lastVisible = j;
+            }
+            if (shades[j] !== nextShade) {
+              shades[j] = nextShade;
+              dirty = true;
+            }
           }
         }
-        if (shades[j] !== nextShade) {
-          shades[j] = nextShade;
-          dirty = true;
+      } else if (shadow) {
+        for (let j = 0; j < count; j++) {
+          const tile = tiles[j];
+          let nextShade = 0;
+          if (reveal || explored[tile]) {
+            const tId = terrainIds[j];
+            if (tId < 0 || ((stamp === 0 || coverMarks[tile] !== stamp) && tId === terrain[tile])) {
+              nextShade = 1;
+              if (!anyVisible) {
+                anyVisible = true;
+                firstVisibleTile = tile;
+              }
+              lastVisible = j;
+            }
+          }
+          if (shades[j] !== nextShade) {
+            shades[j] = nextShade;
+            dirty = true;
+          }
+        }
+      } else {
+        for (let j = 0; j < count; j++) {
+          const tile = tiles[j];
+          let nextShade = 0;
+          if (reveal || explored[tile]) {
+            const tId = terrainIds[j];
+            if (tId < 0 || ((stamp === 0 || coverMarks[tile] !== stamp) && tId === terrain[tile])) {
+              nextShade = reveal || visible[tile] ? 1 : dimShade;
+              if (!anyVisible) {
+                anyVisible = true;
+                firstVisibleTile = tile;
+              }
+              lastVisible = j;
+            }
+          }
+          if (shades[j] !== nextShade) {
+            shades[j] = nextShade;
+            dirty = true;
+          }
         }
       }
+
+      if (dirty) ud.shadeDirty = true;
 
       if (!anyVisible) {
         mesh.visible = false;
         mesh.count = 0;
-        if (dirty) shadeAttr.needsUpdate = true;
         continue;
       }
 
@@ -500,7 +634,6 @@ export function fillScatter(
         mesh.visible = false;
         mesh.count = 0;
         pendingTextures = true;
-        if (dirty) shadeAttr.needsUpdate = true;
         continue;
       }
 
@@ -523,7 +656,10 @@ export function fillScatter(
           ud.lastShadowB = shadowB;
         }
       }
-      if (dirty) shadeAttr.needsUpdate = true;
+      if (ud.shadeDirty) {
+        shadeAttr.needsUpdate = true;
+        ud.shadeDirty = false;
+      }
       ud.tile = firstVisibleTile;
       mesh.count = lastVisible + 1;
       mesh.visible = true;
@@ -558,5 +694,105 @@ export function fillScatter(
     }
     child.visible = true;
   }
+
+  const nextSync: ScatterSyncState = syncState ?? {
+    assets,
+    state,
+    player,
+    reveal,
+    visibleRef: visible,
+    exploredRef: explored,
+    terrainRef: terrain,
+    extraCoveredLen: extraCovered?.length ?? 0,
+    lastTick: state.tick,
+    lastSyncAt: now,
+    lastPending: pendingTextures,
+  };
+  nextSync.assets = assets;
+  nextSync.state = state;
+  nextSync.player = player;
+  nextSync.reveal = reveal;
+  nextSync.visibleRef = visible;
+  nextSync.exploredRef = explored;
+  nextSync.terrainRef = terrain;
+  nextSync.extraCoveredLen = extraCovered?.length ?? 0;
+  nextSync.lastTick = state.tick;
+  nextSync.lastSyncAt = now;
+  nextSync.lastPending = pendingTextures;
+  scatterSyncCache.set(group, nextSync);
   return pendingTextures;
+}
+
+/** Whole scenery sprites obey their anchor tile's visibility, just like
+ * resource entities. Ground fog no longer doubles as a screen-space cutout.
+ * Returns true while any explored scatter sprite still awaits a texture page. */
+export function fillScatter(
+  group: THREE.Group, assets: ContentAssets | undefined, state: ReadonlyGameState,
+  player: PlayerId = 1, reveal = false,
+  extraCovered?: readonly { x: number; y: number; radius: number }[],
+  nonResourceEntities?: readonly { kind: Entity['kind']; dead?: boolean; owner: Entity['owner']; position: { x: number; y: number }; radius: number; footprint?: { x: number; y: number } }[],
+  options?: FillScatterOptions | boolean,
+): boolean {
+  if (!assets) return false;
+  const opts = typeof options === 'boolean' ? { force: options } : options;
+  const force = opts?.force ?? false;
+  const minSyncIntervalMs = opts?.minSyncIntervalMs ?? DEFAULT_SCATTER_SYNC_INTERVAL_MS;
+  const getNow = opts?.now ?? (() => performance.now());
+  const now = getNow();
+  const visibility = visibilityFor(state, player);
+  const syncState = scatterSyncCache.get(group);
+  const extraLen = extraCovered?.length ?? 0;
+
+  // Always sync immediately on first sync, forced call, pending lazy textures,
+  // state/asset/player/reveal/array/fallow changes, same-or-earlier tick (unit
+  // tests & paused inspection), or once the live-tick coalescing window elapses.
+  const immediate = force
+    || syncState === undefined
+    || minSyncIntervalMs <= 0
+    || syncState.lastPending
+    || syncState.assets !== assets
+    || syncState.state !== state
+    || syncState.player !== player
+    || syncState.reveal !== reveal
+    || syncState.visibleRef !== visibility.visible
+    || syncState.exploredRef !== visibility.explored
+    || syncState.terrainRef !== state.terrain
+    || syncState.extraCoveredLen !== extraLen
+    || state.tick <= syncState.lastTick
+    || (now - syncState.lastSyncAt) >= minSyncIntervalMs;
+
+  if (!immediate) {
+    syncState.pendingArgs = { assets, state, player, reveal, extraCovered, nonResourceEntities, now: getNow };
+    if (syncState.trailingTimer === undefined) {
+      const remaining = Math.max(1, Math.ceil(minSyncIntervalMs - (now - syncState.lastSyncAt)));
+      const schedule = opts?.schedule ?? ((cb: () => void, ms: number) => {
+        const id = setTimeout(cb, ms);
+        if (typeof (id as { unref?: () => void }).unref === 'function') {
+          (id as { unref: () => void }).unref();
+        }
+        return id;
+      });
+      syncState.cancelSchedule = opts?.cancelSchedule ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+      syncState.trailingTimer = schedule(() => {
+        syncState.trailingTimer = undefined;
+        const args = syncState.pendingArgs;
+        syncState.pendingArgs = undefined;
+        if (args) {
+          applyFillScatter(
+            group, args.assets, args.state, args.player, args.reveal,
+            args.extraCovered, args.nonResourceEntities, args.now(), syncState,
+          );
+        }
+      }, remaining);
+    }
+    return false;
+  }
+
+  if (syncState?.trailingTimer !== undefined) {
+    (syncState.cancelSchedule ?? clearTimeout)(syncState.trailingTimer);
+    syncState.trailingTimer = undefined;
+  }
+  if (syncState) syncState.pendingArgs = undefined;
+
+  return applyFillScatter(group, assets, state, player, reveal, extraCovered, nonResourceEntities, now, syncState);
 }

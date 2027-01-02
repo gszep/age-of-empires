@@ -1197,9 +1197,21 @@ export interface FogLayer {
   mesh: THREE.Mesh;
   /** One texel per tile, red seen now and green ever seen, 0 or 255. */
   texture: THREE.DataTexture;
-  update(state: ReadonlyGameState): void;
+  update(state: ReadonlyGameState, force?: boolean): void;
   dispose(): void;
 }
+
+export interface FogOptions {
+  /** Minimum wall-clock interval (ms) between live-tick GPU fog texture uploads.
+   * Defaults to 100 ms (~10 Hz) so 40-60 Hz live simulation ticks coalesce into
+   * smooth uploads without stalling WebGPU `writeTexture` / WebGL2 `texSubImage2D`. */
+  minUploadIntervalMs?: number;
+  now?: () => number;
+  schedule?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelSchedule?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export const DEFAULT_FOG_UPLOAD_INTERVAL_MS = 100;
 
 /**
  * How dark explored-but-unseen ground and never-seen ground are, as the
@@ -1318,7 +1330,7 @@ const FOG_BOTH_VISIBLE = FOG_R0 | FOG_G0 | FOG_R1 | FOG_G1;
  * follows the ground's elevation like the ground itself does, so the fog sits
  * on a hill rather than under it.
  */
-export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLayer {
+export function createFog(state: ReadonlyGameState, player: PlayerId = 1, options?: FogOptions): FogLayer {
   const { width, height } = state;
   const size = width * height;
   const positions = new Float32Array(size * 6 * 3);
@@ -1384,10 +1396,31 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
   mesh.matrixAutoUpdate = false;
   mesh.matrixWorldAutoUpdate = false;
 
+  const minUploadIntervalMs = options?.minUploadIntervalMs ?? DEFAULT_FOG_UPLOAD_INTERVAL_MS;
+  const getNow = options?.now ?? (() => performance.now());
+  const scheduleTimer = options?.schedule ?? ((cb: () => void, ms: number) => {
+    const id = setTimeout(cb, ms);
+    if (typeof (id as { unref?: () => void }).unref === 'function') {
+      (id as { unref: () => void }).unref();
+    }
+    return id;
+  });
+  const cancelTimer = options?.cancelSchedule ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+
   let initialized = false;
+  let disposed = false;
+  let lastState: ReadonlyGameState | undefined;
+  let lastVisibleRef: readonly number[] | undefined;
+  let lastExploredRef: readonly number[] | undefined;
+  let lastTick = -1;
+  let lastUploadAt = -Infinity;
+  let pendingState: ReadonlyGameState | undefined;
+  let trailingTimer: ReturnType<typeof setTimeout> | undefined;
+
   const pairs = size >>> 1;
   const pairs4 = pairs & ~3;
-  const update = (current: ReadonlyGameState) => {
+
+  const applyUpdate = (current: ReadonlyGameState, now: number) => {
     const { visible, explored } = visibilityFor(current, player);
     let changed = false;
     let p = 0;
@@ -1463,11 +1496,65 @@ export function createFog(state: ReadonlyGameState, player: PlayerId = 1): FogLa
         changed = true;
       }
     }
+    lastState = current;
+    lastVisibleRef = visible;
+    lastExploredRef = explored;
+    lastTick = current.tick;
+    lastUploadAt = now;
     if (changed || !initialized) {
       visibilityTexture.needsUpdate = true;
       initialized = true;
     }
   };
-  update(state);
-  return { mesh, texture: visibilityTexture, update, dispose: () => visibilityTexture.dispose() };
+
+  const update = (current: ReadonlyGameState, force = false) => {
+    if (disposed) return;
+    const { visible, explored } = visibilityFor(current, player);
+    const now = getNow();
+    // Always sync immediately on first draw, explicit force, state/array swaps,
+    // same-or-earlier tick (unit tests, paused inspection, replay seeks), or
+    // once the coalescing window has elapsed (single-step / low-rate ticks).
+    const immediate = force
+      || !initialized
+      || minUploadIntervalMs <= 0
+      || current !== lastState
+      || visible !== lastVisibleRef
+      || explored !== lastExploredRef
+      || current.tick <= lastTick
+      || (now - lastUploadAt) >= minUploadIntervalMs;
+
+    if (!immediate) {
+      pendingState = current;
+      if (trailingTimer === undefined) {
+        const remaining = Math.max(1, Math.ceil(minUploadIntervalMs - (now - lastUploadAt)));
+        trailingTimer = scheduleTimer(() => {
+          trailingTimer = undefined;
+          const next = pendingState;
+          pendingState = undefined;
+          if (next && !disposed) applyUpdate(next, getNow());
+        }, remaining);
+      }
+      return;
+    }
+
+    if (trailingTimer !== undefined) {
+      cancelTimer(trailingTimer);
+      trailingTimer = undefined;
+    }
+    pendingState = undefined;
+    applyUpdate(current, now);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    pendingState = undefined;
+    if (trailingTimer !== undefined) {
+      cancelTimer(trailingTimer);
+      trailingTimer = undefined;
+    }
+    visibilityTexture.dispose();
+  };
+
+  update(state, true);
+  return { mesh, texture: visibilityTexture, update, dispose };
 }

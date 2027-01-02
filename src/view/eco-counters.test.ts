@@ -1,12 +1,49 @@
 import { describe, expect, it } from 'vitest';
 import { addNode, createGame } from '../sim/game';
-import { FALLBACK_RULES } from '../sim/data';
-import type { Entity } from '../sim/types';
+import { FALLBACK_RULES, isAnimal } from '../sim/data';
+import { getSpatialEntities } from '../sim/visibility';
+import type { Entity, PlayerId, ReadonlyGameState, ResourceKind } from '../sim/types';
 import {
   applySelectionMemberClick,
   countResourceWorkers,
   selectionMemberTooltip,
 } from './eco-counters';
+
+function bruteForceCountResourceWorkers(state: ReadonlyGameState, player: PlayerId) {
+  const workers: Record<ResourceKind, number> = { wood: 0, food: 0, gold: 0, stone: 0 };
+  let villagers = 0;
+  let idle = 0;
+  const countGar = (entities: readonly Entity[]) => {
+    for (const host of entities) {
+      if (host.dead || !host.garrison?.length) continue;
+      for (const m of host.garrison) {
+        if (!m.dead && m.owner === player && m.kind === 'villager') villagers += 1;
+      }
+      countGar(host.garrison);
+    }
+  };
+  countGar(state.entities as readonly Entity[]);
+  for (const entity of state.entities) {
+    if (entity.owner !== player || entity.dead || entity.kind !== 'villager') continue;
+    villagers += 1;
+    let res: ResourceKind | undefined;
+    if (entity.order.kind === 'gather') {
+      const targetId = entity.order.targetId;
+      const target = state.entities.find(e => e.id === targetId);
+      if (target?.resourceKind) res = target.resourceKind;
+      else if (target && isAnimal(target.kind, state.rules)) res = 'food';
+      else res = entity.carrying?.kind ?? entity.lastResource;
+    } else if (entity.order.kind === 'attack' && entity.order.targetId !== undefined) {
+      const targetId = entity.order.targetId;
+      const target = state.entities.find(e => e.id === targetId && !e.dead);
+      if (target && (target.resourceKind === 'food' || isAnimal(target.kind, state.rules))) res = 'food';
+    }
+    if (!res && entity.activity === 'carrying' && entity.carrying?.kind) res = entity.carrying.kind;
+    if (res) workers[res] += 1;
+    else if (entity.order.kind === 'idle') idle += 1;
+  }
+  return { workers, villagers, idle };
+}
 
 function makeVillager(id: number, overrides: Partial<Entity> = {}): Entity {
   const rule = FALLBACK_RULES.units.villager;
@@ -91,6 +128,110 @@ describe('top-bar resource gatherer counters', () => {
     expect(counts.villagers).toBe(7);
     expect(counts.workers).toEqual({ wood: 1, food: 1, gold: 1, stone: 1 });
     expect(counts.idle).toBe(1);
+    expect(counts).toEqual(bruteForceCountResourceWorkers(state, 1));
+  });
+
+  it('matches brute-force counts on a 22k-tree board in <0.2ms per call and handles unsorted resource IDs', () => {
+    const state = createGame(402, FALLBACK_RULES);
+    state.entities = state.entities.filter(e => e.kind === 'town-center');
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+
+    // Populate 22,000 trees + gold + stone nodes + dead deer carcass + living boar.
+    const resourceIds: number[] = [];
+    const baseId = state.nextId;
+    for (let i = 0; i < 22_000; i++) {
+      const id = baseId + i;
+      resourceIds.push(id);
+      state.entities.push({
+        id,
+        kind: 'resource',
+        owner: 0,
+        position: { x: (i % (state.width - 2)) + 1.5, y: (Math.floor(i / (state.width - 2)) % (state.height - 2)) + 1.5 },
+        hp: 1,
+        maxHp: 1,
+        radius: 0.4,
+        resourceKind: i % 100 === 0 ? 'gold' : i % 100 === 1 ? 'stone' : 'wood',
+        node: i % 100 === 0 ? 'gold' : i % 100 === 1 ? 'stone' : 'tree',
+        amount: 100,
+        activity: 'idle',
+        order: { kind: 'idle' },
+      });
+    }
+    state.nextId = baseId + 22_000;
+
+    const deadDeer: Entity = {
+      id: state.nextId++,
+      kind: 'deer',
+      owner: 0,
+      position: { x: 24, y: 24 },
+      hp: 0,
+      maxHp: 5,
+      dead: true,
+      radius: 0.3,
+      resourceKind: 'food',
+      amount: 120,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    const liveBoar: Entity = {
+      id: state.nextId++,
+      kind: 'boar',
+      owner: 0,
+      position: { x: 26, y: 24 },
+      hp: 75,
+      maxHp: 75,
+      radius: 0.4,
+      resourceKind: 'food',
+      amount: 340,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities.push(deadDeer, liveBoar);
+
+    // 60 villagers spanning wood, gold, stone, carcass gather, boar hunt, returning carrier, and idle.
+    for (let i = 0; i < 60; i++) {
+      let vil: Entity;
+      if (i < 25) {
+        vil = makeVillager(state.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: resourceIds[i * 800 + 2] } });
+      } else if (i < 35) {
+        vil = makeVillager(state.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: resourceIds[i * 100] } });
+      } else if (i < 45) {
+        vil = makeVillager(state.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: resourceIds[i * 100 + 1] } });
+      } else if (i < 50) {
+        vil = makeVillager(state.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: deadDeer.id } });
+      } else if (i < 55) {
+        vil = makeVillager(state.nextId++, { activity: 'attacking', order: { kind: 'attack', targetId: liveBoar.id } });
+      } else {
+        vil = makeVillager(state.nextId++, { activity: 'idle', order: { kind: 'idle' } });
+      }
+      state.entities.push(vil);
+    }
+    tc.garrison = [makeVillager(state.nextId++), makeVillager(state.nextId++)];
+    state.tick = 100;
+    getSpatialEntities(state);
+
+    const expected = bruteForceCountResourceWorkers(state, 1);
+    expect(countResourceWorkers(state, 1)).toEqual(expected);
+
+    // Warmup + measure steady-state runtime on 22k trees: must be well under 0.2ms/call.
+    for (let i = 0; i < 10; i++) countResourceWorkers(state, 1);
+    const iters = 50;
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) countResourceWorkers(state, 1);
+    const avgMs = (performance.now() - t0) / iters;
+    expect(avgMs).toBeLessThan(0.2);
+
+    // Verify unsorted Gaia resource IDs fallback matches brute-force identically too.
+    const unsorted = createGame(403, FALLBACK_RULES);
+    const tA = addNode(unsorted, 'gold', { x: 12, y: 12 });
+    const tB = addNode(unsorted, 'stone', { x: 14, y: 12 });
+    tA.id = 9000;
+    tB.id = 8000; // descending IDs exercise Map fallback
+    unsorted.entities.push(
+      makeVillager(unsorted.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: tA.id } }),
+      makeVillager(unsorted.nextId++, { activity: 'gathering', order: { kind: 'gather', targetId: tB.id } }),
+    );
+    expect(countResourceWorkers(unsorted, 1)).toEqual(bruteForceCountResourceWorkers(unsorted, 1));
   });
 });
 
