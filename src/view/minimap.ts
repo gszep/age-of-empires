@@ -1520,7 +1520,12 @@ const FLARE_MS = 4000;
 export const ATTACK_ALERT_MS = 5000;
 /** Spatial clustering radius (tiles) for suppressing repeat minimap combat pings (#464). */
 export const ATTACK_ALERT_ZONE_RADIUS = 18;
-/** Quiet cooldown (ms) before a battle zone can spawn a fresh minimap combat ping (#464). */
-export const ATTACK_ALERT_COOLDOWN_MS = 18_000;
+/**
+ * Quiet cooldown (wall-clock ms) before a battle zone can spawn a fresh minimap
+ * combat ping (#464). Kept strictly below `ALERT_INTERVAL * 1000 / 2.0` (10 s
+ * at Fast 2.0x speed, ~11.8 s at Normal 1.7x) so `pollCues()` game-clock
+ * renewed alerts are never silently dropped on playable speeds (1.0x–2.0x).
+ */
+export const ATTACK_ALERT_COOLDOWN_MS = 8_000;
 /** Bounded ring capacity of active minimap battle zones (#464). */
 export const MAX_ATTACK_ALERT_ZONES = 16;

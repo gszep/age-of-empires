@@ -108,12 +108,15 @@ export interface CueWatcher {
 
 /**
  * How long a battle zone must go quiet (game seconds) before a renewed attack
- * in that area is alerted again (#464).
+ * in that area is alerted again (#464). At Normal (1.7x) and Fast (2.0x) game
+ * speeds this equals ~11.8 s and 10.0 s wall-clock respectively — strictly
+ * above `ATTACK_ALERT_COOLDOWN_MS` (8 s) in `minimap.ts` so renewed alerts
+ * emitted by `pollCues` are never dropped by the minimap's wall-clock guard.
  *
  * Nothing in the owned files states it: `sounds.json` names the cue but not
  * its rearm, and the behaviour lives in the closed runtime.
  */
-export const ALERT_INTERVAL = 18;
+export const ALERT_INTERVAL = 20;
 
 /** Spatial clustering radius (tiles) for grouping hits in the same battle (#464). */
 export const BATTLE_ZONE_RADIUS = 18;

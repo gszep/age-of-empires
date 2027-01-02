@@ -137,6 +137,63 @@ describe('minimap under-attack alerts and last-notification tracking', () => {
     expect(minimap.activeAlerts(renewedAt + 100)).toHaveLength(1);
   });
 
+  it('keeps pollCues game-clock rearm in sync with Minimap wall-clock cooldown at Normal 1.7x and Fast 2.0x speeds (#464)', () => {
+    expect(ATTACK_ALERT_COOLDOWN_MS).toBeLessThan((ALERT_INTERVAL * 1000) / 2);
+
+    for (const speed of [1.7, 2.0]) {
+      const state = createGame(33);
+      const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+      const watcher = createCueWatcher();
+      const { canvas } = fakeMinimapCanvas();
+      const minimap = new Minimap(canvas, 1);
+
+      const wallMsFor = (gameSeconds: number) => 10_000 + Math.round((gameSeconds * 1000) / speed);
+      const stepPoll = (gameSeconds: number) => {
+        const cues = pollCues(watcher, state, 1, gameSeconds);
+        const now = wallMsFor(gameSeconds);
+        for (const alert of watcher.pendingAlerts) {
+          if (alert.kind === 'under_attack' || alert.kind === 'under_attack_town') {
+            minimap.alert(alert.x, alert.y, alert.kind === 'under_attack_town', now);
+          }
+        }
+        return { cues, now };
+      };
+
+      // Silent baseline.
+      expect(stepPoll(0).cues).toEqual([]);
+
+      // Raid 1 at t=2s game time -> horn + minimap ring.
+      tc.hp -= 10;
+      const raid1 = stepPoll(2);
+      expect(raid1.cues).toEqual(['under_attack_town']);
+      expect(minimap.activeAlerts(raid1.now)).toHaveLength(1);
+
+      // Follow-up hit during same raid at t=4s -> suppressed on both horn and minimap.
+      tc.hp -= 10;
+      const followUp = stepPoll(4);
+      expect(followUp.cues).toEqual([]);
+      expect(minimap.activeAlerts(followUp.now)).toHaveLength(1);
+      expect(minimap.activeAlerts(followUp.now)[0].at).toBe(raid1.now);
+
+      // Raid 2 after ALERT_INTERVAL game-seconds of quiet (4 + ALERT_INTERVAL):
+      // even at 1.7x or 2.0x speed, Minimap.alert must NOT silently drop the renewed ping.
+      const raid2GameSec = 4 + ALERT_INTERVAL;
+      tc.hp -= 10;
+      const raid2 = stepPoll(raid2GameSec);
+      expect(raid2.cues).toEqual(['under_attack_town']);
+      expect(minimap.activeAlerts(raid2.now)).toHaveLength(1);
+      expect(minimap.activeAlerts(raid2.now)[0].at).toBe(raid2.now);
+
+      // Raid 3 after another ALERT_INTERVAL game-seconds of quiet still pings cleanly.
+      const raid3GameSec = raid2GameSec + ALERT_INTERVAL;
+      tc.hp -= 10;
+      const raid3 = stepPoll(raid3GameSec);
+      expect(raid3.cues).toEqual(['under_attack_town']);
+      expect(minimap.activeAlerts(raid3.now)).toHaveLength(1);
+      expect(minimap.activeAlerts(raid3.now)[0].at).toBe(raid3.now);
+    }
+  });
+
   it('draws pulsing red outer and white inner alert rings during Minimap.draw()', () => {
     const state = createGame(32);
     const { canvas, strokes } = fakeMinimapCanvas();
