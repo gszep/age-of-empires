@@ -426,6 +426,64 @@ describe('player colour through the imported ramp', () => {
     expect(contour.mesh.visible).toBe(false);
   });
 
+  it('applies occlusion hysteresis so borderline animation frame overlap does not strobe contours (#445)', () => {
+    const assets = fakeAssets();
+    const frames = [{ x: 0, y: 0, w: 4, h: 4, cx: 2, cy: 2 }];
+    assets.textures.set('villager/idle-outline.png', new THREE.DataTexture(new Uint8Array(64).fill(255), 4, 4));
+    assets.entities.villager.atlases['idle-outline'] =
+      { image: 'villager/idle-outline.png', size: [4, 4], framesInFile: 1, frames };
+
+    const state = createGame();
+    const villager = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const occluderEntity = state.entities.find(e => e.kind === 'town-center')!;
+    occluderEntity.position = { x: villager.position.x + 2, y: villager.position.y + 2 };
+
+    const villagerView = createEntityView(assets, villager);
+    const occluderView = createEntityView(assets, occluderEntity);
+    updateEntityView(villagerView, assets, state, villager, 0);
+    updateEntityView(occluderView, assets, state, occluderEntity, 0);
+    const views = new Map<string, EntityView>([
+      [`e${villager.id}`, villagerView],
+      [`e${occluderEntity.id}`, occluderView],
+    ]);
+
+    // Unit body is a 100x100 box centered at (0, 0) -> area 10,000.
+    // Occluder is a 100x100 box covering the right side of the unit horizontally.
+    villagerView.body.mesh.position.set(0, 0, 0);
+    villagerView.body.mesh.scale.set(100, 100, 1);
+    occluderView.body.mesh.visible = true;
+    occluderView.body.mesh.scale.set(100, 100, 1);
+    const setHorizontalOverlap = (fraction: number) => {
+      // Unit spans [-50, 50]; occluder spans [50 - 100*fraction, 150 - 100*fraction].
+      occluderView.body.mesh.position.set(100 - 100 * fraction, 0, 0);
+      updateOcclusion(views, state);
+    };
+
+    // Below 50% enter threshold -> contour stays off.
+    setHorizontalOverlap(0.46);
+    expect(villagerView.outline.mesh.visible).toBe(false);
+
+    // Crossing >= 50% lights the contour.
+    setHorizontalOverlap(0.52);
+    expect(villagerView.outline.mesh.visible).toBe(true);
+
+    // Frame-to-frame animation bbox jitter between 45% and 52% must NOT strobe it off.
+    for (const frac of [0.45, 0.51, 0.44, 0.52, 0.46, 0.43]) {
+      setHorizontalOverlap(frac);
+      expect(villagerView.outline.mesh.visible).toBe(true);
+    }
+
+    // Dropping below 42% exit threshold cleanly turns the contour off.
+    setHorizontalOverlap(0.38);
+    expect(villagerView.outline.mesh.visible).toBe(false);
+
+    // Re-entering the hysteresis band (46%) stays off until >= 50% is reached again.
+    setHorizontalOverlap(0.46);
+    expect(villagerView.outline.mesh.visible).toBe(false);
+    setHorizontalOverlap(0.51);
+    expect(villagerView.outline.mesh.visible).toBe(true);
+  });
+
   it('records the owner so a view can be rebuilt when a sheep changes hands', () => {
     // The ramp is bound into the material when the view is built, so a
     // captured animal needs a new view rather than a repaint.

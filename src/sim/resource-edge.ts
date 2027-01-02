@@ -225,8 +225,9 @@ export function solidWorkLegal(
   const goal = entity.pathGoal;
   if (goal) {
     const goalRange = Math.hypot(goal.x - nx, goal.y - ny);
+    const goalTol = (ctx.version ?? 0) >= 3 ? 2e-3 : 1e-7;
     if (goalRange >= reach - 1e-9 && goalRange <= reach + 0.3 + 1e-9
-      && Math.hypot(ex - goal.x, ey - goal.y) > 1e-7) return false;
+      && Math.hypot(ex - goal.x, ey - goal.y) > goalTol) return false;
   }
   const owner = entity.owner as PlayerId;   // a gatherer is always a seated player
   const units = ctx.units;
@@ -1720,9 +1721,13 @@ function stepToward(
         const nl = Math.hypot(nx, ny);
         const dNext = Math.hypot(straightX - bx, straightY - by);
         if (nl > 1e-9 && dNext < nl - 1e-9) {
-          const contact = entity.radius + blocker.radius;
-          const radial = nl < contact ? Math.min(Math.SQRT1_2, (contact - nl) / length) : 0;
-          const tangential = Math.sqrt(1 - radial * radial);
+          const contact = entity.radius + blocker.radius + 1e-3;
+          // Law-of-cosines grazing angle: glide onto the exact contact circle
+          // instead of snapping 60 deg to a pure perpendicular tangent (#445).
+          const radial = nl < contact
+            ? Math.min(Math.SQRT1_2, (contact - nl) / length)
+            : Math.max(-Math.SQRT1_2, Math.min(0, (contact * contact - nl * nl - length * length) / (2 * nl * length)));
+          const tangential = Math.sqrt(Math.max(0, 1 - radial * radial));
           const ux = nx / nl, uy = ny / nl;
           const minForward = 0.15 * length * d;
           const xPos = from.x + (ux * radial - uy * tangential) * length;
