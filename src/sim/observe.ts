@@ -889,6 +889,10 @@ function observeBody(state: GameState, player: PlayerId): SimulationObservation 
   const { nonResIndices, nonResRefs, tileHead, resNext, resIndices, resRefs } = spatial;
 
   const seats = occupiedSeats(state);
+  // Call-local relation memo: no tick/roster invalidation or shared scratch.
+  // Keep using sameSide for owners not in the occupied seat list as well.
+  const friendlyByOwner: (boolean | undefined)[] = [];
+  const presentSeats = new Set(seats);
   const economy: Partial<Record<PlayerId, number>> = {};
   const society: Partial<Record<PlayerId, number>> = {};
   const military: Partial<Record<PlayerId, number>> = {};
@@ -940,7 +944,7 @@ function observeBody(state: GameState, player: PlayerId): SimulationObservation 
       if (owner === player && entity.buildProgress === undefined) {
         ownedCompletedBuildings.add(entity.kind);
       }
-      if (owner !== 0 && hasSeat(state.players, owner)) {
+      if (owner !== 0 && presentSeats.has(owner)) {
         let value = 0;
         if (entity.buildProgress === undefined) {
           const paid = entity.scorePaidCost;
@@ -956,7 +960,8 @@ function observeBody(state: GameState, player: PlayerId): SimulationObservation 
       }
     }
     if (occupied) {
-      if (owner === 0 || !sameSide(state, player, owner)) {
+      const friendly = owner !== 0 && (friendlyByOwner[owner] ??= sameSide(state, player, owner));
+      if (!friendly) {
         const px = entity.position.x, py = entity.position.y;
         if (px < 0 || py < 0 || px >= width || py >= height) continue;
         if (visibleGrid[Math.floor(py) * width + Math.floor(px)] !== 1) continue;

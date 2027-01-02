@@ -981,11 +981,11 @@ function finalizeUnitRules(
 function unitRulesEntryCached(state: GameState, owner: PlayerId, kind: UnitKind): CachedUnitRulesEntry | undefined {
   const seat = syncSeatCache(state, owner);
   if (seat.len === 0) return undefined;
+  const existing = seat.units.get(kind);
+  if (existing !== undefined && existing.verifiedEpoch === stepEpoch) return existing;
   const source = seat.source;
   const base = source.units[kind];
-  const existing = seat.units.get(kind);
   if (existing !== undefined) {
-    if (existing.verifiedEpoch === stepEpoch) return existing;
     if (existing.baseRef === base) {
       const g = syncSharedUnitGuard(base);
       if (g === existing.guard && g.gen === existing.guardGen
@@ -1274,11 +1274,11 @@ export function buildingRulesFor(
 
   if (cacheDepth > 0) {
     const seat = syncSeatCache(state, owner as PlayerId);
+    const existing = seat.buildings.get(kind);
+    if (existing !== undefined && existing.verifiedEpoch === stepEpoch) return existing.rules;
     const source = seat.source;
     const original = source.buildings[kind];
-    const existing = seat.buildings.get(kind);
     if (existing !== undefined) {
-      if (existing.verifiedEpoch === stepEpoch) return existing.rules;
       if (existing.baseRef === original) {
         const g = syncSharedBuildingGuard(original);
         if (g === existing.guard && g.gen === existing.guardGen) {
