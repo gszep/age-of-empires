@@ -327,7 +327,7 @@ it.each([
   expect(existsSync(f.directory)).toBe(false);
 });
 
-it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', 'shell', 'agent-switched', 'location-switched', 'foreign request', 'second answer', 'switch',
+it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', 'shell', 'agent-switched', 'location-switched', 'unknown-type', 'foreign request', 'second answer', 'switch',
   'second user', 'missing answer', 'missing idle', 'tool-calls'])(
   'rejects a mismatched or unsafe transcript: %s', async change => {
     const f = fixture();
@@ -337,6 +337,7 @@ it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', '
     else if (change === 'shell') f.messages.splice(1, 0, { type: 'shell', id: 'sh', shellID: 's1', command: 'ls', status: 'exited' });
     else if (change === 'agent-switched') f.messages.push({ type: 'agent-switched', id: 'as', agent: 'other' });
     else if (change === 'location-switched') f.messages.push({ type: 'location-switched', id: 'ls', location: { directory: '/tmp' } });
+    else if (change === 'unknown-type') f.messages.splice(1, 0, { type: 'future-executable', id: 'fu' });
     else if (change === 'foreign request') f.messages[0] = { type: 'user', id: 'other' };
     else if (change === 'second answer') f.messages.splice(2, 0, f.answer);
     else if (change === 'second user') f.messages.unshift(f.messages[0]);
@@ -371,6 +372,58 @@ it('handles finish === length and benign metadata messages cleanly without fatal
   await expect(f.client.generateText(prompt, { model, onReasoning: r => { truncatedReasoning = r; } }))
     .rejects.toMatchObject({ code: 'malformed-reply' });
   expect(truncatedReasoning).toBe('long thought before cutoff');
+  rmSync(f.directory, { recursive: true, force: true });
+});
+
+it('fails closed when message.list is paginated or hits the page ceiling (#461)', async () => {
+  const f1 = fixture();
+  f1.sdk.message.list.mockResolvedValueOnce({ data: f1.messages, cursor: { next: 'cursor-2' } });
+  await expect(f1.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  rmSync(f1.directory, { recursive: true, force: true });
+
+  const f2 = fixture();
+  const padded = [
+    f2.messages[0],
+    ...Array.from({ length: 13 }, (_, i) => ({ type: 'system', id: `s-${i}`, text: 'note' })),
+    f2.messages[1],
+    f2.messages[2],
+  ];
+  expect(padded).toHaveLength(16);
+  f2.sdk.message.list.mockResolvedValueOnce({ data: padded, cursor: {} });
+  await expect(f2.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
+  rmSync(f2.directory, { recursive: true, force: true });
+});
+
+it('isolates concurrent init abort: caller A aborting with native AbortError does not fail caller B (#461)', async () => {
+  const f = fixture();
+  let enteredFirst!: () => void;
+  const firstEntered = new Promise<void>(r => { enteredFirst = r; });
+  const origList = f.sdk.agent.list.getMockImplementation()!;
+  let callCount = 0;
+  f.sdk.agent.list.mockImplementation(async (input, opts?: { signal?: AbortSignal }) => {
+    callCount++;
+    if (callCount === 1) {
+      enteredFirst();
+      return await new Promise((_, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        }, { once: true });
+      });
+    }
+    return origList(input);
+  });
+
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const reqA = f.client.generateText(prompt, { model, signal: acA.signal });
+  const reqB = f.client.generateText(prompt, { model, signal: acB.signal });
+  await firstEntered;
+  acA.abort();
+  await expect(reqA).rejects.toMatchObject({ code: 'aborted' });
+  await expect(reqB).resolves.toBe('no');
+  expect(callCount).toBe(2);
   rmSync(f.directory, { recursive: true, force: true });
 });
 

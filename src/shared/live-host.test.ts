@@ -74,7 +74,8 @@ describe('household live opt-in', () => {
     ...['', '0', '-1', ' 2', '1.5', '01', '1e2', 'Infinity', 'NaN', '4097'].map(MATCH_LIVE_LIMIT => ({ ...env, MATCH_LIVE_LIMIT })),
     ...['', '99', '60001', '150.5'].map(MATCH_LIVE_INTERVAL_MS => ({ ...env, MATCH_LIVE_INTERVAL_MS })),
     ...['', '0', '300001', '2e3'].map(MATCH_LIVE_TIMEOUT_MS => ({ ...env, MATCH_LIVE_TIMEOUT_MS })),
-    ...['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
+    ...['OPENAI_API_KEY', 'OPENAI_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_KEY', 'ANTHROPIC_AUTH_TOKEN',
+      'CLAUDE_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
       'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_AI_PLAN_API_KEY', 'GOOGLE_GENAI_API_KEY',
       'GOOGLE_AI_API_KEY', ' openai_api_key '].map(key => ({ ...env, [key]: secret })),
     { ...env, OPENAI_API_KEY: '' },
@@ -111,7 +112,7 @@ describe('subscription metadata admission', () => {
       provider: { get: service.provider }, integration: { list: service.integrations }, model: { list: service.catalogue },
     });
     service.integrations.mockResolvedValueOnce({ data: [...rows, {
-      id: 'other', connections: [{ type: 'env', name: 'GEMINI_API_KEY' }],
+      id: 'other', connections: [{ type: 'env', name: 'NEW_GEMINI_DEPLOYMENT_KEY_2' }],
     }] });
     await expect(liveHostOptions(env)).rejects.toThrow('API key environment');
     expect(service.catalogue).not.toHaveBeenCalled();

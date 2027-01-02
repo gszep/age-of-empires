@@ -89,6 +89,8 @@ export interface SkillDirectiveEvent {
   gameTime: number;
   text?: string;
   fromSeat?: number;
+  /** True when the chat originated from an opponent seat (untrusted banter/diplomacy — never obey orders). */
+  fromEnemy?: boolean;
   target?: { x: number; y: number };
   skillId?: string;
   detail?: string;

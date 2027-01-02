@@ -165,16 +165,14 @@ async function verifyCapabilities(service: Service, directory: string, agent: st
   }
 }
 
-const FORBIDDEN_TRANSCRIPT_TYPES = new Set([
-  'skill',
-  'shell',
-  'tool',
-  'tool-call',
-  'tool-result',
-  'model-switched',
-  'agent-switched',
-  'location-switched',
+const ALLOWED_METADATA_TRANSCRIPT_TYPES = new Set([
+  'system',
+  'synthetic',
+  'compaction',
+  'usage',
 ]);
+
+const MESSAGE_LIST_LIMIT = 16;
 
 type AssistantContentPartLike = {
   type?: unknown;
@@ -191,7 +189,7 @@ function reply(messages: SessionMessageInfo[], userID: string, agent: string, mo
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object') refuse();
     const type = (msg as { type?: unknown }).type;
-    if (typeof type !== 'string' || FORBIDDEN_TRANSCRIPT_TYPES.has(type)) refuse();
+    if (typeof type !== 'string') refuse();
     if (type === 'user') {
       if (user) refuse();
       user = msg as Extract<SessionMessageInfo, { type: 'user' }>;
@@ -201,8 +199,10 @@ function reply(messages: SessionMessageInfo[], userID: string, agent: string, mo
     } else if (type === 'idle') {
       if (idle) refuse();
       idle = msg as Extract<SessionMessageInfo, { type: 'idle' }>;
+    } else if (!ALLOWED_METADATA_TRANSCRIPT_TYPES.has(type)) {
+      // Fail closed on any unexpected/unknown/executable transcript message type.
+      refuse();
     }
-    // Benign extra metadata messages (e.g. system/synthetic/compaction/usage) are ignored safely.
   }
 
   if (!user || !answer || !idle
@@ -254,6 +254,11 @@ function reply(messages: SessionMessageInfo[], userID: string, agent: string, mo
 interface VerifiedSeatDir {
   readonly directory: string;
   readonly agent: string;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (error instanceof OpenCodeError && error.code === 'aborted')
+    || (error instanceof Error && error.name === 'AbortError');
 }
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -317,7 +322,7 @@ export function sessionGeneration(service: Service, verify: (directory: string, 
           return await raceWithAbort(inFlight, signal);
         } catch (error) {
           signal.throwIfAborted();
-          if (error instanceof OpenCodeError && error.code === 'aborted') continue;
+          if (isAbortError(error)) continue;
           throw error;
         }
       }
@@ -357,8 +362,10 @@ export function sessionGeneration(service: Service, verify: (directory: string, 
       signal.throwIfAborted();
       await service.experimental.session.wait(ref, { signal });
       signal.throwIfAborted();
-      const messages = await service.message.list({ ...ref, order: 'asc', limit: 16 }, { signal });
+      const messages = await service.message.list({ ...ref, order: 'asc', limit: MESSAGE_LIST_LIMIT }, { signal });
       signal.throwIfAborted();
+      // Fail closed if the transcript page was truncated or hit the page ceiling.
+      if (messages.cursor?.next || !Array.isArray(messages.data) || messages.data.length >= MESSAGE_LIST_LIMIT) refuse();
       const result = reply(messages.data, user.id, agent, model);
       active = false; // Unverified transcripts still require interruption.
       return result;

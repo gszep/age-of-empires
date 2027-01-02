@@ -203,7 +203,10 @@ export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | Pa
 const providers = new Set(['openai', 'anthropic', 'google-ai-plan']);
 const PROVIDER_API_KEY_VARS = new Set([
   'OPENAI_API_KEY',
+  'OPENAI_KEY',
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_API_KEY',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
@@ -212,8 +215,19 @@ const PROVIDER_API_KEY_VARS = new Set([
   'GOOGLE_AI_PLAN_API_KEY',
   'GOOGLE_AI_API_KEY',
 ]);
+const PROVIDER_ENV_CONNECTION_PATTERN = /openai|anthropic|claude|google|gemini/i;
 function apiKey(key: string): boolean {
   return PROVIDER_API_KEY_VARS.has(key.trim().toUpperCase());
+}
+function isProviderEnvConnection(provider: string, rowId: unknown, connName: unknown): boolean {
+  const name = typeof connName === 'string' ? connName.trim() : '';
+  const id = typeof rowId === 'string' ? rowId.trim() : '';
+  if (name) {
+    return apiKey(name) || PROVIDER_ENV_CONNECTION_PATTERN.test(name) || PROVIDER_ENV_CONNECTION_PATTERN.test(id);
+  }
+  // Unnamed `{ type: 'env' }` on the selected provider is refused by the OAuth
+  // check below; on any other provider row refuse it here as an API-key env risk.
+  return id.toLowerCase() !== provider && PROVIDER_ENV_CONNECTION_PATTERN.test(id);
 }
 const removeKeys = 'Remove OpenAI, Anthropic, Google and Gemini API key environment variables before live play';
 
@@ -249,7 +263,8 @@ async function verify<T>(read: (signal: AbortSignal) => Promise<T>, message: str
 function checkConnections(provider: string, integrations: unknown, allowRefreshRetry = false) {
   // A long-running service can have a different environment from this host.
   if (Array.isArray(integrations) && integrations.some(row => Array.isArray(row?.connections)
-    && row.connections.some((c: { type?: string; name?: string }) => c?.type === 'env' && apiKey(c.name ?? '')))) {
+    && row.connections.some((c: { type?: string; name?: string }) =>
+      c?.type === 'env' && isProviderEnvConnection(provider, row?.id, c.name)))) {
     throw new LiveHostError(removeKeys);
   }
   const rows = Array.isArray(integrations) ? integrations.filter(row =>

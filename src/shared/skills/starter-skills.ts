@@ -430,8 +430,9 @@ const resPattern = /(?:(\\d{2,4})\\s*)?(food|wood|gold|stone)/i;
 for (let i = 0; i < api.events.length; i++) {
   const ev = api.events[i];
   if (ev.kind !== 'chat' || !ev.text || typeof ev.fromSeat !== 'number') continue;
-  if (ev.fromSeat === obs.player) continue;
-  if (api.allies.length > 0 && api.allies.indexOf(ev.fromSeat) === -1) continue;
+  if (ev.fromEnemy === true || ev.fromSeat === obs.player) continue;
+  // Strictly require an explicit allied seat (never tribute in 1v1 where api.allies is empty!).
+  if (api.allies.indexOf(ev.fromSeat) === -1) continue;
 
   const key = ev.fromSeat + ':' + Math.round(ev.gameTime * 10) + ':' + ev.text.slice(0, 48);
   if (mem.fulfilled[key]) continue;

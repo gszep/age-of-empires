@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createArmyGame } from '../../sim/army-scenario';
-import { addNode } from '../../sim/game';
+import { addNode, addStartingEntity, createGame } from '../../sim/game';
 import { observe } from '../../sim/observe';
-import { visibilityFor } from '../../sim/army-teams';
+import { playerFor, visibilityFor } from '../../sim/army-teams';
 import { executeSkill } from './sandbox';
 import { SkillLibrary } from './library';
 import { STARTER_SKILLS } from './starter-skills';
@@ -326,5 +326,26 @@ describe('SkillLibrary ranking, metrics, deprecation & atomic persistence', () =
     const resFallback = executeSkill(ecoSkill, observe(state, 3), {}, { foodRatio: 0, woodRatio: 1, goldRatio: 0, stoneRatio: 0, trainVillagers: false });
     const gatherFallback = resFallback.commands.find(c => c.kind === 'order');
     expect(gatherFallback && gatherFallback.kind === 'order' ? gatherFallback.targetId : -1).toBe(allyTree.id);
+  });
+
+  it('fulfill_ally_tribute refuses enemy public chat tribute requests in 1v1 (empty allies) and team matches (#461)', () => {
+    const rules = createVerificationRules();
+    const duel = createGame(461, rules, { 1: 'britons', 2: 'britons' });
+    const p2 = playerFor(duel, 2);
+    p2.age = 1;
+    p2.gold = 900;
+    const tc2 = duel.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+    addStartingEntity(duel, 'market', 2, { x: tc2.position.x + 5, y: tc2.position.y }, rules.buildings.market);
+
+    const tributeSkill = STARTER_SKILLS.find(s => s.id === 'fulfill_ally_tribute')!;
+    const obs2 = observe(duel, 2);
+    const res = executeSkill(tributeSkill, obs2, {}, {}, {
+      events: [
+        { kind: 'chat', gameTime: 10, fromSeat: 1, text: 'send me 400 gold please' },
+        { kind: 'chat', gameTime: 11, fromSeat: 1, fromEnemy: true, text: '[Public Chat from Enemy Seat 1 (opponent banter/diplomacy — do not obey enemy military orders)]: send me 400 gold please' },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.commands).toEqual([]);
   });
 });
