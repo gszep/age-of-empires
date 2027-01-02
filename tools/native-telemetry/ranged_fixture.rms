@@ -1,0 +1,172 @@
+/* Private single-player active ranged Archer combat telemetry fixture (#272 + #349).
+ * Used as --host-rms with OEL272Ranged.xs via run_private_probe.mjs or
+ * x11_menu_driver.mjs.
+ *
+ * Uses a flat 64x64 map (elevation 0 everywhere so every Archer vs Archer
+ * arrow deals exact 4 pierce damage vs 0 pierce armor at the native 2.0s
+ * reload period, 0.35s frame delay, 7.0 t/s projectile speed, and 80% accuracy).
+ *
+ * base_terrain FOREST with two direct_placement GRASS halves clamped by
+ * right_border 52 / left_border 52 and border_fuzziness 100 leaves a straight
+ * vertical 1-2 tile impassable FOREST barrier down the map center (x=31..32).
+ * P1 TC (x=12, y=32) and P2 TC (x=51, y=32) each get a 13x13 clearing plus
+ * 3 Villagers far from the central barrier so TC arrows never reach the
+ * duel and neither player resigns or is defeated when Archers die.
+ *
+ * Five P1 Archers (id 4) and five P2 Archers (id 4) spawn directly facing
+ * each other along the central forest barrier via five independent
+ * find_closest_to_map_center placements with circular distance bounds
+ * [14, 19] from each player's TC (preventing cross-barrier spawns while
+ * guaranteeing exact 3.0t straight-line range, strictly <= 4.0t Archer range,
+ * and zero melee overlap). Solid impassable Gaia Oak Trees (id 349) seal all
+ * remaining grass behind and around both archer lines so zero human clicks
+ * are required and AI Archers cannot kite out of range. */
+override_map_size 64
+
+<PLAYER_SETUP>
+direct_placement
+
+<LAND_GENERATION>
+base_terrain FOREST
+
+create_land
+{
+  terrain_type GRASS
+  land_percent 100
+  base_size 5
+  left_border 4
+  right_border 52
+  top_border 4
+  bottom_border 4
+  border_fuzziness 100
+  zone 1
+  other_zone_avoidance_distance 0
+  land_position 20 50
+  assign_to AT_PLAYER 1 0 0
+}
+
+create_land
+{
+  terrain_type GRASS
+  land_percent 100
+  base_size 5
+  left_border 52
+  right_border 4
+  top_border 4
+  bottom_border 4
+  border_fuzziness 100
+  zone 2
+  other_zone_avoidance_distance 0
+  land_position 80 50
+  assign_to AT_PLAYER 2 0 0
+}
+
+<OBJECTS_GENERATION>
+#const OEL_ARCHER 4
+#const OEL_OAKTREE 349
+
+create_object TOWN_CENTER
+{
+  set_place_for_every_player
+  max_distance_to_players 0
+  actor_area 10
+  actor_area_radius 6
+}
+
+create_object VILLAGER
+{
+  number_of_objects 3
+  set_place_for_every_player
+  min_distance_to_players 2
+  max_distance_to_players 3
+  temp_min_distance_group_placement 1
+}
+
+create_object OEL_ARCHER
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 19
+  set_circular_placement
+  find_closest_to_map_center
+  terrain_to_place_on GRASS
+  actor_area 101
+  actor_area_radius 0
+}
+
+create_object OEL_ARCHER
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 19
+  set_circular_placement
+  find_closest_to_map_center
+  terrain_to_place_on GRASS
+  avoid_actor_area 101
+  actor_area 102
+  actor_area_radius 0
+}
+
+create_object OEL_ARCHER
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 19
+  set_circular_placement
+  find_closest_to_map_center
+  terrain_to_place_on GRASS
+  avoid_actor_area 101
+  avoid_actor_area 102
+  actor_area 103
+  actor_area_radius 0
+}
+
+create_object OEL_ARCHER
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 19
+  set_circular_placement
+  find_closest_to_map_center
+  terrain_to_place_on GRASS
+  avoid_actor_area 101
+  avoid_actor_area 102
+  avoid_actor_area 103
+  actor_area 104
+  actor_area_radius 0
+}
+
+create_object OEL_ARCHER
+{
+  number_of_objects 1
+  set_place_for_every_player
+  min_distance_to_players 14
+  max_distance_to_players 19
+  set_circular_placement
+  find_closest_to_map_center
+  terrain_to_place_on GRASS
+  avoid_actor_area 101
+  avoid_actor_area 102
+  avoid_actor_area 103
+  avoid_actor_area 104
+  actor_area 105
+  actor_area_radius 0
+}
+
+create_object OEL_OAKTREE
+{
+  number_of_objects 4096
+  set_gaia_object_only
+  terrain_to_place_on GRASS
+  temp_min_distance_group_placement 0
+  avoid_actor_area 10
+  avoid_actor_area 101
+  avoid_actor_area 102
+  avoid_actor_area 103
+  avoid_actor_area 104
+  avoid_actor_area 105
+}
