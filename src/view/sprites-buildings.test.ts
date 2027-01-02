@@ -1061,3 +1061,151 @@ describe('the gather-point flag', () => {
     expect(view.group.visible).toBe(false);
   });
 });
+
+describe('directional wall construction & house death/decay variant preservation (#466)', () => {
+  it('keeps stone-wall and fortified-wall construction locked to their true wallShape across all 4 stages (P1-1)', () => {
+    const assets = fakeAssets();
+    const makeWallAtlas = (image: string, count: number): Atlas => ({
+      image, size: [count * 4, 4], framesInFile: count,
+      frames: Array.from({ length: count }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+    });
+    addTextures(assets.textures, ['stone-wall/idle.png', 'stone-wall/construction.png', 'fortified-wall/construction.png', 'palisade-wall/construction.png']);
+    assets.entities['stone-wall'] = {
+      category: 'building',
+      animations: {
+        idle: { frames: 1, directions: 5, frameSeconds: 0, mirroringMode: 0 },
+        construction: { frames: 4, directions: 5, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeWallAtlas('stone-wall/idle.png', 5),
+        construction: makeWallAtlas('stone-wall/construction.png', 20),
+      },
+    };
+    assets.entities['fortified-wall'] = {
+      category: 'building',
+      animations: {
+        idle: { frames: 1, directions: 5, frameSeconds: 0, mirroringMode: 0 },
+        construction: { frames: 4, directions: 5, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeWallAtlas('stone-wall/idle.png', 5),
+        construction: makeWallAtlas('fortified-wall/construction.png', 20),
+      },
+    };
+    assets.entities['palisade-wall'] = {
+      category: 'building',
+      animations: {
+        idle: { frames: 1, directions: 5, frameSeconds: 0, mirroringMode: 0 },
+        construction: { frames: 1, directions: 3, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeWallAtlas('stone-wall/idle.png', 5),
+        construction: makeWallAtlas('palisade-wall/construction.png', 3),
+      },
+    };
+
+    const makeWall = (state: GameState, kind: 'stone-wall' | 'fortified-wall' | 'palisade-wall', x: number, y: number, progress?: number): Entity => ({
+      id: state.nextId++, kind, owner: 1, position: { x, y },
+      hp: 100, maxHp: 900, radius: 0.5, buildProgress: progress,
+      activity: 'idle', order: { kind: 'idle' },
+    });
+
+    // Test all 5 orientations: X-run (0), Y-run (1), lone post (2), diag-H (3), diag-V (4).
+    const arrangements: [number, [number, number][]][] = [
+      [0, [[21.5, 20.5]]], // along +x
+      [1, [[20.5, 21.5]]], // along +y
+      [2, []],             // lone post / joint
+      [3, [[21.5, 19.5]]], // diag-H (+x, -y)
+      [4, [[21.5, 21.5]]], // diag-V (+x, +y)
+    ];
+    for (const kind of ['stone-wall', 'fortified-wall'] as const) {
+      for (const [expectedShape, neighbors] of arrangements) {
+        const state = createGame(466);
+        state.entities = [];
+        const wall = makeWall(state, kind, 20.5, 20.5, 0);
+        state.entities.push(wall);
+        for (const [nx, ny] of neighbors) state.entities.push(makeWall(state, kind, nx, ny));
+        expect(wallShape(state, wall)).toBe(expectedShape);
+
+        const view = createEntityView(assets, wall);
+        const observed: number[] = [];
+        for (const p of [0.0, 0.3, 0.6, 0.95]) {
+          wall.buildProgress = p;
+          updateEntityView(view, assets, state, wall, p);
+          observed.push(view.frameIndex!);
+        }
+        expect(observed).toEqual([
+          expectedShape * 4 + 0,
+          expectedShape * 4 + 1,
+          expectedShape * 4 + 2,
+          expectedShape * 4 + 3,
+        ]);
+      }
+    }
+
+    // Palisade-wall (1f x 3d) keeps its 3-stage flat progression.
+    const palState = createGame(466);
+    palState.entities = [];
+    const pal = makeWall(palState, 'palisade-wall', 20.5, 20.5, 0);
+    palState.entities.push(pal);
+    const palView = createEntityView(assets, pal);
+    const palStages = [0.0, 0.5, 0.95].map(p => {
+      pal.buildProgress = p;
+      updateEntityView(palView, assets, palState, pal, p);
+      return palView.frameIndex;
+    });
+    expect(palStages).toEqual([0, 1, 2]);
+  });
+
+  it('preserves each house’s exact standing variant through death (100f/3d) and decay (1f/3d) for both owners (P1-8)', () => {
+    const assets = fakeAssets();
+    const makeSheet = (image: string, count: number): Atlas => ({
+      image, size: [count * 4, 4], framesInFile: count,
+      frames: Array.from({ length: count }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+    });
+    addTextures(assets.textures, ['house/idle.png', 'house/death.png', 'house/decay.png']);
+    assets.entities.house = {
+      category: 'building',
+      animations: {
+        idle: { frames: 3, directions: 1, frameSeconds: 0, mirroringMode: 0 },
+        death: { frames: 100, directions: 3, frameSeconds: 0.083333, mirroringMode: 0 },
+        decay: { frames: 1, directions: 3, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: makeSheet('house/idle.png', 3),
+        death: makeSheet('house/death.png', 300),
+        decay: makeSheet('house/decay.png', 3),
+      },
+    };
+
+    const state = createGame(466);
+    const seenVariants = new Set<number>();
+    for (const owner of [1, 2] as const) {
+      for (let i = 0; i < 9; i++) {
+        const house: Entity = {
+          id: state.nextId++, kind: 'house', owner,
+          position: { x: 12.5 + i * 3, y: 15.5 + owner * 4 },
+          hp: 550, maxHp: 550, radius: 1, activity: 'idle', order: { kind: 'idle' },
+        };
+        const view = createEntityView(assets, house);
+        updateEntityView(view, assets, state, house, 0);
+        const standingVariant = view.frameIndex!;
+        seenVariants.add(standingVariant);
+
+        // Collapsing house must animate within the exact same variant's 100-frame slice!
+        house.dead = true;
+        house.hp = 0;
+        updateEntityView(view, assets, state, house, 2.0);
+        expect(view.animationState).toBe('house/death');
+        expect(Math.floor(view.frameIndex! / 100)).toBe(standingVariant);
+
+        // Decayed rubble after 100 * 0.083333s (~8.33s) keeps the exact same variant!
+        updateEntityView(view, assets, state, house, 12.0);
+        expect(view.animationState).toBe('house/decay');
+        expect(view.frameIndex).toBe(standingVariant);
+      }
+    }
+    // Exercise all 3 house variants so the test isn't vacuously passing on variant 0.
+    expect(seenVariants.size).toBe(3);
+  });
+});

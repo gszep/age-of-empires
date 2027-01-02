@@ -467,4 +467,121 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     expect(mainSource).not.toContain('buildingShadows?.include(ghostView');
     expect(mainSource).not.toContain('buildingShadows?.includeEntity(ghostView');
   });
+
+  it('keeps static structural gate shadows on GROUND_SHADOW_LAYER while routing only animated flag shadow layers to layer 0 (P2-5, #466)', () => {
+    const { shadows } = makePass();
+    const assets = fakeAssets();
+    const still: AnimationInfo = { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 };
+    const flagAnim: AnimationInfo = { frames: 90, directions: 1, frameSeconds: 0.044444, mirroringMode: 0 };
+    const makeSheet = (image: string, count = 1): Atlas => ({
+      image, size: [count * 4, 4], framesInFile: count,
+      frames: Array.from({ length: count }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 })),
+    });
+    const gateTextures = [
+      'gate/idle.png', 'gate/idle-shadow.png',
+      'gate/idle-l1.png', 'gate/idle-l1-shadow.png',
+      'gate/idle-l2.png', 'gate/idle-l2-shadow.png',
+      'gate/flag1.png', 'gate/flag1-shadow.png',
+      'gate/flag2.png', 'gate/flag2-shadow.png',
+      'gate/open.png', 'gate/open-shadow.png',
+      'gate/open-l1.png', 'gate/open-l1-shadow.png',
+      'gate/open-l2.png', 'gate/open-l2-shadow.png',
+      'mill/idle.png', 'mill/idle-shadow.png',
+    ];
+    addTextures(assets.textures, gateTextures);
+    assets.entities['stone-gate'] = {
+      category: 'building',
+      animations: {
+        idle: still, 'idle-layer-1': still, 'idle-layer-2': still,
+        'idle-layer-3': flagAnim, 'idle-layer-4': flagAnim,
+        open: still, 'open-layer-1': still, 'open-layer-2': still,
+        'open-layer-3': flagAnim, 'open-layer-4': flagAnim,
+      },
+      atlases: {
+        idle: makeSheet('gate/idle.png'), 'idle-shadow': makeSheet('gate/idle-shadow.png'),
+        'idle-layer-1': makeSheet('gate/idle-l1.png'), 'idle-layer-1-shadow': makeSheet('gate/idle-l1-shadow.png'),
+        'idle-layer-2': makeSheet('gate/idle-l2.png'), 'idle-layer-2-shadow': makeSheet('gate/idle-l2-shadow.png'),
+        'idle-layer-3': makeSheet('gate/flag1.png', 90), 'idle-layer-3-shadow': makeSheet('gate/flag1-shadow.png', 90),
+        'idle-layer-4': makeSheet('gate/flag2.png', 90), 'idle-layer-4-shadow': makeSheet('gate/flag2-shadow.png', 90),
+        open: makeSheet('gate/open.png'), 'open-shadow': makeSheet('gate/open-shadow.png'),
+        'open-layer-1': makeSheet('gate/open-l1.png'), 'open-layer-1-shadow': makeSheet('gate/open-l1-shadow.png'),
+        'open-layer-2': makeSheet('gate/open-l2.png'), 'open-layer-2-shadow': makeSheet('gate/open-l2-shadow.png'),
+        'open-layer-3': makeSheet('gate/flag1.png', 90), 'open-layer-3-shadow': makeSheet('gate/flag1-shadow.png', 90),
+        'open-layer-4': makeSheet('gate/flag2.png', 90), 'open-layer-4-shadow': makeSheet('gate/flag2-shadow.png', 90),
+      },
+      animationLayers: {
+        idle: [
+          { animation: 'idle', x: 72, y: -36 },
+          { animation: 'idle-layer-1', x: 0, y: 0 },
+          { animation: 'idle-layer-2', x: -72, y: 36 },
+          { animation: 'idle-layer-3', x: 72, y: -166 },
+          { animation: 'idle-layer-4', x: -72, y: -94 },
+        ],
+        open: [
+          { animation: 'open', x: 72, y: -36 },
+          { animation: 'open-layer-1', x: 0, y: 0 },
+          { animation: 'open-layer-2', x: -72, y: 36 },
+          { animation: 'open-layer-3', x: 72, y: -166 },
+          { animation: 'open-layer-4', x: -72, y: -94 },
+        ],
+      },
+    };
+    assets.entities.mill = {
+      category: 'building',
+      animations: { idle: { frames: 90, directions: 1, frameSeconds: 0.066667, mirroringMode: 0 } },
+      atlases: {
+        idle: makeSheet('mill/idle.png', 90),
+        'idle-shadow': makeSheet('mill/idle-shadow.png', 90),
+      },
+    };
+
+    const state = createGame(466);
+    const gate: Entity = {
+      id: state.nextId++, kind: 'stone-gate', owner: 1, position: { x: 24, y: 24 },
+      hp: 2750, maxHp: 2750, radius: 1.5, footprint: { x: 2, y: 0.5 },
+      activity: 'idle', order: { kind: 'idle' },
+    };
+    const mill: Entity = {
+      id: state.nextId++, kind: 'mill', owner: 1, position: { x: 30, y: 24 },
+      hp: 1000, maxHp: 1000, radius: 1, activity: 'idle', order: { kind: 'idle' },
+    };
+
+    const gateView = createEntityView(assets, gate);
+    expect(gateView.dynamicShadow).toBe(false);
+    updateEntityView(gateView, assets, state, gate, 0);
+    shadows.includeEntity(gateView);
+
+    // Base shadow + static pillar/leaf layers stay on GROUND_SHADOW_LAYER (0.375 cap!).
+    expectShadowPassMesh(gateView.shadow.mesh);
+    expect(gateView.shadow.dynamicShadowUniform?.value).toBe(0);
+    expectShadowPassMesh(gateView.layerShadows![0].mesh);
+    expect(gateView.layerShadows![0].dynamicShadowUniform?.value).toBe(0);
+    expectShadowPassMesh(gateView.layerShadows![1].mesh);
+    expect(gateView.layerShadows![1].dynamicShadowUniform?.value).toBe(0);
+
+    // Only the 90-frame animated decorative flags route dynamically onto layer 0!
+    expectDynamicShadowPiece(gateView.layerShadows![2]);
+    expectDynamicShadowPiece(gateView.layerShadows![3]);
+
+    // Waving flags across subsequent frames MUST NOT dirty the cached static shadow pass.
+    const settledShadowVersion = gateView.shadowVersion;
+    updateEntityView(gateView, assets, state, gate, 0.1);
+    updateEntityView(gateView, assets, state, gate, 0.25);
+    expect(gateView.shadowVersion).toBe(settledShadowVersion);
+
+    // Opening the gate swaps the static doorway shadow -> cleanly bumps shadowVersion once.
+    gate.gateState = 'open';
+    updateEntityView(gateView, assets, state, gate, 0.3);
+    shadows.includeEntity(gateView);
+    expect(gateView.shadowVersion).toBeGreaterThan(settledShadowVersion ?? 0);
+    expectShadowPassMesh(gateView.layerShadows![0].mesh);
+    expectDynamicShadowPiece(gateView.layerShadows![2]);
+
+    // A mill whose base idle shadow itself is animated stays view-level dynamic.
+    const millView = createEntityView(assets, mill);
+    expect(millView.dynamicShadow).toBe(true);
+    updateEntityView(millView, assets, state, mill, 0);
+    shadows.includeEntity(millView);
+    expectDynamicShadowPiece(millView.shadow);
+  });
 });

@@ -1085,4 +1085,289 @@ describe('trebuchet unpack and repack animations (#442)', () => {
     // Yet strictly underneath the foreground unit standing in front of the gate!
     expect(behindView.outline.mesh.renderOrder).toBeLessThan(frontView.body.mesh.renderOrder);
   });
+
+  it('verifies opaque occluder pixels with 5-point sampling and 3/5 enter vs 2/5 exit hysteresis (DataTexture & BC1, #466)', () => {
+    const assets = fakeAssets();
+    const unitFrames = [{ x: 0, y: 0, w: 40, h: 40, cx: 20, cy: 20 }];
+    const castleFrames = [{ x: 0, y: 0, w: 200, h: 200, cx: 100, cy: 100 }];
+    assets.entities.cavalier = {
+      category: 'unit',
+      animations: { idle: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 } },
+      atlases: {
+        idle: { image: 'cavalier/idle.png', size: [40, 40], framesInFile: 1, frames: unitFrames },
+        'idle-outline': { image: 'cavalier/idle-outline.png', size: [40, 40], framesInFile: 1, frames: unitFrames },
+      },
+    };
+    assets.entities.castle = {
+      category: 'building',
+      animations: { idle: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 } },
+      atlases: {
+        idle: { image: 'castle/alpha-castle.png', size: [200, 200], framesInFile: 1, frames: castleFrames },
+      },
+    };
+    addTextures(assets.textures, ['cavalier/idle.png', 'cavalier/idle-outline.png']);
+
+    // Build a 200x200 castle texture whose center 100x100 ([50..150)) is opaque and outer 50px corners are transparent.
+    const rgba = new Uint8Array(200 * 200 * 4);
+    for (let y = 50; y < 150; y++) {
+      for (let x = 50; x < 150; x++) {
+        const off = (y * 200 + x) * 4;
+        rgba[off] = 180; rgba[off + 1] = 170; rgba[off + 2] = 160; rgba[off + 3] = 255;
+      }
+    }
+    const alphaTex = new THREE.DataTexture(rgba, 200, 200, THREE.RGBAFormat);
+    alphaTex.flipY = true;
+    alphaTex.needsUpdate = true;
+    assets.textures.set('castle/alpha-castle.png', alphaTex);
+
+    const state = createGame(466);
+    const castle: Entity = {
+      id: state.nextId++, kind: 'castle', owner: 2, position: { x: 20, y: 20 },
+      hp: 4800, maxHp: 4800, radius: 2, activity: 'idle', order: { kind: 'idle' },
+    };
+    const cav: Entity = {
+      id: state.nextId++, kind: 'cavalier', owner: 1, position: { x: 19, y: 19 },
+      hp: 120, maxHp: 120, radius: 0.35, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities = [castle, cav];
+
+    const castleView = createEntityView(assets, castle);
+    const cavView = createEntityView(assets, cav);
+    updateEntityView(castleView, assets, state, castle, 0);
+    updateEntityView(cavView, assets, state, cav, 0);
+
+    // Anchor castle at screen (0, 0) (span [-100, 100], opaque stone core [-50, 50]).
+    // Unit is 40x40 (halfW=20, halfH=20 -> 5 sample points at (cx, cy) and (cx±5, cy±5)).
+    castleView.body.mesh.position.set(0, 0, 0);
+    castleView.body.mesh.scale.set(200, 200, 1);
+    cavView.body.mesh.scale.set(40, 40, 1);
+    const views = new Map<string, EntityView>([[`e${castle.id}`, castleView], [`e${cav.id}`, cavView]]);
+
+    // 1. Inside Castle's transparent top-left corner: 100% AABB overlap, 0/5 opaque hits -> NOT occluded!
+    cavView.body.mesh.position.set(-75, 75, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(false);
+
+    // 2. Straddling opaque edge with exactly 2/5 opaque hits ((-47, ±5) hit; (-52, 0) & (-57, ±5) miss):
+    // below 3/5 enter threshold -> stays OFF.
+    cavView.body.mesh.position.set(-52, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(false);
+
+    // 3. Stepping inward to (-48, 0) hits 3/5 opaque points ((-48, 0) & (-43, ±5)) -> ENTERS occlusion!
+    cavView.body.mesh.position.set(-48, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(true);
+
+    // 4. Jittering back to (-52, 0) with 2/5 opaque hits -> hysteresis (>= 2/5) KEEPS contour on!
+    cavView.body.mesh.position.set(-52, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(true);
+
+    // 5. Stepping into transparent border (-58, 0) -> 0/5 opaque hits cleanly exits occlusion.
+    cavView.body.mesh.position.set(-58, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(false);
+
+    // 6. BC1 CompressedTexture punch-through alpha (8x8 = 2x2 blocks: left column transparent code=3, right opaque).
+    const bc1Data = new Uint8Array(2 * 2 * 8);
+    for (let by = 0; by < 2; by++) {
+      // Left block (bx=0): c0=0, c1=0 (c0<=c1 -> punch-through), all 16 indices = 3 (0xff) -> transparent
+      const leftOff = (by * 2 + 0) * 8;
+      bc1Data[leftOff + 4] = 0xff; bc1Data[leftOff + 5] = 0xff;
+      bc1Data[leftOff + 6] = 0xff; bc1Data[leftOff + 7] = 0xff;
+      // Right block (bx=1): c0=0xffff > c1=0 -> opaque
+      const rightOff = (by * 2 + 1) * 8;
+      bc1Data[rightOff] = 0xff; bc1Data[rightOff + 1] = 0xff;
+    }
+    const bc1Tex = new THREE.CompressedTexture(
+      [{ data: bc1Data, width: 8, height: 8 } as unknown as ImageData],
+      8, 8, THREE.RGBA_S3TC_DXT1_Format,
+    );
+    bc1Tex.flipY = false;
+    bc1Tex.needsUpdate = true;
+    (castleView.body.mesh.material as THREE.MeshBasicMaterial).map = bc1Tex;
+
+    // Left transparent half of BC1 castle -> 0/5 opaque hits -> NOT occluded.
+    cavView.body.mesh.position.set(-50, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(false);
+
+    // Right opaque half of BC1 castle -> 5/5 opaque hits -> OCCLUDED.
+    cavView.body.mesh.position.set(50, 0, 0);
+    updateOcclusion(views, state);
+    expect(cavView.outline.mesh.visible).toBe(true);
+  });
+
+  it('pre-warms all unique pages of the active direction on multi-page animations and during trebuchet unpacking with O(1) cache stability (#466)', () => {
+    const assets = fakeAssets();
+    const mkPages = (prefix: string) => [0, 1, 2, 3].map(i => ({ image: `${prefix}-p${i}.png`, size: [128, 128] as [number, number] }));
+    const mkMultiFrames = (pageFor: (dir: number, f: number) => number) => {
+      const frames: Atlas['frames'] = [];
+      for (let d = 0; d < 16; d++) {
+        for (let f = 0; f < 4; f++) {
+          frames.push({ x: 0, y: 0, w: 32, h: 32, cx: 16, cy: 24, page: pageFor(d, f) });
+        }
+      }
+      return frames;
+    };
+    // Dir 0 (East) spans pages p0 & p2; Dir 4 (South) spans pages p1 & p3.
+    const attackFrames = mkMultiFrames((d, f) => (d === 0 ? (f < 2 ? 0 : 2) : (f < 2 ? 1 : 3)));
+    const packFrames = Array.from({ length: 16 * 3 }, () => ({ x: 0, y: 0, w: 32, h: 32, cx: 16, cy: 24 }));
+    const idleFrames = Array.from({ length: 16 }, () => ({ x: 0, y: 0, w: 32, h: 32, cx: 16, cy: 24 }));
+
+    assets.entities.trebuchet = {
+      category: 'unit',
+      animations: {
+        idle: { frames: 1, directions: 16, frameSeconds: 0, mirroringMode: 0 },
+        pack: { frames: 3, directions: 16, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: { image: 'treb/packed-idle.png', size: [32, 32], framesInFile: 16, frames: idleFrames },
+        pack: { image: 'treb/pack.png', size: [32, 32], framesInFile: 48, frames: packFrames },
+      },
+    };
+    assets.entities['trebuchet-unpacked'] = {
+      category: 'unit',
+      animations: {
+        idle: { frames: 1, directions: 16, frameSeconds: 0, mirroringMode: 0 },
+        attack: { frames: 4, directions: 16, frameSeconds: 0.05, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: { image: 'treb/unpacked-idle.png', size: [32, 32], framesInFile: 16, frames: idleFrames },
+        attack: { image: 'treb/atk-p0.png', size: [128, 128], framesInFile: 64, pages: mkPages('treb/atk'), frames: attackFrames },
+        'attack-shadow': { image: 'treb/atk-sh-p0.png', size: [128, 128], framesInFile: 64, pages: mkPages('treb/atk-sh'), frames: attackFrames },
+        'attack-playercolor': { image: 'treb/atk-pc-p0.png', size: [128, 128], framesInFile: 64, pages: mkPages('treb/atk-pc'), frames: attackFrames },
+      },
+    };
+    addTextures(assets.textures, ['treb/packed-idle.png', 'treb/pack.png']);
+
+    const requested: string[] = [];
+    assets.loadTexture = image => { requested.push(image); };
+
+    const state = createGame(466);
+    const treb: Entity = {
+      id: state.nextId++, kind: 'trebuchet', owner: 1, position: { x: 25, y: 25 },
+      hp: 150, maxHp: 150, radius: 0.5, unpacked: false, packingTicks: 100,
+      activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities.push(treb);
+
+    const view = createEntityView(assets, treb);
+    // Facing screen-East (dir 0 -> world angle 3*Math.PI/4): unpacking pre-warms unpacked idle + dir-0 attack pages (p0, p2) only!
+    view.facing = (3 * Math.PI) / 4;
+    updateEntityView(view, assets, state, treb, 0);
+    expect(requested).toContain('treb/unpacked-idle.png');
+    expect(requested).toContain('treb/atk-p0.png');
+    expect(requested).toContain('treb/atk-p2.png');
+    expect(requested).toContain('treb/atk-sh-p0.png');
+    expect(requested).toContain('treb/atk-sh-p2.png');
+    expect(requested).toContain('treb/atk-pc-p0.png');
+    expect(requested).toContain('treb/atk-pc-p2.png');
+    expect(requested).not.toContain('treb/atk-p1.png');
+    expect(requested).not.toContain('treb/atk-p3.png');
+
+    // Steady frames in the same direction hit the O(1) cache and issue ZERO extra requests.
+    requested.length = 0;
+    for (let i = 1; i <= 5; i++) {
+      treb.packingTicks = 100 - i;
+      updateEntityView(view, assets, state, treb, i * 0.05);
+    }
+    expect(requested).toEqual([]);
+
+    // Turning to screen-West (dir 8 -> world angle -Math.PI/4) while unpacking pre-warms dir-8 pages (p1, p3)!
+    view.facing = -Math.PI / 4;
+    view.motion = undefined;
+    treb.packingTicks = 90;
+    updateEntityView(view, assets, state, treb, 0.5);
+    expect(requested).toContain('treb/atk-p1.png');
+    expect(requested).toContain('treb/atk-p3.png');
+    expect(requested).toContain('treb/atk-sh-p1.png');
+    expect(requested).toContain('treb/atk-sh-p3.png');
+    expect(requested).toContain('treb/atk-pc-p1.png');
+    expect(requested).toContain('treb/atk-pc-p3.png');
+
+    // Active multi-page attack on a fresh unpacked trebuchet pre-warms all dir-0 pages on frame 0
+    // even before the animation reaches frames on page 2.
+    const treb2: Entity = {
+      id: state.nextId++, kind: 'trebuchet', owner: 1, position: { x: 28, y: 28 },
+      hp: 150, maxHp: 150, radius: 0.5, unpacked: true,
+      activity: 'attacking', attackWindup: 20, order: { kind: 'idle' },
+    };
+    state.entities.push(treb2);
+    addTextures(assets.textures, ['treb/unpacked-idle.png', 'treb/atk-p0.png', 'treb/atk-sh-p0.png', 'treb/atk-pc-p0.png']);
+    const view2 = createEntityView(assets, treb2);
+    view2.facing = (3 * Math.PI) / 4;
+    requested.length = 0;
+    updateEntityView(view2, assets, state, treb2, 0);
+    expect(requested).toEqual(['treb/atk-p2.png', 'treb/atk-sh-p2.png', 'treb/atk-pc-p2.png']);
+    requested.length = 0;
+    updateEntityView(view2, assets, state, treb2, 0.02);
+    expect(requested).toEqual([]);
+  });
+
+  it('advances high-FPS swing frames via sub-tick motionTime while keeping soundPose strictly on the authoritative tick clock (#466)', () => {
+    const assets = fakeAssets();
+    const frames = Array.from({ length: 60 }, (_, i) => ({ x: i * 4, y: 0, w: 4, h: 4, cx: 2, cy: 2 }));
+    assets.entities.mangonel = {
+      category: 'unit',
+      animations: {
+        idle: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 },
+        attack: { frames: 60, directions: 1, frameSeconds: 0.016, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: { image: 'mangonel/idle.png', size: [4, 4], framesInFile: 1, frames: [frames[0]] },
+        attack: { image: 'mangonel/attack.png', size: [240, 4], framesInFile: 60, frames },
+      },
+    };
+    addTextures(assets.textures, ['mangonel/idle.png', 'mangonel/attack.png']);
+
+    const state = createGame(466);
+    state.rules = structuredClone(state.rules);
+    state.rules.units.mangonel.attackReleaseSeconds = 0.05;
+    state.rules.units.mangonel.attackReloadSeconds = 6.0;
+    state.tick = 20; // authoritative simTime = 1.000s
+
+    const mangonel: Entity = {
+      id: state.nextId++, kind: 'mangonel', owner: 1, position: { x: 25, y: 25 },
+      hp: 50, maxHp: 50, radius: 0.5,
+      activity: 'attacking', attackWindup: 1, order: { kind: 'idle' },
+    };
+    state.entities.push(mangonel);
+
+    const view = createEntityView(assets, mangonel);
+    // Tick 20 (simTime = 1.000, swing = 0.000): sub-tick motionTime advances frames 0 -> 1 -> 2 -> 3 smoothly!
+    updateEntityView(view, assets, state, mangonel, 1.000);
+    expect(view.frameIndex).toBe(0);
+    expect(view.soundPose?.frame).toBe(0);
+    const swingSoundKey = view.soundPose?.key;
+    expect(swingSoundKey).toBe('mangonel/attack/20');
+
+    // Same tick, +0.018s -> fast-path invalidates and draws visual frame 1, while soundPose stays pinned at frame 0 & same key!
+    updateEntityView(view, assets, state, mangonel, 1.018);
+    expect(view.frameIndex).toBe(1);
+    expect(view.soundPose?.frame).toBe(0);
+    expect(view.soundPose?.key).toBe(swingSoundKey);
+
+    // Same tick, +0.034s -> crosses > half tick; soundPose key MUST NOT flip to /21!
+    updateEntityView(view, assets, state, mangonel, 1.034);
+    expect(view.frameIndex).toBe(2);
+    expect(view.soundPose?.frame).toBe(0);
+    expect(view.soundPose?.key).toBe(swingSoundKey);
+
+    // Next authoritative tick 21 (simTime = 1.050, swing = 0.050s): soundPose advances to frame 3 with identical swing key.
+    state.tick = 21;
+    mangonel.attackWindup = undefined;
+    mangonel.attackCooldown = 119;
+    updateEntityView(view, assets, state, mangonel, 1.050);
+    expect(view.frameIndex).toBe(3);
+    expect(view.soundPose?.frame).toBe(3);
+    expect(view.soundPose?.key).toBe(swingSoundKey);
+
+    // Clamps excess sub-tick offset to TICK_SECONDS (0.05s -> 0.05 + 0.05 = 0.10s -> frame 6).
+    updateEntityView(view, assets, state, mangonel, 1.050 + 0.08);
+    expect(view.frameIndex).toBe(6);
+    expect(view.soundPose?.frame).toBe(3);
+    expect(view.soundPose?.key).toBe(swingSoundKey);
+  });
 });

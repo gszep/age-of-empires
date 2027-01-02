@@ -113,8 +113,27 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
   }
 
   function includeEntity(view: EntityView) {
-    if (view.dynamicShadow) includeDynamic(view);
-    else include(view);
+    if (view.dynamicShadow) {
+      includeDynamic(view);
+      return;
+    }
+    if (view.patch && view.patch.layers.mask !== layers.mask) view.patch.layers.set(GROUND_SHADOW_LAYER);
+    if (view.shadow.dynamicShadow) includeDynamicPiece(view.shadow);
+    else includeStaticPiece(view.shadow);
+    const annexShadows = view.annexShadows;
+    if (annexShadows) {
+      for (let i = 0; i < annexShadows.length; i++) {
+        if (annexShadows[i].dynamicShadow) includeDynamicPiece(annexShadows[i]);
+        else includeStaticPiece(annexShadows[i]);
+      }
+    }
+    const layerShadows = view.layerShadows;
+    if (layerShadows) {
+      for (let i = 0; i < layerShadows.length; i++) {
+        if (layerShadows[i].dynamicShadow) includeDynamicPiece(layerShadows[i]);
+        else includeStaticPiece(layerShadows[i]);
+      }
+    }
   }
 
   function includeScatter(group: THREE.Group) {

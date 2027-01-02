@@ -10,7 +10,8 @@ import { isGateKind, isWallKind, isWallLineKind } from '../sim/buildings';
 import { rulesForPlayer } from '../sim/civilizations';
 import { unitRulesForEntity } from '../sim/rules';
 import { hasGarrisonFlag } from '../sim/garrison';
-import { corpseAgeSeconds, swingSeconds } from '../sim/game';
+import { corpseAgeSeconds, gameTimeSeconds, swingSeconds } from '../sim/game';
+import { meshOpaqueAt } from './selection';
 import { getSpatialEntities } from '../sim/visibility';
 import { scannerSpatialIndex } from './cues';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
@@ -245,6 +246,10 @@ interface Piece {
   dynamicShadowUniform?: { value: number };
   /** Cached hex tint last applied to `material.color` to skip redundant writes. */
   lastTint?: number;
+  /** True when this individual shadow piece renders dynamically on main layer 0
+   * (e.g. an animated gate flag shadow on an otherwise static building) while
+   * static structural shadows stay on `GROUND_SHADOW_LAYER` (#466). */
+  dynamicShadow?: boolean;
 }
 
 export interface EntityView {
@@ -538,7 +543,8 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
   let hasAnimatedIdleShadow = false;
   if (imported) {
     for (const [animName, anim] of Object.entries(imported.animations)) {
-      if (animName.startsWith('idle') && anim.frames > 1 && anim.frameSeconds > 0
+      const isBaseIdle = animName === 'idle' || /^idle-(feudal|castle|imperial)$/.test(animName);
+      if (isBaseIdle && anim.frames > 1 && anim.frameSeconds > 0
         && imported.atlases[`${animName}-shadow`]) {
         hasAnimatedIdleShadow = true;
         break;
@@ -893,6 +899,9 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
     if (traveling) return { key: kind, name: entity.carrying && kind === 'trade-cart' ? 'carry' : 'walk' };
     if (entity.activity === 'attacking') return { key: kind, name: entity.attackWeapon === 'alternate' ? 'attack-special'
       : entity.attackAnimation === 1 && unitRulesForEntity(state, entity).secondAttackReleaseSeconds !== undefined ? 'attack-2' : 'attack' };
+    if (kind === 'monk' && (entity.activity === 'healing' || entity.activity === 'converting')) {
+      return { key: kind, name: 'attack' };
+    }
     // A fishing ship at work casts its net (the gather task's own graphic);
     // laden, it is the same boat, as the DAT gives it no carrying art.
     if (kind === 'fishing-ship' && (entity.activity === 'gathering' || entity.activity === 'building')) return { key: kind, name: 'work' };
@@ -912,7 +921,11 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
     // shepherd's crook (unit 592, task class 58) is for a herdable standing
     // still, the hunter's bow (122) for game that has to be brought down.
     const target = gatherTarget(state, entity);
-    variant = animalVariant(state, target) ?? variant;
+    if (entity.carrying && entity.carrying.amount > 0 && entity.activity === 'carrying' && entity.carrying.task) {
+      variant = `villager-${entity.carrying.task}`;
+    } else {
+      variant = animalVariant(state, target) ?? variant;
+    }
     if (variant === 'villager') {
       // A farm is its own task unit too (259, task unit 50): the farmer's
       // scythe rather than the forager's basket (issue #71).
@@ -1119,7 +1132,7 @@ function refreshPieceTexture(
   piece: Piece | undefined,
   assets: ContentAssets,
   contour: boolean,
-  onVisualChange?: () => void,
+  onVisualChange?: (piece: Piece) => void,
 ): boolean {
   if (!piece) return false;
   if (!piece.mesh.visible && !piece.pendingTexture && !contour) return false;
@@ -1130,7 +1143,7 @@ function refreshPieceTexture(
     const wasVisible = piece.mesh.visible;
     piece.pendingTexture = image;
     piece.mesh.visible = false;
-    if (wasVisible) onVisualChange?.();
+    if (wasVisible) onVisualChange?.(piece);
     return true;
   }
   const pending = !!piece.pendingTexture;
@@ -1139,9 +1152,9 @@ function refreshPieceTexture(
   // Contour visibility belongs to updateOcclusion, not to a texture load.
   if (pending && !contour) {
     piece.mesh.visible = true;
-    onVisualChange?.();
+    onVisualChange?.(piece);
   } else if (rebound && piece.mesh.visible) {
-    onVisualChange?.();
+    onVisualChange?.(piece);
   }
   return false;
 }
@@ -1150,7 +1163,7 @@ function refreshPieceList(
   pieces: readonly Piece[] | undefined,
   assets: ContentAssets,
   contour = false,
-  onVisualChange?: () => void,
+  onVisualChange?: (piece: Piece) => void,
 ): boolean {
   if (!pieces || pieces.length === 0) return false;
   let hasPending = false;
@@ -1220,7 +1233,7 @@ export function refreshEntityTextures(view: EntityView, assets: ContentAssets | 
   }
   let hasPending = false;
   let shadowChanged = false;
-  const markShadowChanged = () => { shadowChanged = true; };
+  const markShadowChanged = (piece: Piece) => { if (!piece.dynamicShadow) shadowChanged = true; };
   if (refreshPieceTexture(view.body, assets, false)) hasPending = true;
   if (refreshPieceTexture(view.shadow, assets, false, markShadowChanged)) hasPending = true;
   if (refreshPieceTexture(view.color, assets, false)) hasPending = true;
@@ -1361,6 +1374,7 @@ interface EntityPoseCache {
   carryingKind: Entity['resourceKind'] | undefined;
   carryingNode: Entity['node'] | undefined;
   carryingTask: string | undefined;
+  carryingPositive: boolean;
   attackCooldown: number | undefined;
   attackWindup: number | undefined;
   attackWeapon: Entity['attackWeapon'];
@@ -1369,6 +1383,7 @@ interface EntityPoseCache {
   swingBroken: boolean | undefined;
   attackMotionVersion: number | undefined;
   isTimedSwing: boolean;
+  baseSwing: number;
   frameSeconds: number;
   framesPerDirection: number;
   frameInDirection: number;
@@ -1593,10 +1608,11 @@ function directionIndex(facing: number, directions: number): number {
 }
 
 function layerFrameIndex(animation: AnimationInfo, atlas: Atlas, facing: number, elapsed: number, dead: boolean): number {
-  const directions = Math.max(1, Math.floor(atlas.framesInFile / Math.max(1, animation.frames)));
+  const frames = Math.max(1, animation.frames);
+  const directions = Math.max(1, Math.floor(atlas.framesInFile / frames));
   const phase = Math.floor(elapsed / (animation.frameSeconds || 0.1));
-  return (directionIndex(facing, animation.directions) % directions) * animation.frames
-    + (dead ? Math.min(phase, animation.frames - 1) : phase % Math.max(1, animation.frames));
+  const inDir = dead ? Math.max(0, Math.min(phase, frames - 1)) : ((phase % frames) + frames) % frames;
+  return (directionIndex(facing, animation.directions) % directions) * frames + inDir;
 }
 
 /** Deterministic 2D spatial integer hash for scenery/tree variation frames (#424).
@@ -1881,8 +1897,8 @@ export function updateProjectileView(
     const directionsInFile = Math.max(1, Math.floor(sheet.framesInFile / framesPerDirection));
     const direction = directionIndex(effectiveHeading, anim.directions) % directionsInFile;
     const pitch = Math.round((1 - normalized) / 2 * (framesPerDirection - 1));
-    const frame = anim.frameSeconds > 0
-      ? Math.floor(timeSeconds / anim.frameSeconds) % framesPerDirection : pitch;
+    const frame = anim.frameSeconds <= 0 || anim.mirroringMode === 24
+      ? pitch : Math.floor(timeSeconds / anim.frameSeconds) % framesPerDirection;
     const frameIndex = direction * framesPerDirection + frame;
     const piece = index === 0 ? view.body : view.annexes[index - 1];
     applyFrame(piece, assets, sheet, frameIndex, renderPos, 0xffffff);
@@ -1906,6 +1922,89 @@ export function updateProjectileView(
 const HIDDEN_FRACTION = 0.5;
 const HIDDEN_EXIT_FRACTION = 0.42;
 const OCCLUSION_BUCKET_PX = 128;
+const OCCLUSION_ENTER_HITS = 3;
+const OCCLUSION_EXIT_HITS = 2;
+
+const occluderAlphaMaskCache = new WeakMap<THREE.Texture, { version: number; hasMask: boolean }>();
+let canvasAlphaProbeSupported: boolean | undefined;
+
+function canProbeCanvasAlpha(): boolean {
+  if (canvasAlphaProbeSupported !== undefined) return canvasAlphaProbeSupported;
+  if (typeof document === 'undefined') { canvasAlphaProbeSupported = false; return false; }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    canvasAlphaProbeSupported = canvas.getContext('2d', { willReadFrequently: true }) !== null;
+  } catch {
+    canvasAlphaProbeSupported = false;
+  }
+  return canvasAlphaProbeSupported;
+}
+
+/**
+ * Returns true only when `texture` carries a real readable alpha/opaque pixel
+ * buffer (BC1 compressed mip 0, non-blank RGBA DataTexture, or loaded browser
+ * image with 2D canvas readout). Blank mock DataTextures and headless untextured
+ * stubs return false so `updateOcclusion` falls back cleanly to AABB overlap.
+ */
+function textureHasAlphaMask(texture: THREE.Texture | null | undefined): boolean {
+  if (!texture) return false;
+  const cached = occluderAlphaMaskCache.get(texture);
+  if (cached && cached.version === texture.version) return cached.hasMask;
+
+  let hasMask = false;
+  let cacheable = true;
+  const compressed = texture as THREE.CompressedTexture;
+  if (compressed.isCompressedTexture) {
+    const mip = compressed.mipmaps?.[0] as { data?: Uint8Array; width?: number; height?: number } | undefined;
+    hasMask = !!(mip?.data instanceof Uint8Array && mip.width && mip.height
+      && (compressed.format === THREE.RGBA_S3TC_DXT1_Format || mip.data.byteLength === (mip.width * mip.height) / 2));
+  } else if ((texture as THREE.DataTexture).isDataTexture) {
+    const image = (texture as THREE.DataTexture).image as { data?: Uint8Array | Uint8ClampedArray; width?: number; height?: number } | undefined;
+    if (image?.data && image.width && image.height && image.data.length >= image.width * image.height * 4) {
+      const len = image.width * image.height * 4;
+      for (let i = 3; i < len; i += 4) {
+        if (image.data[i] > 0) { hasMask = true; break; }
+      }
+    }
+  } else if (canProbeCanvasAlpha()) {
+    const image = texture.image as { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number; complete?: boolean } | undefined;
+    const w = image?.naturalWidth ?? image?.width ?? 0;
+    const h = image?.naturalHeight ?? image?.height ?? 0;
+    if (image && w > 0 && h > 0 && image.complete !== false) {
+      hasMask = true;
+    } else {
+      cacheable = false;
+    }
+  }
+
+  if (cacheable) occluderAlphaMaskCache.set(texture, { version: texture.version, hasMask });
+  return hasMask;
+}
+
+function opaqueBodyHitsAtLeast(
+  mesh: THREE.Mesh,
+  cx: number,
+  cy: number,
+  insetX: number,
+  insetY: number,
+  required: number,
+): boolean {
+  let hits = 0;
+  if (meshOpaqueAt(mesh, cx, cy)) hits++;
+  if (hits >= required) return true;
+  if (meshOpaqueAt(mesh, cx - insetX, cy - insetY)) hits++;
+  if (hits >= required) return true;
+  if (meshOpaqueAt(mesh, cx + insetX, cy - insetY)) hits++;
+  if (hits >= required) return true;
+  if (hits + 2 < required) return false;
+  if (meshOpaqueAt(mesh, cx - insetX, cy + insetY)) hits++;
+  if (hits >= required) return true;
+  if (hits + 1 < required) return false;
+  if (meshOpaqueAt(mesh, cx + insetX, cy + insetY)) hits++;
+  return hits >= required;
+}
 
 interface OccluderBox {
   depth: number;
@@ -1914,6 +2013,9 @@ interface OccluderBox {
   right: number;
   bottom: number;
   top: number;
+  /** Present when the occluder sprite carries a readable alpha mask for
+   * 5-point opaque pixel verification (#466). */
+  alphaMesh?: THREE.Mesh;
   /** World-space front footprint edges (`cx + hx`, `cy + hy`) and horizontal
    * isometric column span (`cy - cx`, `hx + hy + margin`) for buildings (#463).
    * Prevents foreground units standing along SW/SE walls or outside transparent
@@ -1933,6 +2035,11 @@ interface OcclusionUnitCandidate {
   right: number;
   bottom: number;
   top: number;
+  cx: number;
+  cy: number;
+  insetX: number;
+  insetY: number;
+  occluded: boolean;
   minOverlapArea: number;
 }
 
@@ -2034,9 +2141,13 @@ export function updateOcclusion(
     if (bottom < minUnitY) minUnitY = bottom;
     if (top > maxUnitY) maxUnitY = top;
     if (depth < minUnitDepth) minUnitDepth = depth;
+    const cx = body.position.x;
+    const cy = body.position.y;
+    const occluded = !!view.occluded;
     candidates.push({
       view, wx: at.x, wy: at.y, depth, left, right, bottom, top,
-      minOverlapArea: area * (view.occluded ? HIDDEN_EXIT_FRACTION : HIDDEN_FRACTION),
+      cx, cy, insetX: halfW * 0.25, insetY: halfH * 0.25, occluded,
+      minOverlapArea: area * (occluded ? HIDDEN_EXIT_FRACTION : HIDDEN_FRACTION),
     });
   }
 
@@ -2066,6 +2177,7 @@ export function updateOcclusion(
   const addBoxOccluder = (
     depth: number, left: number, right: number, bottom: number, top: number,
     topPiece = 0.5, frontX?: number, frontY?: number, centerDiff?: number, halfSpanDiff?: number,
+    alphaMesh?: THREE.Mesh,
   ) => {
     if (right <= minUnitX || left >= maxUnitX) return;
     if (top <= minUnitY || bottom >= maxUnitY) return;
@@ -2081,7 +2193,7 @@ export function updateOcclusion(
       }
     }
     if (!anyActiveCell) return;
-    const box: OccluderBox = { depth, topPiece, left, right, bottom, top, frontX, frontY, centerDiff, halfSpanDiff };
+    const box: OccluderBox = { depth, topPiece, left, right, bottom, top, alphaMesh, frontX, frontY, centerDiff, halfSpanDiff };
     for (let r = r0; r <= r1; r++) {
       const rowBase = r * cols;
       for (let c = c0; c <= c1; c++) {
@@ -2100,10 +2212,12 @@ export function updateOcclusion(
     if (!mesh.visible) return;
     const halfW = mesh.scale.x * 0.5;
     const halfH = mesh.scale.y * 0.5;
+    const map = (mesh.material as { map?: THREE.Texture | null } | undefined)?.map;
+    const alphaMesh = textureHasAlphaMask(map) ? mesh : undefined;
     addBoxOccluder(
       depth, mesh.position.x - halfW, mesh.position.x + halfW,
       mesh.position.y - halfH, mesh.position.y + halfH,
-      topPiece, frontX, frontY, centerDiff, halfSpanDiff,
+      topPiece, frontX, frontY, centerDiff, halfSpanDiff, alphaMesh,
     );
   };
 
@@ -2172,6 +2286,12 @@ export function updateOcclusion(
           if (overlapX <= 0) continue;
           const overlapY = Math.min(o.top, u.top) - Math.max(o.bottom, u.bottom);
           if (overlapY > 0 && overlapX * overlapY >= u.minOverlapArea) {
+            if (o.alphaMesh) {
+              const required = u.occluded ? OCCLUSION_EXIT_HITS : OCCLUSION_ENTER_HITS;
+              if (!opaqueBodyHitsAtLeast(o.alphaMesh, u.cx, u.cy, u.insetX, u.insetY, required)) {
+                continue;
+              }
+            }
             const order = spriteLayerOrder(o.depth, o.topPiece + unitTieBreak);
             if (order > bestOrder) bestOrder = order;
           }
@@ -2410,12 +2530,218 @@ function updateGarrisonFlags(
   }
 }
 
+function swingSubTickOffset(state: ReadonlyGameState, time: number, motionTime: number): number {
+  const simTime = gameTimeSeconds(state as GameState);
+  const rawSubTick = (time > simTime ? time : motionTime) - simTime;
+  // Continuous motionTime sits within one simulation step ahead of state.tick;
+  // arbitrary wall clocks passed by unit-test reloads (e.g. time = 42 at tick 0)
+  // must not perturb authoritative swing timing (#466).
+  return rawSubTick > 0 && rawSubTick <= 2 * TICK_SECONDS
+    ? Math.min(TICK_SECONDS, rawSubTick)
+    : 0;
+}
+
+interface DirectionPrewarmCache {
+  assets: ContentAssets;
+  imported: ImportedEntity;
+  animName: string;
+  dir: number;
+  owner: number;
+  evictions: number;
+  unpacking: boolean;
+}
+const directionPrewarmCache = new WeakMap<EntityView, DirectionPrewarmCache>();
+const prewarmOverflowPages = new Set<number>();
+
+function prewarmAtlasDirection(
+  assets: ContentAssets,
+  sheet: Atlas | undefined,
+  fpd: number,
+  dir: number,
+  includeSinglePage: boolean,
+): void {
+  if (!sheet || !assets.loadTexture) return;
+  const safeFpd = Math.max(1, fpd);
+  const dirsInFile = Math.max(1, Math.floor(sheet.framesInFile / safeFpd));
+  const clampedDir = ((dir % dirsInFile) + dirsInFile) % dirsInFile;
+  const start = clampedDir * safeFpd;
+  const end = Math.min(sheet.frames.length, start + safeFpd);
+  const pages = sheet.pages;
+  if (!pages || pages.length <= 1) {
+    if (!includeSinglePage) return;
+    for (let i = start; i < end; i++) {
+      const frame = sheet.frames[i];
+      if (frame && frame.w > 0 && frame.h > 0) {
+        const image = atlasPage(sheet, frame).image;
+        if (!assets.textures.has(image)) assets.loadTexture(image);
+        return;
+      }
+    }
+    return;
+  }
+  let seenMask = 0;
+  let usedOverflow = false;
+  for (let i = start; i < end; i++) {
+    const frame = sheet.frames[i];
+    if (!frame || frame.w <= 0 || frame.h <= 0) continue;
+    const pageIdx = frame.page ?? 0;
+    if (pageIdx < 31) {
+      const bit = 1 << pageIdx;
+      if ((seenMask & bit) !== 0) continue;
+      seenMask |= bit;
+    } else {
+      if (prewarmOverflowPages.has(pageIdx)) continue;
+      prewarmOverflowPages.add(pageIdx);
+      usedOverflow = true;
+    }
+    const page = pages[pageIdx];
+    if (page && !assets.textures.has(page.image)) assets.loadTexture(page.image);
+  }
+  if (usedOverflow) prewarmOverflowPages.clear();
+}
+
+function prewarmAnimationDirection(
+  assets: ContentAssets,
+  imported: ImportedEntity | undefined,
+  animName: string,
+  facing: number,
+  owner: number,
+  includeSinglePage: boolean,
+): void {
+  if (!imported || !assets.loadTexture) return;
+  const anim = imported.animations[animName];
+  const bodyAtlas = imported.atlases[animName];
+  if (!anim || !bodyAtlas) return;
+  const fpd = Math.max(1, anim.frames);
+  const dirsInFile = Math.max(1, Math.floor(bodyAtlas.framesInFile / fpd));
+  const dir = anim.directions > 1 ? directionIndex(facing, anim.directions) % dirsInFile : 0;
+  prewarmAtlasDirection(assets, bodyAtlas, fpd, dir, includeSinglePage);
+  prewarmAtlasDirection(assets, imported.atlases[`${animName}-shadow`], fpd, dir, includeSinglePage);
+  if (owner !== 0) {
+    prewarmAtlasDirection(assets, imported.atlases[`${animName}-playercolor`], fpd, dir, includeSinglePage);
+  }
+  const extraLayers = imported.animationLayers?.[animName];
+  if (extraLayers && extraLayers.length > 1) {
+    for (let i = 1; i < extraLayers.length; i++) {
+      const layerName = extraLayers[i].animation;
+      const layerAnim = imported.animations[layerName];
+      const layerAtlas = imported.atlases[layerName];
+      if (!layerAnim || !layerAtlas) continue;
+      const lfpd = Math.max(1, layerAnim.frames);
+      const ldirs = Math.max(1, Math.floor(layerAtlas.framesInFile / lfpd));
+      const ldir = layerAnim.directions > 1 ? directionIndex(facing, layerAnim.directions) % ldirs : 0;
+      prewarmAtlasDirection(assets, layerAtlas, lfpd, ldir, includeSinglePage);
+      prewarmAtlasDirection(assets, imported.atlases[`${layerName}-shadow`], lfpd, ldir, includeSinglePage);
+      if (owner !== 0) {
+        prewarmAtlasDirection(assets, imported.atlases[`${layerName}-playercolor`], lfpd, ldir, includeSinglePage);
+      }
+    }
+  }
+}
+
+function hasMultiPageSheet(
+  imported: ImportedEntity | undefined,
+  animName: string,
+  owner: number,
+): boolean {
+  if (!imported) return false;
+  const body = imported.atlases[animName];
+  if (body?.pages && body.pages.length > 1) return true;
+  const shadow = imported.atlases[`${animName}-shadow`];
+  if (shadow?.pages && shadow.pages.length > 1) return true;
+  if (owner !== 0) {
+    const color = imported.atlases[`${animName}-playercolor`];
+    if (color?.pages && color.pages.length > 1) return true;
+  }
+  const extraLayers = imported.animationLayers?.[animName];
+  if (extraLayers && extraLayers.length > 1) {
+    for (let i = 1; i < extraLayers.length; i++) {
+      const lname = extraLayers[i].animation;
+      if ((imported.atlases[lname]?.pages?.length ?? 0) > 1
+        || (imported.atlases[`${lname}-shadow`]?.pages?.length ?? 0) > 1
+        || (owner !== 0 && (imported.atlases[`${lname}-playercolor`]?.pages?.length ?? 0) > 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function prewarmActiveDirection(
+  view: EntityView,
+  assets: ContentAssets,
+  entity: Entity,
+  imported: ImportedEntity | undefined,
+  animName: string,
+  animation: AnimationInfo,
+  atlas: Atlas,
+  facing: number,
+  salt: number,
+  unpacking: boolean,
+): void {
+  if (!assets.loadTexture || !imported) return;
+  const multiPage = hasMultiPageSheet(imported, animName, entity.owner);
+  if (!multiPage && !unpacking) return;
+
+  const unpackedImported = unpacking
+    ? assets.entities[artKey(assets, entity, `${entityKey(entity)}-unpacked`, salt)]
+    : undefined;
+  const dirAnim = (unpacking ? unpackedImported?.animations.attack : undefined) ?? animation;
+  const dirAtlas = (unpacking ? unpackedImported?.atlases.attack : undefined) ?? atlas;
+  const fpd = Math.max(1, dirAnim.frames);
+  const dirsInFile = Math.max(1, Math.floor(dirAtlas.framesInFile / fpd));
+  const dir = dirAnim.directions > 1 ? directionIndex(facing, dirAnim.directions) % dirsInFile : 0;
+  const evictions = assets.spriteResidency?.evictionCount ?? 0;
+
+  const prev = directionPrewarmCache.get(view);
+  if (prev
+    && prev.assets === assets
+    && prev.imported === imported
+    && prev.animName === animName
+    && prev.dir === dir
+    && prev.owner === entity.owner
+    && prev.evictions === evictions
+    && prev.unpacking === unpacking) {
+    return;
+  }
+
+  if (multiPage) {
+    prewarmAnimationDirection(assets, imported, animName, facing, entity.owner, false);
+  }
+  if (unpacking && unpackedImported) {
+    prewarmAnimationDirection(assets, unpackedImported, 'idle', facing, entity.owner, true);
+    prewarmAnimationDirection(assets, unpackedImported, 'attack', facing, entity.owner, true);
+  }
+
+  if (prev) {
+    prev.assets = assets;
+    prev.imported = imported;
+    prev.animName = animName;
+    prev.dir = dir;
+    prev.owner = entity.owner;
+    prev.evictions = evictions;
+    prev.unpacking = unpacking;
+  } else {
+    directionPrewarmCache.set(view, {
+      assets,
+      imported,
+      animName,
+      dir,
+      owner: entity.owner,
+      evictions,
+      unpacking,
+    });
+  }
+}
+
 function retirePiece(piece: Piece): boolean {
   const wasVisible = piece.mesh.visible;
+  const wasStatic = !piece.dynamicShadow;
   piece.mesh.visible = false;
   piece.pendingTexture = undefined;
   piece.textureImage = undefined;
-  return wasVisible;
+  piece.dynamicShadow = undefined;
+  return wasVisible && wasStatic;
 }
 
 function retirePieces(pieces: readonly Piece[] | undefined): boolean {
@@ -2433,6 +2759,7 @@ function tryUpdateEntityPoseFast(
   state: ReadonlyGameState,
   entity: Entity,
   time: number,
+  motionTime: number,
   hasGarrison: boolean,
   position: Point,
   raise: number,
@@ -2478,7 +2805,8 @@ function tryUpdateEntityPoseFast(
       }
     }
     if (entity.carrying?.kind !== cached.carryingKind || entity.carrying?.node !== cached.carryingNode
-      || entity.carrying?.task !== cached.carryingTask) {
+      || entity.carrying?.task !== cached.carryingTask
+      || ((entity.carrying?.amount ?? 0) > 0) !== cached.carryingPositive) {
       return false;
     }
     if (entity.attackCooldown !== cached.attackCooldown || entity.attackWindup !== cached.attackWindup
@@ -2491,6 +2819,12 @@ function tryUpdateEntityPoseFast(
 
   if (cached.isTimedSwing) {
     if (state.tick !== cached.stateTick) return false;
+    const subTick = swingSubTickOffset(state, time, motionTime);
+    const nextFrameInDir = Math.min(
+      cached.framesPerDirection - 1,
+      Math.floor((cached.baseSwing + subTick) / cached.frameSeconds),
+    );
+    if (nextFrameInDir !== cached.frameInDirection) return false;
   } else if (cached.frameSeconds > 0) {
     const elapsed = time - (view.animationStartedAt ?? time);
     if (elapsed < 0) return false;
@@ -2653,7 +2987,7 @@ export function updateEntityView(
   if (entity.kind === 'resource' && assets && !hasGarrison && !view.garrisonFlags?.length) {
     if (tryUpdateStaticResourceFast(view, assets, state, entity, raise, sample)) return;
   } else if (entity.kind !== 'farm' && assets) {
-    if (tryUpdateEntityPoseFast(view, assets, state, entity, time, hasGarrison, position, raise, facing, motion)) {
+    if (tryUpdateEntityPoseFast(view, assets, state, entity, time, motionTime, hasGarrison, position, raise, facing, motion)) {
       return;
     }
   }
@@ -2845,7 +3179,8 @@ export function updateEntityView(
   // view's clock stands in as before.
   // The one place the view hands its read-only state to a simulation helper
   // typed on the mutable one; `swingSeconds` only reads.
-  if (state.attackMotionVersion && choice.name.startsWith('attack') && entity.attackWindup === undefined && (entity.attackCooldown ?? 0) > 0 && view.swingBroken) {
+  if (state.attackMotionVersion && choice.name.startsWith('attack') && entity.activity === 'attacking'
+    && entity.attackWindup === undefined && (entity.attackCooldown ?? 0) > 0 && view.swingBroken) {
     // Once a post-release follow-through is interrupted by pursuit or catch-up
     // walking, never pop back into late swing frames at the new tile (#376).
     choice.name = 'idle';
@@ -2862,6 +3197,7 @@ export function updateEntityView(
       swing = undefined;
     }
   }
+  const simTime = gameTimeSeconds(state as GameState);
   let animation: AnimationInfo | undefined = imported?.animations[choice.name];
   let atlas: Atlas | undefined = imported?.atlases[choice.name];
   interface PackFallbackPose {
@@ -3006,6 +3342,13 @@ export function updateEntityView(
   const elapsed = deathElapsed === undefined ? time - (view.animationStartedAt ?? time)
     : choice.name.startsWith('decay') ? Math.max(0, deathElapsed - dyingSeconds) : deathElapsed;
 
+  let visualSwing = swing !== undefined ? swing + swingSubTickOffset(state, time, motionTime) : undefined;
+
+  // Pre-warm every page of the active direction on multi-page animations (e.g.
+  // trebuchet-unpacked/attack) and proactively warm unpacked idle/attack while
+  // unpacking so cold pages load during windup/setup instead of mid-swing (#466).
+  prewarmActiveDirection(view, assets, entity, imported, choice.name, animation, atlas, facing, salt, !!packing?.unpacking);
+
   let frameIndex: number;
   if (choice.name === 'pack' && packing) {
     const framesPerDirection = Math.max(1, animation.frames);
@@ -3019,8 +3362,15 @@ export function updateEntityView(
   } else if (choice.name === 'construction') {
     // Ahead of the variation rule: a foundation's frames are the stages of
     // going up, and the palisade's three of them would otherwise read as
-    // three different foundations.
-    frameIndex = constructionFrameIndex(entity.buildProgress, atlas.framesInFile);
+    // three different foundations. Directional walls (`4f x 5d`) keep their
+    // own `wallShape` orientation across all construction stages (#466).
+    if (isWallKind(entity.kind) && animation.directions > 1 && animation.frames > 1) {
+      const dirsInFile = Math.max(1, Math.floor(atlas.framesInFile / animation.frames));
+      const shape = Math.max(0, Math.min(dirsInFile - 1, wallShape(state, entity)));
+      frameIndex = shape * animation.frames + constructionFrameIndex(entity.buildProgress, animation.frames);
+    } else {
+      frameIndex = constructionFrameIndex(entity.buildProgress, atlas.framesInFile);
+    }
   } else if (entity.kind === 'resource' && animation.frameSeconds > 0) {
     // A fish is the one node that moves: ninety frames on the DAT's clock,
     // each school started at its own frame so the sea does not swim in step.
@@ -3032,14 +3382,16 @@ export function updateEntityView(
   } else {
     const framesPerDirection = animation.frames;
     const directionsInFile = Math.max(1, Math.floor(atlas.framesInFile / framesPerDirection));
-    const direction = directionIndex(facing, animation.directions) % directionsInFile;
+    const direction = isBuilding(entity.kind) && directionsInFile > 1
+      ? sceneryVariantIndex(entity.id, position.x, position.y, salt, directionsInFile)
+      : directionIndex(facing, animation.directions) % directionsInFile;
     const frameSeconds = animation.frameSeconds > 0 ? animation.frameSeconds : 0.1;
     // Carcass art follows food left, whether gathered or spoiled, so it stays
     // recognisable while it is still worth gathering.
     const eaten = choice.name === 'decay' ? decayFraction(state, entity) : undefined;
     let frameInDirection = eaten !== undefined
       ? Math.floor(eaten * framesPerDirection)
-      : Math.floor((swing ?? elapsed) / frameSeconds);
+      : Math.floor((visualSwing ?? elapsed) / frameSeconds);
     // Neither a death nor a corpse loops: both hold their last frame. Nor
     // does a swing the simulation is timing.
     if (choice.name.startsWith('death') || choice.name.startsWith('decay') || swing !== undefined) {
@@ -3077,7 +3429,12 @@ export function updateEntityView(
     requestLayers(choice.name, frameIndex);
     for (const layer of imported?.animationLayers?.[choice.name]?.slice(1) ?? []) {
       const anim = imported!.animations[layer.animation], sheet = imported!.atlases[layer.animation];
-      if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, swing ?? elapsed, swing !== undefined));
+      if (anim && sheet) {
+        const continuous = !entity.dead && anim.frames > animation.frames;
+        const layerClock = continuous ? time : (visualSwing ?? elapsed);
+        const layerClamp = continuous ? false : swing !== undefined;
+        requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, layerClock, layerClamp));
+      }
     }
     // Deployed siege engines (e.g. unpacked trebuchet) whose multi-page attack
     // atlas is still cold must not hold onto a stale packed/pack pose while
@@ -3106,6 +3463,7 @@ export function updateEntityView(
           atlas = idleAtlas;
           frameIndex = idleIndex;
           swing = undefined;
+          visualSwing = undefined;
           usedUnpackedIdleFallback = true;
           ready = true;
         }
@@ -3184,7 +3542,7 @@ export function updateEntityView(
   const soundFrame = animation.frameSeconds > 0
     ? Math.floor((swing ?? soundElapsed) / animation.frameSeconds) : 0;
   view.soundPose = {
-    key: `${stateKey}/${swing !== undefined ? Math.round((time - swing) / TICK_SECONDS) : view.soundStartedAt}`,
+    key: `${stateKey}/${swing !== undefined ? Math.round((simTime - swing) / TICK_SECONDS) : view.soundStartedAt}`,
     frame: entity.dead || swing !== undefined ? Math.min(soundFrame, animation.frames - 1) : soundFrame,
     direction: directionIndex(facing, animation.directions), animation,
   };
@@ -3430,7 +3788,10 @@ export function updateEntityView(
         continue;
       }
       if (anim.frameSeconds > 0 || anim.frames > 1) hasAnimatedExtraLayers = true;
-      const frame = layerFrameIndex(anim, sheet, facing, swing ?? elapsed, !!entity.dead || swing !== undefined);
+      const continuous = !entity.dead && anim.frames > animation.frames;
+      const layerClock = continuous ? time : (visualSwing ?? elapsed);
+      const layerClamp = continuous ? false : (!!entity.dead || swing !== undefined);
+      const frame = layerFrameIndex(anim, sheet, facing, layerClock, layerClamp);
       const pieceOrder = layer.belowBody ? -2 : 2 + index * 2;
       const order = spriteLayerOrder(depth, pieceOrder);
       applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise, layer.x, -layer.y);
@@ -3439,14 +3800,24 @@ export function updateEntityView(
       if (piece.mesh.visible || piece.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder);
       const layerShadowSheet = imported.atlases[`${layer.animation}-shadow`];
       if (layerShadowPiece && layer.shadow !== false && layerShadowSheet && !entity.dead) {
-        if (applyFrame(layerShadowPiece, assets, layerShadowSheet, frame, position, SHADOW_TINT_DEFERRED, raise, layer.x, -layer.y)) {
-          shadowChanged = true;
-        }
+        const wasDynamic = !!layerShadowPiece.dynamicShadow;
+        const wasVisible = layerShadowPiece.mesh.visible;
+        const nextDynamic = !view.dynamicShadow && anim.frames > 1 && anim.frameSeconds > 0;
+        layerShadowPiece.dynamicShadow = nextDynamic;
+        const frameChanged = applyFrame(layerShadowPiece, assets, layerShadowSheet, frame, position, SHADOW_TINT_DEFERRED, raise, layer.x, -layer.y);
+        let orderChanged = false;
         if (layerShadowPiece.mesh.renderOrder !== shadowOrder) {
           layerShadowPiece.mesh.renderOrder = shadowOrder;
-          if (layerShadowPiece.mesh.visible) shadowChanged = true;
+          if (layerShadowPiece.mesh.visible) orderChanged = true;
         }
-        if (configureShadow(layerShadowPiece, assets) && layerShadowPiece.mesh.visible) shadowChanged = true;
+        const configChanged = configureShadow(layerShadowPiece, assets) && layerShadowPiece.mesh.visible;
+        if (!nextDynamic) {
+          if (frameChanged || orderChanged || configChanged || (wasDynamic && layerShadowPiece.mesh.visible)) {
+            shadowChanged = true;
+          }
+        } else if (!wasDynamic && wasVisible) {
+          shadowChanged = true;
+        }
       } else if (layerShadowPiece) {
         if (retirePiece(layerShadowPiece)) shadowChanged = true;
       }
@@ -3645,6 +4016,7 @@ export function updateEntityView(
         carryingKind: entity.carrying?.kind,
         carryingNode: entity.carrying?.node,
         carryingTask: entity.carrying?.task,
+        carryingPositive: (entity.carrying?.amount ?? 0) > 0,
         attackCooldown: entity.attackCooldown,
         attackWindup: entity.attackWindup,
         attackWeapon: entity.attackWeapon,
@@ -3653,6 +4025,7 @@ export function updateEntityView(
         swingBroken: view.swingBroken,
         attackMotionVersion: state.attackMotionVersion,
         isTimedSwing: swing !== undefined,
+        baseSwing: swing ?? 0,
         frameSeconds,
         framesPerDirection,
         frameInDirection: frameIndex % framesPerDirection,
