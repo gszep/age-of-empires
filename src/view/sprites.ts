@@ -1411,12 +1411,13 @@ function buildingDamageFraction(entity: Entity): number {
 function updateDamage(
   view: EntityView, assets: ContentAssets, state: ReadonlyGameState, entity: Entity,
   imported: ImportedEntity | undefined, animationName: string, frameIndex: number, depth: number, time: number, raise: number,
+  offsetX = 0, offsetY = 0,
 ): void {
   const lost = buildingDamageFraction(entity);
   const standing = lost > 0;
   const damageAtlas = standing ? imported?.atlases[`${animationName}-damage`] : undefined;
   if (view.damage && damageAtlas) {
-    applyFrame(view.damage, assets, damageAtlas, frameIndex, entity.position, 0x000000, raise);
+    applyFrame(view.damage, assets, damageAtlas, frameIndex, entity.position, 0x000000, raise, offsetX, offsetY);
     view.damage.mesh.renderOrder = spriteLayerOrder(depth, 1.5);
     (view.damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
   } else if (view.damage) {
@@ -2876,13 +2877,20 @@ export function updateEntityView(
     direction: directionIndex(facing, animation.directions), animation,
   };
 
+  // Layer 0 of a composite animation (e.g. a stone or fortified gate's back
+  // corner pillar) carries its own DAT screen-pixel offset, applied the same
+  // way layers 1..N are in the composite loop below (#449).
+  const primaryLayer = imported?.animationLayers?.[choice.name]?.[0];
+  const primaryOffsetX = primaryLayer?.x ?? 0;
+  const primaryOffsetY = primaryLayer?.y ? -primaryLayer.y : 0;
+
   // Imported shadow layer, anchored by its own hotspot like the body. Every
   // shadow draws below every body so entities never occlude each other's.
   const shadowAtlasKey = `${choice.name}-shadow`;
   const shadowAtlas = imported?.atlases[shadowAtlasKey];
   const shadowOrder = groundLayerOrder(500, depth);
-  if (shadowAtlas && !entity.dead) {
-    if (applyFrame(view.shadow, assets, shadowAtlas, frameIndex, position, SHADOW_TINT_DEFERRED, raise)) {
+  if (shadowAtlas && primaryLayer?.shadow !== false && !entity.dead) {
+    if (applyFrame(view.shadow, assets, shadowAtlas, frameIndex, position, SHADOW_TINT_DEFERRED, raise, primaryOffsetX, primaryOffsetY)) {
       shadowChanged = true;
     }
     if (view.shadow.mesh.renderOrder !== shadowOrder) {
@@ -2894,7 +2902,7 @@ export function updateEntityView(
     if (retirePiece(view.shadow)) shadowChanged = true;
   }
 
-  applyFrame(view.body, assets, atlas, frameIndex, position, tint, raise);
+  applyFrame(view.body, assets, atlas, frameIndex, position, tint, raise, primaryOffsetX, primaryOffsetY);
   view.frameIndex = frameIndex;
   view.body.mesh.renderOrder = spriteLayerOrder(depth);
   (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = animation.alpha ?? 1;
@@ -2914,7 +2922,7 @@ export function updateEntityView(
     // A ramp piece reads the colour from the palette, so it draws untinted;
     // without imported ramps the sheet is multiplied by the flat player colour.
     const colorTint = view.color.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner];
-    applyFrame(view.color, assets, colorAtlas, frameIndex, position, colorTint, raise);
+    applyFrame(view.color, assets, colorAtlas, frameIndex, position, colorTint, raise, primaryOffsetX, primaryOffsetY);
     view.color.mesh.renderOrder = spriteLayerOrder(depth, 1);
     (view.color.mesh.material as THREE.MeshBasicMaterial).opacity =
       (entity.buildProgress !== undefined ? 0.85 : 1) * (animation.alpha ?? 1);
@@ -2972,14 +2980,14 @@ export function updateEntityView(
     }
   }
 
-  updateDamage(view, assets, state, entity, imported, choice.name, frameIndex, depth, time, raise);
+  updateDamage(view, assets, state, entity, imported, choice.name, frameIndex, depth, time, raise, primaryOffsetX, primaryOffsetY);
 
   // The contour AoE2 shows through a building that hides a unit. It is
   // positioned every frame but stays hidden until `updateOcclusion` finds
   // something actually drawing in front of it.
   const outlineAtlas = imported?.atlases[`${choice.name}-outline`];
   if (outlineAtlas && view.outlineColor !== undefined && isUnit(entity.kind) && !entity.dead) {
-    applyFrame(view.outline, assets, outlineAtlas, frameIndex, position, view.outlineColor, raise);
+    applyFrame(view.outline, assets, outlineAtlas, frameIndex, position, view.outlineColor, raise, primaryOffsetX, primaryOffsetY);
     // Above all bodies at every map depth. Visibility admits the whole entity;
     // ground fog remains below sprites and unseen units have no live view.
     view.outline.mesh.renderOrder = contourLayerOrder(depth);
@@ -3116,7 +3124,7 @@ export function updateEntityView(
         layerOutlinePiece.mesh.visible = false;
       }
       const mask = imported.atlases[`${layer.animation}-playercolor`];
-      if (colorPiece && mask && entity.owner !== 0) {
+      if (colorPiece && mask && entity.owner !== 0 && !entity.dead) {
         applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise, layer.x, -layer.y);
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);
         (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
