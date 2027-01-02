@@ -9,6 +9,7 @@ import {
   clampUnitGain,
   computeEffectiveChannelGain,
   computeLinearFadeGain,
+  computeStackingGainScale,
   createAudioMixerState,
   mapAudioChannelToMixer,
   toggleAudioMixerMute,
@@ -125,6 +126,18 @@ describe('audio-mixer finite [0, 1] clamping & safe WebAudio / HTMLMediaElement 
     expect(computeLinearFadeGain(100, 0)).toBe(1);
     expect(computeLinearFadeGain(Infinity, Infinity)).toBe(1);
     expect(computeLinearFadeGain(750, 1500)).toBe(0.5);
+  });
+
+  it('computes finite equal-power stacking gain attenuation for concurrent voices (#464)', () => {
+    expect(computeStackingGainScale(0)).toBe(1);
+    expect(computeStackingGainScale(-3)).toBe(1);
+    expect(computeStackingGainScale(Number.NaN)).toBe(1);
+    expect(computeStackingGainScale(Number.POSITIVE_INFINITY)).toBe(1);
+    expect(computeStackingGainScale(1)).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(computeStackingGainScale(3)).toBeCloseTo(0.5, 6);
+    expect(computeStackingGainScale(8)).toBeCloseTo(1 / 3, 6);
+    expect(computeStackingGainScale(1)).toBeLessThan(computeStackingGainScale(0));
+    expect(computeStackingGainScale(2)).toBeLessThan(computeStackingGainScale(1));
   });
 
   it('sanitizes Master, SFX, UI-Cue, Ambience, and Music channels and maps playback streams cleanly', () => {

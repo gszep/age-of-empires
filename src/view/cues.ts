@@ -51,6 +51,17 @@ export interface AlertLocation {
   kind: 'under_attack' | 'under_attack_town' | 'farm_depleted';
 }
 
+export interface BattleZone {
+  x: number;
+  y: number;
+  /** Game second when this battle zone was alerted. */
+  at: number;
+  /** Game second when any owned entity in this battle zone last took damage. */
+  lastHitAt: number;
+  /** Whether a building hit has already occurred in this zone. */
+  town: boolean;
+}
+
 export interface CueWatcher {
   /** Hit points seen last poll, per owned entity. */
   hp: Map<number, number>;
@@ -77,16 +88,17 @@ export interface CueWatcher {
    * on; the elimination is announced once, not every poll. */
   defeated: boolean;
   /**
-   * Game seconds each owned thing was last seen losing hit points, per entity.
+   * Active alerted battle zones for spatial + cooldown attack-alert throttling (#464).
    *
-   * Per entity is the whole point. A single timer for the whole player says
-   * "something of yours was attacked recently", which gets both halves wrong:
-   * a building under sustained attack re-announces itself every time the timer
-   * lapses, and a *second* building attacked while the timer is still running
-   * is never announced at all. That second half is the worse one -- it is
-   * exactly the moment a player needs telling.
+   * Bounded ring (up to `MAX_BATTLE_ZONES`). Tracking by battle location rather
+   * than solely per entity prevents a 20-unit skirmish or base raid from firing
+   * the attack horn on every newly touched unit/house, while still alerting
+   * immediately when fighting breaks out at a new location (> `BATTLE_ZONE_RADIUS`
+   * tiles away) or resumes after `ALERT_INTERVAL` seconds of quiet.
    */
-  hitAt: Map<number, number>;
+  battleZones: BattleZone[];
+  /** Game second of the most recent audible attack horn (anti-burst floor across flanks). */
+  lastAttackSoundAt?: number;
   /** Presentation-only alert locations emitted during the latest `pollCues` call. */
   pendingAlerts: AlertLocation[];
   /** Most recent alert location for `Space` ("Go to Last Notification"). */
@@ -95,13 +107,23 @@ export interface CueWatcher {
 }
 
 /**
- * How long a thing has to go unhurt before being hit again is news.
+ * How long a battle zone must go quiet (game seconds) before a renewed attack
+ * in that area is alerted again (#464).
  *
  * Nothing in the owned files states it: `sounds.json` names the cue but not
- * its rearm, and the behaviour lives in the closed runtime. Ten seconds is an
- * approximation of AoE2's feel and is recorded as one in `docs/ledger.md`.
+ * its rearm, and the behaviour lives in the closed runtime.
  */
-export const ALERT_INTERVAL = 10;
+export const ALERT_INTERVAL = 18;
+
+/** Spatial clustering radius (tiles) for grouping hits in the same battle (#464). */
+export const BATTLE_ZONE_RADIUS = 18;
+
+/** Anti-burst audio floor (game seconds) between audible attack horns across
+ * distinct flanks so two simultaneous attacks do not clip overlapping horns (#464). */
+export const ATTACK_AUDIO_MIN_INTERVAL = 1.5;
+
+/** Maximum number of concurrent active battle zones retained in the ring (#464). */
+export const MAX_BATTLE_ZONES = 16;
 
 /**
  * How long fallow ground is given to be sown again before the player is told
@@ -122,7 +144,8 @@ export const createCueWatcher = (): CueWatcher => ({
   capped: false,
   ended: false,
   defeated: false,
-  hitAt: new Map(),
+  battleZones: [],
+  lastAttackSoundAt: undefined,
   pendingAlerts: [],
   lastAlert: undefined,
   started: false,
@@ -208,10 +231,19 @@ export function pollCues(
   const pendingReseedTargets = new Set<number>();
   const pendingReseedGrounds = new Set<string>();
   const ground = (at: { x: number; y: number }): string => `${at.x},${at.y}`;
-  const hitAt = new Map<number, number>();
   let attacked: 'under_attack' | 'under_attack_town' | undefined;
+  let damaged: Entity[] | undefined;
   const pendingAlerts: AlertLocation[] = [];
   let priorityAlert: AlertLocation | undefined;
+
+  if (watcher.battleZones.length > 0) {
+    watcher.battleZones = watcher.battleZones.filter(
+      zone => seconds >= zone.lastHitAt && seconds - zone.lastHitAt < ALERT_INTERVAL,
+    );
+  }
+  if (watcher.lastAttackSoundAt !== undefined && seconds < watcher.lastAttackSoundAt) {
+    watcher.lastAttackSoundAt = undefined;
+  }
 
   // #438: only this seat's own things are watched, and a seat is never Gaia
   // (`PlayerId` is 1..5), so the ~22,000 static trees of a large board — all
@@ -223,27 +255,8 @@ export function pollCues(
     if (!entity.dead) {
       hp.set(entity.id, entity.hp);
       const previous = watcher.hp.get(entity.id);
-      const lastHit = watcher.hitAt.get(entity.id);
       if (previous !== undefined && entity.hp < previous) {
-        hitAt.set(entity.id, seconds);
-        // News only if this one has been left alone for a while: a fight that
-        // goes on is one alert, not a siren, and something else being hit
-        // meanwhile is its own alert however loud the first one was.
-        if (lastHit === undefined || seconds - lastHit >= ALERT_INTERVAL) {
-          // A building being hit is the one worth interrupting for.
-          const kind = isBuilding(entity.kind) ? 'under_attack_town' : 'under_attack';
-          if (kind === 'under_attack_town') attacked = 'under_attack_town';
-          else attacked ??= 'under_attack';
-          if (watcher.started) {
-            const loc: AlertLocation = { x: entity.position.x, y: entity.position.y, kind };
-            pendingAlerts.push(loc);
-            if (!priorityAlert || (kind === 'under_attack_town' && priorityAlert.kind !== 'under_attack_town')) {
-              priorityAlert = loc;
-            }
-          }
-        }
-      } else if (lastHit !== undefined) {
-        hitAt.set(entity.id, lastHit);
+        (damaged ??= []).push(entity);
       }
       if (canReseed && entity.kind === 'villager' && entity.order.kind === 'gather') {
         const carried = entity.carrying?.amount ?? 0;
@@ -266,6 +279,64 @@ export function pollCues(
     else if (entity.buildProgress === undefined) spentFarms.add(entity.id);
     if ((entity.amount ?? 0) > 0 || entity.buildProgress !== undefined) standing.add(ground(entity.position));
   }
+
+  if (watcher.started && damaged !== undefined) {
+    const radiusSq = BATTLE_ZONE_RADIUS * BATTLE_ZONE_RADIUS;
+    const processDamaged = (entity: Entity, town: boolean): void => {
+      const { x, y } = entity.position;
+      let existing: BattleZone | undefined;
+      let bestDistSq = radiusSq;
+      for (const zone of watcher.battleZones) {
+        const dx = zone.x - x;
+        const dy = zone.y - y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq <= bestDistSq) {
+          bestDistSq = distSq;
+          existing = zone;
+        }
+      }
+      if (existing) {
+        existing.lastHitAt = seconds;
+        // First building hit inside an already-alerted unit battle zone: allow a
+        // quiet visual & Spacebar upgrade without re-triggering the attack horn.
+        if (town && !existing.town) {
+          existing.town = true;
+          const loc: AlertLocation = { x, y, kind: 'under_attack_town' };
+          pendingAlerts.push(loc);
+          if (!priorityAlert || priorityAlert.kind !== 'under_attack_town') {
+            priorityAlert = loc;
+          }
+        }
+        return;
+      }
+      if (watcher.battleZones.length >= MAX_BATTLE_ZONES) {
+        let stalestIndex = 0;
+        for (let i = 1; i < watcher.battleZones.length; i++) {
+          if (watcher.battleZones[i].lastHitAt < watcher.battleZones[stalestIndex].lastHitAt) {
+            stalestIndex = i;
+          }
+        }
+        watcher.battleZones.splice(stalestIndex, 1);
+      }
+      watcher.battleZones.push({ x, y, at: seconds, lastHitAt: seconds, town });
+      const kind = town ? 'under_attack_town' : 'under_attack';
+      if (kind === 'under_attack_town') attacked = 'under_attack_town';
+      else attacked ??= 'under_attack';
+      const loc: AlertLocation = { x, y, kind };
+      pendingAlerts.push(loc);
+      if (!priorityAlert || (kind === 'under_attack_town' && priorityAlert.kind !== 'under_attack_town')) {
+        priorityAlert = loc;
+      }
+    };
+    // Buildings before units so simultaneous building + unit hits in one new
+    // engagement create a single town-priority battle zone and alert.
+    for (const entity of damaged) {
+      if (isBuilding(entity.kind)) processDamaged(entity, true);
+    }
+    for (const entity of damaged) {
+      if (!isBuilding(entity.kind)) processDamaged(entity, false);
+    }
+  }
   const fallow = new Map<number, { x: number; y: number; since: number }>();
   for (const [id, entry] of watcher.fallow) fallow.set(id, { ...entry });
   for (const [id, at] of watcher.farms) {
@@ -285,9 +356,16 @@ export function pollCues(
     }
   }
 
-  // One sound however many were hit at once; the next one to be hit after a
-  // quiet spell gets its own.
-  if (watcher.started && attacked) cues.push(attacked);
+  // One horn per new battle zone, subject to a short anti-burst floor so two
+  // simultaneous distant flanks still ping both minimap zones without clipping audio.
+  if (watcher.started && attacked) {
+    const canSound = watcher.lastAttackSoundAt === undefined
+      || seconds - watcher.lastAttackSoundAt >= ATTACK_AUDIO_MIN_INTERVAL;
+    if (canSound) {
+      cues.push(attacked);
+      watcher.lastAttackSoundAt = seconds;
+    }
+  }
 
   if (watcher.started) {
     let ageUp = false;
@@ -318,8 +396,6 @@ export function pollCues(
   watcher.hp = hp;
   watcher.farms = farms;
   watcher.fallow = fallow;
-  // Rebuilt from what is still standing, so the map does not grow without end.
-  watcher.hitAt = hitAt;
   watcher.pendingAlerts = pendingAlerts;
   if (priorityAlert) watcher.lastAlert = priorityAlert;
   watcher.researched = self.researched.length;

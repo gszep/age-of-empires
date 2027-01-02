@@ -446,6 +446,8 @@ export class Minimap {
   private flares: { x: number; y: number; at: number; owner?: number }[] = [];
   /** Under-attack combat pings: pulsing red/white rings on the minimap. */
   private attackAlerts: { x: number; y: number; at: number; town: boolean }[] = [];
+  /** Active alerted battle zones for spatial + cooldown minimap ping throttling (#464). */
+  private alertZones: { x: number; y: number; at: number; lastHitAt: number; town: boolean }[] = [];
 
   /**
    * Terrain and fog, one pixel per tile on an axis-aligned buffer. Drawing a
@@ -1438,32 +1440,77 @@ export class Minimap {
     this.flares.push({ x, y, at: performance.now(), ...(owner !== undefined ? { owner } : {}) });
   }
 
-  /** Emit a pulsing red/white under-attack ring at a world point. Coalesces
-   * near-duplicate pings within 3 tiles and 500ms so volleys stay readable. */
+  /** Emit a pulsing red/white under-attack ring at a world point. Clusters
+   * ongoing combat by battle zone (`ATTACK_ALERT_ZONE_RADIUS` tiles,
+   * `ATTACK_ALERT_COOLDOWN_MS` quiet cooldown) so sustained hits in the same
+   * battle do not spam pings while new attack locations ping immediately (#464). */
   alert(x: number, y: number, town = false, now = performance.now()): void {
-    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
-    const existing = this.attackAlerts.find(
-      ping => now - ping.at < 500 && Math.hypot(ping.x - x, ping.y - y) <= 3,
+    this.attackAlerts = this.attackAlerts.filter(ping => now >= ping.at && now - ping.at < ATTACK_ALERT_MS);
+    this.alertZones = this.alertZones.filter(
+      zone => now >= zone.lastHitAt && now - zone.lastHitAt < ATTACK_ALERT_COOLDOWN_MS,
     );
-    if (existing) {
-      existing.at = now;
-      if (town) existing.town = true;
+    const radiusSq = ATTACK_ALERT_ZONE_RADIUS * ATTACK_ALERT_ZONE_RADIUS;
+    let zone: { x: number; y: number; at: number; lastHitAt: number; town: boolean } | undefined;
+    let bestZoneDistSq = radiusSq;
+    for (const candidate of this.alertZones) {
+      const dx = candidate.x - x;
+      const dy = candidate.y - y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= bestZoneDistSq) {
+        bestZoneDistSq = distSq;
+        zone = candidate;
+      }
+    }
+    if (zone) {
+      zone.lastHitAt = now;
+      if (town && !zone.town) {
+        zone.town = true;
+        let existingPing: { x: number; y: number; at: number; town: boolean } | undefined;
+        let bestPingDistSq = radiusSq;
+        for (const ping of this.attackAlerts) {
+          const dx = ping.x - x;
+          const dy = ping.y - y;
+          const distSq = dx * dx + dy * dy;
+          if (distSq <= bestPingDistSq) {
+            bestPingDistSq = distSq;
+            existingPing = ping;
+          }
+        }
+        if (existingPing) {
+          existingPing.at = now;
+          existingPing.town = true;
+        } else {
+          if (this.attackAlerts.length >= MAX_ATTACK_ALERT_ZONES) this.attackAlerts.shift();
+          this.attackAlerts.push({ x, y, at: now, town: true });
+        }
+      }
       return;
     }
-    if (this.attackAlerts.length >= 16) this.attackAlerts.shift();
+    if (this.alertZones.length >= MAX_ATTACK_ALERT_ZONES) {
+      let stalestIndex = 0;
+      for (let i = 1; i < this.alertZones.length; i++) {
+        if (this.alertZones[i].lastHitAt < this.alertZones[stalestIndex].lastHitAt) {
+          stalestIndex = i;
+        }
+      }
+      this.alertZones.splice(stalestIndex, 1);
+    }
+    this.alertZones.push({ x, y, at: now, lastHitAt: now, town });
+    if (this.attackAlerts.length >= MAX_ATTACK_ALERT_ZONES) this.attackAlerts.shift();
     this.attackAlerts.push({ x, y, at: now, town });
   }
 
   /** Active (non-expired) under-attack pings for inspection/tests. */
   activeAlerts(now = performance.now()): readonly { x: number; y: number; at: number; town: boolean }[] {
-    this.attackAlerts = this.attackAlerts.filter(ping => now - ping.at < ATTACK_ALERT_MS);
+    this.attackAlerts = this.attackAlerts.filter(ping => now >= ping.at && now - ping.at < ATTACK_ALERT_MS);
     return this.attackAlerts;
   }
 
-  /** Clear all transient flares and combat alert rings (e.g. on match reset). */
+  /** Clear all transient flares, combat alert rings, and battle-zone cooldowns (e.g. on match reset). */
   clearAlerts(): void {
     this.flares = [];
     this.attackAlerts = [];
+    this.alertZones = [];
   }
 }
 
@@ -1471,3 +1518,9 @@ export class Minimap {
 const FLARE_MS = 4000;
 /** How long an under-attack minimap ring pulses (presentation-only). */
 export const ATTACK_ALERT_MS = 5000;
+/** Spatial clustering radius (tiles) for suppressing repeat minimap combat pings (#464). */
+export const ATTACK_ALERT_ZONE_RADIUS = 18;
+/** Quiet cooldown (ms) before a battle zone can spawn a fresh minimap combat ping (#464). */
+export const ATTACK_ALERT_COOLDOWN_MS = 18_000;
+/** Bounded ring capacity of active minimap battle zones (#464). */
+export const MAX_ATTACK_ALERT_ZONES = 16;

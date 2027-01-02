@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createGame } from '../sim/game';
 import { ALERT_INTERVAL, createCueWatcher, pollCues } from './cues';
-import { ATTACK_ALERT_MS, Minimap } from './minimap';
+import {
+  ATTACK_ALERT_COOLDOWN_MS,
+  ATTACK_ALERT_MS,
+  ATTACK_ALERT_ZONE_RADIUS,
+  Minimap,
+} from './minimap';
 
 function fakeMinimapCanvas(width = 240, height = 120) {
   const strokes: { strokeStyle: string; lineWidth: number; arc?: [number, number, number] }[] = [];
@@ -85,6 +90,51 @@ describe('minimap under-attack alerts and last-notification tracking', () => {
 
     minimap.clearAlerts();
     expect(minimap.activeAlerts(6250)).toHaveLength(0);
+  });
+
+  it('throttles repeat minimap pings within an active battle zone while alerting new distant zones and renewed battles (#464)', () => {
+    const { canvas } = fakeMinimapCanvas();
+    const minimap = new Minimap(canvas, 1);
+
+    // Initial skirmish at (20, 20) spawns one pulsing ring.
+    minimap.alert(20, 20, false, 1000);
+    expect(minimap.activeAlerts(1000)).toHaveLength(1);
+
+    // Continuous hits within ATTACK_ALERT_ZONE_RADIUS during the battle do NOT spam
+    // extra rings or re-spawn the ring after ATTACK_ALERT_MS expires.
+    minimap.alert(28, 24, false, 3000);
+    expect(minimap.activeAlerts(3000)).toHaveLength(1);
+    expect(minimap.activeAlerts(3000)[0].at).toBe(1000);
+
+    // Visible ring fades after ATTACK_ALERT_MS (6000), and ongoing hits in the same
+    // battle zone stay suppressed through the battle cooldown window.
+    minimap.alert(25, 22, false, 7000);
+    expect(minimap.activeAlerts(7000)).toHaveLength(0);
+
+    // First building hit in that unit-only zone upgrades it to a town ping once;
+    // subsequent building hits in the same zone stay suppressed.
+    minimap.alert(22, 21, true, 9000);
+    expect(minimap.activeAlerts(9000)).toHaveLength(1);
+    expect(minimap.activeAlerts(9000)[0].town).toBe(true);
+    minimap.alert(23, 21, true, 15_000);
+    expect(minimap.activeAlerts(15_000)).toHaveLength(0);
+
+    // Meanwhile a brand-new attack across the map (> ATTACK_ALERT_ZONE_RADIUS) pings immediately.
+    minimap.alert(20 + ATTACK_ALERT_ZONE_RADIUS + 8, 20, false, 15_500);
+    expect(minimap.activeAlerts(15_500)).toHaveLength(1);
+    expect(minimap.activeAlerts(15_500)[0].x).toBe(20 + ATTACK_ALERT_ZONE_RADIUS + 8);
+
+    // Once the first zone goes quiet past ATTACK_ALERT_COOLDOWN_MS (last hit was at 15_000),
+    // a renewed attack at (20, 20) triggers a fresh minimap ring again.
+    const renewedAt = 15_000 + ATTACK_ALERT_COOLDOWN_MS;
+    minimap.alert(20, 20, false, renewedAt);
+    expect(minimap.activeAlerts(renewedAt)).toHaveLength(1);
+    expect(minimap.activeAlerts(renewedAt)[0]).toMatchObject({ x: 20, y: 20, town: false });
+
+    // clearAlerts resets both visible rings and battle-zone cooldown memory.
+    minimap.clearAlerts();
+    minimap.alert(20, 20, false, renewedAt + 100);
+    expect(minimap.activeAlerts(renewedAt + 100)).toHaveLength(1);
   });
 
   it('draws pulsing red outer and white inner alert rings during Minimap.draw()', () => {

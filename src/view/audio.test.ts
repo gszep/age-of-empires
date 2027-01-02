@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioPlayer, DEFAULT_WORLD_CUE_COOLDOWN_MS, type AudioPlayRecord } from './audio';
 import type { AudioAssets, AudioLayer } from './assets';
+import {
+  BUILDER_HAMMER_EVENT,
+  BUILDER_WORLD_SOUND_VOLUME,
+  DEFAULT_WORLD_SOUND_VOLUME,
+  GATHER_WORLD_CUE_POLICIES,
+  LUMBERJACK_CHOP_EVENT,
+  LUMBERJACK_WORLD_SOUND_VOLUME,
+} from './world-sounds';
 
 class FakeAudio {
   static instances: FakeAudio[] = [];
@@ -157,6 +165,67 @@ describe('bounded browser sound player', () => {
     expect(FakeAudio.instances[1].pause).toHaveBeenCalledOnce();
     player.play('absent');
     expect(FakeAudio.instances).toHaveLength(2);
+  });
+
+  it('caps polyphony, rate-limits, and applies stacking attenuation when 10 lumberjacks chop together while preserving solo clarity (#464)', () => {
+    const chopAlias = `events/${LUMBERJACK_CHOP_EVENT}`;
+    const incaChopAlias = `civilizations/incas/events/${LUMBERJACK_CHOP_EVENT}`;
+    const hammerAlias = `events/${BUILDER_HAMMER_EVENT}`;
+    const swordAlias = 'events/542552093';
+    const workAssets: AudioAssets = {
+      base: '/audio/',
+      audio: {
+        [chopAlias]: { event: 'chop', files: [{ file: 'chop-0.wav', mediaId: 10, seconds: 0.5 }, { file: 'chop-1.wav', mediaId: 11, seconds: 0.5 }] },
+        [incaChopAlias]: { event: 'inca-chop', files: [{ file: 'chop-0.wav', mediaId: 10, seconds: 0.5 }] },
+        [hammerAlias]: { event: 'hammer', files: [{ file: 'hammer.wav', mediaId: 12, seconds: 1.0 }] },
+        [swordAlias]: { event: 'sword', files: [{ file: 'sword.wav', mediaId: 13, seconds: 0.9 }] },
+      },
+    };
+    const chopPolicy = GATHER_WORLD_CUE_POLICIES[chopAlias];
+    let clock = 1000;
+    const player = new AudioPlayer(() => workAssets, () => 0, { now: () => clock });
+    player.unlock();
+
+    // Solo lumberjack plays cleanly at full equalized gain.
+    player.play(chopAlias, 'world', LUMBERJACK_WORLD_SOUND_VOLUME);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0].volume).toBeCloseTo(LUMBERJACK_WORLD_SOUND_VOLUME, 6);
+
+    // Within chop cooldown (220ms), even a cross-civ lumberjack is coalesced.
+    clock += chopPolicy.cooldownMs - 20;
+    player.play(incaChopAlias, 'world', LUMBERJACK_WORLD_SOUND_VOLUME);
+    expect(FakeAudio.instances).toHaveLength(1);
+
+    // Once cooldown elapses while the first chop is still ringing, a second chop plays
+    // with equal-power stacking attenuation (1 / sqrt(2)).
+    clock += 20;
+    player.play(incaChopAlias, 'world', LUMBERJACK_WORLD_SOUND_VOLUME);
+    expect(FakeAudio.instances).toHaveLength(2);
+    expect(FakeAudio.instances[1].volume).toBeCloseTo(LUMBERJACK_WORLD_SOUND_VOLUME * Math.SQRT1_2, 6);
+
+    // 8 more lumberjacks chopping staggered past cooldown stay capped at maxConcurrent=2
+    // while both prior chops are still active.
+    for (let i = 0; i < 8; i++) {
+      clock += chopPolicy.cooldownMs + 50;
+      player.play(chopAlias, 'world', LUMBERJACK_WORLD_SOUND_VOLUME);
+    }
+    expect(FakeAudio.instances).toHaveLength(chopPolicy.maxConcurrent);
+
+    // Distinct world SFX (builder hammering, combat melee) are NOT blocked by active chops!
+    player.play(hammerAlias, 'world', BUILDER_WORLD_SOUND_VOLUME);
+    player.play(swordAlias, 'world', DEFAULT_WORLD_SOUND_VOLUME);
+    expect(FakeAudio.instances).toHaveLength(4);
+    expect(FakeAudio.instances[2].volume).toBeCloseTo(BUILDER_WORLD_SOUND_VOLUME, 6);
+    expect(FakeAudio.instances[3].volume).toBeCloseTo(DEFAULT_WORLD_SOUND_VOLUME, 6);
+    expect(FakeAudio.instances[0].volume).toBeLessThan(FakeAudio.instances[3].volume);
+
+    // Once both active chops finish (onended), a focused solo lumberjack plays at full equalized gain again.
+    FakeAudio.instances[0].onended?.();
+    FakeAudio.instances[1].onended?.();
+    clock += chopPolicy.cooldownMs;
+    player.play(chopAlias, 'world', LUMBERJACK_WORLD_SOUND_VOLUME);
+    expect(FakeAudio.instances).toHaveLength(5);
+    expect(FakeAudio.instances[4].volume).toBeCloseTo(LUMBERJACK_WORLD_SOUND_VOLUME, 6);
   });
 });
 

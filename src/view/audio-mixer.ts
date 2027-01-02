@@ -58,6 +58,17 @@ export function computeLinearFadeGain(elapsedMs: number, durationMs: number): nu
 }
 
 /**
+ * Equal-power gain scale (`1 / sqrt(activeCount + 1)`) for concurrent voices
+ * sharing the same world cue so simultaneous lumberjacks, builders, or archer
+ * volleys stay balanced without stacking linearly into a loud roar (#464).
+ * Returns `1` for a solo voice (`activeCount <= 0`) and stays strictly in `[0, 1]`.
+ */
+export function computeStackingGainScale(activeCount: number): number {
+  if (typeof activeCount !== 'number' || !Number.isFinite(activeCount) || activeCount <= 0) return 1;
+  return clampUnitGain(1 / Math.sqrt(activeCount + 1), 1);
+}
+
+/**
  * Assigns a strictly finite `[0, 1]` volume to an `HTMLMediaElement`-like target.
  */
 export function applySafeElementVolume(target: { volume: number }, gain: unknown): number {

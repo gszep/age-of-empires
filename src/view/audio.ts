@@ -6,8 +6,10 @@ import {
   applySafeGainParam,
   clampUnitGain,
   computeLinearFadeGain,
+  computeStackingGainScale,
   type MixerChannel,
 } from './audio-mixer';
+import { canonicalWorldCueKey, worldCuePolicy } from './world-sounds';
 
 export type AudioChannel = 'ui' | 'voice' | 'world' | 'ambient';
 export type PlayerMixerChannel = Exclude<MixerChannel, 'music'>;
@@ -84,6 +86,7 @@ export class AudioPlayer {
   onPlay?: (record: AudioPlayRecord) => void;
   private sequence = new Map<string, number>();
   private active = new Map<AudioVoiceHandle, AudioChannel>();
+  private activeCueKeys = new WeakMap<AudioVoiceHandle, string>();
   private unlocked = false;
   private baseVolumes = new WeakMap<AudioVoiceHandle, number>();
   private pending = new Map<AudioVoiceHandle, ReturnType<typeof setTimeout>>();
@@ -160,10 +163,20 @@ export class AudioPlayer {
     if (!this.unlocked || !files?.length || document.hidden || this.mixer.effectivePlaybackGain(channel) === 0 || baseVolume === 0) return;
 
     const nowMs = this.now();
-    if (channel === 'world' && this.worldCooldownMs > 0) {
-      const last = this.lastWorldAliasAt.get(alias);
-      if (last !== undefined && nowMs >= last && nowMs - last < this.worldCooldownMs) return;
+    const worldKey = channel === 'world' ? canonicalWorldCueKey(alias) : undefined;
+    const policy = worldKey !== undefined ? worldCuePolicy(alias) : undefined;
+    const cooldownMs = channel === 'world' && this.worldCooldownMs > 0
+      ? Math.max(this.worldCooldownMs, policy?.cooldownMs ?? 0)
+      : 0;
+    if (worldKey !== undefined && cooldownMs > 0) {
+      const last = this.lastWorldAliasAt.get(worldKey);
+      if (last !== undefined && nowMs >= last && nowMs - last < cooldownMs) return;
     }
+    const activeSameCue = worldKey !== undefined ? this.countActiveWorldCue(worldKey) : 0;
+    if (policy && activeSameCue >= policy.maxConcurrent) return;
+    const effectiveBaseVolume = worldKey !== undefined
+      ? clampUnitGain(baseVolume * computeStackingGainScale(activeSameCue), 0)
+      : baseVolume;
 
     if (channel === 'voice') this.stop('voice');
     const sequence = this.sequence.get(alias) ?? 0;
@@ -192,14 +205,14 @@ export class AudioPlayer {
       playedAny = true;
 
       if (ctx) {
-        this.playWebAudioLayer(ctx, url, channel, baseVolume, delay, fade);
+        this.playWebAudioLayer(ctx, url, channel, effectiveBaseVolume, delay, fade, worldKey);
       } else {
-        this.playHtmlLayer(url, channel, baseVolume, delay, fade);
+        this.playHtmlLayer(url, channel, effectiveBaseVolume, delay, fade, worldKey);
       }
     }
 
-    if (playedAny && channel === 'world' && this.worldCooldownMs > 0) {
-      this.lastWorldAliasAt.set(alias, nowMs);
+    if (playedAny && worldKey !== undefined && cooldownMs > 0) {
+      this.lastWorldAliasAt.set(worldKey, nowMs);
     }
   }
 
@@ -237,6 +250,14 @@ export class AudioPlayer {
       if (kind === channel) return true;
     }
     return false;
+  }
+
+  private countActiveWorldCue(cueKey: string): number {
+    let count = 0;
+    for (const [handle, kind] of this.active) {
+      if (kind === 'world' && this.activeCueKeys.get(handle) === cueKey) count++;
+    }
+    return count;
   }
 
   private reserveVoiceSlot(channel: AudioChannel): boolean {
@@ -325,9 +346,11 @@ export class AudioPlayer {
     baseVolume: number,
     delay: number,
     fade: number,
+    worldKey?: string,
   ): void {
     const voice = new WebAudioVoice(url, channel, baseVolume, fade);
     this.baseVolumes.set(voice, baseVolume);
+    if (worldKey !== undefined) this.activeCueKeys.set(voice, worldKey);
     this.active.set(voice, channel); // delayed & loading layers reserve capacity too
     const initialVolume = fade > 0 ? 0 : this.mixer.effectiveElementVolume(channel, baseVolume, 1);
     voice.volume = initialVolume;
@@ -423,9 +446,11 @@ export class AudioPlayer {
     baseVolume: number,
     delay: number,
     fade: number,
+    worldKey?: string,
   ): void {
     const element = new Audio(url);
     this.baseVolumes.set(element, baseVolume);
+    if (worldKey !== undefined) this.activeCueKeys.set(element, worldKey);
     this.active.set(element, channel); // delayed layers reserve capacity too
     if (fade > 0) this.fades.set(element, { start: Infinity, seconds: fade });
     applySafeElementVolume(element, fade > 0 ? 0 : this.mixer.effectiveElementVolume(channel, baseVolume, 1));

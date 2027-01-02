@@ -7,7 +7,18 @@ import { buildingRulesFor } from '../sim/rules';
 import { createArmyGame } from '../sim/army-scenario';
 import { getSpatialEntities, updateVisibility } from '../sim/visibility';
 import type { Entity, GameState, PlayerId } from '../sim/types';
-import { ALERT_INTERVAL, RESEED_GRACE, createCueWatcher, createWorldAlertWatcher, pollCues, pollWorldAlerts, type Cue } from './cues';
+import {
+  ALERT_INTERVAL,
+  ATTACK_AUDIO_MIN_INTERVAL,
+  BATTLE_ZONE_RADIUS,
+  MAX_BATTLE_ZONES,
+  RESEED_GRACE,
+  createCueWatcher,
+  createWorldAlertWatcher,
+  pollCues,
+  pollWorldAlerts,
+  type Cue,
+} from './cues';
 import { FallowFarmTracker } from './fallow-farms';
 import { HerdableCues } from './herdable-cues';
 import { StatusBarOverlay } from './hpbar-garrison';
@@ -145,6 +156,166 @@ describe('feedback cues', () => {
     }
     town.hp -= 5;
     expect(pollCues(watcher, state, 1, 2 + ALERT_INTERVAL + 1)).toEqual(['under_attack_town']);
+  });
+
+  it('plays the attack horn ONCE across multiple units and buildings hit continuously in the same battle (#464)', () => {
+    const state = createGame(59);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const unitRules = state.rules.units.militia;
+    const houseRules = state.rules.buildings.house;
+    const soldiers: Entity[] = Array.from({ length: 6 }, (_, i) => ({
+      id: state.nextId++,
+      kind: 'militia',
+      owner: 1,
+      position: { x: tc.position.x + 2 + i * 1.5, y: tc.position.y + 2 },
+      hp: unitRules.hp,
+      maxHp: unitRules.hp,
+      radius: unitRules.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    }));
+    const nearbyHouse: Entity = {
+      id: state.nextId++,
+      kind: 'house',
+      owner: 1,
+      position: { x: tc.position.x + 4, y: tc.position.y + 3 },
+      hp: houseRules.hp,
+      maxHp: houseRules.hp,
+      radius: houseRules.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities.push(...soldiers, nearbyHouse);
+
+    const watcher = createCueWatcher();
+    pollCues(watcher, state, 1, 0);
+
+    // First soldier hit starts the battle zone and sounds the horn ONCE.
+    soldiers[0].hp -= 4;
+    expect(pollCues(watcher, state, 1, 1)).toEqual(['under_attack']);
+    expect(watcher.pendingAlerts).toHaveLength(1);
+    expect(watcher.lastAlert).toEqual({
+      x: soldiers[0].position.x,
+      y: soldiers[0].position.y,
+      kind: 'under_attack',
+    });
+
+    // Different soldiers in the same battle (within BATTLE_ZONE_RADIUS) getting hit
+    // on consecutive seconds must NOT re-trigger the horn or spam minimap pings.
+    for (let i = 1; i < soldiers.length; i++) {
+      soldiers[i].hp -= 4;
+      expect(pollCues(watcher, state, 1, 1 + i)).toEqual([]);
+      expect(watcher.pendingAlerts).toEqual([]);
+    }
+
+    // First building hit inside the same active battle zone upgrades Spacebar lastAlert
+    // and emits one quiet visual town ping, WITHOUT re-triggering the attack horn.
+    nearbyHouse.hp -= 15;
+    expect(pollCues(watcher, state, 1, 10)).toEqual([]);
+    expect(watcher.pendingAlerts).toEqual([
+      { x: nearbyHouse.position.x, y: nearbyHouse.position.y, kind: 'under_attack_town' },
+    ]);
+    expect(watcher.lastAlert).toEqual({
+      x: nearbyHouse.position.x,
+      y: nearbyHouse.position.y,
+      kind: 'under_attack_town',
+    });
+
+    // Further hits on TC and nearby house in the same ongoing battle stay silent (no horn, no extra ping).
+    tc.hp -= 10;
+    nearbyHouse.hp -= 10;
+    expect(pollCues(watcher, state, 1, 15)).toEqual([]);
+    expect(watcher.pendingAlerts).toEqual([]);
+    expect(watcher.battleZones).toHaveLength(1);
+
+    // Once the battle goes quiet past ALERT_INTERVAL, a renewed attack alerts again.
+    tc.hp -= 10;
+    expect(pollCues(watcher, state, 1, 15 + ALERT_INTERVAL)).toEqual(['under_attack_town']);
+    expect(watcher.pendingAlerts).toEqual([
+      { x: tc.position.x, y: tc.position.y, kind: 'under_attack_town' },
+    ]);
+  });
+
+  it('immediately triggers a fresh alert and horn for a new attack across the map while enforcing the anti-burst floor and ring cap (#464)', () => {
+    const state = createGame(60);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const unitRules = state.rules.units.militia;
+    const farUnit: Entity = {
+      id: state.nextId++,
+      kind: 'militia',
+      owner: 1,
+      position: { x: tc.position.x + BATTLE_ZONE_RADIUS + 8, y: tc.position.y + 4 },
+      hp: unitRules.hp,
+      maxHp: unitRules.hp,
+      radius: unitRules.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    const thirdFlankUnit: Entity = {
+      id: state.nextId++,
+      kind: 'militia',
+      owner: 1,
+      position: { x: tc.position.x + 2, y: tc.position.y + BATTLE_ZONE_RADIUS + 10 },
+      hp: unitRules.hp,
+      maxHp: unitRules.hp,
+      radius: unitRules.radius,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities.push(farUnit, thirdFlankUnit);
+
+    const watcher = createCueWatcher();
+    pollCues(watcher, state, 1, 0);
+
+    // Battle 1 starts at TC.
+    tc.hp -= 10;
+    expect(pollCues(watcher, state, 1, 2)).toEqual(['under_attack_town']);
+
+    // Simultaneous second flank 0.2s later (< ATTACK_AUDIO_MIN_INTERVAL): registers zone &
+    // emits minimap ping + Spacebar lastAlert immediately without clipping two overlapping horns.
+    farUnit.hp -= 5;
+    expect(pollCues(watcher, state, 1, 2.2)).toEqual([]);
+    expect(watcher.pendingAlerts).toEqual([
+      { x: farUnit.position.x, y: farUnit.position.y, kind: 'under_attack' },
+    ]);
+    expect(watcher.lastAlert).toEqual({
+      x: farUnit.position.x,
+      y: farUnit.position.y,
+      kind: 'under_attack',
+    });
+    expect(watcher.battleZones).toHaveLength(2);
+
+    // A third distinct flank past the tiny anti-burst floor (still well inside ALERT_INTERVAL,
+    // while Battle 1 is still ongoing!) immediately triggers BOTH horn and minimap ping.
+    tc.hp -= 10;
+    thirdFlankUnit.hp -= 5;
+    expect(pollCues(watcher, state, 1, 2 + ATTACK_AUDIO_MIN_INTERVAL + 0.5)).toEqual(['under_attack']);
+    expect(watcher.pendingAlerts).toEqual([
+      { x: thirdFlankUnit.position.x, y: thirdFlankUnit.position.y, kind: 'under_attack' },
+    ]);
+    expect(watcher.battleZones).toHaveLength(3);
+
+    // Ring buffer stays bounded to MAX_BATTLE_ZONES even under many scattered engagements.
+    const scattered: Entity[] = [];
+    for (let i = 0; i < MAX_BATTLE_ZONES + 4; i++) {
+      const unit: Entity = {
+        id: state.nextId++,
+        kind: 'militia',
+        owner: 1,
+        position: { x: (i % 5) * (BATTLE_ZONE_RADIUS + 4), y: Math.floor(i / 5) * (BATTLE_ZONE_RADIUS + 4) },
+        hp: unitRules.hp,
+        maxHp: unitRules.hp,
+        radius: unitRules.radius,
+        activity: 'idle',
+        order: { kind: 'idle' },
+      };
+      scattered.push(unit);
+      state.entities.push(unit);
+    }
+    pollCues(watcher, state, 1, 5);
+    for (const unit of scattered) unit.hp -= 2;
+    pollCues(watcher, state, 1, 7);
+    expect(watcher.battleZones.length).toBeLessThanOrEqual(MAX_BATTLE_ZONES);
   });
 
   it('never alerts for somebody else being hit', () => {

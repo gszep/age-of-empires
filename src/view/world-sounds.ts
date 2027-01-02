@@ -63,8 +63,59 @@ export function filterAudibleSoundPoses(
 
 export const DEFAULT_WORLD_SOUND_VOLUME = 0.6;
 export const WORK_WORLD_SOUND_VOLUME = 1;
+/**
+ * Measured PCM equalization for loud ambient work loops (#464):
+ * - Lumberjack wood-chopping (`events/302290931`, 0.50 s) ships in `Base.pck`
+ *   at -27.8 dB RMS (-18.5 dB active), ~5-16x louder than shepherd/farmer/
+ *   miner/forager/fisher loops (-42 to -52 dB RMS). Scaling to `0.22` puts a
+ *   solo chop at -40.9 dB RMS (-31.6 dB active), aligned with other gather
+ *   foley and comfortably below combat strikes and unit voices.
+ * - Builder hammering (`events/1893274449`, 1.00 s on a 0.75 s cycle) ships
+ *   at -34.2 dB RMS (-22.4 dB active). Scaling to `0.4` puts it at -42.2 dB
+ *   RMS (-30.4 dB active), while quiet farm sowing (`work-farm`, `149272868`,
+ *   -51.3 dB RMS) keeps `WORK_WORLD_SOUND_VOLUME`.
+ */
+export const LUMBERJACK_CHOP_EVENT = 302290931;
+export const BUILDER_HAMMER_EVENT = 1893274449;
+export const LUMBERJACK_WORLD_SOUND_VOLUME = 0.22;
+export const BUILDER_WORLD_SOUND_VOLUME = 0.4;
+
+export interface WorldCuePolicy {
+  /** Minimum interval (ms) between starts of the same canonical world cue. */
+  readonly cooldownMs: number;
+  /** Maximum simultaneous active voices allowed for this canonical world cue. */
+  readonly maxConcurrent: number;
+}
+
+/**
+ * Per-event cooldown and polyphony caps for repetitive ambient gather/work
+ * loops so 10+ villagers chopping, hammering, or mining together stay at a
+ * natural rhythmic cadence without stacking into a loud roar or exhausting
+ * the 24-voice world pool (#464).
+ */
+export const GATHER_WORLD_CUE_POLICIES: Readonly<Record<string, WorldCuePolicy>> = {
+  'events/302290931': { cooldownMs: 220, maxConcurrent: 2 },   // lumberjack wood chop
+  'events/1893274449': { cooldownMs: 240, maxConcurrent: 2 },  // builder hammering
+  'events/1087753115': { cooldownMs: 180, maxConcurrent: 2 },  // gold/stone mining
+  'events/4001158563': { cooldownMs: 200, maxConcurrent: 2 },  // farming hoe
+  'events/364962026': { cooldownMs: 180, maxConcurrent: 2 },   // shepherd/hunter carving
+  'events/1921107785': { cooldownMs: 200, maxConcurrent: 2 },  // foraging berries
+  'events/1370048183': { cooldownMs: 200, maxConcurrent: 2 },  // shore fishing
+  'events/149272868': { cooldownMs: 160, maxConcurrent: 2 },   // farm sowing
+};
 
 const CIV_PREFIX = /^civilizations\/[^/]+\//;
+
+/** Strip any `civilizations/<civ>/` prefix so cross-civ instances of the same
+ * world foley event share cooldown, polyphony, and stacking attenuation (#464). */
+export function canonicalWorldCueKey(alias: string): string {
+  return alias.replace(CIV_PREFIX, '');
+}
+
+/** Resolve the gather/work rate-limit and polyphony policy for a world cue alias. */
+export function worldCuePolicy(alias: string): WorldCuePolicy | undefined {
+  return GATHER_WORLD_CUE_POLICIES[canonicalWorldCueKey(alias)];
+}
 
 /** Unit-line voice fallbacks for units whose own alias is absent from the
  * imported audio manifest (e.g. Paladin shares the Cavalier/Knight voice set). */
@@ -140,14 +191,37 @@ export function resolveWorldSoundAlias(
 }
 
 /** Animation `work*` foley (shepherd/hunter meat carving `364962026`, foraging
- * `1921107785`, mining `1087753115`, farming `4001158563`, farm sowing
- * `149272868`) ships in `Base.pck` at ~5–16x lower PCM RMS than combat strikes
- * and unit deaths. Play subtle work foley at full player volume (`1`) while
- * keeping combat/death/idle world events at `0.6`.
+ * `1921107785`, mining `1087753115`, farming `4001158563`, fishing `1370048183`,
+ * farm sowing `149272868`) ships in `Base.pck` at ~5–16x lower PCM RMS than
+ * combat strikes and unit deaths, so those quiet loops play at `1`. Lumberjack
+ * chopping (`302290931`, -27.8 dB RMS) and builder hammering (`1893274449`,
+ * -34.2 dB RMS) ship much hotter and are equalized down to `0.22` and `0.4`
+ * respectively (#464), while combat/death/idle world events play at `0.6`.
  */
-export function worldSoundVolume(pose: SoundPose): number {
-  const animationName = pose.key.split('/').at(-2) ?? '';
-  return animationName.startsWith('work') ? WORK_WORLD_SOUND_VOLUME : DEFAULT_WORLD_SOUND_VOLUME;
+export function worldSoundVolume(pose: SoundPose, event?: number): number {
+  const parts = pose.key.split('/');
+  const animationName = parts.at(-2) ?? '';
+  const entityName = parts.at(-3) ?? '';
+  if (!animationName.startsWith('work')) return DEFAULT_WORLD_SOUND_VOLUME;
+  if (
+    event === LUMBERJACK_CHOP_EVENT
+    || entityName.includes('lumberjack')
+    || animationName.includes('lumber')
+    || animationName.includes('chop')
+    || pose.animation.soundEvents?.some(cue => cue.event === LUMBERJACK_CHOP_EVENT)
+  ) {
+    return LUMBERJACK_WORLD_SOUND_VOLUME;
+  }
+  if (
+    animationName === 'work' && (
+      event === BUILDER_HAMMER_EVENT
+      || entityName.includes('builder')
+      || pose.animation.soundEvents?.some(cue => cue.event === BUILDER_HAMMER_EVENT)
+    )
+  ) {
+    return BUILDER_WORLD_SOUND_VOLUME;
+  }
+  return WORK_WORLD_SOUND_VOLUME;
 }
 
 /** Presentation-only frame crossing detector. Visibility/viewport filtering is
@@ -169,11 +243,11 @@ export class WorldSounds {
       // A background tab or fast-forward never emits an unbounded backlog.
       from = Math.max(from, pose.frame - frames);
       const played = new Set<number>();
-      const volume = worldSoundVolume(pose);
       for (const cue of pose.animation.soundEvents ?? []) {
         if (cue.direction !== undefined && cue.direction !== pose.direction) continue;
         const at = Math.floor((pose.frame - cue.frame) / frames) * frames + cue.frame;
         if (at < 0 || at <= from || at > pose.frame || played.has(cue.event)) continue;
+        const volume = worldSoundVolume(pose, cue.event);
         const existing = byEvent.get(cue.event);
         if (!existing || volume > existing.volume) {
           byEvent.set(cue.event, { id, event: cue.event, volume });
