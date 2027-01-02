@@ -110,7 +110,12 @@ describe('gather after building a resource camp (#79)', () => {
       state.entities.push(incumbent);
     }
     finish();
-    expect(workers.every(e => e.order.kind === 'idle')).toBe(true);
+    if (condition === 'unfinished') {
+      // Never claimed as a gather target (#79); builders continue raising the nearby own foundation (#454).
+      expect(workers.every(e => e.order.kind === 'build' && e.order.targetId === farm.id)).toBe(true);
+    } else {
+      expect(workers.every(e => e.order.kind === 'idle')).toBe(true);
+    }
   });
 
   it('only participating builders take up gathering', () => {
