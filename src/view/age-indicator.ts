@@ -16,6 +16,7 @@ import { playerFor } from '../sim/army-teams';
 import { researchSecondsFor, technologyRequirementsMet } from '../sim/technologies';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
 import { describeTechnologyPrerequisites } from './command-help';
+import { scannerSpatialIndex } from './cues';
 import { costLabel } from './names';
 import type { SDFFont } from './sdf-text';
 
@@ -36,7 +37,9 @@ export function activeAgeAdvance(state: ReadonlyGameState, owner: PlayerId): Age
   const player = playerFor(state, owner);
   if (!player) return undefined;
   const rules = rulesForPlayer(state as GameState, owner);
-  for (const entity of state.entities) {
+  const nonRes = scannerSpatialIndex(state).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (entity.dead || entity.owner !== owner || entity.kind !== 'town-center' || entity.buildProgress !== undefined) {
       continue;
     }

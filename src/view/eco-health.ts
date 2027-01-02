@@ -13,6 +13,7 @@ import { TICK_SECONDS } from '../sim/data';
 import { populationLimitFor } from '../sim/rules';
 import { playerFor } from '../sim/army-teams';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
+import { scannerSpatialIndex } from './cues';
 
 export interface EcoHealthSnapshot {
   housed: boolean;
@@ -40,7 +41,9 @@ export function isPopulationHoused(state: ReadonlyGameState, owner: PlayerId): b
  */
 export function countFallowFarms(state: ReadonlyGameState, owner: PlayerId): number {
   const plots = new Set<string>();
-  for (const entity of state.entities) {
+  const nonRes = scannerSpatialIndex(state).nonResRefs;
+  for (let i = 0, len = nonRes.length; i < len; i++) {
+    const entity = nonRes[i];
     if (entity.dead || entity.owner !== owner) continue;
     if (entity.kind === 'farm' && entity.buildProgress === undefined && (entity.amount ?? 0) <= 0) {
       plots.add(`${Math.round(entity.position.x)},${Math.round(entity.position.y)}`);
@@ -81,10 +84,19 @@ export class EcoHealthTracker {
       const player = playerFor(state, owner);
       // Track Dark (0) and Feudal (1) Age idle Town Center time.
       if (player && player.age <= 1) {
-        const ownTcs = state.entities.filter(
-          e => !e.dead && e.owner === owner && e.kind === 'town-center' && e.buildProgress === undefined,
-        );
-        if (ownTcs.length > 0 && ownTcs.every(tc => !tc.training && !tc.researching)) {
+        const nonRes = scannerSpatialIndex(state).nonResRefs;
+        let ownTcCount = 0;
+        let allIdle = true;
+        for (let i = 0, len = nonRes.length; i < len; i++) {
+          const e = nonRes[i];
+          if (e.dead || e.owner !== owner || e.kind !== 'town-center' || e.buildProgress !== undefined) continue;
+          ownTcCount++;
+          if (e.training || e.researching) {
+            allIdle = false;
+            break;
+          }
+        }
+        if (ownTcCount > 0 && allIdle) {
           this.idleTcTicks += deltaTicks;
         }
       }

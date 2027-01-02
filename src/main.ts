@@ -133,11 +133,11 @@ import { contextCursor, cursorCss } from './view/cursors';
 import { artKey, attachGroundShadowDirtyGate, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, packingProgress, styleGhostPatch, type EntityView } from './view/sprites';
 import { createBattlefieldScene, createGround, createFog, createFootprint, updateFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
 import { evaluatePlacementGhost, evaluateWallDragPreview } from './view/build-ghost';
-import { createScatter, fillScatter, type ScatterBatchData } from './view/scatter';
+import { createScatter, fillScatter, hasScatterPendingReady, type ScatterBatchData } from './view/scatter';
 import { createStaticResources, STATIC_RESOURCE_MIN_COUNT } from './view/static-resources';
 import { buildingShadowPass } from './view/building-shadows';
 import { PROJECTILE_CULL_MARGINS, ProjectileViewPool, viewAffectsGroundShadows } from './view/projectile-pool';
-import { createCueWatcher, createWorldAlertWatcher, defeatedSeats, formatWorldAlert, matchOutcome, pollCues, pollWorldAlerts } from './view/cues';
+import { createCueWatcher, createWorldAlertWatcher, defeatedSeats, formatWorldAlert, matchOutcome, pollCues, pollWorldAlerts, scannerSpatialIndex } from './view/cues';
 import { MatchEventFeedTracker } from './view/event-feed';
 import { ConstructionCues } from './view/construction-cues';
 import { buildingDamageTier, buildingDamageTierLabel, constructionStage } from './view/damage-fx';
@@ -362,6 +362,7 @@ const applyCommand: typeof applyLocalCommand = (state, command) => {
   if (result.ok && !shared) {
     effectCache.invalidate();
     lastVisResTick = -1;
+    lastStaticSyncTick = -1;
     lastAmbientTick = -1;
     if (!replay) recordedCommands.push({ tick: state.tick, command });
   }
@@ -569,6 +570,10 @@ let fog = view.createFog(game, localPlayer);
 scene.add(fog.mesh);
 
 const WATER_CHUNK_SHIFT = 3;
+/** Calm water ripples slowly (~0.125 texels/s); refresh the cached ground+shadow
+ * render target at 5 Hz when ONLY water is animating so forested bases with
+ * a corner pond still achieve >90% shadow-pass skip rate (#455). */
+const WATER_SHADOW_REFRESH_MS = 200;
 interface WaterChunkIndex {
   readonly hasWater: boolean;
   readonly mapW: number;
@@ -576,6 +581,7 @@ interface WaterChunkIndex {
   readonly cols: number;
   readonly rows: number;
   readonly chunks: Uint8Array;
+  readonly waterTiles: Uint8Array;
 }
 function buildWaterChunkIndex(state: GameState, content: typeof assets): WaterChunkIndex {
   const mapW = state.width;
@@ -583,7 +589,8 @@ function buildWaterChunkIndex(state: GameState, content: typeof assets): WaterCh
   const cols = (mapW + 7) >> WATER_CHUNK_SHIFT;
   const rows = (mapH + 7) >> WATER_CHUNK_SHIFT;
   const chunks = new Uint8Array(cols * rows);
-  if (!content?.water) return { hasWater: false, mapW, mapH, cols, rows, chunks };
+  const waterTiles = new Uint8Array(mapW * mapH);
+  if (!content?.water) return { hasWater: false, mapW, mapH, cols, rows, chunks, waterTiles };
   let hasWater = false;
   const terrain = state.terrain;
   for (let ty = 0; ty < mapH; ty++) {
@@ -593,11 +600,12 @@ function buildWaterChunkIndex(state: GameState, content: typeof assets): WaterCh
       const id = terrain[rowBase + tx];
       if (isOpenWater(id) || id === TERRAIN_SHALLOWS) {
         chunks[chunkRow + (tx >> WATER_CHUNK_SHIFT)] = 1;
+        waterTiles[rowBase + tx] = 1;
         hasWater = true;
       }
     }
   }
-  return { hasWater, mapW, mapH, cols, rows, chunks };
+  return { hasWater, mapW, mapH, cols, rows, chunks, waterTiles };
 }
 let waterChunkIndex = buildWaterChunkIndex(game, assets);
 function hasAnimatedWaterInView(
@@ -606,17 +614,20 @@ function hasAnimatedWaterInView(
   currentZoom: number,
   viewportW: number,
   viewportH: number,
+  explored: readonly number[] | undefined,
+  reveal: boolean,
 ): boolean {
   if (!index.hasWater) return false;
   const safeZoom = currentZoom > 1e-6 ? currentZoom : 1;
   const halfW = (viewportW * 0.5) / safeZoom;
   const halfH = (viewportH * 0.5) / safeZoom;
-  const minSx = center.x - halfW;
-  const maxSx = center.x + halfW;
-  const minSy = center.y - halfH;
-  const maxSy = center.y + halfH;
-  // Convert the 4 orthographic viewport corners to world tiles (with ±3 tile margin
-  // for hill elevation lifts and shoreline foam quads).
+  const minSx = center.x - halfW - TILE_W * 0.5;
+  const maxSx = center.x + halfW + TILE_W * 0.5;
+  const minSy = center.y - halfH - TILE_H;
+  const maxSy = center.y + halfH + TILE_H;
+  // Convert the 4 orthographic viewport corners to coarse world bounds, then
+  // verify actual screen-space iso overlap and fog exploration per chunk/tile
+  // so off-screen ponds in the diamond corners never force shadow re-renders (#455).
   const x0 = -minSx / TILE_W - minSy / TILE_H;
   const y0 = minSx / TILE_W - minSy / TILE_H;
   const x1 = -maxSx / TILE_W - minSy / TILE_H;
@@ -625,26 +636,50 @@ function hasAnimatedWaterInView(
   const y2 = minSx / TILE_W - maxSy / TILE_H;
   const x3 = -maxSx / TILE_W - maxSy / TILE_H;
   const y3 = maxSx / TILE_W - maxSy / TILE_H;
-  const minTx = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)) - 3);
-  const maxTx = Math.min(index.mapW - 1, Math.ceil(Math.max(x0, x1, x2, x3)) + 3);
-  const minTy = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)) - 3);
-  const maxTy = Math.min(index.mapH - 1, Math.ceil(Math.max(y0, y1, y2, y3)) + 3);
+  const minTx = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)));
+  const maxTx = Math.min(index.mapW - 1, Math.ceil(Math.max(x0, x1, x2, x3)));
+  const minTy = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)));
+  const maxTy = Math.min(index.mapH - 1, Math.ceil(Math.max(y0, y1, y2, y3)));
   if (minTx > maxTx || minTy > maxTy) return false;
   const c0 = minTx >> WATER_CHUNK_SHIFT;
   const c1 = maxTx >> WATER_CHUNK_SHIFT;
   const r0 = minTy >> WATER_CHUNK_SHIFT;
   const r1 = maxTy >> WATER_CHUNK_SHIFT;
-  const { cols, chunks } = index;
+  const { cols, chunks, waterTiles, mapW, mapH } = index;
+  const halfTileW = TILE_W * 0.5;
+  const halfTileH = TILE_H * 0.5;
   for (let r = r0; r <= r1; r++) {
     const rowBase = r * cols;
+    const ty0 = r << WATER_CHUNK_SHIFT;
+    const ty1 = Math.min(mapH - 1, ty0 + 7);
     for (let c = c0; c <= c1; c++) {
-      if (chunks[rowBase + c] === 1) return true;
+      if (chunks[rowBase + c] !== 1) continue;
+      const tx0 = c << WATER_CHUNK_SHIFT;
+      const tx1 = Math.min(mapW - 1, tx0 + 7);
+      // Fast chunk screen-space AABB reject.
+      const cMinSx = (ty0 - tx1 - 1) * halfTileW;
+      const cMaxSx = (ty1 + 1 - tx0) * halfTileW;
+      const cMinSy = -(tx1 + ty1 + 2) * halfTileH;
+      const cMaxSy = -(tx0 + ty0) * halfTileH;
+      if (cMaxSx < minSx || cMinSx > maxSx || cMaxSy < minSy || cMinSy > maxSy) continue;
+      for (let ty = ty0; ty <= ty1; ty++) {
+        const tileRow = ty * mapW;
+        for (let tx = tx0; tx <= tx1; tx++) {
+          const idx = tileRow + tx;
+          if (waterTiles[idx] !== 1) continue;
+          if (!reveal && explored && explored[idx] !== 1) continue;
+          const sx = (ty - tx) * halfTileW;
+          const sy = -(tx + ty + 1) * halfTileH;
+          if (sx >= minSx && sx <= maxSx && sy >= minSy && sy <= maxSy) return true;
+        }
+      }
     }
   }
   return false;
 }
 
 let groundShadowVersion = 1;
+let lastWaterShadowRefreshMs = -Infinity;
 let lastShadowGround: THREE.Group | undefined;
 let lastShadowGroundVisible = true;
 let lastShadowScatter: THREE.Group | undefined;
@@ -655,6 +690,7 @@ let lastShadowStaticVersion = -1;
 const scatterShadowSnap: unknown[] = [];
 
 function noteViewShadowChange(entityView: EntityView): void {
+  if (entityView.dynamicShadow) return;
   const sv = entityView.shadowVersion ?? 0;
   const vis = entityView.group.visible;
   if (entityView.syncedShadowVersion !== sv || entityView.syncedGroupVisible !== vis) {
@@ -724,8 +760,17 @@ function syncGroundShadowGate(): void {
 
   const vpW = Math.max(1, camera.right - camera.left);
   const vpH = Math.max(1, camera.top - camera.bottom);
-  const animatedWater = ground.visible && hasAnimatedWaterInView(waterChunkIndex, cameraCenter, zoom, vpW, vpH);
-  groundShadowGate.setState(groundShadowVersion, animatedWater);
+  const explored = visibilityFor(game, localPlayer).explored;
+  const animatedWater = !paused && ground.visible
+    && hasAnimatedWaterInView(waterChunkIndex, cameraCenter, zoom, vpW, vpH, explored, revealMap);
+  if (animatedWater) {
+    const nowMs = performance.now();
+    if (nowMs - lastWaterShadowRefreshMs >= WATER_SHADOW_REFRESH_MS) {
+      lastWaterShadowRefreshMs = nowMs;
+      groundShadowVersion++;
+    }
+  }
+  groundShadowGate.setState(groundShadowVersion, false);
 }
 
 const spritePrewarmer = new IdleSpritePrewarmer();
@@ -3635,6 +3680,14 @@ let lastScatterPlayer: PlayerId | undefined;
 let lastScatterReveal = false;
 let lastScatterFallowCount = -1;
 let scatterPendingTextures = true;
+let lastStaticSyncGame: GameState | undefined;
+let lastStaticSyncTick = -1;
+let lastStaticSyncPlayer: PlayerId | undefined;
+let lastStaticSyncReveal = false;
+let lastStaticSyncAssets: typeof assets;
+let lastStaticSyncBounds: ViewportIsoBounds | undefined;
+let lastStaticSyncResidencyAt = -Infinity;
+let lastStaticSyncEvictions = -1;
 let lastVisResTick = -1;
 let lastVisResGame: GameState | undefined;
 let lastVisResPlayer: PlayerId | undefined;
@@ -3747,10 +3800,10 @@ function syncLiveEntity(entity: Entity, sample: Point = shared?.renderPosition(e
     entityView = view.createEntityView(assets, entity);
     views.set(key, entityView);
     scene.add(entityView.group);
-    groundShadowVersion++;
+    if (!entityView.dynamicShadow) groundShadowVersion++;
   }
   view.updateEntityView(entityView, assets, game, entity, syncTime, undefined, sample, motionTime);
-  buildingShadows?.include(entityView);
+  buildingShadows?.includeEntity(entityView);
   noteViewShadowChange(entityView);
   if (entityView.soundPose && isOnScreen(entityView.motion?.position ?? sample)
     && isEntityAudible(game, localPlayer, entity)) {
@@ -3814,6 +3867,11 @@ function invalidateFrameCaches(): void {
   lastScatterTick = -1;
   lastScatterGame = undefined;
   scatterPendingTextures = true;
+  lastStaticSyncGame = undefined;
+  lastStaticSyncTick = -1;
+  lastStaticSyncBounds = undefined;
+  lastStaticSyncResidencyAt = -Infinity;
+  lastStaticSyncEvictions = -1;
   lastVisResTick = -1;
   lastVisResGame = undefined;
   lastVisMemoryRef = undefined;
@@ -3897,25 +3955,66 @@ function syncSceneBody(time: number): void {
   visibleLiveEntities.length = 0;
   syncSoundPoses.clear();
   const memory = localVis.memory;
-  if (lastVisResGame !== game || lastVisResTick !== game.tick
+
+  // GPU-instanced static resources (standing trees, gold, stone, berries):
+  // gate sync on tick, viewer, reveal, camera bounds, pending texture arrival,
+  // or residency touch interval so steady/paused frames skip 100% (#455).
+  const residency = assets?.spriteResidency;
+  const residencyEvictions = residency?.evictionCount ?? 0;
+  const residencyNow = residency ? residency.currentTime() : 0;
+  const staticSyncNeeded = lastStaticSyncGame !== game
+    || lastStaticSyncTick !== game.tick
+    || lastStaticSyncPlayer !== localPlayer
+    || lastStaticSyncReveal !== revealMap
+    || lastStaticSyncAssets !== assets
+    || lastStaticSyncBounds !== cachedStaticResourceBounds
+    || lastStaticSyncEvictions !== residencyEvictions
+    || staticResources.hasPendingTextureReady(assets)
+    || (residency !== undefined && residencyNow - lastStaticSyncResidencyAt >= residency.touchIntervalMs);
+  if (staticSyncNeeded) {
+    lastStaticSyncGame = game;
+    lastStaticSyncTick = game.tick;
+    lastStaticSyncPlayer = localPlayer;
+    lastStaticSyncReveal = revealMap;
+    lastStaticSyncAssets = assets;
+    lastStaticSyncBounds = cachedStaticResourceBounds;
+    lastStaticSyncEvictions = residencyEvictions;
+    lastStaticSyncResidencyAt = residencyNow;
+    staticResources.sync(game, assets, localPlayer, revealMap, cachedStaticResourceBounds);
+  }
+
+  const visMetaDirty = lastVisResGame !== game || lastVisResTick !== game.tick
     || lastVisResPlayer !== localPlayer || lastVisResReveal !== revealMap
-    || lastVisResLen !== game.entities.length || lastVisMemoryRef !== memory) {
-    lastVisResGame = game;
-    lastVisResTick = game.tick;
-    lastVisResPlayer = localPlayer;
-    lastVisResReveal = revealMap;
-    lastVisResLen = game.entities.length;
-    lastVisMemoryRef = memory;
-    const spatial = getSpatialEntities(game);
-    cachedNonResRefs = spatial.nonResRefs;
+    || lastVisResLen !== game.entities.length || lastVisMemoryRef !== memory;
+  if (visMetaDirty || (staticSyncNeeded && staticResources.size > 0)) {
+    const halfTileW = TILE_W * 0.5;
+    if (visMetaDirty) {
+      cachedNonResRefs = scannerSpatialIndex(game).nonResRefs;
+    }
     cachedVisibleResources.length = 0;
-    const resRefs = spatial.resRefs;
-    for (let i = 0, len = resRefs.length; i < len; i++) {
-      const entity = resRefs[i];
-      if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
-      if (staticResources.handlesLive(game, entity)) continue;
-      if (revealMap || syncTileSeenFast(entity.position.x, entity.position.y)) {
-        cachedVisibleResources.push(entity);
+    if (staticResources.size > 0) {
+      // Static resources cover standing trees/gold/stone/berries in GPU batches;
+      // only scan the tiny unmanaged list (e.g. fish) + in-viewport felled trees!
+      const unmanaged = staticResources.getUnmanagedResources(game);
+      for (let i = 0, len = unmanaged.length; i < len; i++) {
+        const entity = unmanaged[i];
+        if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
+        if (revealMap || syncTileSeenFast(entity.position.x, entity.position.y)) {
+          cachedVisibleResources.push(entity);
+        }
+      }
+      const fallbackLive = staticResources.viewportFallbackLive;
+      for (let i = 0, len = fallbackLive.length; i < len; i++) {
+        cachedVisibleResources.push(fallbackLive[i]);
+      }
+    } else {
+      const resRefs = scannerSpatialIndex(game).resRefs;
+      for (let i = 0, len = resRefs.length; i < len; i++) {
+        const entity = resRefs[i];
+        if (entity.dead && (entity.decayTicks ?? 0) <= 0 && (entity.amount ?? 0) <= 0) continue;
+        if (revealMap || syncTileSeenFast(entity.position.x, entity.position.y)) {
+          cachedVisibleResources.push(entity);
+        }
       }
     }
     const resLen = cachedVisibleResources.length;
@@ -3923,30 +4022,47 @@ function syncSceneBody(time: number): void {
       cachedVisResIsoX = new Float32Array(resLen);
       cachedVisResIsoY = new Float32Array(resLen);
     }
-    const halfTileW = TILE_W * 0.5;
     for (let i = 0; i < resLen; i++) {
       const pos = cachedVisibleResources[i].position;
       cachedVisResIsoX[i] = (pos.y - pos.x) * halfTileW;
       cachedVisResIsoY[i] = worldPointElevatedIsoY(pos.x, pos.y, elevation, mapW, mapH);
     }
-    cachedFogMemory.length = 0;
-    if (!revealMap) {
-      for (const memKey in memory) {
-        if (!Object.hasOwn(memory, memKey)) continue;
-        const remembered = memory[memKey as unknown as number];
-        if (!remembered || syncTileSeenFast(remembered.x, remembered.y)) continue;
-        if (staticResources.handlesRemembered(game, remembered)) continue;
-        cachedFogMemory.push(remembered);
-      }
-      const memLen = cachedFogMemory.length;
-      if (cachedFogMemIsoX.length < memLen) {
-        cachedFogMemIsoX = new Float32Array(memLen);
-        cachedFogMemIsoY = new Float32Array(memLen);
-      }
-      for (let i = 0; i < memLen; i++) {
-        const r = cachedFogMemory[i];
-        cachedFogMemIsoX[i] = (r.y - r.x) * halfTileW;
-        cachedFogMemIsoY[i] = worldPointElevatedIsoY(r.x, r.y, elevation, mapW, mapH);
+    if (visMetaDirty) {
+      lastVisResGame = game;
+      lastVisResTick = game.tick;
+      lastVisResPlayer = localPlayer;
+      lastVisResReveal = revealMap;
+      lastVisResLen = game.entities.length;
+      lastVisMemoryRef = memory;
+      cachedFogMemory.length = 0;
+      if (!revealMap) {
+        const hasStatic = staticResources.size > 0;
+        const treeFullAmount = game.rules.nodes.tree.amount;
+        for (const memKey in memory) {
+          const remembered = memory[memKey as unknown as number];
+          if (!remembered) continue;
+          if (hasStatic && remembered.kind === 'resource' && remembered.owner === 0
+            && (remembered.amount === undefined || remembered.amount > 0)
+            && (remembered.resource !== 'wood' || (remembered.amount ?? 0) >= treeFullAmount)
+            && staticResources.has(remembered.id)) {
+            continue;
+          }
+          const tx = Math.floor(remembered.x);
+          const ty = Math.floor(remembered.y);
+          if (tx >= 0 && ty >= 0 && tx < mapW && ty < mapH && syncVisTiles[ty * mapW + tx] === 1) continue;
+          if (hasStatic && staticResources.handlesRemembered(game, remembered)) continue;
+          cachedFogMemory.push(remembered);
+        }
+        const memLen = cachedFogMemory.length;
+        if (cachedFogMemIsoX.length < memLen) {
+          cachedFogMemIsoX = new Float32Array(memLen);
+          cachedFogMemIsoY = new Float32Array(memLen);
+        }
+        for (let i = 0; i < memLen; i++) {
+          const r = cachedFogMemory[i];
+          cachedFogMemIsoX[i] = (r.y - r.x) * halfTileW;
+          cachedFogMemIsoY[i] = worldPointElevatedIsoY(r.x, r.y, elevation, mapW, mapH);
+        }
       }
     }
   }
@@ -4219,16 +4335,13 @@ function syncSceneBody(time: number): void {
     }
   }
 
-  // GPU-instanced static resources (standing trees, gold, stone, berries):
-  // batch AABBs already include full sprite height, elevation, and shadow extent.
-  staticResources.sync(game, assets, localPlayer, revealMap, cachedStaticResourceBounds);
-
   // Contours for units something else is drawing in front of, once every
   // piece this frame has been placed.
   view.updateOcclusion(views, game, visibleLiveEntities, nonResRefs, staticResources.visitWoodOccluders);
-  if (scatterPendingTextures || lastScatterGame !== game || lastScatterTick !== game.tick
+  const scatterInputsDirty = lastScatterGame !== game || lastScatterTick !== game.tick
     || lastScatterPlayer !== localPlayer || lastScatterReveal !== revealMap
-    || lastScatterFallowCount !== activeFallow.length) {
+    || lastScatterFallowCount !== activeFallow.length;
+  if (scatterInputsDirty || (scatterPendingTextures && hasScatterPendingReady(scatter, assets))) {
     lastScatterGame = game;
     lastScatterTick = game.tick;
     lastScatterPlayer = localPlayer;
@@ -4572,7 +4685,7 @@ renderer.setAnimationLoop(now => {
     wantedSelSet.clear();
     liveSelSet.clear();
     for (let i = 0; i < selectedIds.length; i++) wantedSelSet.add(selectedIds[i]);
-    const nonRes = getSpatialEntities(game).nonResRefs;
+    const nonRes = scannerSpatialIndex(game).nonResRefs;
     for (let i = 0, len = nonRes.length; i < len; i++) {
       const e = nonRes[i];
       if (wantedSelSet.has(e.id) && (!e.dead || isCarcass(e))) liveSelSet.add(e.id);

@@ -12,6 +12,7 @@ import { unitRulesForEntity } from '../sim/rules';
 import { hasGarrisonFlag } from '../sim/garrison';
 import { corpseAgeSeconds, swingSeconds } from '../sim/game';
 import { getSpatialEntities } from '../sim/visibility';
+import { scannerSpatialIndex } from './cues';
 import { createTerrainPatch, interpolatedElevationAt, ELEVATION_PIXELS, elevatedWorldToIso, FOG_EXPLORED } from './world';
 import { isDepletedFarm } from './fallow-farms';
 import {
@@ -238,6 +239,10 @@ interface Piece {
   /** For mask pieces (`makeMaskPiece`): 1 when bound to a BC4 `RED_RGTC1_Format`
    * texture (coverage in `.r`), 0 for an RGBA PNG/DataTexture mask (coverage in `.a`). */
   useRedUniform?: { value: number };
+  /** For dynamic main-pass unit shadows (`makeMaskPiece`): 1 applies AoE2's
+   * sRGB-equivalent shadow attenuation curve directly on main layer 0; 0 uses
+   * raw mask coverage (static `GROUND_SHADOW_LAYER` pass or building damage). */
+  dynamicShadowUniform?: { value: number };
   /** Cached hex tint last applied to `material.color` to skip redundant writes. */
   lastTint?: number;
 }
@@ -337,6 +342,10 @@ export interface EntityView {
   isProjectile?: boolean;
   /** False when this view casts no ground shadow (e.g. projectiles). */
   hasShadow?: boolean;
+  /** True for mobile unit views whose shadows render dynamically on main layer 0
+   * above the cached static ground-shadow resolve quad so moving/animating units
+   * never invalidate `GROUND_SHADOW_LAYER` (#455). */
+  dynamicShadow?: boolean;
 }
 
 /**
@@ -393,9 +402,20 @@ export function makePiece(): Piece {
  */
 const placeholderTexture = (): THREE.DataTexture => {
   const texture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearFilter;
   texture.needsUpdate = true;
   return texture;
 };
+
+function samplerDiffers(a: THREE.Texture | null | undefined, b: THREE.Texture): boolean {
+  if (!a) return true;
+  return a.magFilter !== b.magFilter
+    || a.minFilter !== b.minFilter
+    || a.wrapS !== b.wrapS
+    || a.wrapT !== b.wrapT
+    || a.mapping !== b.mapping;
+}
 
 /**
  * The player-colour piece, drawn through the owner's imported palette ramp.
@@ -435,15 +455,22 @@ function makeRampPiece(ramp: THREE.Texture): Piece {
 function makeMaskPiece(): Piece {
   const sheet = textureNode(placeholderTexture());
   const useRed = uniform(0);
+  const dynamicShadow = uniform(0);
   const nodeMaterial = new THREE.MeshBasicNodeMaterial({
     transparent: true, depthWrite: false, depthTest: false,
   });
+  const coverage = mix(sheet.a, sheet.r, useRed).mul(materialOpacity);
+  // Matches `buildingShadowPass`'s `CombineTerrainSpriteSMP_ps` ceiling
+  // (`clamp(c, 0, 0.375) * 2` applied in sRGB space -> `1 - (1 - a)^2.2` in
+  // linear framebuffer space) when drawn dynamically on main layer 0 (#455).
+  const attenuation = coverage.clamp(0, 0.375).mul(2);
+  const dynamicAlpha = attenuation.oneMinus().pow(2.2).oneMinus();
   nodeMaterial.colorNode = materialColor;
-  nodeMaterial.opacityNode = mix(sheet.a, sheet.r, useRed).mul(materialOpacity);
+  nodeMaterial.opacityNode = mix(coverage, dynamicAlpha, dynamicShadow);
   scopePageBindings(nodeMaterial, () => sheet.value);
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), nodeMaterial);
   mesh.visible = false;
-  return { mesh, mapNode: sheet, useRedUniform: useRed };
+  return { mesh, mapNode: sheet, useRedUniform: useRed, dynamicShadowUniform: dynamicShadow };
 }
 
 export function createEntityView(assets: ContentAssets | undefined, entity: Entity): EntityView {
@@ -490,6 +517,16 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
       group.add(annexShadow.mesh);
     }
   }
+  let hasAnimatedIdleShadow = false;
+  if (imported) {
+    for (const [animName, anim] of Object.entries(imported.animations)) {
+      if (animName.startsWith('idle') && anim.frames > 1 && anim.frameSeconds > 0
+        && imported.atlases[`${animName}-shadow`]) {
+        hasAnimatedIdleShadow = true;
+        break;
+      }
+    }
+  }
   const view: EntityView = {
     group, owner: entity.owner, shadow, body, color, outline, annexes, annexColors,
     annexShadows: annexShadows.length > 0 ? annexShadows : undefined, leap, fallback: !imported,
@@ -497,6 +534,7 @@ export function createEntityView(assets: ContentAssets | undefined, entity: Enti
     facing: entity.owner === 2 ? Math.PI : 0,
     playerColor: playerColorHex(assets, entity.owner),
     outlineColor: outlineColorOf(assets, entity.owner),
+    dynamicShadow: isUnit(entity.kind) || hasAnimatedIdleShadow,
   };
   if (imported && isBuilding(entity.kind)) {
     view.damage = makeMaskPiece();
@@ -901,17 +939,16 @@ export function chooseAnimation(state: ReadonlyGameState, entity: Entity, travel
   }
 }
 
-interface EntityLookupEntry {
-  index: number;
-  entity: DeepReadonly<Entity>;
-}
 interface EntityLookupCache {
-  entitiesRef: readonly DeepReadonly<Entity>[];
-  length: number;
-  nextId: number;
-  first: DeepReadonly<Entity> | undefined;
-  last: DeepReadonly<Entity> | undefined;
-  byId: Map<number, EntityLookupEntry>;
+  nonResRef: readonly DeepReadonly<Entity>[] | undefined;
+  nonResLen: number;
+  nonResFirst: DeepReadonly<Entity> | undefined;
+  nonResLast: DeepReadonly<Entity> | undefined;
+  nonResById: Map<number, DeepReadonly<Entity>>;
+  resLen: number;
+  resFirst: DeepReadonly<Entity> | undefined;
+  resLast: DeepReadonly<Entity> | undefined;
+  resById: Map<number, DeepReadonly<Entity>>;
 }
 const stateEntityLookup = new WeakMap<ReadonlyGameState, EntityLookupCache>();
 
@@ -924,25 +961,59 @@ function findStateEntityById(state: ReadonlyGameState, targetId: number): DeepRe
     }
     return undefined;
   }
+  const spatial = scannerSpatialIndex(state);
+  const nonRes = spatial.nonResRefs;
+  const res = spatial.resRefs;
+  const nonResLen = nonRes.length;
+  const resLen = res.length;
+  const nonResFirst = nonRes[0];
+  const nonResLast = nonRes[nonResLen - 1];
+  const resFirst = res[0];
+  const resLast = res[resLen - 1];
+
   let cached = stateEntityLookup.get(state);
-  const first = entities[0];
-  const last = entities[len - 1];
-  if (!cached || cached.entitiesRef !== entities || cached.length !== len
-    || cached.first !== first || cached.last !== last) {
-    const byId = new Map<number, EntityLookupEntry>();
-    for (let i = 0; i < len; i++) {
-      const e = entities[i];
-      if (!byId.has(e.id)) byId.set(e.id, { index: i, entity: e });
-    }
-    cached = { entitiesRef: entities, length: len, nextId: state.nextId, first, last, byId };
+  if (!cached) {
+    cached = {
+      nonResRef: undefined,
+      nonResLen: -1,
+      nonResFirst: undefined,
+      nonResLast: undefined,
+      nonResById: new Map(),
+      resLen: -1,
+      resFirst: undefined,
+      resLast: undefined,
+      resById: new Map(),
+    };
     stateEntityLookup.set(state, cached);
   }
-  const hit = cached.byId.get(targetId);
-  if (hit && entities[hit.index] === hit.entity && hit.entity.id === targetId) return hit.entity;
-  for (let i = 0; i < len; i++) {
-    if (entities[i].id === targetId) return entities[i];
+  if (cached.nonResRef !== nonRes || cached.nonResLen !== nonResLen
+    || cached.nonResFirst !== nonResFirst || cached.nonResLast !== nonResLast) {
+    cached.nonResRef = nonRes;
+    cached.nonResLen = nonResLen;
+    cached.nonResFirst = nonResFirst;
+    cached.nonResLast = nonResLast;
+    const map = cached.nonResById;
+    map.clear();
+    for (let i = 0; i < nonResLen; i++) {
+      const e = nonRes[i];
+      if (!map.has(e.id)) map.set(e.id, e);
+    }
   }
-  return undefined;
+  const nonResHit = cached.nonResById.get(targetId);
+  if (nonResHit !== undefined) return nonResHit;
+
+  if (cached.resLen !== resLen || cached.resFirst !== resFirst || cached.resLast !== resLast) {
+    cached.resLen = resLen;
+    cached.resFirst = resFirst;
+    cached.resLast = resLast;
+    const map = cached.resById;
+    map.clear();
+    for (let i = 0; i < resLen; i++) {
+      const e = res[i];
+      if (!map.has(e.id)) map.set(e.id, e);
+    }
+  }
+  return cached.resById.get(targetId);
 }
 
 /** The villager variant an animal task calls for, or undefined for anything else. */
@@ -980,18 +1051,23 @@ export function gatherTargetResource(state: ReadonlyGameState, entity: Entity) {
 function bindTexture(piece: Piece, texture: THREE.Texture): boolean {
   const material = piece.mesh.material as THREE.MeshBasicMaterial;
   if (piece.mapNode) {
+    const prev = piece.mapNode.value;
     const nextRed = texture.format === THREE.RED_RGTC1_Format ? 1 : 0;
-    if (piece.mapNode.value !== texture || (piece.useRedUniform && piece.useRedUniform.value !== nextRed)) {
+    if (prev !== texture || (piece.useRedUniform && piece.useRedUniform.value !== nextRed)) {
       piece.mapNode.value = texture;
       if (piece.useRedUniform) piece.useRedUniform.value = nextRed;
-      material.needsUpdate = true;
+      // Avoid material.needsUpdate on compatible atlas/page swaps so WebGPU
+      // updates NodeSampledTexture bindings in place without disposing the
+      // RenderObject or rebuilding the TSL node graph (#455).
+      if (samplerDiffers(prev, texture)) material.needsUpdate = true;
       return true;
     }
     return false;
   }
-  if (material.map !== texture) {
+  const prev = material.map;
+  if (prev !== texture) {
     material.map = texture;
-    material.needsUpdate = true;
+    if (samplerDiffers(prev, texture)) material.needsUpdate = true;
     return true;
   }
   return false;
@@ -1364,12 +1440,16 @@ export function applyFrame(
   const right = (frame.x + frame.w) / atlasWidth - insetX;
   const top = 1 - frame.y / atlasHeight - insetY;
   const bottom = 1 - (frame.y + frame.h) / atlasHeight + insetY;
+  const fLeft = Math.fround(left);
+  const fRight = Math.fround(right);
+  const fTop = Math.fround(top);
+  const fBottom = Math.fround(bottom);
   const uv = mesh.geometry.getAttribute('uv') as THREE.BufferAttribute;
-  if (uv.getX(0) !== left || uv.getY(0) !== top || uv.getX(1) !== right || uv.getY(2) !== bottom) {
-    uv.setXY(0, left, top);
-    uv.setXY(1, right, top);
-    uv.setXY(2, left, bottom);
-    uv.setXY(3, right, bottom);
+  if (uv.getX(0) !== fLeft || uv.getY(0) !== fTop || uv.getX(1) !== fRight || uv.getY(2) !== fBottom) {
+    uv.setXY(0, fLeft, fTop);
+    uv.setXY(1, fRight, fTop);
+    uv.setXY(2, fLeft, fBottom);
+    uv.setXY(3, fRight, fBottom);
     uv.needsUpdate = true;
     if (nextVisible) changed = true;
   }
