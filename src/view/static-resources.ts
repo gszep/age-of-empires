@@ -26,9 +26,10 @@ import {
 } from 'three/tsl';
 import { isFishKind } from '../sim/data';
 import { visibilityFor } from '../sim/army-teams';
-import { getSpatialEntities, type RememberedEntity } from '../sim/visibility';
-import type { DeepReadonly, Entity, PlayerId, ReadonlyGameState } from '../sim/types';
+import { type RememberedEntity } from '../sim/visibility';
+import type { Entity, PlayerId, ReadonlyGameState } from '../sim/types';
 import { atlasPage, spriteTexture, type Atlas, type ContentAssets } from './assets';
+import { scannerSpatialIndex } from './cues';
 import { isoDepth, worldToIso } from './iso';
 import { groundLayerOrder, spriteLayerOrder } from './render-order';
 import { textureOpaqueAt, type SpriteHitBox } from './selection';
@@ -42,6 +43,15 @@ import { ELEVATION_PIXELS, FOG_EXPLORED, interpolatedElevationAt } from './world
 export const STATIC_RESOURCE_MIN_COUNT = 4;
 /** Coarse depth chunk width (in iso-depth tiles) for commutative ground shadows. */
 export const SHADOW_DEPTH_CHUNK = 16;
+/** 2-row edge body batching: merges integer depth rows `(2k, 2k+1)` rendered at
+ * `2k + 0.5` (or exact `depth` when all entries share one depth). Since trees/mines
+ * have collision radius >= 0.4 and units >= 0.2, no unit can stand in `(2k+0.4, 2k+0.6)`
+ * in front of row `2k` or behind row `2k+1`, preserving exact isometric y-sort
+ * while cutting edge static-resource draw calls in half (#455). */
+export const EDGE_BODY_DEPTH_STEP = 2;
+/** Depth chunk width for deep-forest interior trees (5x5 tree-surrounded),
+ * where every overlapping clearing/edge sprite is >= 4 depth tiles away. */
+export const INTERIOR_BODY_DEPTH_CHUNK = 6;
 
 export interface StaticResourceOptions {
   /** Minimum eligible standing static resources required to activate GPU batching (default: 1). */
@@ -165,9 +175,27 @@ interface StagedEntry {
 /** 1x1 transparent stand-in until a lazy atlas page arrives. */
 const placeholderTexture = (): THREE.DataTexture => {
   const texture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearFilter;
   texture.needsUpdate = true;
   return texture;
 };
+
+function samplerDiffers(a: THREE.Texture | null | undefined, b: THREE.Texture): boolean {
+  if (!a) return true;
+  return a.magFilter !== b.magFilter
+    || a.minFilter !== b.minFilter
+    || a.wrapS !== b.wrapS
+    || a.wrapT !== b.wrapT
+    || (a as { wrapR?: unknown }).wrapR !== (b as { wrapR?: unknown }).wrapR
+    || a.mapping !== b.mapping
+    || a.format !== b.format
+    || a.type !== b.type
+    || a.generateMipmaps !== b.generateMipmaps
+    || a.colorSpace !== b.colorSpace
+    || a.anisotropy !== b.anisotropy
+    || a.flipY !== b.flipY;
+}
 
 /** Scope r180's cached sampler template to the bound page's lifetime (#172). */
 function scopePageBindings(material: THREE.Material, current: () => THREE.Texture | null): void {
@@ -421,12 +449,13 @@ export class StaticResourceLayer {
   private readonly bodyPages = new Map<string, PageMaterialState>();
   private readonly shadowPages = new Map<string, PageMaterialState>();
   private readonly liveById = new Map<number, Entity>();
+  private readonly unmanagedResources: Entity[] = [];
+  readonly viewportFallbackLive: Entity[] = [];
+  private readonly pendingPages = new Set<string>();
   private lastLiveGame: ReadonlyGameState | undefined;
-  private lastEntitiesRef: readonly DeepReadonly<Entity>[] | undefined;
-  private lastEntitiesLen = -1;
-  private lastEntitiesFirst: DeepReadonly<Entity> | undefined;
-  private lastEntitiesLast: DeepReadonly<Entity> | undefined;
-  private lastNextId = -1;
+  private lastResLen = -1;
+  private lastResFirst: Entity | undefined;
+  private lastResLast: Entity | undefined;
   private pendingTextures = false;
   private _shadowVersion = 0;
   private readonly resolvedTextures = new Map<string, THREE.Texture | undefined>();
@@ -446,7 +475,8 @@ export class StaticResourceLayer {
     const minCount = options.minCount ?? 1;
     const salt = state.matchSeed ?? 0;
     const mapW = state.width;
-    const resRefs = getSpatialEntities(state).resRefs;
+    const mapH = state.height;
+    const resRefs = scannerSpatialIndex(state).resRefs;
 
     interface Candidate {
       entity: Entity;
@@ -456,6 +486,7 @@ export class StaticResourceLayer {
       shadowAtlas?: Atlas;
     }
     const candidates: Candidate[] = [];
+    const woodGrid = new Uint8Array(mapW * mapH);
     for (let i = 0, len = resRefs.length; i < len; i++) {
       const entity = resRefs[i];
       if (!isStandingStaticResource(state, entity, assets)) continue;
@@ -465,6 +496,11 @@ export class StaticResourceLayer {
       const frameIndex = sceneryVariantIndex(entity.id, entity.position.x, entity.position.y, salt, bodyAtlas.framesInFile);
       const bodyFrame = bodyAtlas.frames[Math.min(frameIndex, bodyAtlas.frames.length - 1)];
       if (!bodyFrame || bodyFrame.w === 0 || bodyFrame.h === 0) continue;
+      if (entity.resourceKind === 'wood') {
+        const tx = Math.floor(entity.position.x);
+        const ty = Math.floor(entity.position.y);
+        if (tx >= 0 && ty >= 0 && tx < mapW && ty < mapH) woodGrid[ty * mapW + tx] = 1;
+      }
       candidates.push({
         entity,
         artKey: key,
@@ -476,7 +512,18 @@ export class StaticResourceLayer {
 
     if (candidates.length < minCount) return;
 
-    const bodyBuckets = new Map<string, { page: string; depthRow: number; entries: StagedEntry[] }>();
+    const isDeepForestInterior = (tx: number, ty: number): boolean => {
+      if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) return false;
+      for (let dy = -2; dy <= 2; dy++) {
+        const row = (ty + dy) * mapW;
+        for (let dx = -2; dx <= 2; dx++) {
+          if (woodGrid[row + tx + dx] === 0) return false;
+        }
+      }
+      return true;
+    };
+
+    const bodyBuckets = new Map<string, { page: string; minDepth: number; maxDepth: number; interior: boolean; entries: StagedEntry[] }>();
     const shadowBuckets = new Map<string, { page: string; chunk: number; minDepth: number; entries: StagedEntry[] }>();
 
     for (let i = 0, len = candidates.length; i < len; i++) {
@@ -484,7 +531,9 @@ export class StaticResourceLayer {
       const { x, y } = entity.position;
       const iso = worldToIso(x, y);
       const raise = interpolatedElevationAt(state, x, y) * ELEVATION_PIXELS;
-      const tile = Math.floor(y) * mapW + Math.floor(x);
+      const tx = Math.floor(x);
+      const ty = Math.floor(y);
+      const tile = ty * mapW + tx;
       const depth = isoDepth(x, y);
       const isWood = entity.resourceKind === 'wood';
 
@@ -547,12 +596,24 @@ export class StaticResourceLayer {
       this.records.set(entity.id, record);
       this.liveById.set(entity.id, entity);
 
-      const depthRow = Math.round(depth);
-      const bodyKey = `${depthRow}:${bodyPage.image}`;
+      let bodyKey: string;
+      let interior = false;
+      const roundedDepth = Math.round(depth);
+      if (isWood && isDeepForestInterior(tx, ty)) {
+        const chunk = Math.floor(roundedDepth / INTERIOR_BODY_DEPTH_CHUNK);
+        bodyKey = `I:${chunk}:${bodyPage.image}`;
+        interior = true;
+      } else {
+        const band = Math.floor(roundedDepth / EDGE_BODY_DEPTH_STEP);
+        bodyKey = `E:${band}:${bodyPage.image}`;
+      }
       let bodyBucket = bodyBuckets.get(bodyKey);
       if (!bodyBucket) {
-        bodyBucket = { page: bodyPage.image, depthRow, entries: [] };
+        bodyBucket = { page: bodyPage.image, minDepth: roundedDepth, maxDepth: roundedDepth, interior, entries: [] };
         bodyBuckets.set(bodyKey, bodyBucket);
+      } else {
+        if (roundedDepth < bodyBucket.minDepth) bodyBucket.minDepth = roundedDepth;
+        if (roundedDepth > bodyBucket.maxDepth) bodyBucket.maxDepth = roundedDepth;
       }
       bodyBucket.entries.push({
         record, px, py, w, h,
@@ -586,20 +647,29 @@ export class StaticResourceLayer {
       this.group.add(batch.mesh);
     }
 
-    const orderedBodies = [...bodyBuckets.values()].sort((a, b) =>
-      a.depthRow - b.depthRow || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0));
-    for (const { page, depthRow, entries } of orderedBodies) {
+    const orderedBodies = [...bodyBuckets.values()]
+      .map(bucket => ({
+        ...bucket,
+        renderDepth: (bucket.minDepth + bucket.maxDepth) * 0.5,
+      }))
+      .sort((a, b) =>
+        a.renderDepth - b.renderDepth || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0));
+    for (const { page, renderDepth, entries } of orderedBodies) {
       let pageState = this.bodyPages.get(page);
       if (!pageState) {
         pageState = createPageMaterial(page, false, assets.textures.get(page));
         this.bodyPages.set(page, pageState);
       }
-      const batch = buildInstancedBatch(pageState, false, depthRow, entries);
+      const batch = buildInstancedBatch(pageState, false, renderDepth, entries);
       this.bodyBatches.push(batch);
       this.group.add(batch.mesh);
     }
 
-    this.recordLiveSignature(state);
+    for (let i = 0, rLen = resRefs.length; i < rLen; i++) {
+      const entity = resRefs[i];
+      if (!this.records.has(entity.id)) this.unmanagedResources.push(entity);
+    }
+    this.recordLiveSignature(state, resRefs);
   }
 
   get size(): number {
@@ -630,36 +700,39 @@ export class StaticResourceLayer {
 
   invalidate(): void {
     this.lastLiveGame = undefined;
-    this.lastEntitiesRef = undefined;
-    this.lastEntitiesLen = -1;
+    this.lastResLen = -1;
+    this.lastResFirst = undefined;
+    this.lastResLast = undefined;
     this.pendingTextures = true;
     this._shadowVersion++;
   }
 
-  private recordLiveSignature(state: ReadonlyGameState): void {
-    const ents = state.entities;
+  private recordLiveSignature(state: ReadonlyGameState, resRefs: readonly Entity[]): void {
+    const rLen = resRefs.length;
     this.lastLiveGame = state;
-    this.lastEntitiesRef = ents;
-    this.lastEntitiesLen = ents.length;
-    this.lastEntitiesFirst = ents[0];
-    this.lastEntitiesLast = ents[ents.length - 1];
-    this.lastNextId = state.nextId;
+    this.lastResLen = rLen;
+    this.lastResFirst = resRefs[0];
+    this.lastResLast = resRefs[rLen - 1];
   }
 
+  /**
+   * Refresh live entity pointers only when the resource roster itself changes
+   * (never on `state.nextId` or unit/projectile spawns, #455).
+   */
   private syncLivePointers(state: ReadonlyGameState): void {
-    const ents = state.entities;
-    const len = ents.length;
-    if (this.lastLiveGame === state && this.lastEntitiesRef === ents
-      && this.lastEntitiesLen === len && this.lastNextId === state.nextId
-      && this.lastEntitiesFirst === ents[0] && this.lastEntitiesLast === ents[len - 1]) {
+    const resRefs = scannerSpatialIndex(state).resRefs;
+    const rLen = resRefs.length;
+    if (this.lastLiveGame === state && this.lastResLen === rLen
+      && this.lastResFirst === resRefs[0] && this.lastResLast === resRefs[rLen - 1]) {
       return;
     }
-    this.recordLiveSignature(state);
+    this.recordLiveSignature(state, resRefs);
     this.liveById.clear();
-    const resRefs = getSpatialEntities(state).resRefs;
-    for (let i = 0, rLen = resRefs.length; i < rLen; i++) {
+    this.unmanagedResources.length = 0;
+    for (let i = 0; i < rLen; i++) {
       const entity = resRefs[i];
       if (this.records.has(entity.id)) this.liveById.set(entity.id, entity);
+      else this.unmanagedResources.push(entity);
     }
     for (let b = 0, bLen = this.bodyBatches.length; b < bLen; b++) {
       const batch = this.bodyBatches[b];
@@ -675,6 +748,23 @@ export class StaticResourceLayer {
     }
   }
 
+  /** Resources in `state` not managed by GPU batches (e.g. animated fish). */
+  getUnmanagedResources(state: ReadonlyGameState): readonly Entity[] {
+    this.syncLivePointers(state);
+    return this.unmanagedResources;
+  }
+
+  /** O(pendingPages) readiness check so main.ts re-syncs promptly once a cold
+   * static-resource texture finishes loading without spinning every frame. */
+  hasPendingTextureReady(assets: ContentAssets | undefined): boolean {
+    if (!assets || !this.pendingTextures) return false;
+    if (this.pendingPages.size === 0) return true;
+    for (const page of this.pendingPages) {
+      if (assets.textures.has(page)) return true;
+    }
+    return false;
+  }
+
   /**
    * Synchronize GPU instance shade buffers, lazy page bindings, and viewport
    * batch visibility. Returns `true` while any visible page awaits texture load.
@@ -686,6 +776,7 @@ export class StaticResourceLayer {
     reveal = false,
     viewportBounds?: ViewportIsoBounds,
   ): boolean {
+    this.viewportFallbackLive.length = 0;
     if (this.records.size === 0 || !assets) return false;
     this.syncLivePointers(state);
 
@@ -714,7 +805,9 @@ export class StaticResourceLayer {
     };
 
     let pending = false;
+    this.pendingPages.clear();
     let shadowChanged = false;
+    const fallbackLive = this.viewportFallbackLive;
 
     const updateBatches = (batches: readonly InternalBatch[], shadow: boolean): void => {
       for (let b = 0, bLen = batches.length; b < bLen; b++) {
@@ -734,26 +827,30 @@ export class StaticResourceLayer {
           continue;
         }
 
-        const { count, entityIds, tiles, isWood, shades, entities, shadeAttr, pageState } = batch;
+        const { count, entityIds, tiles, isWood, lefts, rights, bottoms, tops, shades, entities, shadeAttr, pageState } = batch;
         let anyVisible = false;
         let lastVisible = -1;
         let dirty = false;
 
         for (let j = 0; j < count; j++) {
-          const tile = tiles[j];
           let nextShade = 0;
-          if (reveal || visible[tile] === 1) {
-            const live = entities[j];
-            if (live && !live.dead && (live.amount ?? 1) > 0
-              && (isWood[j] === 0 || (live.amount ?? 0) >= treeFullAmount)) {
-              nextShade = 1;
-            }
-          } else if (explored[tile] === 1) {
-            const mem = memory[entityIds[j]];
-            if (mem && mem.kind === 'resource' && mem.owner === 0
-              && (mem.amount === undefined || mem.amount > 0)
-              && (isWood[j] === 0 || (mem.amount ?? 0) >= treeFullAmount)) {
-              nextShade = shadow ? 1 : dimShade;
+          if (!hasVp || (rights[j] >= vpMinX && lefts[j] <= vpMaxX && tops[j] >= vpMinY && bottoms[j] <= vpMaxY)) {
+            const tile = tiles[j];
+            if (reveal || visible[tile] === 1) {
+              const live = entities[j];
+              if (live && !live.dead && (live.amount ?? 1) > 0
+                && (isWood[j] === 0 || (live.amount ?? 0) >= treeFullAmount)) {
+                nextShade = 1;
+              } else if (!shadow && live && (!live.dead || (live.decayTicks ?? 0) > 0 || (live.amount ?? 0) > 0)) {
+                fallbackLive.push(live);
+              }
+            } else if (explored[tile] === 1) {
+              const mem = memory[entityIds[j]];
+              if (mem && mem.kind === 'resource' && mem.owner === 0
+                && (mem.amount === undefined || mem.amount > 0)
+                && (isWood[j] === 0 || (mem.amount ?? 0) >= treeFullAmount)) {
+                nextShade = shadow ? 1 : dimShade;
+              }
             }
           }
           if (nextShade > 0) {
@@ -786,15 +883,17 @@ export class StaticResourceLayer {
           mesh.visible = false;
           mesh.count = 0;
           pending = true;
+          this.pendingPages.add(batch.page);
           continue;
         }
 
         if (pageState.mapNode.value !== texture) {
+          const prevTex = pageState.mapNode.value;
           pageState.mapNode.value = texture;
           if (pageState.redChannelUniform) {
             pageState.redChannelUniform.value = isSingleChannelMask(texture) ? 1 : 0;
           }
-          pageState.material.needsUpdate = true;
+          if (samplerDiffers(prevTex, texture)) pageState.material.needsUpdate = true;
           if (shadow) shadowChanged = true;
         }
         if (shadow) {

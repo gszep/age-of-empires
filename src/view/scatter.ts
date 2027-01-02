@@ -204,9 +204,27 @@ interface ScatterEntry {
 /** 1x1 transparent stand-in until a lazy atlas page arrives. */
 const placeholderTexture = (): THREE.DataTexture => {
   const texture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearFilter;
   texture.needsUpdate = true;
   return texture;
 };
+
+function samplerDiffers(a: THREE.Texture | null | undefined, b: THREE.Texture): boolean {
+  if (!a) return true;
+  return a.magFilter !== b.magFilter
+    || a.minFilter !== b.minFilter
+    || a.wrapS !== b.wrapS
+    || a.wrapT !== b.wrapT
+    || (a as { wrapR?: unknown }).wrapR !== (b as { wrapR?: unknown }).wrapR
+    || a.mapping !== b.mapping
+    || a.format !== b.format
+    || a.type !== b.type
+    || a.generateMipmaps !== b.generateMipmaps
+    || a.colorSpace !== b.colorSpace
+    || a.anisotropy !== b.anisotropy
+    || a.flipY !== b.flipY;
+}
 
 /** Scope r180's cached sampler template to the bound page's lifetime (#172). */
 function scopePageBindings(material: THREE.Material, current: () => THREE.Texture | null): void {
@@ -420,6 +438,8 @@ interface ScatterSyncState {
   lastTick: number;
   lastSyncAt: number;
   lastPending: boolean;
+  lastEvictions: number;
+  pendingPages: string[];
   trailingTimer?: ReturnType<typeof setTimeout>;
   cancelSchedule?: (id: ReturnType<typeof setTimeout>) => void;
   pendingArgs?: {
@@ -487,10 +507,10 @@ function applyFillScatter(
       cover(x, y, entity.footprint?.x ?? entity.radius, entity.footprint?.y ?? entity.radius);
     }
     if (!reveal) {
-      const memVals = Object.values(visibility.memory);
+      const memory = visibility.memory;
       const rulesByOwner: (ReturnType<typeof rulesForPlayer> | undefined)[] = [];
-      for (let i = 0, len = memVals.length; i < len; i++) {
-        const remembered = memVals[i];
+      for (const key in memory) {
+        const remembered = memory[key as unknown as number];
         if (!remembered || !isBuilding(remembered.kind) || visTiles[Math.floor(remembered.y) * width + Math.floor(remembered.x)]) continue;
         const owner = remembered.owner;
         let rules = rulesByOwner[owner];
@@ -511,6 +531,7 @@ function applyFillScatter(
   }
 
   let pendingTextures = false;
+  const pendingPages: string[] = [];
   const shadowStrength = assets.shadows?.strength ?? 1;
   const shadowColor = assets.shadows?.color ?? [0, 0, 0];
   const shadowR = shadowColor[0], shadowG = shadowColor[1], shadowB = shadowColor[2];
@@ -634,14 +655,16 @@ function applyFillScatter(
         mesh.visible = false;
         mesh.count = 0;
         pendingTextures = true;
+        pendingPages.push(page);
         continue;
       }
 
       const material = mesh.material as THREE.MeshBasicNodeMaterial;
       if (mapNode.value !== texture) {
+        const prev = mapNode.value;
         mapNode.value = texture;
         if (redChannelUniform) redChannelUniform.value = isSingleChannelMask(texture) ? 1 : 0;
-        material.needsUpdate = true;
+        if (samplerDiffers(prev, texture)) material.needsUpdate = true;
       }
       if (shadow) {
         // Like entity shadows, these already receive ground fog. The owned mask
@@ -672,9 +695,13 @@ function applyFillScatter(
     if (ud.terrainId !== undefined && ((stamp !== 0 && coverMarks[tile] === stamp)
       || ud.terrainId !== terrain[tile])) { child.visible = false; continue; }
     const texture = spriteTexture(assets, ud.page as string);
-    if (!texture) { child.visible = false; pendingTextures = true; continue; }
+    if (!texture) { child.visible = false; pendingTextures = true; pendingPages.push(ud.page as string); continue; }
     const material = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
-    if (material.map !== texture) { material.map = texture; material.needsUpdate = true; }
+    if (material.map !== texture) {
+      const prev = material.map;
+      material.map = texture;
+      if (samplerDiffers(prev, texture)) material.needsUpdate = true;
+    }
     if (ud.shadow) {
       if (ud.lastShadowStrength !== shadowStrength || ud.lastShadowR !== shadowR
         || ud.lastShadowG !== shadowG || ud.lastShadowB !== shadowB) {
@@ -695,6 +722,7 @@ function applyFillScatter(
     child.visible = true;
   }
 
+  const evictions = assets.spriteResidency?.evictionCount ?? 0;
   const nextSync: ScatterSyncState = syncState ?? {
     assets,
     state,
@@ -707,6 +735,8 @@ function applyFillScatter(
     lastTick: state.tick,
     lastSyncAt: now,
     lastPending: pendingTextures,
+    lastEvictions: evictions,
+    pendingPages,
   };
   nextSync.assets = assets;
   nextSync.state = state;
@@ -719,8 +749,36 @@ function applyFillScatter(
   nextSync.lastTick = state.tick;
   nextSync.lastSyncAt = now;
   nextSync.lastPending = pendingTextures;
+  nextSync.lastEvictions = evictions;
+  nextSync.pendingPages = pendingPages;
   scatterSyncCache.set(group, nextSync);
   return pendingTextures;
+}
+
+function anyPendingPageReady(syncState: ScatterSyncState, assets: ContentAssets): boolean {
+  const pages = syncState.pendingPages;
+  for (let i = 0, len = pages.length; i < len; i++) {
+    if (assets.textures.has(pages[i])) return true;
+  }
+  return false;
+}
+
+/**
+ * O(pendingPages) readiness probe for main.ts so paused or steady frames do
+ * not re-run full scatter visibility/memory scans while a lazy texture is
+ * still downloading (or permanently unavailable), yet bind immediately once a
+ * pending page arrives or an eviction occurs (#455).
+ */
+export function hasScatterPendingReady(
+  group: THREE.Group,
+  assets: ContentAssets | undefined,
+): boolean {
+  if (!assets) return false;
+  const syncState = scatterSyncCache.get(group);
+  if (!syncState) return true;
+  if ((assets.spriteResidency?.evictionCount ?? 0) !== syncState.lastEvictions) return true;
+  if (!syncState.lastPending) return false;
+  return anyPendingPageReady(syncState, assets);
 }
 
 /** Whole scenery sprites obey their anchor tile's visibility, just like
@@ -749,7 +807,8 @@ export function fillScatter(
   const immediate = force
     || syncState === undefined
     || minSyncIntervalMs <= 0
-    || syncState.lastPending
+    || (syncState.lastPending && anyPendingPageReady(syncState, assets))
+    || syncState.lastEvictions !== (assets.spriteResidency?.evictionCount ?? 0)
     || syncState.assets !== assets
     || syncState.state !== state
     || syncState.player !== player

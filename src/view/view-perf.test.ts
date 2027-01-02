@@ -16,6 +16,12 @@ import {
   type ImportedTerrain,
 } from './assets';
 import { buildingShadowPass } from './building-shadows';
+import { FallowFarmTracker } from './fallow-farms';
+import { countIdleMilitaryUnits, countIdleVillagers } from './idle-banners';
+import { activeAgeAdvance } from './age-indicator';
+import { EcoHealthTracker, countFallowFarms } from './eco-health';
+import { createScatter, fillScatter, hasScatterPendingReady } from './scatter';
+import { viewAffectsGroundShadows } from './projectile-pool';
 import { Hud, type ProductionItem, type SelectionInfo } from './hud';
 import { isoDepth, worldToIso } from './iso';
 import {
@@ -1545,5 +1551,227 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
     expect(second).toBe(images[1]);
     // Non-calm frame (e.g. heavy frame hitch or paused) yields immediately.
     expect(prewarmer.step(assets, ['incas', 'britons'], false)).toBeUndefined();
+  });
+
+  it('avoids material.needsUpdate on compatible sprite page swaps and eliminates Float32 UV / shadow churn on non-POT sheets (#455)', () => {
+    const assets = makeRichTerrainAssets();
+    // Non-power-of-two atlas dimensions (5120x3000) where left/top/right/bottom differ between Float64 and Float32.
+    const npotAtlas = (image: string, image2: string) => ({
+      image,
+      size: [5120, 3000] as [number, number],
+      framesInFile: 2,
+      pages: [{ image, size: [5120, 3000] as [number, number] }, { image: image2, size: [5120, 3000] as [number, number] }],
+      frames: [
+        { x: 137, y: 211, w: 64, h: 64, cx: 32, cy: 32, page: 0 },
+        { x: 317, y: 409, w: 64, h: 64, cx: 32, cy: 32, page: 1 },
+      ],
+    });
+    const makeSpriteTex = () => {
+      const t = new THREE.Texture();
+      t.magFilter = THREE.LinearFilter;
+      t.minFilter = THREE.LinearFilter;
+      t.wrapS = THREE.ClampToEdgeWrapping;
+      t.wrapT = THREE.ClampToEdgeWrapping;
+      t.generateMipmaps = false;
+      return t;
+    };
+    for (const img of ['v/p0.png', 'v/p1.png', 'v/s0.png', 'v/s1.png', 'v/c0.png', 'v/c1.png']) {
+      assets.textures.set(img, makeSpriteTex());
+    }
+    const ramp = new THREE.DataTexture(new Uint8Array(32), 8, 1);
+    ramp.needsUpdate = true;
+    assets.playerRamps.set(1, ramp);
+    assets.entities.villager = {
+      category: 'unit',
+      animations: { idle: { frames: 2, directions: 1, frameSeconds: 0.1, mirroringMode: 0 } },
+      atlases: {
+        idle: npotAtlas('v/p0.png', 'v/p1.png'),
+        'idle-shadow': npotAtlas('v/s0.png', 'v/s1.png'),
+        'idle-playercolor': npotAtlas('v/c0.png', 'v/c1.png'),
+      },
+    };
+    const state = createGame(455);
+    const vil = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const view = createEntityView(assets, vil);
+    updateEntityView(view, assets, state, vil, 0);
+
+    const bodyMat = view.body.mesh.material as THREE.MeshBasicMaterial;
+    const shadowMat = view.shadow.mesh.material as THREE.MeshBasicNodeMaterial;
+    const colorMat = view.color.mesh.material as THREE.MeshBasicNodeMaterial;
+    const bodyVer0 = bodyMat.version;
+    const shadowVer0 = shadowMat.version;
+    const colorVer0 = colorMat.version;
+
+    // Cross multi-page boundary (frame 0 -> frame 1 on page 1): textures swap
+    // cleanly WITHOUT bumping material.version (no WebGPU RenderObject rebuild!).
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(view.body.textureImage).toBe('v/p1.png');
+    expect(view.shadow.mapNode?.value).toBe(assets.textures.get('v/s1.png'));
+    expect(view.color.mapNode?.value).toBe(assets.textures.get('v/c1.png'));
+    expect(bodyMat.version).toBe(bodyVer0);
+    expect(shadowMat.version).toBe(shadowVer0);
+    expect(colorMat.version).toBe(colorVer0);
+
+    // Repeated update at same NPOT frame (bypassing pose cache via dead=false + forced time tick)
+    // must NOT bump UV attribute version or shadowVersion due to Float32/Float64 mismatch!
+    const uvAttr = view.shadow.mesh.geometry.getAttribute('uv') as THREE.BufferAttribute;
+    const uvVerBefore = uvAttr.version;
+    const shVerBefore = view.shadowVersion;
+    // Force a full updateEntityView (bypassing entityPoseCache by bumping hp slightly) at same frame
+    vil.hp = Math.max(1, vil.hp - 1);
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(uvAttr.version).toBe(uvVerBefore);
+    expect(view.shadowVersion).toBe(shVerBefore);
+
+    // Incompatible format (RGBA -> BC4), generateMipmaps, minFilter, colorSpace,
+    // flipY, anisotropy, or type swaps MUST each independently bump
+    // material.version (needsUpdate = true) so WebGPU rebuilds state safely (#455).
+    const bc4Shadow = new THREE.CompressedTexture(
+      [{ data: new Uint8Array(8), width: 4, height: 4 }],
+      4, 4, THREE.RED_RGTC1_Format, THREE.UnsignedByteType,
+    );
+    bc4Shadow.magFilter = THREE.LinearFilter;
+    bc4Shadow.minFilter = THREE.LinearFilter;
+    bc4Shadow.wrapS = THREE.ClampToEdgeWrapping;
+    bc4Shadow.wrapT = THREE.ClampToEdgeWrapping;
+    bc4Shadow.generateMipmaps = false;
+    bc4Shadow.flipY = true;
+    assets.textures.set('v/s0.png', bc4Shadow);
+    const shVerBeforeFmt = shadowMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(shadowMat.version).toBe(shVerBeforeFmt + 1);
+
+    const mipBody = makeSpriteTex();
+    mipBody.generateMipmaps = true;
+    assets.textures.set('v/p1.png', mipBody);
+    const bodyVerBeforeMip = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeMip + 1);
+
+    const nearColor = makeSpriteTex();
+    nearColor.minFilter = THREE.NearestFilter;
+    assets.textures.set('v/c0.png', nearColor);
+    const colorVerBeforeFilter = colorMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(colorMat.version).toBe(colorVerBeforeFilter + 1);
+
+    const srgbBody = makeSpriteTex();
+    srgbBody.colorSpace = THREE.SRGBColorSpace;
+    assets.textures.set('v/p1.png', srgbBody);
+    const bodyVerBeforeCs = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeCs + 1);
+
+    const noFlipShadow = makeSpriteTex();
+    noFlipShadow.flipY = false;
+    assets.textures.set('v/s0.png', noFlipShadow);
+    const shVerBeforeFlip = shadowMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(shadowMat.version).toBe(shVerBeforeFlip + 1);
+
+    const anisoBody = makeSpriteTex();
+    anisoBody.anisotropy = 4;
+    assets.textures.set('v/p1.png', anisoBody);
+    const bodyVerBeforeAniso = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeAniso + 1);
+
+    const halfColor = makeSpriteTex();
+    halfColor.type = THREE.HalfFloatType;
+    assets.textures.set('v/c0.png', halfColor);
+    const colorVerBeforeType = colorMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(colorMat.version).toBe(colorVerBeforeType + 1);
+  });
+
+  it('decouples dynamic unit shadows from static buildingShadowPass, gates scatter pending probes, caches fallow farms, and culls offscreen static-resource diagonals (#455)', () => {
+    const assets = makeRichTerrainAssets();
+    const seats = ([1, 2, 3, 4, 5] as const).map(id => ({
+      id, team: id <= 2 ? 1 : 2, civ: FALLBACK_RULES.civilization.key,
+    }));
+    const state = createArmyGame(18, FALLBACK_RULES, seats, { map: 'black-forest' });
+    const vis = visibilityFor(state, 1);
+
+    // 1. Dynamic unit shadows stay off GROUND_SHADOW_LAYER so moving units never invalidate static shadow pass.
+    const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-640, 640, 400, -400, -1000, 1000);
+    const shadows = buildingShadowPass(scene, camera);
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const vil = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    assets.entities['town-center'].atlases['idle-shadow'] = atlas('tc/idle-shadow.png');
+    addTextures(assets.textures, ['tc/idle-shadow.png']);
+    const tcView = createEntityView(assets, tc);
+    const vilView = createEntityView(assets, vil);
+    updateEntityView(tcView, assets, state, tc, 0);
+    updateEntityView(vilView, assets, state, vil, 0);
+    shadows.includeEntity(tcView);
+    shadows.includeEntity(vilView);
+    expect(viewAffectsGroundShadows(tcView)).toBe(true);
+    expect(viewAffectsGroundShadows(vilView)).toBe(false);
+    expect(vilView.shadow.dynamicShadowUniform?.value).toBe(1);
+    expect(tcView.shadow.dynamicShadowUniform?.value).toBe(0);
+
+    // 2. FallowFarmTracker caches identical same-tick queries and skips memory scan when empty.
+    const fallow = new FallowFarmTracker();
+    const firstPlots = fallow.sync(state, 1, false, 0);
+    const secondPlots = fallow.sync(state, 1, false, 0);
+    expect(firstPlots).toEqual([]);
+    expect(secondPlots).toBe(firstPlots);
+
+    // 3. Scatter pending readiness probe stays false while texture is still cold, flips true once loaded.
+    const scatterState = createGame(455);
+    scatterState.terrain.fill(0);
+    scatterState.entities = [];
+    const scatterAssets: ContentAssets = {
+      entities: {
+        grass: {
+          category: 'decoration', animations: {},
+          atlases: { idle: { image: 'pending-grass.png', size: [4, 4], framesInFile: 1, frames: [{ x: 0, y: 0, w: 4, h: 4, cx: 2, cy: 2 }] } },
+        },
+      },
+      terrain: {
+        ground: {
+          terrainId: 0, name: 'Grass', texture: 'g_grs', image: 'g.png', dimensions: [8, 8],
+          blendPriority: 100, blendType: 0, minimapColor: [50, 140, 40],
+          scatter: [{ unitId: 1358, density: 1000, maskedDensity: 0, centered: true, key: 'grass' }],
+        },
+      },
+      ages: [], skins: new Map(), textures: new Map(), playerRamps: new Map(),
+    };
+    const scatterVis = visibilityFor(scatterState, 1);
+    scatterVis.explored.fill(1);
+    scatterVis.visible.fill(1);
+    const scatterGroup = createScatter(scatterState, scatterAssets);
+    expect(fillScatter(scatterGroup, scatterAssets, scatterState, 1, false)).toBe(true);
+    expect(hasScatterPendingReady(scatterGroup, scatterAssets)).toBe(false);
+    scatterAssets.textures.set('pending-grass.png', new THREE.Texture());
+    expect(hasScatterPendingReady(scatterGroup, scatterAssets)).toBe(true);
+    expect(fillScatter(scatterGroup, scatterAssets, scatterState, 1, false)).toBe(false);
+
+    // 4. StaticResourceLayer per-instance viewport culling drops offscreen diagonal draw calls.
+    const staticLayer = createStaticResources(state, assets);
+    try {
+      vis.explored.fill(1);
+      vis.visible.fill(1);
+      // Viewport centered on P1 clearing around TC: per-instance culling avoids drawing offscreen diagonals.
+      const vp = computeViewportIsoBounds(worldToIso(tc.position.x, tc.position.y), 0.8, 1920, 1080, { x: 32, top: 32, bottom: 32 });
+      staticLayer.sync(state, assets, 1, false, vp);
+      const s = staticLayer.stats();
+      expect(s.activeBodyDrawCalls).toBeLessThan(65);
+      // Unit spawn bumping state.nextId does not disturb standing resource sync.
+      state.nextId += 50;
+      staticLayer.sync(state, assets, 1, false, vp);
+      expect(staticLayer.stats().activeBodyInstances).toBe(s.activeBodyInstances);
+    } finally {
+      staticLayer.dispose();
+    }
+
+    // 5. nonResRefs HUD scanners (idle-banners, age-indicator, eco-health) work cleanly on 20k+ tree Black Forest.
+    expect(countIdleVillagers(state, 1)).toBeGreaterThanOrEqual(0);
+    expect(countIdleMilitaryUnits(state, 1)).toBeGreaterThanOrEqual(0);
+    expect(activeAgeAdvance(state, 1)).toBeUndefined();
+    expect(countFallowFarms(state, 1)).toBe(0);
+    const eco = new EcoHealthTracker();
+    expect(eco.update(state, 1).fallowFarms).toBe(0);
   });
 });

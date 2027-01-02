@@ -34,6 +34,11 @@ function expectMainPassMesh(mesh: THREE.Mesh): void {
   expect((mesh.material as THREE.Material).blending).toBe(THREE.NormalBlending);
 }
 
+function expectDynamicShadowPiece(piece: { mesh: THREE.Mesh; dynamicShadowUniform?: { value: number } }): void {
+  expectMainPassMesh(piece.mesh);
+  expect(piece.dynamicShadowUniform?.value).toBe(1);
+}
+
 function makePass() {
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-640, 640, 400, -400, -1000, 1000);
@@ -195,7 +200,7 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     expect(view.shadow.textureImage).toBeUndefined();
   });
 
-  it('includes unit shadows across idle, move, work and attack, and clears them on death (#396)', () => {
+  it('routes dynamic unit shadows onto main pass above resolve across idle, move, work and attack, and clears them on death (#396, #455)', () => {
     const { shadows } = makePass();
     const assets = fakeAssets();
     const anim: AnimationInfo = { frames: 2, directions: 8, frameSeconds: 0.1, mirroringMode: 0 };
@@ -233,6 +238,7 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
 
     // Villager across idle -> walk -> lumberjack work -> attack
     const vilView = createEntityView(assets, villager);
+    expect(vilView.dynamicShadow).toBe(true);
     for (const [pose, mutate] of [
       ['villager/idle', () => { villager.activity = 'idle'; villager.order = { kind: 'idle' }; }],
       ['villager/walk', () => { villager.activity = 'moving'; villager.order = { kind: 'move', target: { x: 50, y: 50 } }; }],
@@ -241,14 +247,15 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     ] as const) {
       mutate();
       updateEntityView(vilView, assets, state, villager, 0.05);
-      shadows.include(vilView);
+      shadows.includeEntity(vilView);
       expect(vilView.animationState).toBe(pose);
       expect(vilView.shadow.mesh.visible).toBe(true);
       expect(vilView.shadow.textureImage).toBe(`${pose}-shadow.png`);
-      expectShadowPassMesh(vilView.shadow.mesh);
+      expectDynamicShadowPiece(vilView.shadow);
       expectMainPassMesh(vilView.body.mesh);
       expect(vilView.color.mesh.layers.mask).toBe(MAIN_MASK);
       expect(vilView.outline.mesh.layers.mask).toBe(MAIN_MASK);
+      expect(vilView.shadow.mesh.renderOrder).toBeGreaterThan(0);
       expect(vilView.shadow.mesh.renderOrder).toBeLessThan(GROUND_FOG_ORDER);
       expect(vilView.body.mesh.renderOrder).toBeGreaterThan(950);
     }
@@ -256,25 +263,34 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     // Scout, militia, archer, sheep
     for (const unit of [scout, militia, archer, sheep]) {
       const view = createEntityView(assets, unit);
+      expect(view.dynamicShadow).toBe(true);
       unit.activity = 'moving';
       updateEntityView(view, assets, state, unit, 0.1);
-      shadows.include(view);
+      shadows.includeEntity(view);
       expect(view.shadow.mesh.visible).toBe(true);
-      expectShadowPassMesh(view.shadow.mesh);
+      expectDynamicShadowPiece(view.shadow);
       expectMainPassMesh(view.body.mesh);
+      expect(view.shadow.mesh.renderOrder).toBeGreaterThan(0);
       expect(view.shadow.mesh.renderOrder).toBeLessThan(GROUND_FOG_ORDER);
     }
+
+    // Switching a previously dynamic view back to static include() must reset dynamicShadowUniform to 0.
+    shadows.include(vilView);
+    expectShadowPassMesh(vilView.shadow.mesh);
+    expect(vilView.shadow.dynamicShadowUniform?.value).toBe(0);
+    shadows.includeEntity(vilView);
+    expectDynamicShadowPiece(vilView.shadow);
 
     // Unit death hides shadow immediately and clears texture handles so corpses never cast or revive a shadow.
     villager.dead = true;
     updateEntityView(vilView, assets, state, villager, 1);
-    shadows.include(vilView);
+    shadows.includeEntity(vilView);
     expect(vilView.shadow.mesh.visible).toBe(false);
     expect(vilView.shadow.pendingTexture).toBeUndefined();
     expect(vilView.shadow.textureImage).toBeUndefined();
   });
 
-  it('includes dynamically created layerShadows on animation changes and retires them when leaving layered art', () => {
+  it('routes dynamically created unit layerShadows onto main pass and retires them when leaving layered art', () => {
     const { shadows } = makePass();
     const assets = fakeAssets();
     const anim: AnimationInfo = { frames: 1, directions: 1, frameSeconds: 0.1, mirroringMode: 0 };
@@ -306,8 +322,8 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     expect(view.layerShadows).toBeUndefined();
 
     updateEntityView(view, assets, state, ship, 0);
-    shadows.include(view);
-    expectShadowPassMesh(view.shadow.mesh);
+    shadows.includeEntity(view);
+    expectDynamicShadowPiece(view.shadow);
 
     // Upgrade / switch to composite multi-layer animation dynamically.
     assets.entities.galley.animationLayers = {
@@ -319,12 +335,13 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     };
     ship.activity = 'moving';
     updateEntityView(view, assets, state, ship, 0.2);
-    shadows.include(view);
+    shadows.includeEntity(view);
 
     expect(view.layerShadows).toHaveLength(2);
     for (const piece of view.layerShadows!) {
       expect(piece.mesh.visible).toBe(true);
-      expectShadowPassMesh(piece.mesh);
+      expectDynamicShadowPiece(piece);
+      expect(piece.mesh.renderOrder).toBeGreaterThan(0);
       expect(piece.mesh.renderOrder).toBeLessThan(GROUND_FOG_ORDER);
     }
     for (const piece of view.annexes) expectMainPassMesh(piece.mesh);
@@ -333,7 +350,7 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     delete assets.entities.galley.animationLayers;
     ship.activity = 'idle';
     updateEntityView(view, assets, state, ship, 0.4);
-    shadows.include(view);
+    shadows.includeEntity(view);
     for (const piece of view.layerShadows!) {
       expect(piece.mesh.visible).toBe(false);
       expect(piece.pendingTexture).toBeUndefined();
@@ -439,12 +456,15 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
     expectShadowPassMesh(tile0Shadow);
   });
 
-  it('wires all live views, remembered views, rally flags and scatter in src/main.ts while excluding placement ghosts', () => {
+  it('wires live views via static/dynamic split, remembered views, fallow farms, rally flags and scatter in src/main.ts while excluding placement ghosts', () => {
     const mainSource = readFileSync(join(import.meta.dirname, '../main.ts'), 'utf8');
     expect(mainSource).not.toMatch(/if\s*\(\s*isBuilding\([^)]*\)\s*\)\s*buildingShadows\?\.include/);
-    expect(mainSource.match(/buildingShadows\?\.include\(entityView\)/g)).toHaveLength(3);
+    expect(mainSource.match(/buildingShadows\?\.includeEntity\(entityView\)/g)).toHaveLength(1);
+    expect(mainSource.match(/buildingShadows\?\.include\(entityView\)/g)).toHaveLength(2);
     expect(mainSource.match(/buildingShadows\?\.include\(flagView\)/g)).toHaveLength(1);
     expect(mainSource.match(/buildingShadows\?\.includeScatter\(scatter\)/g)).toHaveLength(2);
+    expect(mainSource.match(/buildingShadows\?\.includeScatter\(staticResources\.group\)/g)).toHaveLength(2);
     expect(mainSource).not.toContain('buildingShadows?.include(ghostView');
+    expect(mainSource).not.toContain('buildingShadows?.includeEntity(ghostView');
   });
 });

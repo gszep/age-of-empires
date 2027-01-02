@@ -82,15 +82,43 @@ function boxesOverlap(a: FootprintBox, b: FootprintBox): boolean {
     && Math.abs(a.y - b.y) < a.ry + b.ry - 1e-6;
 }
 
+const EMPTY_PLOTS: readonly FallowFarmPlot[] = [];
+
 export class FallowFarmTracker {
   private readonly plots = new Map<number, TrackedPlot>();
   /** Depleted farm ids still present in `state.entities` that were already
    * superseded by a visible replacement building (e.g. auto-reseed or rebuild). */
   private readonly superseded = new Set<number>();
+  private lastState: ReadonlyGameState | undefined;
+  private lastTick = -1;
+  private lastPlayer: PlayerId | undefined;
+  private lastReveal = false;
+  private lastTimeSeconds = NaN;
+  private lastEntitiesRef: ReadonlyGameState['entities'] | undefined;
+  private lastEntitiesLen = -1;
+  private lastNextId = -1;
+  private lastVisibleRef: readonly number[] | undefined;
+  private lastExploredRef: readonly number[] | undefined;
+  private hadAnyDepleted = false;
+  private lastPlotStates: number[] = [];
+  private cachedResult: readonly FallowFarmPlot[] = EMPTY_PLOTS;
 
   reset(): void {
     this.plots.clear();
     this.superseded.clear();
+    this.lastState = undefined;
+    this.lastTick = -1;
+    this.lastPlayer = undefined;
+    this.lastReveal = false;
+    this.lastTimeSeconds = NaN;
+    this.lastEntitiesRef = undefined;
+    this.lastEntitiesLen = -1;
+    this.lastNextId = -1;
+    this.lastVisibleRef = undefined;
+    this.lastExploredRef = undefined;
+    this.hadAnyDepleted = false;
+    this.lastPlotStates.length = 0;
+    this.cachedResult = EMPTY_PLOTS;
   }
 
   /**
@@ -104,15 +132,51 @@ export class FallowFarmTracker {
     timeSeconds = state.tick * TICK_SECONDS,
   ): readonly FallowFarmPlot[] {
     const visibility = visibilityFor(state, player);
-    const inBounds = (tx: number, ty: number) => tx >= 0 && ty >= 0 && tx < state.width && ty < state.height;
+    const width = state.width;
+    const height = state.height;
+    const visTiles = visibility.visible;
+    const expTiles = visibility.explored;
+
     const tileVisible = (x: number, y: number): boolean => {
       const tx = Math.floor(x), ty = Math.floor(y);
-      return inBounds(tx, ty) && visibility.visible[ty * state.width + tx] === 1;
+      return tx >= 0 && ty >= 0 && tx < width && ty < height && visTiles[ty * width + tx] === 1;
     };
     const tileExplored = (x: number, y: number): boolean => {
       const tx = Math.floor(x), ty = Math.floor(y);
-      return inBounds(tx, ty) && visibility.explored[ty * state.width + tx] === 1;
+      return tx >= 0 && ty >= 0 && tx < width && ty < height && expTiles[ty * width + tx] === 1;
     };
+
+    // Fast path: when tick, player, reveal, time, and entity roster are
+    // unchanged, return cached result without scanning entities or fog memory.
+    // For tracked plots, verify each plot's tile visibility/explored bit in
+    // O(plots.size) so in-place updateVisibility calls at the same tick still
+    // trigger immediate reconciliation.
+    if (this.lastState === state
+      && this.lastTick === state.tick
+      && this.lastPlayer === player
+      && this.lastReveal === reveal
+      && this.lastTimeSeconds === timeSeconds
+      && this.lastEntitiesRef === state.entities
+      && this.lastEntitiesLen === state.entities.length
+      && this.lastNextId === state.nextId
+      && this.lastVisibleRef === visTiles
+      && this.lastExploredRef === expTiles
+      && !this.hadAnyDepleted) {
+      if (this.plots.size === 0) return this.cachedResult;
+      let visUnchanged = this.lastPlotStates.length === this.plots.size;
+      if (visUnchanged) {
+        let idx = 0;
+        for (const plot of this.plots.values()) {
+          const bits = (tileVisible(plot.x, plot.y) ? 2 : 0) | (tileExplored(plot.x, plot.y) ? 1 : 0);
+          if (this.lastPlotStates[idx++] !== bits) {
+            visUnchanged = false;
+            break;
+          }
+        }
+      }
+      if (visUnchanged) return this.cachedResult;
+    }
+
     const seesNaturally = (entity: DeepReadonly<Entity>): boolean =>
       sameSide(state, player, entity.owner) || tileVisible(entity.position.x, entity.position.y);
     const entityVisible = (entity: DeepReadonly<Entity>): boolean => reveal || seesNaturally(entity);
@@ -124,13 +188,57 @@ export class FallowFarmTracker {
     // spatial index's non-resource list carries both passes below without
     // walking the ~22,000 trees of a large board.
     const nonRes = scannerSpatialIndex(state).nonResRefs;
-    const livingBuildings: FootprintBox[] = [];
-    const currentDepletedIds = new Set<number>();
-    for (const entity of nonRes) {
+    let currentDepletedIds: Set<number> | undefined;
+    let currentDepletedEntities: DeepReadonly<Entity>[] | undefined;
+    for (let i = 0, len = nonRes.length; i < len; i++) {
+      const entity = nonRes[i];
       if (isDepletedFarm(entity)) {
-        currentDepletedIds.add(entity.id);
-        continue;
+        (currentDepletedIds ??= new Set()).add(entity.id);
+        (currentDepletedEntities ??= []).push(entity);
       }
+    }
+
+    // Prune superseded ids once the dead farm entity has expired from state.
+    if (this.superseded.size > 0) {
+      if (!currentDepletedIds) {
+        this.superseded.clear();
+      } else {
+        for (const id of this.superseded) {
+          if (!currentDepletedIds.has(id)) this.superseded.delete(id);
+        }
+      }
+    }
+
+    const recordCache = (result: readonly FallowFarmPlot[], hadDepleted: boolean): readonly FallowFarmPlot[] => {
+      this.lastState = state;
+      this.lastTick = state.tick;
+      this.lastPlayer = player;
+      this.lastReveal = reveal;
+      this.lastTimeSeconds = timeSeconds;
+      this.lastEntitiesRef = state.entities;
+      this.lastEntitiesLen = state.entities.length;
+      this.lastNextId = state.nextId;
+      this.lastVisibleRef = visTiles;
+      this.lastExploredRef = expTiles;
+      this.hadAnyDepleted = hadDepleted;
+      this.lastPlotStates.length = 0;
+      for (const plot of this.plots.values()) {
+        this.lastPlotStates.push((tileVisible(plot.x, plot.y) ? 2 : 0) | (tileExplored(plot.x, plot.y) ? 1 : 0));
+      }
+      this.cachedResult = result;
+      return result;
+    };
+
+    // Fast exit: with no tracked plots and no depleted farms in state, nothing
+    // can be recorded or rendered — skip both building scans and the 5k+
+    // visibility.memory sweep completely (#455).
+    if (this.plots.size === 0 && !currentDepletedIds) {
+      return recordCache(EMPTY_PLOTS, false);
+    }
+
+    const livingBuildings: FootprintBox[] = [];
+    for (let i = 0, len = nonRes.length; i < len; i++) {
+      const entity = nonRes[i];
       if (entity.dead || !isBuilding(entity.kind) || !entityVisible(entity)) continue;
       livingBuildings.push({
         x: entity.position.x,
@@ -140,24 +248,12 @@ export class FallowFarmTracker {
       });
     }
 
-    // Prune superseded ids once the dead farm entity has expired from state.
-    for (const id of this.superseded) {
-      if (!currentDepletedIds.has(id)) this.superseded.delete(id);
-    }
-
-    // Remembered living buildings in explored fog must never be overlapped by a
-    // fallow plot underneath them.
-    const rememberedBuildings: FootprintBox[] = [];
-    if (!reveal) {
-      for (const memory of Object.values(visibility.memory)) {
-        if (!isBuilding(memory.kind) || tileVisible(memory.x, memory.y)) continue;
-        const radius = rulesForPlayer(state, memory.owner).buildings[memory.kind].radius;
-        rememberedBuildings.push({ x: memory.x, y: memory.y, rx: radius, ry: radius });
+    const overlapsAny = (box: FootprintBox, list: readonly FootprintBox[]): boolean => {
+      for (let i = 0, len = list.length; i < len; i++) {
+        if (boxesOverlap(box, list[i])) return true;
       }
-    }
-
-    const overlapsAny = (box: FootprintBox, list: readonly FootprintBox[]): boolean =>
-      list.some(other => boxesOverlap(box, other));
+      return false;
+    };
 
     // Expire old plots and clear any overlapped by a visible living building.
     for (const [id, plot] of this.plots) {
@@ -176,57 +272,97 @@ export class FallowFarmTracker {
       const box: FootprintBox = { x: plot.x, y: plot.y, rx: plot.radius, ry: plot.radius };
       if (overlapsAny(box, livingBuildings)) {
         this.plots.delete(id);
-        if (currentDepletedIds.has(id)) this.superseded.add(id);
+        if (currentDepletedIds?.has(id)) this.superseded.add(id);
       }
     }
 
     // Record newly observed depleted farms.
-    for (const entity of nonRes) {
-      if (!isDepletedFarm(entity) || !entityVisible(entity) || this.superseded.has(entity.id)) continue;
-      const box: FootprintBox = {
-        x: entity.position.x,
-        y: entity.position.y,
-        rx: entity.radius,
-        ry: entity.radius,
-      };
-      if (overlapsAny(box, livingBuildings)) {
-        this.superseded.add(entity.id);
-        this.plots.delete(entity.id);
-        continue;
-      }
-      const natural = seesNaturally(entity);
-      const existing = this.plots.get(entity.id);
-      if (existing) {
-        if (natural) existing.revealOnly = false;
-        continue;
-      }
-      const age = corpseAgeSeconds(state, entity) ?? 0;
-      const depletedAt = Math.max(0, timeSeconds - age);
-      if (timeSeconds - depletedAt >= FALLOW_FARM_SECONDS) continue;
-      for (const [otherId, other] of this.plots) {
-        if (boxesOverlap(box, { x: other.x, y: other.y, rx: other.radius, ry: other.radius })) {
-          this.plots.delete(otherId);
+    if (currentDepletedEntities) {
+      for (let i = 0, len = currentDepletedEntities.length; i < len; i++) {
+        const entity = currentDepletedEntities[i];
+        if (!entityVisible(entity) || this.superseded.has(entity.id)) continue;
+        const box: FootprintBox = {
+          x: entity.position.x,
+          y: entity.position.y,
+          rx: entity.radius,
+          ry: entity.radius,
+        };
+        if (overlapsAny(box, livingBuildings)) {
+          this.superseded.add(entity.id);
+          this.plots.delete(entity.id);
+          continue;
         }
+        const natural = seesNaturally(entity);
+        const existing = this.plots.get(entity.id);
+        if (existing) {
+          if (natural) existing.revealOnly = false;
+          continue;
+        }
+        const age = corpseAgeSeconds(state, entity) ?? 0;
+        const depletedAt = Math.max(0, timeSeconds - age);
+        if (timeSeconds - depletedAt >= FALLOW_FARM_SECONDS) continue;
+        for (const [otherId, other] of this.plots) {
+          if (boxesOverlap(box, { x: other.x, y: other.y, rx: other.radius, ry: other.radius })) {
+            this.plots.delete(otherId);
+          }
+        }
+        this.plots.set(entity.id, {
+          id: entity.id,
+          owner: entity.owner,
+          x: entity.position.x,
+          y: entity.position.y,
+          radius: entity.radius,
+          depletedAt,
+          ...(natural ? {} : { revealOnly: true }),
+        });
       }
-      this.plots.set(entity.id, {
-        id: entity.id,
-        owner: entity.owner,
-        x: entity.position.x,
-        y: entity.position.y,
-        radius: entity.radius,
-        depletedAt,
-        ...(natural ? {} : { revealOnly: true }),
-      });
+    }
+
+    if (this.plots.size === 0) {
+      return recordCache(EMPTY_PLOTS, Boolean(currentDepletedIds));
+    }
+
+    // Remembered living buildings in explored fog must never be overlapped by a
+    // fallow plot underneath them. Iterate visibility.memory directly without
+    // Object.values() allocation, and reject entries outside the tracked plot
+    // bounding box before inspecting building rules (#455).
+    const rememberedBuildings: FootprintBox[] = [];
+    if (!reveal) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const plot of this.plots.values()) {
+        if (plot.x - plot.radius < minX) minX = plot.x - plot.radius;
+        if (plot.x + plot.radius > maxX) maxX = plot.x + plot.radius;
+        if (plot.y - plot.radius < minY) minY = plot.y - plot.radius;
+        if (plot.y + plot.radius > maxY) maxY = plot.y + plot.radius;
+      }
+      // Generous max building half-extent (wonder/castle <= 3 tiles).
+      minX -= 4; maxX += 4; minY -= 4; maxY += 4;
+      const memory = visibility.memory;
+      const rulesByOwner: (ReturnType<typeof rulesForPlayer> | undefined)[] = [];
+      for (const key in memory) {
+        const remembered = memory[key as unknown as number];
+        if (!remembered) continue;
+        if (remembered.x < minX || remembered.x > maxX || remembered.y < minY || remembered.y > maxY) continue;
+        if (!isBuilding(remembered.kind) || tileVisible(remembered.x, remembered.y)) continue;
+        let rules = rulesByOwner[remembered.owner];
+        if (!rules) {
+          rules = rulesForPlayer(state, remembered.owner);
+          rulesByOwner[remembered.owner] = rules;
+        }
+        const radius = rules.buildings[remembered.kind].radius;
+        rememberedBuildings.push({ x: remembered.x, y: remembered.y, rx: radius, ry: radius });
+      }
     }
 
     const visible: FallowFarmPlot[] = [];
     for (const plot of this.plots.values()) {
       if (!reveal && !tileExplored(plot.x, plot.y)) continue;
-      if (!reveal && overlapsAny({ x: plot.x, y: plot.y, rx: plot.radius, ry: plot.radius }, rememberedBuildings)) {
+      if (!reveal && rememberedBuildings.length > 0
+        && overlapsAny({ x: plot.x, y: plot.y, rx: plot.radius, ry: plot.radius }, rememberedBuildings)) {
         continue;
       }
       visible.push(plot);
     }
-    return visible;
+    return recordCache(visible, Boolean(currentDepletedIds));
   }
 }

@@ -57,17 +57,64 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
     meshMaterial.needsUpdate = true;
   }
 
-  function include(view: EntityView) {
-    if (view.patch && view.patch.layers.mask !== layers.mask) view.patch.layers.set(GROUND_SHADOW_LAYER);
-    includeMesh(view.shadow.mesh);
+  /**
+   * Dynamic mobile unit shadows draw directly on main layer 0 right above the
+   * resolved static ground+shadow quad (`renderOrder = 0`) and cleanly below
+   * ground fog (`900`), selection rings (`950`), and all bodies (`1000+`).
+   * Enabling their `dynamicShadowUniform` applies the matching AoE2 sRGB
+   * shadow attenuation curve without ever invalidating the cached static
+   * `GROUND_SHADOW_LAYER` render target (#455).
+   */
+  function includeDynamicPiece(piece: EntityView['shadow']) {
+    if (piece.dynamicShadowUniform && piece.dynamicShadowUniform.value !== 1) {
+      piece.dynamicShadowUniform.value = 1;
+    }
+    const mesh = piece.mesh;
+    if (mesh.layers.mask !== 1) {
+      mesh.layers.set(0);
+    }
+    const meshMaterial = mesh.material as THREE.MeshBasicMaterial;
+    if (meshMaterial.blending !== THREE.NormalBlending) {
+      meshMaterial.blending = THREE.NormalBlending;
+      meshMaterial.needsUpdate = true;
+    }
+  }
+
+  function includeDynamic(view: EntityView) {
+    includeDynamicPiece(view.shadow);
     const annexShadows = view.annexShadows;
     if (annexShadows) {
-      for (let i = 0; i < annexShadows.length; i++) includeMesh(annexShadows[i].mesh);
+      for (let i = 0; i < annexShadows.length; i++) includeDynamicPiece(annexShadows[i]);
     }
     const layerShadows = view.layerShadows;
     if (layerShadows) {
-      for (let i = 0; i < layerShadows.length; i++) includeMesh(layerShadows[i].mesh);
+      for (let i = 0; i < layerShadows.length; i++) includeDynamicPiece(layerShadows[i]);
     }
+  }
+
+  function includeStaticPiece(piece: EntityView['shadow']) {
+    if (piece.dynamicShadowUniform && piece.dynamicShadowUniform.value !== 0) {
+      piece.dynamicShadowUniform.value = 0;
+    }
+    includeMesh(piece.mesh);
+  }
+
+  function include(view: EntityView) {
+    if (view.patch && view.patch.layers.mask !== layers.mask) view.patch.layers.set(GROUND_SHADOW_LAYER);
+    includeStaticPiece(view.shadow);
+    const annexShadows = view.annexShadows;
+    if (annexShadows) {
+      for (let i = 0; i < annexShadows.length; i++) includeStaticPiece(annexShadows[i]);
+    }
+    const layerShadows = view.layerShadows;
+    if (layerShadows) {
+      for (let i = 0; i < layerShadows.length; i++) includeStaticPiece(layerShadows[i]);
+    }
+  }
+
+  function includeEntity(view: EntityView) {
+    if (view.dynamicShadow) includeDynamic(view);
+    else include(view);
   }
 
   function includeScatter(group: THREE.Group) {
@@ -78,6 +125,8 @@ export function buildingShadowPass(scene: THREE.Scene, camera: THREE.Orthographi
 
   return {
     include,
+    includeDynamic,
+    includeEntity,
     includeScatter,
     setGround: (group: THREE.Group) => group.traverse(object => object.layers.set(GROUND_SHADOW_LAYER)),
   };

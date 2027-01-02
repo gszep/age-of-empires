@@ -5,8 +5,18 @@
  * Pure presentation helpers with zero simulation/replay impact and zero
  * changes to owned `resourcepanel.json` `#resource-panel` geometry.
  */
-import type { PlayerId, ReadonlyGameState } from '../sim/types';
-import { collectGarrisonedIds, listIdleMilitary } from './building-cycle';
+import type { DeepReadonly, Entity, PlayerId, ReadonlyGameState } from '../sim/types';
+import { collectGarrisonedIds, isIdleMilitaryUnit } from './building-cycle';
+import { scannerSpatialIndex } from './cues';
+
+function nonResourceEntitiesForIdle(
+  state: Pick<ReadonlyGameState, 'entities'> & Partial<Pick<ReadonlyGameState, 'width' | 'height' | 'nextId'>>,
+): readonly DeepReadonly<Entity>[] {
+  if (typeof state.width === 'number' && typeof state.height === 'number' && typeof state.nextId === 'number') {
+    return scannerSpatialIndex(state as Pick<ReadonlyGameState, 'width' | 'height' | 'entities' | 'nextId'>).nonResRefs;
+  }
+  return state.entities;
+}
 
 export interface IdleBannerDescriptor {
   count: number;
@@ -84,9 +94,11 @@ export function countIdleVillagers(
   state: Pick<ReadonlyGameState, 'entities'>,
   owner: PlayerId,
 ): number {
-  const garrisoned = collectGarrisonedIds(state.entities);
+  const entities = nonResourceEntitiesForIdle(state);
+  const garrisoned = collectGarrisonedIds(entities);
   let total = 0;
-  for (const entity of state.entities) {
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const entity = entities[i];
     if (entity.dead || entity.owner !== owner || garrisoned.has(entity.id)) continue;
     const kind: string = entity.kind;
     if ((kind === 'villager' || kind.startsWith('villager-')) && entity.order.kind === 'idle') {
@@ -108,7 +120,13 @@ export function countIdleMilitaryUnits(
   state: Pick<ReadonlyGameState, 'entities' | 'rules' | 'players'>,
   owner: PlayerId,
 ): number {
-  return listIdleMilitary(state, owner).length;
+  const entities = nonResourceEntitiesForIdle(state);
+  const garrisoned = collectGarrisonedIds(entities);
+  let total = 0;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    if (isIdleMilitaryUnit(state, owner, entities[i], garrisoned)) total++;
+  }
+  return total;
 }
 
 /**
