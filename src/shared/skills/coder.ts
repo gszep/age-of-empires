@@ -146,6 +146,8 @@ export interface SkillCommanderFactoryOptions extends Omit<OpenCodeLiveOptions, 
   libraryPath?: string;
   initialSkills?: readonly SkillSlot[];
   initialMemory?: PersistedSeatMemory;
+  /** Optional lazy reader for persistent seat memory restored after factory admission (#462). */
+  getInitialMemory?: () => PersistedSeatMemory | undefined;
   reviewIntervalSeconds?: number;
   directiveCooldownSeconds?: number;
   interruptCooldownSeconds?: number;
@@ -391,7 +393,9 @@ export function parseSkillCoderAction(rawText: string): SkillCoderAction {
   const chatReply = typeof obj.chatReply === 'string' && obj.chatReply.trim() ? obj.chatReply.trim() : undefined;
   const allChatReply = typeof obj.allChatReply === 'string' && obj.allChatReply.trim() ? obj.allChatReply.trim() : undefined;
   const replyAudience: SkillChatAudience | undefined =
-    obj.replyAudience === 'all' || obj.replyAudience === 'team' ? obj.replyAudience : undefined;
+    obj.replyAudience === 'all' || obj.replyAudience === 'team' || obj.replyAudience === 'whisper'
+      ? obj.replyAudience
+      : undefined;
   const replyTarget: PlayerId | undefined =
     typeof obj.replyTarget === 'number' && isSeat(obj.replyTarget) ? obj.replyTarget : undefined;
   const chatFields = {
@@ -1299,7 +1303,7 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
         summary: composeAction.summary,
       });
       this.emitChatReplies(composeAction, ctx.obs.time);
-      this.completeReviewAccepted(ctx, reasoningText, composeAction.summary, validSlots);
+      this.completeReviewAccepted(ctx, reasoningText, composeAction.summary, validSlots, undefined, rawReply);
       this.emitReviewTrace({
         seat: this.seat,
         gameTime: ctx.obs.time,
@@ -1376,7 +1380,7 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
             summary: action.summary,
           });
           this.emitChatReplies(action, ctx.obs.time);
-          this.completeReviewAccepted(ctx, reasoningText, action.summary, nextSlots, promoted);
+          this.completeReviewAccepted(ctx, reasoningText, action.summary, nextSlots, promoted, rawReply);
           this.emitReviewTrace({
             seat: this.seat,
             gameTime: ctx.obs.time,
@@ -1418,9 +1422,12 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
               gameTime: ctx.obs.time,
               status: 'rejected',
               durationMs: this.now() - ctx.startedAt,
+              prompt: ctx.prompt,
               thinking: reasoningText,
+              ...(rawReply !== undefined ? { rawReply } : {}),
               summary: `Verification failed for ${candidate.id}: ${report.errors[0] ?? 'invalid skill'}`,
               errorCode: 'verification-failed',
+              skillEvents: this.evolutionLog.slice(-1),
             });
           }
           this.emitReviewTrace({
@@ -1472,7 +1479,9 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
             gameTime: ctx.obs.time,
             status: 'rejected',
             durationMs: this.now() - ctx.startedAt,
+            prompt: ctx.prompt,
             thinking: reasoningText,
+            ...(rawReply !== undefined ? { rawReply } : {}),
             errorCode: 'malformed-reply',
           });
         }
@@ -1510,7 +1519,9 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
             gameTime: ctx.obs.time,
             status: 'failed',
             durationMs: this.now() - ctx.startedAt,
+            prompt: ctx.prompt,
             thinking: reasoningText,
+            ...(rawReply !== undefined ? { rawReply } : {}),
             summary: `Transient error (${err.code}); keeping local skills active and retrying in ${backoffSec}s`,
             errorCode: err.code,
           });
@@ -1540,7 +1551,9 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
           gameTime: ctx.obs.time,
           status: 'failed',
           durationMs: this.now() - ctx.startedAt,
+          prompt: ctx.prompt,
           thinking: reasoningText,
+          ...(rawReply !== undefined ? { rawReply } : {}),
           errorCode: this.failure.code,
         });
       }
@@ -1650,11 +1663,12 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
   }
 
   private completeReviewAccepted(
-    ctx: { obs: SkillObservationInput; startedAt: number; reviewId?: number },
+    ctx: { obs: SkillObservationInput; prompt: string; startedAt: number; reviewId?: number },
     reasoningText: string | undefined,
     summary: string,
     slots: readonly SkillSlot[],
     promoted?: AiSkill,
+    rawReply?: string,
   ): void {
     if (ctx.reviewId !== undefined) {
       this.mind?.onReviewComplete({
@@ -1662,13 +1676,16 @@ export class SkillCommander implements BackgroundReviewLiveStrategy {
         gameTime: ctx.obs.time,
         status: 'accepted',
         durationMs: this.now() - ctx.startedAt,
+        prompt: ctx.prompt,
         thinking: reasoningText,
+        ...(rawReply !== undefined ? { rawReply } : {}),
         summary,
         plan: {
           activeSkills: slots.map(s => s.id),
           ...(promoted ? { promotedSkill: `${promoted.id}@v${promoted.version}` } : {}),
           skillLibraryCount: this.library.snapshot().verifiedCount,
         },
+        skillEvents: this.evolutionLog.slice(-1),
       });
     }
     this.onReview?.('accepted');
@@ -1736,7 +1753,7 @@ export async function skillCommanderFactory(
         onReview,
         mind: options.mind,
         initialSkills: options.initialSkills,
-        initialMemory: options.initialMemory,
+        initialMemory: options.getInitialMemory?.() ?? options.initialMemory,
         reviewIntervalSeconds: options.reviewIntervalSeconds,
         directiveCooldownSeconds: options.directiveCooldownSeconds,
         interruptCooldownSeconds: options.interruptCooldownSeconds,

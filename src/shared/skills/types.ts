@@ -106,7 +106,7 @@ export interface AuthoredSkillDraft {
   code: string;
 }
 
-export type SkillChatAudience = 'all' | 'team';
+export type SkillChatAudience = 'all' | 'team' | 'whisper';
 
 export type SkillCoderAction =
   | {

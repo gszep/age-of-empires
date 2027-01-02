@@ -5,8 +5,9 @@ import { VerificationError, type LiveControllerOptions } from './live-controller
 import { LiveAiMindStore } from './live-mind';
 import { opencodeLiveFactory, validateModel, type OpenCodeLiveOptions } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
-import { skillCommanderFactory } from './skills/coder';
+import { SkillCommander, skillCommanderFactory } from './skills/coder';
 import { SkillLibrary } from './skills/library';
+import type { PersistedSeatMemory } from './skills/types';
 import type { LiveSeatOutboundSink, SharedLiveOptions, SharedLiveSeatOptions } from './server';
 import type { AuthorizedModelSeat } from './lobby-live';
 import type { Strategy } from '../headless/runner';
@@ -66,6 +67,8 @@ export interface SkillStrategyFactoryOptions extends OpenCodeLiveOptions {
   /** Shared singleton SkillLibrary across all live skill seats on this host (#461). */
   skillLibrary?: SkillLibrary;
   outbound?: LiveSeatOutboundSink;
+  /** Optional lazy reader for persistent seat memory restored from checkpoint sidecar (#462). */
+  getInitialMemory?: () => PersistedSeatMemory | undefined;
 }
 
 export type SkillStrategyFactory = (options: SkillStrategyFactoryOptions) => Promise<LiveControllerOptions>;
@@ -402,14 +405,12 @@ export async function liveHostOptions(
           ...(opts.outbound
             ? {
                 onChatReply: (text, _gameTime, audience, targetSeat) => {
-                  const send = opts.outbound?.onChatReply as
-                    | ((text: string, audience?: 'all' | 'team', targetSeat?: PlayerId) => void)
-                    | undefined;
-                  send?.(text, audience, targetSeat);
+                  opts.outbound?.onChatReply?.(text, audience, targetSeat);
                 },
                 onFlare: flare => { opts.outbound?.onFlare?.(flare.x, flare.y); },
               }
             : {}),
+          ...(opts.getInitialMemory ? { getInitialMemory: opts.getInitialMemory } : {}),
           ...(opts.mind && 'updateSkills' in opts.mind && typeof (opts.mind as LiveAiMindStore).updateSkills === 'function'
             ? {
                 onSkillTelemetry: telemetry => {
@@ -495,6 +496,8 @@ export async function liveHostOptions(
     const skills = seatConfig.strategy === 'skills';
     const outbound: LiveSeatOutboundSink | undefined = skills ? {} : undefined;
     let requestsUsed = 0;
+    let restoredMemory: PersistedSeatMemory | undefined;
+    let activeCommander: SkillCommander | undefined;
     // Startup admission already verified OAuth & catalogue for generation 0.
     // Match restarts flip this true so the next match's first outbound LLM
     // call re-verifies OAuth once (never on local 3-second JS skill ticks!).
@@ -538,6 +541,7 @@ export async function liveHostOptions(
           ...(sharedLibrary ? { skillLibrary: sharedLibrary } : {}),
           ...(outbound ? { outbound } : {}),
           ...(config.skillLibraryPath !== undefined ? { skillLibraryPath: config.skillLibraryPath } : {}),
+          getInitialMemory: () => restoredMemory,
         });
       }
       return grove ? groveLiveFactory(baseOpts) : opencodeLiveFactory(baseOpts);
@@ -548,13 +552,27 @@ export async function liveHostOptions(
       timeoutMs: Math.min(300_000, controller.timeoutMs ?? 30_000),
       onReset(generation) {
         needsMatchStartVerify = true;
+        restoredMemory = undefined;
+        activeCommander = undefined;
         controller.onReset?.(generation);
       },
       // Do NOT poll OpenCode on every local 3-second JS/Grove tick. Startup and
       // match-start admission + on-demand auth-error recovery enforce OAuth only.
       createStrategy(onReview) {
-        return controller.createStrategy(onReview);
+        const created = controller.createStrategy(onReview);
+        activeCommander = created instanceof SkillCommander ? created : undefined;
+        return created;
       },
+      ...(skills
+        ? {
+            exportMemory: () => activeCommander?.exportMemory() ?? restoredMemory,
+            importMemory: (data: unknown) => {
+              if (data && typeof data === 'object' && !Array.isArray(data)) {
+                restoredMemory = structuredClone(data as PersistedSeatMemory);
+              }
+            },
+          }
+        : {}),
       seat: {
         providerID,
         modelID: id,
