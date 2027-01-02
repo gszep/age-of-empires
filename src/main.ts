@@ -4257,8 +4257,19 @@ function syncScene(time: number): void {
     const preview = ghostEntity(buildMode, target);
     view.updateEntityView(ghostView!, assets, game, preview, time);
     ghostView!.group.visible = true;
+    const ghostShadows = [
+      ghostView!.shadow,
+      ...(ghostView!.annexShadows ?? []),
+      ...(ghostView!.layerShadows ?? []),
+    ];
+    for (const mesh of ghostShadows.map(piece => piece.mesh)) {
+      const material = mesh.material as THREE.MeshBasicMaterial;
+      material.opacity = 0.55;
+      material.color.set(tint);
+      mesh.renderOrder = 5999;
+    }
     const ghostPieces = [
-      ghostView!.body, ghostView!.shadow, ghostView!.color,
+      ghostView!.body, ghostView!.color,
       ...ghostView!.annexes, ...ghostView!.annexColors,
     ];
     for (const mesh of ghostPieces.map(piece => piece.mesh)) {

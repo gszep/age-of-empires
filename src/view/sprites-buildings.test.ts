@@ -3,7 +3,8 @@ import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
 import { createGame } from '../sim/game';
 import type { Entity, GameState } from '../sim/types';
-import type { AnimationInfo, Atlas, ContentAssets } from './assets';
+import { atlasPage, type AnimationInfo, type Atlas, type ContentAssets, type ImportedEntity } from './assets';
+import { expandAtlasFrames } from './atlas-metadata';
 import { worldToIso } from './iso';
 import { ELEVATION_PIXELS } from './world';
 import {
@@ -723,6 +724,297 @@ describe('gates', () => {
     expect(wallShape(state, wall)).toBe(WALL_POST);
     gateAt(state, 26, 30.5, 'x');
     expect(wallShape(state, wall)).toBe(WALL_RUN_X);
+  });
+
+  function hotspotOf(mesh: THREE.Mesh, sheet: Atlas, frameIndex = 0): { x: number; y: number } {
+    const frame = sheet.frames[Math.min(frameIndex, sheet.frames.length - 1)];
+    const scale = sheet.scale ?? 1;
+    return {
+      x: mesh.position.x - frame.w / scale / 2 + frame.cx / scale,
+      y: mesh.position.y + frame.h / scale / 2 - frame.cy / scale,
+    };
+  }
+
+  it.each(['x', 'y'] as const)(
+    'aligns composite stone-gate layer 0 back pillar, shadow, colour, damage and both flags along %s (#449)',
+    axis => {
+      const assets = fakeAssets();
+      const sign = axis === 'x' ? 1 : -1;
+      const artKeyName = axis === 'x' ? 'stone-gate' : 'stone-gate-y';
+      const still: AnimationInfo = { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 };
+      const flagAnim: AnimationInfo = { frames: 2, directions: 1, frameSeconds: 0.05, mirroringMode: 0 };
+      const collapseAnim: AnimationInfo = { frames: 2, directions: 1, frameSeconds: 0.1, mirroringMode: 0 };
+      const x2Sheet = (image: string, w: number, h: number, cx: number, cy: number, frames = 1): Atlas => ({
+        image, size: [w * frames, h], scale: 2, framesInFile: frames,
+        frames: Array.from({ length: frames }, (_, i) => ({ x: i * w, y: 0, w, h, cx, cy })),
+      });
+      const animations: Record<string, AnimationInfo> = {
+        construction: { frames: 1, directions: 3, frameSeconds: 0, mirroringMode: 0 },
+        idle: still,
+        'idle-layer-1': still,
+        'idle-layer-2': still,
+        'idle-layer-3': flagAnim,
+        'idle-layer-4': flagAnim,
+        open: still,
+        'open-layer-1': still,
+        'open-layer-2': still,
+        'open-layer-3': flagAnim,
+        'open-layer-4': flagAnim,
+        death: collapseAnim,
+        'death-layer-1': collapseAnim,
+        'death-layer-2': collapseAnim,
+        decay: still,
+        'decay-layer-1': still,
+        'decay-layer-2': still,
+      };
+      const atlases: Record<string, Atlas> = {};
+      const addAtlas = (name: string, w: number, h: number, cx: number, cy: number, frames = 1) => {
+        const image = `${artKeyName}/${name}.png`;
+        atlases[name] = x2Sheet(image, w, h, cx, cy, frames);
+        addTextures(assets.textures, [image]);
+      };
+      addAtlas('construction', 484, 372, 248, 252, 3);
+      for (const pose of ['idle', 'open'] as const) {
+        for (const suffix of ['', '-shadow', '-playercolor', '-damage']) {
+          addAtlas(`${pose}${suffix}`, 200, 352, 100, 304);
+          addAtlas(`${pose}-layer-2${suffix}`, 200, 352, 100, 304);
+        }
+        for (const suffix of ['', '-shadow', '-damage']) {
+          addAtlas(`${pose}-layer-1${suffix}`, 228, 308, 112, 260);
+        }
+        for (const idx of [3, 4]) {
+          for (const suffix of ['', '-shadow', '-playercolor']) {
+            addAtlas(`${pose}-layer-${idx}${suffix}`, 92, 132, 4, 128, 2);
+          }
+        }
+      }
+      for (const [name, frames] of [['death', 2], ['decay', 1]] as const) {
+        for (const suffix of ['', '-playercolor']) {
+          addAtlas(`${name}${suffix}`, 200, 352, 100, 304, frames);
+          addAtlas(`${name}-layer-2${suffix}`, 200, 352, 100, 304, frames);
+        }
+        addAtlas(`${name}-layer-1`, 228, 308, 112, 260, frames);
+      }
+      const makeLayers = (pose: 'idle' | 'open') => [
+        { animation: pose, x: 72 * sign, y: -36 },
+        { animation: `${pose}-layer-1`, x: 0, y: 0 },
+        { animation: `${pose}-layer-2`, x: -72 * sign, y: 36 },
+        { animation: `${pose}-layer-3`, x: 72 * sign, y: -166 },
+        { animation: `${pose}-layer-4`, x: -72 * sign, y: -94 },
+      ];
+      const makeRuinLayers = (pose: 'death' | 'decay') => [
+        { animation: pose, x: 72 * sign, y: -36 },
+        { animation: `${pose}-layer-1`, x: 0, y: 0 },
+        { animation: `${pose}-layer-2`, x: -72 * sign, y: 36 },
+      ];
+      assets.entities[artKeyName] = {
+        category: 'building',
+        animations,
+        atlases,
+        animationLayers: {
+          construction: [{ animation: 'construction', x: 0, y: 0 }],
+          idle: makeLayers('idle'),
+          open: makeLayers('open'),
+          death: makeRuinLayers('death'),
+          decay: makeRuinLayers('decay'),
+        },
+      };
+
+      const state = createGame(449);
+      state.elevation.fill(2);
+      const rules = state.rules.buildings['stone-gate'];
+      const pos = axis === 'x' ? { x: 20, y: 20.5 } : { x: 20.5, y: 20 };
+      const gate: Entity = {
+        id: state.nextId++, kind: 'stone-gate', owner: 1, position: pos,
+        hp: rules.hp / 2, maxHp: rules.hp, radius: rules.radius,
+        footprint: axis === 'x' ? { x: 2, y: 0.5 } : { x: 0.5, y: 2 },
+        gateState: 'closed', activity: 'idle', order: { kind: 'idle' },
+      };
+      state.entities.push(gate);
+      const view = createEntityView(assets, gate);
+      const origin = worldToIso(pos.x, pos.y);
+      const raise = 2 * ELEVATION_PIXELS;
+
+      for (const pose of ['idle', 'open'] as const) {
+        gate.gateState = pose === 'open' ? 'open' : 'closed';
+        updateEntityView(view, assets, state, gate, 0);
+
+        const backPillar = hotspotOf(view.body.mesh, atlases[pose]);
+        const backShadow = hotspotOf(view.shadow.mesh, atlases[`${pose}-shadow`]);
+        const backColor = hotspotOf(view.color.mesh, atlases[`${pose}-playercolor`]);
+        const backDamage = hotspotOf(view.damage!.mesh, atlases[`${pose}-damage`]);
+        const doorway = hotspotOf(view.annexes[0].mesh, atlases[`${pose}-layer-1`]);
+        const frontPillar = hotspotOf(view.annexes[1].mesh, atlases[`${pose}-layer-2`]);
+        const backFlag = hotspotOf(view.annexes[2].mesh, atlases[`${pose}-layer-3`]);
+        const frontFlag = hotspotOf(view.annexes[3].mesh, atlases[`${pose}-layer-4`]);
+
+        // Back pillar (layer 0) lands at ±1.5 tiles along the gate axis, never at (0, 0).
+        const expectedBack = { x: origin.x + 72 * sign, y: origin.y + 36 + raise };
+        const expectedFront = { x: origin.x - 72 * sign, y: origin.y - 36 + raise };
+        expect(backPillar).toEqual(expectedBack);
+        expect(backShadow).toEqual(expectedBack);
+        expect(backColor).toEqual(expectedBack);
+        expect(backDamage).toEqual(expectedBack);
+        expect(doorway).toEqual({ x: origin.x, y: origin.y + raise });
+        expect(frontPillar).toEqual(expectedFront);
+
+        // Both flags sit directly atop their respective stone pillars with identical offsets.
+        expect(backFlag.x - backPillar.x).toBe(0);
+        expect(backFlag.y - backPillar.y).toBe(130);
+        expect(frontFlag.x - frontPillar.x).toBe(0);
+        expect(frontFlag.y - frontPillar.y).toBe(130);
+
+        // Back-to-front painter order: shadow < back pillar < doorway < front pillar < flags.
+        expect(view.shadow.mesh.renderOrder).toBeLessThan(view.body.mesh.renderOrder);
+        expect(view.body.mesh.renderOrder).toBeLessThan(view.color.mesh.renderOrder);
+        expect(view.color.mesh.renderOrder).toBeLessThan(view.damage!.mesh.renderOrder);
+        expect(view.damage!.mesh.renderOrder).toBeLessThan(view.annexes[0].mesh.renderOrder);
+        expect(view.annexes[0].mesh.renderOrder).toBeLessThan(view.annexes[1].mesh.renderOrder);
+        expect(view.annexes[1].mesh.renderOrder).toBeLessThan(view.annexes[2].mesh.renderOrder);
+        expect(view.annexes[2].mesh.renderOrder).toBeLessThan(view.annexes[3].mesh.renderOrder);
+      }
+
+      // Under construction: single full-gate sprite resets layer-0 offset to (0, 0).
+      gate.buildProgress = 0.5;
+      updateEntityView(view, assets, state, gate, 0.2);
+      expect(hotspotOf(view.body.mesh, atlases.construction)).toEqual({ x: origin.x, y: origin.y + raise });
+      expect(view.annexes.every(p => !p.mesh.visible)).toBe(true);
+      expect(view.layerShadows!.every(p => !p.mesh.visible)).toBe(true);
+
+      // Destruction and rubble preserve back/front pillar alignment with no flags or player colour.
+      gate.buildProgress = undefined;
+      gate.dead = true;
+      updateEntityView(view, assets, state, gate, 1);
+      expect(view.animationState).toBe(`${artKeyName}/death`);
+      expect(hotspotOf(view.body.mesh, atlases.death)).toEqual({ x: origin.x + 72 * sign, y: origin.y + 36 + raise });
+      expect(hotspotOf(view.annexes[0].mesh, atlases['death-layer-1'])).toEqual({ x: origin.x, y: origin.y + raise });
+      expect(hotspotOf(view.annexes[1].mesh, atlases['death-layer-2'])).toEqual({ x: origin.x - 72 * sign, y: origin.y - 36 + raise });
+      expect(view.annexes[2].mesh.visible).toBe(false);
+      expect(view.annexes[3].mesh.visible).toBe(false);
+      expect(view.color.mesh.visible).toBe(false);
+      expect(view.annexColors.every(p => !p.mesh.visible)).toBe(true);
+
+      updateEntityView(view, assets, state, gate, 5);
+      expect(view.animationState).toBe(`${artKeyName}/decay`);
+      expect(hotspotOf(view.body.mesh, atlases.decay)).toEqual({ x: origin.x + 72 * sign, y: origin.y + 36 + raise });
+      expect(hotspotOf(view.annexes[0].mesh, atlases['decay-layer-1'])).toEqual({ x: origin.x, y: origin.y + raise });
+      expect(hotspotOf(view.annexes[1].mesh, atlases['decay-layer-2'])).toEqual({ x: origin.x - 72 * sign, y: origin.y - 36 + raise });
+    },
+  );
+
+  it('aligns owned Britons and Inca stone, fortified and palisade gates across both axes and poses (#449)', () => {
+    const path = 'public/imported/aoe2/manifest.json';
+    if (!existsSync(path)) return; // open-content checkout: nothing to check
+    const manifest = expandAtlasFrames(JSON.parse(readFileSync(path, 'utf8')) as {
+      entities: Record<string, ImportedEntity>;
+      civilizations?: Record<string, { entities?: Record<string, ImportedEntity> }>;
+      atlasFrames?: Record<string, unknown[]>;
+    });
+    const gateKeys = [
+      'palisade-gate', 'palisade-gate-y',
+      'stone-gate', 'stone-gate-y',
+      'fortified-gate', 'fortified-gate-y',
+    ];
+    const assets = fakeAssets();
+    const register = (key: string, entity: ImportedEntity | undefined) => {
+      if (!entity) return;
+      assets.entities[key] = entity;
+      for (const sheet of Object.values(entity.atlases ?? {})) {
+        for (const frame of sheet.frames) {
+          const image = atlasPage(sheet, frame).image;
+          if (!assets.textures.has(image)) addTextures(assets.textures, [image]);
+        }
+      }
+    };
+    for (const key of gateKeys) {
+      register(key, manifest.entities[key]);
+      register(`civilizations/incas/${key}`, manifest.civilizations?.incas?.entities?.[key]);
+    }
+
+    for (const civ of ['britons', 'incas'] as const) {
+      assets.civilizationForOwner = owner => (owner === 1 ? civ : undefined);
+      const state = createGame(449);
+      state.elevation.fill(0);
+
+      for (const kind of ['stone-gate', 'fortified-gate'] as const) {
+        for (const axis of ['x', 'y'] as const) {
+          const pos = axis === 'x' ? { x: 24, y: 24.5 } : { x: 24.5, y: 24 };
+          const rules = state.rules.buildings[kind];
+          const gate: Entity = {
+            id: state.nextId++, kind, owner: 1, position: pos,
+            hp: rules.hp / 2, maxHp: rules.hp, radius: rules.radius,
+            footprint: axis === 'x' ? { x: 2, y: 0.5 } : { x: 0.5, y: 2 },
+            gateState: 'closed', activity: 'idle', order: { kind: 'idle' },
+          };
+          state.entities.push(gate);
+          const view = createEntityView(assets, gate);
+          const baseKey = axis === 'x' ? kind : `${kind}-y`;
+          const imported = assets.entities[`civilizations/${civ}/${baseKey}`] ?? assets.entities[baseKey];
+          expect(imported, `${civ}/${baseKey}`).toBeDefined();
+          const expectedBack = axis === 'x'
+            ? worldToIso(pos.x - 1.5, pos.y)
+            : worldToIso(pos.x, pos.y - 1.5);
+          const expectedCenter = worldToIso(pos.x, pos.y);
+          const expectedFront = axis === 'x'
+            ? worldToIso(pos.x + 1.5, pos.y)
+            : worldToIso(pos.x, pos.y + 1.5);
+
+          for (const pose of ['idle', 'open'] as const) {
+            gate.gateState = pose === 'open' ? 'open' : 'closed';
+            updateEntityView(view, assets, state, gate, 0);
+
+            const backPillar = hotspotOf(view.body.mesh, imported.atlases[pose]);
+            const backShadow = hotspotOf(view.shadow.mesh, imported.atlases[`${pose}-shadow`]);
+            const backColor = hotspotOf(view.color.mesh, imported.atlases[`${pose}-playercolor`]);
+            const doorway = hotspotOf(view.annexes[0].mesh, imported.atlases[`${pose}-layer-1`]);
+            const frontPillar = hotspotOf(view.annexes[1].mesh, imported.atlases[`${pose}-layer-2`]);
+            const backFlag = hotspotOf(view.annexes[2].mesh, imported.atlases[`${pose}-layer-3`]);
+            const frontFlag = hotspotOf(view.annexes[3].mesh, imported.atlases[`${pose}-layer-4`]);
+
+            expect(backPillar).toEqual(expectedBack);
+            expect(backShadow).toEqual(expectedBack);
+            expect(backColor).toEqual(expectedBack);
+            expect(doorway).toEqual(expectedCenter);
+            expect(frontPillar).toEqual(expectedFront);
+
+            // Back flag and front flag sit at the exact same offset atop their respective pillars.
+            expect(backFlag.x - backPillar.x).toBe(frontFlag.x - frontPillar.x);
+            expect(backFlag.y - backPillar.y).toBe(frontFlag.y - frontPillar.y);
+            expect(Math.abs(backFlag.x - backPillar.x)).toBeLessThanOrEqual(4);
+            expect(backFlag.y - backPillar.y).toBeGreaterThanOrEqual(115);
+            expect(backFlag.y - backPillar.y).toBeLessThanOrEqual(150);
+          }
+
+          // Destruction and rubble keep both corner pillars symmetrically bracketing the doorway.
+          gate.dead = true;
+          updateEntityView(view, assets, state, gate, 1);
+          expect(hotspotOf(view.body.mesh, imported.atlases.death)).toEqual(expectedBack);
+          expect(hotspotOf(view.annexes[0].mesh, imported.atlases['death-layer-1'])).toEqual(expectedCenter);
+          expect(hotspotOf(view.annexes[1].mesh, imported.atlases['death-layer-2'])).toEqual(expectedFront);
+          updateEntityView(view, assets, state, gate, 20);
+          expect(hotspotOf(view.body.mesh, imported.atlases.decay)).toEqual(expectedBack);
+          expect(hotspotOf(view.annexes[0].mesh, imported.atlases['decay-layer-1'])).toEqual(expectedCenter);
+          expect(hotspotOf(view.annexes[1].mesh, imported.atlases['decay-layer-2'])).toEqual(expectedFront);
+        }
+      }
+
+      // Palisade gates (single-layer doorway art) remain centered on both axes and poses.
+      for (const axis of ['x', 'y'] as const) {
+        const pos = axis === 'x' ? { x: 18, y: 18.5 } : { x: 18.5, y: 18 };
+        const gate = gateAt(state, pos.x, pos.y, axis);
+        const view = createEntityView(assets, gate);
+        const baseKey = axis === 'x' ? 'palisade-gate' : 'palisade-gate-y';
+        const imported = assets.entities[`civilizations/${civ}/${baseKey}`] ?? assets.entities[baseKey];
+        const expectedCenter = worldToIso(pos.x, pos.y);
+        for (const pose of ['idle', 'open'] as const) {
+          gate.gateState = pose === 'open' ? 'open' : 'closed';
+          updateEntityView(view, assets, state, gate, 0);
+          expect(hotspotOf(view.body.mesh, imported.atlases[pose])).toEqual(expectedCenter);
+          expect(hotspotOf(view.shadow.mesh, imported.atlases[`${pose}-shadow`])).toEqual(expectedCenter);
+          expect(view.annexes).toHaveLength(0);
+        }
+      }
+    }
   });
 });
 
