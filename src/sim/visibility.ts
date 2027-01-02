@@ -121,8 +121,14 @@ interface CachedSpatialEntry {
   resTile: Int32Array;
   resRx: Float64Array;
   resRy: Float64Array;
+  resKById: Int32Array;
+  resKOverflow: Map<number, number> | undefined;
   lingersRules: GameState['rules'] | undefined;
   resLingers: Uint8Array | undefined;
+  byIdArr: (Entity | undefined)[] | undefined;
+  byIdOverflow: Map<number, Entity> | undefined;
+  byIdLen: number;
+  tombstoneCount: number;
 }
 
 const spatialIndexCache = new WeakMap<readonly Entity[], CachedSpatialEntry>();
@@ -132,7 +138,9 @@ const spatialMetaByIndex = new WeakMap<SpatialEntityIndex, CachedSpatialEntry>()
 const SPATIAL_FULL_RES_SCAN_LIMIT = 512;
 
 function validResAt(cached: SpatialEntityIndex, entities: readonly Entity[], k: number): boolean {
-  const e = entities[cached.resIndices[k]];
+  const idx = cached.resIndices[k];
+  if (idx === -1) return true;
+  const e = entities[idx];
   if (e !== cached.resRefs[k] || e.owner !== 0 || e.kind !== 'resource') return false;
   const pos = e.position;
   return pos.x === cached.resX[k] && pos.y === cached.resY[k];
@@ -152,7 +160,9 @@ function validSpatialEntityIndex(
   if (fullResScan || resCount <= SPATIAL_FULL_RES_SCAN_LIMIT) {
     const { resIndices, resRefs, resX, resY } = cached;
     for (let k = 0; k < resCount; k++) {
-      const e = entities[resIndices[k]];
+      const idx = resIndices[k];
+      if (idx === -1) continue;
+      const e = entities[idx];
       if (e !== resRefs[k] || e.owner !== 0 || e.kind !== 'resource') return false;
       const pos = e.position;
       if (pos.x !== resX[k] || pos.y !== resY[k]) return false;
@@ -197,11 +207,16 @@ function buildSpatialEntityEntry(
   const len = entities.length;
   const size = Math.max(0, width * height);
   let resCount = 0;
+  let maxResId = -1;
   for (let i = 0; i < len; i++) {
     const e = entities[i];
     if (e.owner !== 0 || e.kind !== 'resource') continue;
     const tx = Math.floor(e.position.x), ty = Math.floor(e.position.y);
-    if (tx >= 0 && ty >= 0 && tx < width && ty < height) resCount++;
+    if (tx >= 0 && ty >= 0 && tx < width && ty < height) {
+      resCount++;
+      const id = e.id;
+      if (id >= 0 && id < SPATIAL_BY_ID_LIMIT && (id | 0) === id && id > maxResId) maxResId = id;
+    }
   }
   const resIndices = new Int32Array(resCount);
   const resRefs = new Array<Entity>(resCount);
@@ -210,6 +225,8 @@ function buildSpatialEntityEntry(
   const resTile = new Int32Array(resCount);
   const resRx = new Float64Array(resCount);
   const resRy = new Float64Array(resCount);
+  const resKById = new Int32Array(maxResId >= 0 ? maxResId + 1 : 0).fill(-1);
+  let resKOverflow: Map<number, number> | undefined;
   const tileHead = new Int32Array(size).fill(-1);
   const resNext = new Int32Array(resCount);
   const nonResIndices: number[] = [];
@@ -230,6 +247,9 @@ function buildSpatialEntityEntry(
         resTile[k] = tile;
         resRx[k] = Math.round(px * 100) / 100;
         resRy[k] = Math.round(py * 100) / 100;
+        const id = e.id;
+        if (id >= 0 && id < resKById.length && (id | 0) === id) resKById[id] = k;
+        else (resKOverflow ??= new Map()).set(id, k);
         resNext[k] = tileHead[tile];
         tileHead[tile] = k;
         k++;
@@ -260,11 +280,228 @@ function buildSpatialEntityEntry(
     resTile,
     resRx,
     resRy,
+    resKById,
+    resKOverflow,
     lingersRules: undefined,
     resLingers: undefined,
+    byIdArr: undefined,
+    byIdOverflow: undefined,
+    byIdLen: 0,
+    tombstoneCount: 0,
   };
   spatialMetaByIndex.set(index, entry);
   return entry;
+}
+
+const SPATIAL_BY_ID_LIMIT = 262144;
+
+function ensureSpatialEntityById(entry: CachedSpatialEntry, entities: readonly Entity[]): void {
+  const len = entities.length;
+  let arr = entry.byIdArr;
+  let overflow = entry.byIdOverflow;
+  if (arr === undefined || entry.byIdLen > len) {
+    let maxId = 0;
+    for (let i = 0; i < len; i++) {
+      const id = entities[i].id;
+      if (id > maxId && id < SPATIAL_BY_ID_LIMIT && (id | 0) === id) maxId = id;
+    }
+    let cap = 4096;
+    while (cap <= maxId && cap < SPATIAL_BY_ID_LIMIT) cap <<= 1;
+    if (cap > SPATIAL_BY_ID_LIMIT) cap = SPATIAL_BY_ID_LIMIT;
+    arr = new Array<Entity | undefined>(cap);
+    overflow = undefined;
+    for (let i = 0; i < len; i++) {
+      const e = entities[i];
+      const id = e.id;
+      if (id >= 0 && id < cap && (id | 0) === id) arr[id] = e;
+      else (overflow ??= new Map()).set(id, e);
+    }
+    entry.byIdArr = arr;
+    entry.byIdOverflow = overflow;
+    entry.byIdLen = len;
+    return;
+  }
+  if (entry.byIdLen < len) {
+    for (let i = entry.byIdLen; i < len; i++) {
+      const e = entities[i];
+      const id = e.id;
+      if (id >= 0 && id < SPATIAL_BY_ID_LIMIT && (id | 0) === id) {
+        if (id >= arr.length) {
+          let cap = arr.length;
+          while (cap <= id && cap < SPATIAL_BY_ID_LIMIT) cap <<= 1;
+          if (cap > SPATIAL_BY_ID_LIMIT) cap = SPATIAL_BY_ID_LIMIT;
+          arr.length = cap;
+        }
+        arr[id] = e;
+      } else {
+        (overflow ??= new Map()).set(id, e);
+      }
+    }
+    entry.byIdOverflow = overflow;
+    entry.byIdLen = len;
+  }
+}
+
+/** Migrate cached `SpatialEntityIndex` across an in-step entity removal (garrison
+ * boarding or end-of-tick corpse/stump expiry). Preserving the `SpatialEntityIndex`
+ * object keeps `visCache.spatialRef` hits and avoids rescanning 22k+ trees or
+ * rebuilding `cleanGaiaList` on unit boarding or dead-stump expiry. */
+export function migrateSpatialEntityIndex(
+  prevEntities: readonly Entity[],
+  nextEntities: readonly Entity[],
+  firstRemovedIdx: number,
+  removedIndices: readonly number[],
+  removedEntities: readonly Entity[],
+): void {
+  const entry = spatialIndexCache.get(prevEntities);
+  if (entry === undefined) return;
+  const cached = entry.index;
+  if (cached.entitiesLen !== prevEntities.length) return;
+  const remCount = removedEntities.length;
+  if (remCount === 0 || remCount > 16) return;
+
+  const rc = cached.resCount;
+  const resIndices = cached.resIndices;
+  const resRefs = cached.resRefs;
+  const nonResIndices = cached.nonResIndices;
+  const nonResRefs = cached.nonResRefs;
+  const nextLen = nextEntities.length;
+
+  // Fast path: all removed entities sit strictly after every indexed Gaia resource
+  // (unit garrisoning, unit/building corpse expiry).
+  if (rc === 0 || resIndices[rc - 1] < firstRemovedIdx) {
+    for (let i = firstRemovedIdx; i < nextLen; i++) {
+      const e = nextEntities[i];
+      if (e.owner === 0 && e.kind === 'resource') return;
+    }
+    let keep = nonResIndices.length;
+    while (keep > 0 && nonResIndices[keep - 1] >= firstRemovedIdx) keep--;
+    nonResIndices.length = keep;
+    nonResRefs.length = keep;
+    for (let i = firstRemovedIdx; i < nextLen; i++) {
+      nonResIndices.push(i);
+      nonResRefs.push(nextEntities[i]);
+    }
+    cached.entitiesLen = nextLen;
+    if (entry.byIdArr !== undefined) {
+      const arr = entry.byIdArr;
+      const ov = entry.byIdOverflow;
+      for (let i = 0; i < remCount; i++) {
+        const rem = removedEntities[i];
+        const id = rem.id;
+        if (id >= 0 && id < arr.length && arr[id] === rem) arr[id] = undefined;
+        else if (ov !== undefined && ov.get(id) === rem) ov.delete(id);
+      }
+      entry.byIdLen = nextLen;
+    }
+    spatialIndexCache.set(nextEntities, entry);
+    return;
+  }
+
+  // Tombstone path: dead Gaia resource stump(s) or early non-resources removed before last resource.
+  let deadResRemoved = 0;
+  const deadResKs: number[] = [];
+  const { width, height, tileHead, resNext } = cached;
+  for (let i = 0; i < remCount; i++) {
+    const rem = removedEntities[i];
+    if (rem.owner === 0 && rem.kind === 'resource') {
+      if (!rem.dead) return;
+      const tx = Math.floor(rem.position.x), ty = Math.floor(rem.position.y);
+      if (tx >= 0 && ty >= 0 && tx < width && ty < height) {
+        const tile = ty * width + tx;
+        let foundK = -1;
+        for (let k = tileHead[tile]; k !== -1; k = resNext[k]) {
+          if (resRefs[k] === rem) { foundK = k; break; }
+        }
+        if (foundK === -1) return;
+        deadResKs.push(foundK);
+        deadResRemoved++;
+      }
+    }
+  }
+  if (entry.tombstoneCount + deadResRemoved > 256) return;
+
+  // Unlink tombstoned dead Gaia resources from tileHead/resNext and mark resIndices[k] = -1.
+  for (let i = 0; i < deadResKs.length; i++) {
+    const k = deadResKs[i];
+    const tile = entry.resTile[k];
+    let prev = -1;
+    for (let cur = tileHead[tile]; cur !== -1; cur = resNext[cur]) {
+      if (cur === k) {
+        if (prev === -1) tileHead[tile] = resNext[cur];
+        else resNext[prev] = resNext[cur];
+        resNext[cur] = -1;
+        break;
+      }
+      prev = cur;
+    }
+    resIndices[k] = -1;
+    const rid = resRefs[k].id;
+    if (rid >= 0 && rid < entry.resKById.length && entry.resKById[rid] === k) entry.resKById[rid] = -1;
+    else entry.resKOverflow?.delete(rid);
+  }
+  entry.tombstoneCount += deadResRemoved;
+
+  // Adjust remaining resIndices in one linear Int32Array pass (0.015 ms for 22k).
+  if (remCount === 1) {
+    const r0 = removedIndices[0];
+    for (let k = 0; k < rc; k++) {
+      const idx = resIndices[k];
+      if (idx > r0) resIndices[k] = idx - 1;
+    }
+  } else {
+    for (let k = 0; k < rc; k++) {
+      const idx = resIndices[k];
+      if (idx <= firstRemovedIdx) continue;
+      let shift = 0;
+      for (let r = 0; r < remCount; r++) {
+        if (removedIndices[r] < idx) shift++;
+        else break;
+      }
+      resIndices[k] = idx - shift;
+    }
+  }
+
+  // Adjust nonResIndices & nonResRefs.
+  const removedSet = remCount === 1 ? undefined : new Set(removedEntities);
+  const singleRem = remCount === 1 ? removedEntities[0] : undefined;
+  let w = 0;
+  for (let i = 0, nLen = nonResIndices.length; i < nLen; i++) {
+    const e = nonResRefs[i];
+    if (singleRem !== undefined ? e === singleRem : removedSet!.has(e)) continue;
+    let idx = nonResIndices[i];
+    if (idx > firstRemovedIdx) {
+      if (remCount === 1) {
+        idx -= 1;
+      } else {
+        let shift = 0;
+        for (let r = 0; r < remCount; r++) {
+          if (removedIndices[r] < idx) shift++;
+          else break;
+        }
+        idx -= shift;
+      }
+    }
+    nonResIndices[w] = idx;
+    nonResRefs[w] = e;
+    w++;
+  }
+  nonResIndices.length = w;
+  nonResRefs.length = w;
+  cached.entitiesLen = nextLen;
+
+  if (entry.byIdArr !== undefined) {
+    const arr = entry.byIdArr;
+    const ov = entry.byIdOverflow;
+    for (let i = 0; i < remCount; i++) {
+      const rem = removedEntities[i];
+      const id = rem.id;
+      if (id >= 0 && id < arr.length && arr[id] === rem) arr[id] = undefined;
+      else if (ov !== undefined && ov.get(id) === rem) ov.delete(id);
+    }
+    entry.byIdLen = nextLen;
+  }
+  spatialIndexCache.set(nextEntities, entry);
 }
 
 function getResLingers(entry: CachedSpatialEntry, gaiaRules: GameState['rules']): Uint8Array {
@@ -334,6 +571,10 @@ interface SightRecord {
   ownerTeam: number;
   seenGen: number;
   listIndex: number;
+  rowMinY: number;
+  rowMaxY: number;
+  rowL: Int16Array | undefined;
+  rowR: Int16Array | undefined;
 }
 
 interface CleanGaiaRec {
@@ -372,7 +613,13 @@ interface TeamVisCache {
   cleanGaiaRules: GameState['rules'] | undefined;
   cleanPosByK: Int32Array;
   cleanGaiaList: CleanGaiaRec[];
+  cleanMem0: RememberedEntity[];
+  cleanMem1: (RememberedEntity | undefined)[];
+  cleanMem2: (RememberedEntity | undefined)[];
+  cleanMem3: (RememberedEntity | undefined)[];
+  cleanMem4: (RememberedEntity | undefined)[];
   cleanGaiaCount: number;
+  cleanOffTileCount: number;
   dirtyResTiles: number[];
   uncleanResKs: number[];
   lastCleanVisMemCount: number;
@@ -426,6 +673,30 @@ interface VisStateCache {
 }
 
 const visStateCache = new WeakMap<GameState, VisStateCache>();
+
+/** Tracks Gaia resources whose `amount`, `hp`, or `dead` mutated during the
+ * current tick so `refreshTeamMemory` only inspects touched resources instead
+ * of dereferencing 10k+ untouched tree `Entity` objects every tick. */
+const dirtyVisResourcesByState = new WeakMap<GameState, Entity[]>();
+let lastDirtyVisState: GameState | undefined;
+let lastDirtyVisList: Entity[] | undefined;
+
+export function markResourceVisChanged(state: GameState, entity: Entity): void {
+  if (entity.owner !== 0 || entity.kind !== 'resource') return;
+  let list: Entity[] | undefined;
+  if (state === lastDirtyVisState && lastDirtyVisList !== undefined) {
+    list = lastDirtyVisList;
+  } else {
+    list = dirtyVisResourcesByState.get(state);
+    if (list === undefined) {
+      list = [];
+      dirtyVisResourcesByState.set(state, list);
+    }
+    lastDirtyVisState = state;
+    lastDirtyVisList = list;
+  }
+  list.push(entity);
+}
 
 /** Reusable per-seat invocation stamps (indices 1..5) so team-shared passes can mark each seat's refresh in O(1). */
 const seatRefreshStamp: Int32Array[] = [
@@ -740,6 +1011,240 @@ function removeEntitySight(
   }
 }
 
+function applyDiscDiffCached(
+  team: TeamVisCache,
+  rec: SightRecord,
+  newCx: number, newCy: number, newLos: number,
+  width: number, height: number,
+): void {
+  if (newLos <= 0) {
+    if (rec.rowL !== undefined) {
+      const rMin = rec.rowMinY, rMax = rec.rowMaxY, rL = rec.rowL, rR = rec.rowR!;
+      for (let y = rMin; y <= rMax; y++) {
+        const oL = rL[y - rMin], oR = rR[y - rMin];
+        if (oL <= oR) removeSpan(team, y * width, oL, oR);
+      }
+      rec.rowL = undefined;
+      rec.rowR = undefined;
+    } else if (rec.los > 0) {
+      applyDisc(team, rec.cx, rec.cy, rec.los, width, height, false);
+    }
+    return;
+  }
+  const newLosSq = newLos * newLos;
+  const newMinX = Math.max(0, Math.floor(newCx - newLos));
+  const newMaxX = Math.min(width - 1, Math.ceil(newCx + newLos));
+  const newMinY = Math.max(0, Math.floor(newCy - newLos));
+  const newMaxY = Math.min(height - 1, Math.ceil(newCy + newLos));
+  const newRows = Math.max(0, newMaxY - newMinY + 1);
+  if (rec.rowL === undefined) {
+    // First move for this entity: run standard diff once and populate cached row spans.
+    applyDiscDiff(team, rec.cx, rec.cy, rec.los, newCx, newCy, newLos, width, height);
+    if (newRows > 0 && newMinX <= newMaxX) {
+      const cap = Math.max(newRows + 4, 16);
+      const rL = new Int16Array(cap);
+      const rR = new Int16Array(cap);
+      for (let y = newMinY; y <= newMaxY; y++) {
+        const dy = y + 0.5 - newCy;
+        const dy2 = dy * dy;
+        if (dy2 <= newLosSq) {
+          computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+          rL[y - newMinY] = spanL;
+          rR[y - newMinY] = spanR;
+        } else {
+          rL[y - newMinY] = 1;
+          rR[y - newMinY] = 0;
+        }
+      }
+      rec.rowMinY = newMinY;
+      rec.rowMaxY = newMaxY;
+      rec.rowL = rL;
+      rec.rowR = rR;
+    }
+    return;
+  }
+
+  const oldMinY = rec.rowMinY, oldMaxY = rec.rowMaxY;
+  const oldL = rec.rowL, oldR = rec.rowR!;
+  if (oldMaxY < newMinY || newMaxY < oldMinY) {
+    for (let y = oldMinY; y <= oldMaxY; y++) {
+      const oL = oldL[y - oldMinY], oR = oldR[y - oldMinY];
+      if (oL <= oR) removeSpan(team, y * width, oL, oR);
+    }
+    if (newRows > oldL.length) {
+      const cap = Math.max(newRows + 4, oldL.length * 2);
+      rec.rowL = new Int16Array(cap);
+      rec.rowR = new Int16Array(cap);
+    }
+    const dstL = rec.rowL!, dstR = rec.rowR!;
+    for (let y = newMinY; y <= newMaxY; y++) {
+      const dy = y + 0.5 - newCy;
+      const dy2 = dy * dy;
+      if (newMinX <= newMaxX && dy2 <= newLosSq) {
+        computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+        dstL[y - newMinY] = spanL;
+        dstR[y - newMinY] = spanR;
+        if (spanL <= spanR) addSpan(team, y * width, spanL, spanR);
+      } else {
+        dstL[y - newMinY] = 1;
+        dstR[y - newMinY] = 0;
+      }
+    }
+    rec.rowMinY = newMinY;
+    rec.rowMaxY = newMaxY;
+    return;
+  }
+
+  // Common case (~95% of moving ticks): exact same vertical row range -> update in place with zero allocation!
+  if (oldMinY === newMinY && oldMaxY === newMaxY) {
+    for (let y = newMinY; y <= newMaxY; y++) {
+      const idx = y - newMinY;
+      const oL = oldL[idx], oR = oldR[idx];
+      let nL = 1, nR = 0;
+      if (newMinX <= newMaxX) {
+        const dy = y + 0.5 - newCy;
+        const dy2 = dy * dy;
+        if (dy2 <= newLosSq) {
+          computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+          nL = spanL;
+          nR = spanR;
+        }
+      }
+      if (oL === nL && oR === nR) continue;
+      oldL[idx] = nL;
+      oldR[idx] = nR;
+      const row = y * width;
+      if (oL > oR) {
+        if (nL <= nR) addSpan(team, row, nL, nR);
+      } else if (nL > nR) {
+        removeSpan(team, row, oL, oR);
+      } else if (nR < oL || nL > oR) {
+        removeSpan(team, row, oL, oR);
+        addSpan(team, row, nL, nR);
+      } else {
+        if (oL < nL) removeSpan(team, row, oL, nL - 1);
+        else if (nL < oL) addSpan(team, row, nL, oL - 1);
+        if (oR > nR) removeSpan(team, row, nR + 1, oR);
+        else if (nR > oR) addSpan(team, row, oR + 1, nR);
+      }
+    }
+    return;
+  }
+
+  // Vertical shift (unit crossed a tile row boundary): compute new spans into scratch and copy back.
+  const yStart = oldMinY < newMinY ? oldMinY : newMinY;
+  const yEnd = oldMaxY > newMaxY ? oldMaxY : newMaxY;
+  if (newRows > oldL.length) {
+    const cap = Math.max(newRows + 4, oldL.length * 2);
+    const dstL = new Int16Array(cap);
+    const dstR = new Int16Array(cap);
+    for (let y = yStart; y <= yEnd; y++) {
+      const oL = y >= oldMinY && y <= oldMaxY ? oldL[y - oldMinY] : 1;
+      const oR = y >= oldMinY && y <= oldMaxY ? oldR[y - oldMinY] : 0;
+      let nL = 1, nR = 0;
+      if (y >= newMinY && y <= newMaxY && newMinX <= newMaxX) {
+        const dy = y + 0.5 - newCy;
+        const dy2 = dy * dy;
+        if (dy2 <= newLosSq) {
+          computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+          nL = spanL;
+          nR = spanR;
+        }
+        dstL[y - newMinY] = nL;
+        dstR[y - newMinY] = nR;
+      } else if (y >= newMinY && y <= newMaxY) {
+        dstL[y - newMinY] = 1;
+        dstR[y - newMinY] = 0;
+      }
+      if (oL === nL && oR === nR) continue;
+      const row = y * width;
+      if (oL > oR) {
+        if (nL <= nR) addSpan(team, row, nL, nR);
+      } else if (nL > nR) {
+        removeSpan(team, row, oL, oR);
+      } else if (nR < oL || nL > oR) {
+        removeSpan(team, row, oL, oR);
+        addSpan(team, row, nL, nR);
+      } else {
+        if (oL < nL) removeSpan(team, row, oL, nL - 1);
+        else if (nL < oL) addSpan(team, row, nL, oL - 1);
+        if (oR > nR) removeSpan(team, row, nR + 1, oR);
+        else if (nR > oR) addSpan(team, row, oR + 1, nR);
+      }
+    }
+    rec.rowL = dstL;
+    rec.rowR = dstR;
+    rec.rowMinY = newMinY;
+    rec.rowMaxY = newMaxY;
+    return;
+  }
+  // Same-capacity shift: when newMinY > oldMinY, dstIdx < srcIdx so iterate upward;
+  // when newMinY <= oldMinY, dstIdx >= srcIdx so iterate downward without clobbering unread old entries!
+  if (newMinY > oldMinY) {
+    for (let y = yStart; y <= yEnd; y++) {
+      const oL = y >= oldMinY && y <= oldMaxY ? oldL[y - oldMinY] : 1;
+      const oR = y >= oldMinY && y <= oldMaxY ? oldR[y - oldMinY] : 0;
+      let nL = 1, nR = 0;
+      if (y >= newMinY && y <= newMaxY && newMinX <= newMaxX) {
+        const dy = y + 0.5 - newCy;
+        const dy2 = dy * dy;
+        if (dy2 <= newLosSq) {
+          computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+          nL = spanL;
+          nR = spanR;
+        }
+      }
+      if (y >= newMinY && y <= newMaxY) {
+        oldL[y - newMinY] = nL;
+        oldR[y - newMinY] = nR;
+      }
+      if (oL === nL && oR === nR) continue;
+      const row = y * width;
+      if (oL > oR) { if (nL <= nR) addSpan(team, row, nL, nR); }
+      else if (nL > nR) removeSpan(team, row, oL, oR);
+      else if (nR < oL || nL > oR) { removeSpan(team, row, oL, oR); addSpan(team, row, nL, nR); }
+      else {
+        if (oL < nL) removeSpan(team, row, oL, nL - 1);
+        else if (nL < oL) addSpan(team, row, nL, oL - 1);
+        if (oR > nR) removeSpan(team, row, nR + 1, oR);
+        else if (nR > oR) addSpan(team, row, oR + 1, nR);
+      }
+    }
+  } else {
+    for (let y = yEnd; y >= yStart; y--) {
+      const oL = y >= oldMinY && y <= oldMaxY ? oldL[y - oldMinY] : 1;
+      const oR = y >= oldMinY && y <= oldMaxY ? oldR[y - oldMinY] : 0;
+      let nL = 1, nR = 0;
+      if (y >= newMinY && y <= newMaxY && newMinX <= newMaxX) {
+        const dy = y + 0.5 - newCy;
+        const dy2 = dy * dy;
+        if (dy2 <= newLosSq) {
+          computeRowSpan(newCx, newLosSq, dy2, newMinX, newMaxX);
+          nL = spanL;
+          nR = spanR;
+        }
+      }
+      if (y >= newMinY && y <= newMaxY) {
+        oldL[y - newMinY] = nL;
+        oldR[y - newMinY] = nR;
+      }
+      if (oL === nL && oR === nR) continue;
+      const row = y * width;
+      if (oL > oR) { if (nL <= nR) addSpan(team, row, nL, nR); }
+      else if (nL > nR) removeSpan(team, row, oL, oR);
+      else if (nR < oL || nL > oR) { removeSpan(team, row, oL, oR); addSpan(team, row, nL, nR); }
+      else {
+        if (oL < nL) removeSpan(team, row, oL, nL - 1);
+        else if (nL < oL) addSpan(team, row, nL, oL - 1);
+        if (oR > nR) removeSpan(team, row, nR + 1, oR);
+        else if (nR > oR) addSpan(team, row, oR + 1, nR);
+      }
+    }
+  }
+  rec.rowMinY = newMinY;
+  rec.rowMaxY = newMaxY;
+}
+
 function updateEntitySight(
   cache: VisStateCache,
   rec: SightRecord,
@@ -747,30 +1252,37 @@ function updateEntitySight(
 ): void {
   const { width, height, spyingTeams, activeTeams } = cache;
   if (rec.ownerTeam !== ownerTeam) {
+    rec.rowL = undefined;
+    rec.rowR = undefined;
     removeEntitySight(cache, rec.cx, rec.cy, rec.los, rec.ownerTeam);
     addEntitySight(cache, cx, cy, los, ownerTeam);
+  } else if (spyingTeams === 0) {
+    const ownTeam = cache.teamByKey[ownerTeam];
+    if (ownTeam !== undefined) {
+      applyDiscDiffCached(ownTeam, rec, cx, cy, los, width, height);
+    }
   } else {
+    rec.rowL = undefined;
+    rec.rowR = undefined;
     const ownTeam = cache.teamByKey[ownerTeam];
     if (ownTeam !== undefined) {
       applyDiscDiff(ownTeam, rec.cx, rec.cy, rec.los, cx, cy, los, width, height);
     }
-    if (spyingTeams !== 0) {
-      const oldSx = Math.floor(rec.cx), oldSy = Math.floor(rec.cy);
-      const newSx = Math.floor(cx), newSy = Math.floor(cy);
-      const tileChanged = oldSx !== newSx || oldSy !== newSy;
-      const oldIn = oldSx >= 0 && oldSx < width && oldSy >= 0 && oldSy < height;
-      const newIn = newSx >= 0 && newSx < width && newSy >= 0 && newSy < height;
-      const oldAt = oldSy * width + oldSx;
-      const newAt = newSy * width + newSx;
-      for (let i = 0, len = activeTeams.length; i < len; i++) {
-        const team = activeTeams[i];
-        if (team.teamKey === ownerTeam || !(spyingTeams & (1 << team.teamKey))) continue;
-        if (tileChanged) {
-          if (oldIn) removeTileRef(team, oldAt);
-          if (newIn) addTileRef(team, newAt);
-        }
-        applyDiscDiff(team, rec.cx, rec.cy, rec.los, cx, cy, los, width, height);
+    const oldSx = Math.floor(rec.cx), oldSy = Math.floor(rec.cy);
+    const newSx = Math.floor(cx), newSy = Math.floor(cy);
+    const tileChanged = oldSx !== newSx || oldSy !== newSy;
+    const oldIn = oldSx >= 0 && oldSx < width && oldSy >= 0 && oldSy < height;
+    const newIn = newSx >= 0 && newSx < width && newSy >= 0 && newSy < height;
+    const oldAt = oldSy * width + oldSx;
+    const newAt = newSy * width + newSx;
+    for (let i = 0, len = activeTeams.length; i < len; i++) {
+      const team = activeTeams[i];
+      if (team.teamKey === ownerTeam || !(spyingTeams & (1 << team.teamKey))) continue;
+      if (tileChanged) {
+        if (oldIn) removeTileRef(team, oldAt);
+        if (newIn) addTileRef(team, newAt);
       }
+      applyDiscDiff(team, rec.cx, rec.cy, rec.los, cx, cy, los, width, height);
     }
   }
   rec.cx = cx;
@@ -806,12 +1318,18 @@ function removeVisResTile(team: TeamVisCache, idx: number): boolean {
 function swapRemoveCleanGaia(team: TeamVisCache, pos: number): void {
   const list = team.cleanGaiaList;
   const removed = list[pos];
+  if (removed.memTile !== removed.resTile) team.cleanOffTileCount--;
   team.cleanPosByK[removed.k] = -1;
   const lastIdx = --team.cleanGaiaCount;
   if (pos < lastIdx) {
     const moved = list[lastIdx];
     list[pos] = moved;
     list[lastIdx] = removed;
+    team.cleanMem0[pos] = team.cleanMem0[lastIdx];
+    team.cleanMem1[pos] = team.cleanMem1[lastIdx];
+    team.cleanMem2[pos] = team.cleanMem2[lastIdx];
+    team.cleanMem3[pos] = team.cleanMem3[lastIdx];
+    team.cleanMem4[pos] = team.cleanMem4[lastIdx];
     team.cleanPosByK[moved.k] = pos;
   }
 }
@@ -824,6 +1342,12 @@ function resetCleanGaia(team: TeamVisCache): void {
     if (k < posByK.length) posByK[k] = -1;
   }
   team.cleanGaiaCount = 0;
+  team.cleanMem0.length = 0;
+  team.cleanMem1.length = 0;
+  team.cleanMem2.length = 0;
+  team.cleanMem3.length = 0;
+  team.cleanMem4.length = 0;
+  team.cleanOffTileCount = 0;
   team.cleanGaiaBuilt = false;
   team.dirtyResTiles.length = 0;
   team.uncleanResKs.length = 0;
@@ -1029,7 +1553,13 @@ function createVisStateCache(
         cleanGaiaRules: undefined,
         cleanPosByK: new Int32Array(0),
         cleanGaiaList: [],
+        cleanMem0: [],
+        cleanMem1: [],
+        cleanMem2: [],
+        cleanMem3: [],
+        cleanMem4: [],
         cleanGaiaCount: 0,
+        cleanOffTileCount: 0,
         dirtyResTiles: [],
         uncleanResKs: [],
         lastCleanVisMemCount: 0,
@@ -1236,6 +1766,7 @@ function diffActiveSightsAndCollectLingering(
       } else {
         const created: SightRecord = {
           entity, cx: px, cy: py, los, ownerTeam, seenGen: gen, listIndex: sightList.length,
+          rowMinY: 0, rowMaxY: -1, rowL: undefined, rowR: undefined,
         };
         activeSights.set(entity, created);
         if (inArr) sightById[eid] = created;
@@ -1292,7 +1823,18 @@ function diffActiveSightsAndCollectLingering(
   for (let i = sightList.length - 1; i >= 0; i--) {
     const rec = sightList[i];
     if (rec.seenGen === gen) continue;
-    removeEntitySight(cache, rec.cx, rec.cy, rec.los, rec.ownerTeam);
+    if (cache.spyingTeams === 0 && rec.rowL !== undefined) {
+      const ownTeam = cache.teamByKey[rec.ownerTeam];
+      if (ownTeam !== undefined) {
+        const rMin = rec.rowMinY, rMax = rec.rowMaxY, rL = rec.rowL, rR = rec.rowR!;
+        for (let y = rMin; y <= rMax; y++) {
+          const oL = rL[y - rMin], oR = rR[y - rMin];
+          if (oL <= oR) removeSpan(ownTeam, y * width, oL, oR);
+        }
+      }
+    } else {
+      removeEntitySight(cache, rec.cx, rec.cy, rec.los, rec.ownerTeam);
+    }
     activeSights.delete(rec.entity);
     const eid = rec.entity.id;
     if (eid >= 0 && eid < MEM_ARRAY_LIMIT && sightById[eid] === rec) sightById[eid] = undefined;
@@ -1518,6 +2060,12 @@ function appendCleanGaia(
     rec.mem3 = mems[3];
     rec.mem4 = mems[4];
   }
+  team.cleanMem0[pos] = mems[0]!;
+  team.cleanMem1[pos] = mems[1];
+  team.cleanMem2[pos] = mems[2];
+  team.cleanMem3[pos] = mems[3];
+  team.cleanMem4[pos] = mems[4];
+  if (memTile !== resTile) team.cleanOffTileCount++;
   team.cleanPosByK[k] = pos;
 }
 
@@ -1616,6 +2164,148 @@ function refreshSingleGaiaResource(
   }
 }
 
+function syncCleanGaiaRec(
+  team: TeamVisCache,
+  pos: number,
+  spatialEntry: CachedSpatialEntry,
+  seatCaches: readonly (SeatVisCache | undefined)[],
+  teamSeats: readonly PlayerId[],
+  seatCount: number,
+  tick: number,
+): boolean {
+  const rec = team.cleanGaiaList[pos];
+  const entity = rec.entity;
+  if (entity.dead) {
+    swapRemoveCleanGaia(team, pos);
+    return false;
+  }
+  const rawAmt = entity.amount;
+  const rawHp = entity.hp;
+  if (rawAmt !== rec.rawAmt || rawHp !== rec.rawHp) {
+    const newAmt = rawAmt !== undefined ? Math.floor(rawAmt) : undefined;
+    const newHp = Math.max(0, Math.ceil(rawHp));
+    if (newAmt !== rec.floorAmt || newHp !== rec.ceilHp) {
+      if (!rec.canonical || (newAmt === undefined) !== (rec.floorAmt === undefined)) {
+        const k = rec.k;
+        const rx = spatialEntry.resRx[k];
+        const ry = spatialEntry.resRy[k];
+        const id = rec.id;
+        const inFastArr = id >= 0 && id < MEM_ARRAY_LIMIT;
+        for (let s = 0; s < seatCount; s++) {
+          const player = teamSeats[s];
+          const sc = seatCaches[player]!;
+          const snap = buildRememberedSnapshot(tick, entity, rx, ry, newHp, newAmt, undefined, false);
+          cleanGaiaMemObj.add(snap);
+          sc.memoryRef![id] = snap;
+          if (inFastArr) {
+            sc.memById[id] = snap;
+            setSeatMemFlag(sc, id, 1);
+          }
+          if (s === 0) { rec.mem0 = snap; team.cleanMem0[pos] = snap; }
+          else if (s === 1) { rec.mem1 = snap; team.cleanMem1[pos] = snap; }
+          else if (s === 2) { rec.mem2 = snap; team.cleanMem2[pos] = snap; }
+          else if (s === 3) { rec.mem3 = snap; team.cleanMem3[pos] = snap; }
+          else { rec.mem4 = snap; team.cleanMem4[pos] = snap; }
+        }
+        rec.canonical = true;
+        rec.floorAmt = newAmt;
+        rec.ceilHp = newHp;
+        rec.rawAmt = rawAmt;
+        rec.rawHp = rawHp;
+        return true;
+      }
+      rec.floorAmt = newAmt;
+      rec.ceilHp = newHp;
+      rec.mem0.hp = newHp;
+      if (newAmt !== undefined) rec.mem0.amount = newAmt;
+      if (seatCount >= 2) {
+        rec.mem1!.hp = newHp;
+        if (newAmt !== undefined) rec.mem1!.amount = newAmt;
+        if (seatCount >= 3) {
+          rec.mem2!.hp = newHp;
+          if (newAmt !== undefined) rec.mem2!.amount = newAmt;
+          if (seatCount >= 4) {
+            rec.mem3!.hp = newHp;
+            if (newAmt !== undefined) rec.mem3!.amount = newAmt;
+            if (seatCount >= 5) {
+              rec.mem4!.hp = newHp;
+              if (newAmt !== undefined) rec.mem4!.amount = newAmt;
+            }
+          }
+        }
+      }
+    }
+    rec.rawAmt = rawAmt;
+    rec.rawHp = rawHp;
+  }
+  return true;
+}
+
+function validCleanGaiaSentinel(list: readonly CleanGaiaRec[], idx: number): boolean {
+  const rec = list[idx];
+  const e = rec.entity;
+  return !e.dead && e.amount === rec.rawAmt && e.hp === rec.rawHp;
+}
+
+function verifyCleanGaiaSentinels(team: TeamVisCache): boolean {
+  const n = team.cleanGaiaCount;
+  if (n <= SPATIAL_FULL_RES_SCAN_LIMIT) return false;
+  const list = team.cleanGaiaList;
+  return validCleanGaiaSentinel(list, 0)
+    && validCleanGaiaSentinel(list, 1)
+    && validCleanGaiaSentinel(list, 2)
+    && validCleanGaiaSentinel(list, n >> 3)
+    && validCleanGaiaSentinel(list, n >> 2)
+    && validCleanGaiaSentinel(list, n >> 1)
+    && validCleanGaiaSentinel(list, (n * 3) >> 2)
+    && validCleanGaiaSentinel(list, n - 2)
+    && validCleanGaiaSentinel(list, n - 1);
+}
+
+function stampCleanGaiaLastSeen(team: TeamVisCache, seatCount: number, tick: number): void {
+  const n = team.cleanGaiaCount;
+  const m0 = team.cleanMem0;
+  if (seatCount === 1) {
+    for (let i = 0; i < n; i++) m0[i].lastSeenAt = tick;
+  } else if (seatCount === 2) {
+    const m1 = team.cleanMem1;
+    for (let i = 0; i < n; i++) {
+      m0[i].lastSeenAt = tick;
+      m1[i]!.lastSeenAt = tick;
+    }
+  } else if (seatCount === 3) {
+    const m1 = team.cleanMem1;
+    const m2 = team.cleanMem2;
+    for (let i = 0; i < n; i++) {
+      m0[i].lastSeenAt = tick;
+      m1[i]!.lastSeenAt = tick;
+      m2[i]!.lastSeenAt = tick;
+    }
+  } else if (seatCount === 4) {
+    const m1 = team.cleanMem1;
+    const m2 = team.cleanMem2;
+    const m3 = team.cleanMem3;
+    for (let i = 0; i < n; i++) {
+      m0[i].lastSeenAt = tick;
+      m1[i]!.lastSeenAt = tick;
+      m2[i]!.lastSeenAt = tick;
+      m3[i]!.lastSeenAt = tick;
+    }
+  } else {
+    const m1 = team.cleanMem1;
+    const m2 = team.cleanMem2;
+    const m3 = team.cleanMem3;
+    const m4 = team.cleanMem4;
+    for (let i = 0; i < n; i++) {
+      m0[i].lastSeenAt = tick;
+      m1[i]!.lastSeenAt = tick;
+      m2[i]!.lastSeenAt = tick;
+      m3[i]!.lastSeenAt = tick;
+      m4[i]!.lastSeenAt = tick;
+    }
+  }
+}
+
 function refreshTeamMemory(
   cache: VisStateCache,
   team: TeamVisCache,
@@ -1624,6 +2314,8 @@ function refreshTeamMemory(
   resLingers: Uint8Array,
   tick: number,
   steadyClean: boolean,
+  inStep: boolean,
+  dirtyVisList: readonly Entity[] | undefined,
 ): void {
   const area = cache.area;
   const pTeam = team.teamKey;
@@ -1696,95 +2388,51 @@ function refreshTeamMemory(
     && team.cleanGaiaRules === gaiaRules;
 
   if (canUseClean) {
-    let cleanVisMemCount = 0;
-    const list = team.cleanGaiaList;
-    for (let i = 0; i < team.cleanGaiaCount; i++) {
-      const rec = list[i];
-      const entity = rec.entity;
-      if (entity.dead) {
-        swapRemoveCleanGaia(team, i);
-        i--;
-        continue;
-      }
-      const rawAmt = entity.amount;
-      const rawHp = entity.hp;
-      if (rawAmt !== rec.rawAmt || rawHp !== rec.rawHp) {
-        const newAmt = rawAmt !== undefined ? Math.floor(rawAmt) : undefined;
-        const newHp = Math.max(0, Math.ceil(rawHp));
-        if (newAmt !== rec.floorAmt || newHp !== rec.ceilHp) {
-          if (!rec.canonical || (newAmt === undefined) !== (rec.floorAmt === undefined)) {
-            const k = rec.k;
-            const rx = spatialEntry.resRx[k];
-            const ry = spatialEntry.resRy[k];
-            const id = rec.id;
-            const inFastArr = id >= 0 && id < MEM_ARRAY_LIMIT;
-            for (let s = 0; s < seatCount; s++) {
-              const player = teamSeats[s];
-              const sc = seatCaches[player]!;
-              const snap = buildRememberedSnapshot(tick, entity, rx, ry, newHp, newAmt, undefined, false);
-              cleanGaiaMemObj.add(snap);
-              sc.memoryRef![id] = snap;
-              if (inFastArr) {
-                sc.memById[id] = snap;
-                setSeatMemFlag(sc, id, 1);
-              }
-              if (s === 0) rec.mem0 = snap;
-              else if (s === 1) rec.mem1 = snap;
-              else if (s === 2) rec.mem2 = snap;
-              else if (s === 3) rec.mem3 = snap;
-              else rec.mem4 = snap;
-            }
-            rec.canonical = true;
-            rec.floorAmt = newAmt;
-            rec.ceilHp = newHp;
-            rec.rawAmt = rawAmt;
-            rec.rawHp = rawHp;
-            if (rec.memTile === rec.resTile || (rec.memTile >= 0 && rec.memTile < area && ref[rec.memTile] > 0)) {
-              cleanVisMemCount++;
-            }
-            continue;
-          }
-          rec.floorAmt = newAmt;
-          rec.ceilHp = newHp;
-          rec.mem0.hp = newHp;
-          if (newAmt !== undefined) rec.mem0.amount = newAmt;
-          if (seatCount >= 2) {
-            rec.mem1!.hp = newHp;
-            if (newAmt !== undefined) rec.mem1!.amount = newAmt;
-            if (seatCount >= 3) {
-              rec.mem2!.hp = newHp;
-              if (newAmt !== undefined) rec.mem2!.amount = newAmt;
-              if (seatCount >= 4) {
-                rec.mem3!.hp = newHp;
-                if (newAmt !== undefined) rec.mem3!.amount = newAmt;
-                if (seatCount >= 5) {
-                  rec.mem4!.hp = newHp;
-                  if (newAmt !== undefined) rec.mem4!.amount = newAmt;
-                }
-              }
-            }
-          }
-        }
-        rec.rawAmt = rawAmt;
-        rec.rawHp = rawHp;
-      }
-      rec.mem0.lastSeenAt = tick;
-      if (seatCount >= 2) {
-        rec.mem1!.lastSeenAt = tick;
-        if (seatCount >= 3) {
-          rec.mem2!.lastSeenAt = tick;
-          if (seatCount >= 4) {
-            rec.mem3!.lastSeenAt = tick;
-            if (seatCount >= 5) rec.mem4!.lastSeenAt = tick;
-          }
+    const allSameTile = team.cleanOffTileCount === 0;
+    let usedDirtyFastPath = false;
+    if (inStep && tick > 1 && allSameTile && team.cleanGaiaCount > SPATIAL_FULL_RES_SCAN_LIMIT) {
+      if (dirtyVisList !== undefined && dirtyVisList.length > 0) {
+        const resKById = spatialEntry.resKById;
+        const resKOv = spatialEntry.resKOverflow;
+        const resRefs = spatialEntry.index.resRefs;
+        const posByK = team.cleanPosByK;
+        const posLen = posByK.length;
+        for (let d = 0, dLen = dirtyVisList.length; d < dLen; d++) {
+          const e = dirtyVisList[d];
+          const eid = e.id;
+          const k = eid >= 0 && eid < resKById.length ? resKById[eid] : (resKOv?.get(eid) ?? -1);
+          if (k < 0 || k >= posLen || resRefs[k] !== e) continue;
+          const pos = posByK[k];
+          if (pos === -1) continue;
+          syncCleanGaiaRec(team, pos, spatialEntry, seatCaches, teamSeats, seatCount, tick);
         }
       }
-      if (rec.memTile === rec.resTile || (rec.memTile >= 0 && rec.memTile < area && ref[rec.memTile] > 0)) {
-        cleanVisMemCount++;
+      if (verifyCleanGaiaSentinels(team)) {
+        stampCleanGaiaLastSeen(team, seatCount, tick);
+        team.lastCleanVisMemCount = team.cleanGaiaCount;
+        team.lastCleanStamped = false;
+        usedDirtyFastPath = true;
       }
     }
-    team.lastCleanVisMemCount = cleanVisMemCount;
-    team.lastCleanStamped = false;
+    if (!usedDirtyFastPath) {
+      let cleanVisMemCount = 0;
+      const list = team.cleanGaiaList;
+      for (let i = 0; i < team.cleanGaiaCount; i++) {
+        if (!syncCleanGaiaRec(team, i, spatialEntry, seatCaches, teamSeats, seatCount, tick)) {
+          i--;
+          continue;
+        }
+        if (!allSameTile) {
+          const rec = list[i];
+          if (rec.memTile === rec.resTile || (rec.memTile >= 0 && rec.memTile < area && ref[rec.memTile] > 0)) {
+            cleanVisMemCount++;
+          }
+        }
+      }
+      stampCleanGaiaLastSeen(team, seatCount, tick);
+      team.lastCleanVisMemCount = allSameTile ? team.cleanGaiaCount : cleanVisMemCount;
+      team.lastCleanStamped = false;
+    }
 
     const dirty = team.dirtyResTiles;
     if (dirty.length > 0) {
@@ -1840,13 +2488,14 @@ function forgetSeatMemory(
   state: GameState,
   sc: SeatVisCache,
   entities: readonly Entity[],
-  livingById: Map<number, Entity> | undefined,
+  spatialEntry: CachedSpatialEntry,
   tick: number,
-): Map<number, Entity> | undefined {
+): void {
   const player = sc.seat;
   const memory = sc.memoryRef!;
   const memById = sc.memById;
   const visMemBuckets = sc.visMemBuckets;
+  let ensured = false;
   for (let ti = visMemBuckets.length - 1; ti >= 0; ti--) {
     const bucket = visMemBuckets[ti];
     for (let bi = bucket.length - 1; bi >= 0; bi--) {
@@ -1857,14 +2506,13 @@ function forgetSeatMemory(
         removeMemoryFromIndex(sc, id);
         continue;
       }
-      if (livingById === undefined) {
-        livingById = new Map();
-        for (let i = 0, len = entities.length; i < len; i++) {
-          const entity = entities[i];
-          if (!entity.dead) livingById.set(entity.id, entity);
-        }
+      if (!ensured) {
+        ensureSpatialEntityById(spatialEntry, entities);
+        ensured = true;
       }
-      const entity = livingById.get(id);
+      const arr = spatialEntry.byIdArr!;
+      const raw = id >= 0 && id < arr.length ? arr[id] : spatialEntry.byIdOverflow?.get(id);
+      const entity = raw !== undefined && !raw.dead ? raw : undefined;
       if (!entity) {
         delete memory[id];
         removeMemoryFromIndex(sc, id);
@@ -1877,7 +2525,6 @@ function forgetSeatMemory(
       }
     }
   }
-  return livingById;
 }
 
 export function updateVisibility(state: GameState): void {
@@ -1886,7 +2533,6 @@ export function updateVisibility(state: GameState): void {
 }
 
 function updateVisibilityBody(state: GameState, inStep: boolean): void {
-  let livingById: Map<number, Entity> | undefined;
   const players = occupiedSeatsReadonly(state);
   const entities = state.entities;
   const width = state.width;
@@ -1965,13 +2611,15 @@ function updateVisibilityBody(state: GameState, inStep: boolean): void {
   const tick = state.tick;
   const nextId = state.nextId;
   const resLingers = getResLingers(spatialEntry, gaiaRules);
+  const dirtyVisList = state === lastDirtyVisState ? lastDirtyVisList : dirtyVisResourcesByState.get(state);
   beginAllSeatRefreshes(players);
   for (let t = 0; t < activeTeams.length; t++) {
     const team = activeTeams[t];
     const leadSc = seatCaches[team.seats[0]]!;
     const steadyClean = inStep || tick === leadSc.lastTick + 1;
-    refreshTeamMemory(cache, team, spatialEntry, gaiaRules, resLingers, tick, steadyClean);
+    refreshTeamMemory(cache, team, spatialEntry, gaiaRules, resLingers, tick, steadyClean, inStep, dirtyVisList);
   }
+  if (dirtyVisList !== undefined && dirtyVisList.length > 0) dirtyVisList.length = 0;
   for (let p = 0; p < players.length; p++) {
     const player = players[p];
     const sc = seatCaches[player]!;
@@ -1985,7 +2633,7 @@ function updateVisibilityBody(state: GameState, inStep: boolean): void {
         markSeatRefreshed(player, list[i].id);
       }
     }
-    livingById = forgetSeatMemory(state, sc, entities, livingById, tick);
+    forgetSeatMemory(state, sc, entities, spatialEntry, tick);
   }
 }
 

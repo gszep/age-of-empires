@@ -13,7 +13,10 @@
 import { expect, it } from 'vitest';
 import { applyCommand, createGame, setLocomotionObserver, stepGame, unitRulesForEntity } from './game';
 import { canonicalSnapshot, checksumState } from './checksum';
-import { buildNavGrid, distance, invalidateSolidPiles, separateUnits, solidPilesFor } from './nav';
+import {
+  buildNavGrid, distance, indexForPiles, invalidatePileIndex, invalidateSolidPiles,
+  separateUnits, solidPilesFor, someSolidPileInBox, violatesSolidPile, type SolidPile,
+} from './nav';
 import { TICK_SECONDS } from './data';
 import { TERRAIN_WATER } from './mapgen';
 import { isEntityVisible, updateVisibility } from './visibility';
@@ -1412,4 +1415,172 @@ it('v21 bounded early-exit localApproachCosts keeps Ring-1 stepping-stone paths 
     }
   }
   expect(occludedRing0Picks).toBeGreaterThan(0);
+});
+
+it('solidWorkSlot never crashes or uses stale PileIndex when dense woodlines (>32 nearby piles) shrink mid-tick (#460)', () => {
+  const state = createGame(SEED);
+  state.entities = state.entities.filter(e => e.kind === 'town-center');
+  state.terrain.fill(0);
+  state.elevation.fill(0);
+  const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+  tc.position = { x: 20, y: 20 };
+  const vRules = state.rules.units.villager;
+
+  // Build a dense Black-Forest-style woodline with >32 trees inside solidWorkSlot's
+  // scope (reach + 2.5 = 3.2 tiles) around the target tree at (40.5, 40.5),
+  // leaving the west side open so the target tree has standable slots.
+  const targetTree: Entity = {
+    id: state.nextId++, kind: 'resource', owner: 0, hp: 1, maxHp: 1, radius: 0.5,
+    amount: 100, node: 'tree', resourceKind: 'wood', position: { x: 40.5, y: 40.5 },
+    order: { kind: 'idle' }, activity: 'idle',
+  };
+  const denseTrees: Entity[] = [targetTree];
+  // Pack >38 surrounding trees within 3.2 tiles on the east/north/south half-disc
+  // (0.55t spacing guarantees >35 visible piles inside planningPilesScratch even after depletions).
+  for (let dy = -5; dy <= 5; dy++) {
+    for (let dx = 0; dx <= 6; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const x = 40.5 + dx * 0.55;
+      const y = 40.5 + dy * 0.55;
+      if (Math.hypot(x - 40.5, y - 40.5) <= 3.15) {
+        denseTrees.push({
+          id: state.nextId++, kind: 'resource', owner: 0, hp: 1, maxHp: 1, radius: 0.5,
+          amount: 100, node: 'tree', resourceKind: 'wood', position: { x, y },
+          order: { kind: 'idle' }, activity: 'idle',
+        });
+      }
+    }
+  }
+  expect(denseTrees.length).toBeGreaterThan(35);
+
+  // Worker 1 is already harvesting a nearly-depleted tree at the rim and will fell it mid-tick;
+  // Worker 2 approaches targetTree in the same tick right after the tree depletes.
+  const dyingTree = denseTrees[denseTrees.length - 1]!;
+  dyingTree.amount = 1;
+  const chopper: Entity = {
+    id: state.nextId++, kind: 'villager', owner: 1, hp: vRules.hp, maxHp: vRules.hp,
+    radius: vRules.radius, position: { x: dyingTree.position.x + 0.71, y: dyingTree.position.y },
+    order: { kind: 'gather', targetId: dyingTree.id }, activity: 'gathering', gatherProgress: 0.99,
+  };
+  const approacher: Entity = {
+    id: state.nextId++, kind: 'villager', owner: 1, hp: vRules.hp, maxHp: vRules.hp,
+    radius: vRules.radius, position: { x: 38.0, y: 40.5 },
+    order: { kind: 'gather', targetId: targetTree.id }, activity: 'moving',
+  };
+  state.entities.push(...denseTrees, chopper, approacher);
+  updateVisibility(state);
+
+  // 1. Direct solidWorkSlot call populates planningPilesScratch with >32 piles and indexes it.
+  const grid1 = buildNavGrid(state, undefined, 1);
+  const slotBefore = solidWorkSlot(state, grid1, approacher, targetTree, solidContext(state));
+  expect(slotBefore.standing).toBe(true);
+  expect(slotBefore.point).toBeDefined();
+
+  // 2. Deplete one tree mid-tick (shrinking planningPilesScratch while staying >32):
+  //    previously crashed with TypeError: Cannot read properties of undefined (reading 'x')
+  //    at resource-edge.ts:463 / nav.ts:210.
+  dyingTree.amount = 0;
+  invalidateSolidPiles(state);
+  delete approacher.pathGoal;
+  const grid2 = buildNavGrid(state, undefined, 1);
+  const slotAfterDepletion = solidWorkSlot(state, grid2, approacher, targetTree, solidContext(state));
+  expect(slotAfterDepletion.standing).toBe(true);
+  expect(slotAfterDepletion.point).toBeDefined();
+
+  // 3. Full stepGame mid-tick depletion: another dense tree depletes while approacher runs updateGatherer.
+  const dyingTree2 = denseTrees[denseTrees.length - 2]!;
+  dyingTree2.amount = 1;
+  chopper.position = { x: dyingTree2.position.x + 0.71, y: dyingTree2.position.y };
+  chopper.order = { kind: 'gather', targetId: dyingTree2.id };
+  chopper.activity = 'gathering';
+  chopper.gatherProgress = 0.99;
+  delete approacher.pathGoal;
+  approacher.position = { x: 38.0, y: 40.5 };
+  approacher.order = { kind: 'gather', targetId: targetTree.id };
+  approacher.activity = 'moving';
+  expect(() => {
+    for (let t = 0; t < 15; t++) stepGame(state);
+  }).not.toThrow();
+  expect(dyingTree2.amount).toBe(0);
+
+  // 4. Relocating to a second >32-tree cluster at a different coordinate must not reuse stale coordinates.
+  const farTarget: Entity = {
+    id: state.nextId++, kind: 'resource', owner: 0, hp: 1, maxHp: 1, radius: 0.5,
+    amount: 100, node: 'tree', resourceKind: 'wood', position: { x: 75.5, y: 75.5 },
+    order: { kind: 'idle' }, activity: 'idle',
+  };
+  const farCluster: Entity[] = [farTarget];
+  for (let dy = -5; dy <= 5; dy++) {
+    for (let dx = 0; dx <= 6; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const x = 75.5 + dx * 0.55;
+      const y = 75.5 + dy * 0.55;
+      if (Math.hypot(x - 75.5, y - 75.5) <= 3.15) {
+        farCluster.push({
+          id: state.nextId++, kind: 'resource', owner: 0, hp: 1, maxHp: 1, radius: 0.5,
+          amount: 100, node: 'tree', resourceKind: 'wood', position: { x, y },
+          order: { kind: 'idle' }, activity: 'idle',
+        });
+      }
+    }
+  }
+  const farWorker: Entity = {
+    id: state.nextId++, kind: 'villager', owner: 1, hp: vRules.hp, maxHp: vRules.hp,
+    radius: vRules.radius, position: { x: 73.0, y: 75.5 },
+    order: { kind: 'gather', targetId: farTarget.id }, activity: 'moving',
+  };
+  state.entities.push(...farCluster, farWorker);
+  updateVisibility(state);
+  const farGrid = buildNavGrid(state, undefined, 1);
+  const farSlot = solidWorkSlot(state, farGrid, farWorker, farTarget, solidContext(state));
+  expect(farSlot.standing).toBe(true);
+  expect(farSlot.point).toBeDefined();
+  // Chosen slot must stand clear of every pile in the far cluster (proving fresh spatial index).
+  expect(violatesSolidPile(solidPilesFor(state), farSlot.point!.x, farSlot.point!.y, farWorker.radius)).toBe(false);
+});
+
+it('indexForPiles and someSolidPileInBox safely rebuild on in-place array shrink, growth, and content swap (#460)', () => {
+  const makePiles = (count: number, offsetX: number, baseId: number): SolidPile[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: baseId + i,
+      x: offsetX + (i % 7) * 0.8,
+      y: 20 + Math.floor(i / 7) * 0.8,
+      radius: 0.5,
+    }));
+
+  // Grow from <=32 (no spatial grid head) to >32 (spatial grid required).
+  const mutable: SolidPile[] = makePiles(10, 10, 1000);
+  expect(indexForPiles(mutable).head).toBeUndefined();
+  mutable.push(...makePiles(30, 15, 2000));
+  expect(mutable.length).toBe(40);
+  let visited = 0;
+  someSolidPileInBox(mutable, 9, 19, 25, 26, 0, pile => {
+    expect(pile).toBeDefined();
+    expect(typeof pile.x).toBe('number');
+    visited++;
+    return false;
+  });
+  expect(visited).toBe(40);
+
+  // Shrink in place from 40 to 34 (still >32): must never dereference indices 34..39.
+  mutable.length = 34;
+  visited = 0;
+  someSolidPileInBox(mutable, 9, 19, 25, 26, 0, pile => {
+    expect(pile).toBeDefined();
+    expect(typeof pile.x).toBe('number');
+    visited++;
+    return false;
+  });
+  expect(visited).toBe(34);
+
+  // Swap contents in place at identical length (34) to a completely new region.
+  const relocated = makePiles(34, 80, 5000);
+  mutable.length = 0;
+  mutable.push(...relocated);
+  expect(violatesSolidPile(mutable, 80.1, 20.1, 0.2)).toBe(true);
+  expect(violatesSolidPile(mutable, 10.1, 20.1, 0.2)).toBe(false);
+
+  // Explicit invalidatePileIndex drops both WeakMap and MRU entries cleanly.
+  invalidatePileIndex(mutable);
+  expect(indexForPiles(mutable).byId.has(5000)).toBe(true);
 });

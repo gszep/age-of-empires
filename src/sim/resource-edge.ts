@@ -17,8 +17,9 @@
 import { NODE_OF_RESOURCE, TICK_SECONDS, isBuilding, isUnit, restrictionOf, type NodeKind } from './data';
 import { rulesForPlayer } from './civilizations';
 import {
-  distance, findPath, findPathWithinRange, halfExtent, indexForPiles, isSolidCellBlocked as isBlocked,
-  navObstacleEpoch, solidPileById, solidPilesFor, someSolidPileInBox, terrainLayer, tileOf, violatesSolidPile,
+  distance, findPath, findPathWithinRange, halfExtent, indexForPiles, invalidatePileIndex,
+  isSolidCellBlocked as isBlocked, navObstacleEpoch, solidPileById, solidPilesFor, someSolidPileInBox,
+  terrainLayer, tileOf, violatesSolidPile,
   type NavGrid, type SolidPile,
 } from './nav';
 import { getSpatialEntities, isEntityVisible, isTileVisible } from './visibility';
@@ -46,10 +47,18 @@ export function solidNodeOf(
  * unit references are read live — poses and eligibility are current, so no
  * stale snapshot can admit an overlap. A coarse 4x4 flat spatial grid buckets
  * units lazily on first query (queried with >= 1.0 tile movement margin). */
+interface UnitGridPoolEntry {
+  head: Int32Array;
+  next: Int32Array;
+  touched: Int32Array;
+  touchedCount: number;
+}
+
 export interface SolidContext {
   piles: SolidPile[];
   units: Entity[];
   villagers?: Entity[];
+  villagersByOwner?: (Entity[] | undefined)[];
   version?: 1 | 2 | 3;
   entitiesLen?: number;
   width?: number;
@@ -60,6 +69,7 @@ export interface SolidContext {
   unitCellHead?: Int32Array;
   unitCellNext?: Int32Array;
   maxUnitRadius?: number;
+  unitGridPoolEntry?: UnitGridPoolEntry;
 }
 
 const UNIT_CELL_SHIFT = 2; // 4x4 tile cells
@@ -68,9 +78,9 @@ const EMPTY_CONTEXT: SolidContext = {
   unitGridBuilt: false, unitGridCols: 0, unitGridRows: 0, maxUnitRadius: 0,
 };
 const contextCache = new WeakMap<GameState, { tick: number; context: SolidContext }>();
-const unitGridPool = new WeakMap<GameState, { head: Int32Array; next: Int32Array; touched: Int32Array; touchedCount: number }>();
+const unitGridPool = new WeakMap<GameState, UnitGridPoolEntry>();
 
-function ensureUnitSpatialIndex(state: GameState, ctx: SolidContext): boolean {
+function ensureUnitSpatialIndex(state: GameState | undefined, ctx: SolidContext): boolean {
   if (ctx.unitGridBuilt) return ctx.unitCellHead !== undefined;
   ctx.unitGridBuilt = true;
   const units = ctx.units;
@@ -81,7 +91,7 @@ function ensureUnitSpatialIndex(state: GameState, ctx: SolidContext): boolean {
   const cols = (width >> UNIT_CELL_SHIFT) + 2;
   const rows = (height >> UNIT_CELL_SHIFT) + 2;
   const totalCells = cols * rows;
-  let pool = unitGridPool.get(state);
+  let pool = ctx.unitGridPoolEntry ?? (state !== undefined ? unitGridPool.get(state) : undefined);
   if (!pool) {
     pool = {
       head: new Int32Array(totalCells).fill(-1),
@@ -89,7 +99,8 @@ function ensureUnitSpatialIndex(state: GameState, ctx: SolidContext): boolean {
       touched: new Int32Array(Math.max(256, len)),
       touchedCount: 0,
     };
-    unitGridPool.set(state, pool);
+    if (state !== undefined) unitGridPool.set(state, pool);
+    ctx.unitGridPoolEntry = pool;
   } else {
     if (pool.head.length < totalCells) {
       pool.head = new Int32Array(totalCells).fill(-1);
@@ -153,20 +164,42 @@ export function solidContext(state: GameState, candidates?: readonly Entity[]): 
     }
     units = [];
     villagers = [];
+    const villagersByOwner: (Entity[] | undefined)[] = [undefined, undefined, undefined, undefined, undefined, undefined];
     const src = candidates ?? getSpatialEntities(state).nonResRefs;
     for (let i = 0, len = src.length; i < len; i++) {
       const entity = src[i]!;
       if (!entity.dead && entity.kind !== 'resource' && isUnit(entity.kind)) {
         units.push(entity);
-        if (entity.kind === 'villager') villagers.push(entity);
+        if (entity.kind === 'villager') {
+          villagers.push(entity);
+          const o = entity.owner;
+          if (o >= 1 && o <= 5) {
+            let bucket = villagersByOwner[o];
+            if (bucket === undefined) { bucket = []; villagersByOwner[o] = bucket; }
+            bucket.push(entity);
+          }
+        }
       }
+    }
+    let pool = unitGridPool.get(state);
+    if (!pool && state.width > 0 && state.height > 0) {
+      const cols = (state.width >> UNIT_CELL_SHIFT) + 2;
+      const rows = (state.height >> UNIT_CELL_SHIFT) + 2;
+      pool = {
+        head: new Int32Array(cols * rows).fill(-1),
+        next: new Int32Array(Math.max(256, units.length)),
+        touched: new Int32Array(Math.max(256, units.length)),
+        touchedCount: 0,
+      };
+      unitGridPool.set(state, pool);
     }
     cached = {
       tick: state.tick,
       context: {
-        piles, units, villagers, version: state.solidResourceVersion,
+        piles, units, villagers, villagersByOwner, version: state.solidResourceVersion,
         entitiesLen, width: state.width, height: state.height,
         unitGridBuilt: false, unitGridCols: 0, unitGridRows: 0, maxUnitRadius: 0,
+        unitGridPoolEntry: pool,
       },
     };
     contextCache.set(state, cached);
@@ -841,6 +874,7 @@ export function solidWorkSlot(
       }
       if (goalOk && checkExit) {
         if (!(gcx >= 0 && gcy >= 0 && gcx < width && gcy < height && blocked[gcy * width + gcx] === 0)) {
+          invalidatePileIndex(planningPilesScratch);
           planningPilesScratch.length = 0;
           planningPilesScratch.push({ id: node.id, x: nx, y: ny, radius: node.radius });
           someSolidPileInBox(allPiles, nx - scope, ny - scope, nx + scope, ny + scope, 0, pile => {
@@ -884,7 +918,7 @@ export function solidWorkSlot(
             }
           }
           if (goalOk) {
-            const vils = ctx.villagers ?? ctx.units;
+            const vils = (owner >= 1 && owner <= 5 ? ctx.villagersByOwner?.[owner] : undefined) ?? ctx.villagers ?? ctx.units;
             for (let i = 0, len = vils.length; i < len; i++) {
               const unit = vils[i]!;
               if (unit.dead || unit.id === entity.id || unit.owner !== owner) continue;
@@ -979,6 +1013,7 @@ export function solidWorkSlot(
     return false;
   });
 
+  invalidatePileIndex(planningPilesScratch);
   planningPilesScratch.length = 0;
   planningPilesScratch.push({ id: node.id, x: nx, y: ny, radius: node.radius });
   if (overflowEntries !== undefined) {
@@ -1023,7 +1058,7 @@ export function solidWorkSlot(
         }
       }
     }
-    const vils = ctx.villagers ?? ctx.units;
+    const vils = (owner >= 1 && owner <= 5 ? ctx.villagersByOwner?.[owner] : undefined) ?? ctx.villagers ?? ctx.units;
     for (let i = 0, len = vils.length; i < len; i++) {
       const unit = vils[i]!;
       if (unit.dead || unit.id === entity.id || unit.owner !== owner) continue;
@@ -1186,7 +1221,9 @@ export function solidWorkSlot(
   // that detour; giving the longest outstanding journey first choice keeps
   // early returners from monopolising the short approaches on every trip.
   let queue: { unit: Entity; originX: number; originY: number; remaining: number }[] | undefined;
-  const contenderSrc = entity.kind === 'villager' ? (ctx.villagers ?? units) : units;
+  const contenderSrc = entity.kind === 'villager'
+    ? ((owner >= 1 && owner <= 5 ? ctx.villagersByOwner?.[owner] : undefined) ?? ctx.villagers ?? units)
+    : units;
   for (let i = 0, len = contenderSrc.length; i < len; i++) {
     const unit = contenderSrc[i]!;
     if (unit.dead || unit.id === entity.id || unit.kind !== entity.kind || unit.owner !== owner
@@ -1331,8 +1368,8 @@ export function clearSolidPath(entity: Entity): void {
   // JSON omits undefined keys. Delete the completed route so restoring a
   // working miner cannot change where its next route is inserted in a legacy
   // raw-JSON checksum. Older movement keeps its original serialization.
-  delete entity.path;
-  delete entity.pathGoal;
+  if ('path' in entity) delete entity.path;
+  if ('pathGoal' in entity) delete entity.pathGoal;
   entity.stuckTicks = 0;
 }
 
@@ -1403,8 +1440,14 @@ export function solidDropApproach(state: GameState, entity: Entity, drop: Entity
     // Check only non-resource entities (~200) plus resources bucketed into this
     // drop site's tile bounding box, rather than scanning thousands of trees (#423).
     const spatial = getSpatialEntities(state);
+    const dropX = drop.position.x, dropY = drop.position.y;
+    const quickSpanX = half.x + 6, quickSpanY = half.y + 6;
     const eraseObstacle = (other: Entity) => {
       if (other.dead || other.id === drop.id) return;
+      const dx = other.position.x - dropX;
+      if (dx > quickSpanX || dx < -quickSpanX) return;
+      const dy = other.position.y - dropY;
+      if (dy > quickSpanY || dy < -quickSpanY) return;
       if (!isBuilding(other.kind) && other.kind !== 'resource') return;
       const building = other.convertedBuildingRules
         ?? rulesForPlayer(state, other.owner).buildings[other.kind as keyof typeof state.rules.buildings];
@@ -1658,12 +1701,46 @@ export function solidSegmentClear(
 }
 
 function blockingStationaryGatherer(
-  units: readonly Entity[], entity: Entity, px: number, py: number,
+  units: readonly Entity[], entity: Entity, px: number, py: number, ctx?: SolidContext,
 ): Entity | undefined {
   let best: Entity | undefined;
   let bestDistSq = Infinity;
   let bestId = Infinity;
   const er = entity.radius, owner = entity.owner, eid = entity.id;
+  if (ctx !== undefined && ensureUnitSpatialIndex(undefined, ctx)) {
+    const allUnits = ctx.units;
+    const head = ctx.unitCellHead!, next = ctx.unitCellNext!;
+    const cols = ctx.unitGridCols!, rows = ctx.unitGridRows!;
+    const reachBox = er + (ctx.maxUnitRadius ?? 0) + 1.0;
+    const c0 = Math.max(0, Math.floor(px - reachBox) >> UNIT_CELL_SHIFT);
+    const c1 = Math.min(cols - 1, Math.floor(px + reachBox) >> UNIT_CELL_SHIFT);
+    const r0 = Math.max(0, Math.floor(py - reachBox) >> UNIT_CELL_SHIFT);
+    const r1 = Math.min(rows - 1, Math.floor(py + reachBox) >> UNIT_CELL_SHIFT);
+    const restrictVillager = ctx.villagers !== undefined && units === ctx.villagers;
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        for (let idx = head[rowBase + c]!; idx !== -1; idx = next[idx]!) {
+          const u = allUnits[idx]!;
+          if (u.dead || u.id === eid || u.owner !== owner || u.activity !== 'gathering') continue;
+          if (restrictVillager && u.kind !== 'villager') continue;
+          const need = er + u.radius - 1e-9;
+          const dx = px - u.position.x;
+          if (dx >= need || dx <= -need) continue;
+          const dy = py - u.position.y;
+          if (dy >= need || dy <= -need) continue;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < need * need && (distSq < bestDistSq - 1e-12
+            || (Math.abs(distSq - bestDistSq) <= 1e-12 && u.id < bestId))) {
+            best = u;
+            bestDistSq = distSq;
+            bestId = u.id;
+          }
+        }
+      }
+    }
+    return best;
+  }
   for (let i = 0, len = units.length; i < len; i++) {
     const u = units[i]!;
     if (u.dead || u.id === eid || u.owner !== owner || u.activity !== 'gathering') continue;
@@ -1692,7 +1769,7 @@ function blockingStationaryGatherer(
  */
 function stepToward(
   grid: NavGrid, entity: Entity, target: Point, step: number, piles: SolidPile[], drop?: SolidDropApproach,
-  sealCorners = true, avoidUnits?: readonly Entity[],
+  sealCorners = true, avoidUnits?: readonly Entity[], ctx?: SolidContext, straightKnownClear = false,
 ): StepResult {
   const from = entity.position;
   const dx = target.x - from.x, dy = target.y - from.y;
@@ -1708,13 +1785,13 @@ function stepToward(
     return true;
   };
   const straightX = from.x + dx / d * length, straightY = from.y + dy / d * length;
-  if (solidSegmentClearXY(grid, from.x, from.y, straightX, straightY, entity.radius, piles, drop, sealCorners)) {
+  if (straightKnownClear || solidSegmentClearXY(grid, from.x, from.y, straightX, straightY, entity.radius, piles, drop, sealCorners)) {
     // #427/#439 (v21): when walking past a stationary same-owner co-gatherer
     // on a tight Ring 0 rim, skirt tangentially around their disc instead of
     // clipping through their shoulder, requiring strict forward progress toward
     // `target` so units never orbit or deadlock crowded woodlines/corridors.
     if (avoidUnits) {
-      const blocker = blockingStationaryGatherer(avoidUnits, entity, straightX, straightY);
+      const blocker = blockingStationaryGatherer(avoidUnits, entity, straightX, straightY, ctx);
       if (blocker) {
         const bx = blocker.position.x, by = blocker.position.y;
         const nx = from.x - bx, ny = from.y - by;
@@ -1740,12 +1817,12 @@ function stepToward(
           const x0 = posFirst ? xPos : xNeg, y0 = posFirst ? yPos : yNeg;
           const x1 = posFirst ? xNeg : xPos, y1 = posFirst ? yNeg : yPos;
           if ((x0 - from.x) * dx + (y0 - from.y) * dy > minForward
-            && !blockingStationaryGatherer(avoidUnits, entity, x0, y0)
+            && !blockingStationaryGatherer(avoidUnits, entity, x0, y0, ctx)
             && accept(x0, y0)) {
             return 'moved';
           }
           if ((x1 - from.x) * dx + (y1 - from.y) * dy > minForward
-            && !blockingStationaryGatherer(avoidUnits, entity, x1, y1)
+            && !blockingStationaryGatherer(avoidUnits, entity, x1, y1, ctx)
             && accept(x1, y1)) {
             return 'moved';
           }
@@ -1794,12 +1871,12 @@ function stepToward(
     const x1 = posFirst ? xNeg : xPos, y1 = posFirst ? yNeg : yPos;
     if (avoidUnits) {
       if ((x0 - from.x) * dx + (y0 - from.y) * dy > 0
-        && !blockingStationaryGatherer(avoidUnits, entity, x0, y0)
+        && !blockingStationaryGatherer(avoidUnits, entity, x0, y0, ctx)
         && accept(x0, y0)) {
         return 'moved';
       }
       if ((x1 - from.x) * dx + (y1 - from.y) * dy > 0
-        && !blockingStationaryGatherer(avoidUnits, entity, x1, y1)
+        && !blockingStationaryGatherer(avoidUnits, entity, x1, y1, ctx)
         && accept(x1, y1)) {
         return 'moved';
       }
@@ -1899,10 +1976,10 @@ export function moveSolidGatherer(
   // before the final-approach radius. Check the entire route, not just this
   // tick's endpoint; the direct-range fallback below can still skirt a rim.
   if (solidSegmentClear(grid, entity.position, destination, entity.radius, piles, drop, v2)) {
-    delete entity.path;
-    delete entity.pathGoal;
+    if ('path' in entity) delete entity.path;
+    if ('pathGoal' in entity) delete entity.pathGoal;
     entity.pathGoal = { ...destination };
-    const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits);
+    const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits, ctx, true);
     entity.stuckTicks = result === 'held' ? (entity.stuckTicks ?? 0) + 1 : 0;
     // Keep the slot claim until the task actually starts work. Separation
     // runs after movement and may nudge an arriving worker off the boundary.
@@ -1922,10 +1999,10 @@ export function moveSolidGatherer(
       y: entity.position.y + (destination.y - entity.position.y) * fraction,
     };
     if (solidSegmentClear(grid, entity.position, approach, entity.radius, piles, drop, v2)) {
-      const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits);
+      const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits, ctx);
       if (result !== 'held') {
-        delete entity.path;
-        delete entity.pathGoal;
+        if ('path' in entity) delete entity.path;
+        if ('pathGoal' in entity) delete entity.pathGoal;
         entity.pathGoal = { ...destination };
         entity.stuckTicks = 0;
         return result;
@@ -1937,7 +2014,7 @@ export function moveSolidGatherer(
   // than walking a staircase or walking on the spot. A held direct step falls
   // through to the grid route instead of freezing on the spot.
   if (directRange > 0 && distance(entity.position, destination) <= directRange) {
-    const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits);
+    const result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits, ctx);
     if (result === 'arrived') {
       delete entity.path;
       delete entity.pathGoal;
@@ -1998,9 +2075,9 @@ export function moveSolidGatherer(
       entity.stuckTicks = (entity.stuckTicks ?? 0) + 1;
       return 'held';
     }
-    result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits);
+    result = stepToward(grid, entity, destination, step, piles, drop, v2, avoidUnits, ctx);
   } else {
-    result = stepToward(grid, entity, entity.path[0], step, piles, drop, v2, avoidUnits);
+    result = stepToward(grid, entity, entity.path[0], step, piles, drop, v2, avoidUnits, ctx);
   }
   if (result === 'arrived' && !entity.path.length) {
     delete entity.path;

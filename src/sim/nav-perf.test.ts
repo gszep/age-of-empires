@@ -506,4 +506,108 @@ describe('nav bit-identical parity and performance', () => {
       endNavStep();
     }
   });
+
+  it('preserves exact checksum and nav/visibility parity across incremental invalidateSolidPiles(state, entity), garrison boarding, and stump/corpse expiry (#460)', () => {
+    const state = createGame(460, FALLBACK_RULES, undefined, 'black-forest');
+    state.solidResourceVersion = 2;
+    expect(state.entities.filter(e => e.kind === 'resource' && !e.dead).length).toBeGreaterThan(512);
+    const land = terrainLayer(state, LAND_RESTRICTION, 1);
+
+    // Warm steady-step caches across ticks 1..5.
+    for (let i = 0; i < 5; i++) stepGame(state);
+
+    // 1. Order a villager to chop a nearby visible tree (exercises incremental gather vis tracking + depletion)
+    //    and another villager to garrison inside the TC (exercises mid-tick garrison cache migration).
+    const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center' && !e.dead)!;
+    const vils = state.entities.filter(e => e.owner === 1 && e.kind === 'villager' && !e.dead);
+    expect(vils.length).toBeGreaterThanOrEqual(2);
+    const chopper = vils[0]!;
+    const boarder = vils[1]!;
+
+    // Pick a visible tree near TC, set low amount so it depletes & expires as a stump mid-run.
+    const nearTree = state.entities
+      .filter(e => e.kind === 'resource' && e.node === 'tree' && !e.dead)
+      .sort((a, b) => Math.hypot(a.position.x - tc.position.x, a.position.y - tc.position.y)
+        - Math.hypot(b.position.x - tc.position.x, b.position.y - tc.position.y))[0]!;
+    nearTree.amount = 2;
+    chopper.position = { x: nearTree.position.x - 1.1, y: nearTree.position.y };
+    boarder.position = { x: tc.position.x + tc.radius + 0.25, y: tc.position.y };
+
+    // Also add an enemy villager corpse about to expire mid-run so non-resource compaction migrates caches.
+    const p2Vil = state.entities.find(e => e.owner === 2 && e.kind === 'villager' && !e.dead)!;
+    p2Vil.hp = 0;
+
+    // Clone via JSON before issuing commands so reference runs with cold caches after reload.
+    const clone = JSON.parse(JSON.stringify({ ...state, rules: undefined })) as GameState;
+    clone.rules = state.rules;
+
+    for (const s of [state, clone]) {
+      const sChopper = s.entities.find(e => e.id === chopper.id)!;
+      const sBoarder = s.entities.find(e => e.id === boarder.id)!;
+      const sTree = s.entities.find(e => e.id === nearTree.id)!;
+      const sTc = s.entities.find(e => e.id === tc.id)!;
+      expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [sChopper.id], target: sTree.position, targetId: sTree.id }).ok).toBe(true);
+      expect(applyCommand(s, { kind: 'order', player: 1, entityIds: [sBoarder.id], target: sTc.position, targetId: sTc.id }).ok).toBe(true);
+    }
+
+    let sawGarrisoned = false;
+    let sawTreeDepleted = false;
+    let sawTreeExpired = false;
+    for (let step = 0; step < 120; step++) {
+      stepGame(state);
+      // Force fresh uncached reload every 20 ticks on clone (or step continuously, then verify vs fresh JSON reload).
+      stepGame(clone);
+      if (state.entities.every(e => e.id !== boarder.id)) sawGarrisoned = true;
+      const tCur = state.entities.find(e => e.id === nearTree.id);
+      if (!tCur || tCur.dead) sawTreeDepleted = true;
+      if (!tCur) sawTreeExpired = true;
+      if (step % 20 === 19) {
+        expect(checksumState(state)).toBe(checksumState(clone));
+        const gridLive = sharedEntityGrid(state, 1, land, false);
+        const gridRef = entityGrid(state, -1, 1, land, false);
+        expect(gridLive.blocked).toEqual(gridRef.blocked);
+        expect(gridLive.solidOnly).toEqual(gridRef.solidOnly);
+      }
+    }
+    expect(sawGarrisoned).toBe(true);
+    expect(sawTreeDepleted).toBe(true);
+
+    // Final parity check against a completely fresh cold JSON reload after all migrations.
+    const cold = JSON.parse(JSON.stringify({ ...state, rules: undefined })) as GameState;
+    cold.rules = state.rules;
+    for (let i = 0; i < 10; i++) {
+      stepGame(state);
+      stepGame(cold);
+    }
+    expect(checksumState(state)).toBe(checksumState(cold));
+    expect(sharedEntityGrid(state, 1, land, false).blocked).toEqual(entityGrid(cold, -1, 1, land, false).blocked);
+    // Exercise direct single-entity invalidateSolidPiles(state, entity) parity as well.
+    state.tick += 1;
+    beginNavStep(state);
+    try {
+      const anotherTree = state.entities.find(e => e.kind === 'resource' && e.node === 'tree' && !e.dead)!;
+      const beforeCount = solidPilesFor(state).length;
+      anotherTree.amount = 0;
+      anotherTree.dead = true;
+      invalidateSolidPiles(state, anotherTree);
+      expect(solidPilesFor(state).length).toBe(beforeCount - 1);
+      expect(sharedEntityGrid(state, 1, land, false).blocked).toEqual(entityGrid(state, -1, 1, land, false).blocked);
+      expect(sharedEntityGrid(state, 1, land, false).solidOnly).toEqual(entityGrid(state, -1, 1, land, false).solidOnly);
+    } finally {
+      endNavStep();
+    }
+    // Note: tree decay may exceed 120 ticks depending on corpseSeconds; ensure expiry compaction also tested directly.
+    if (!sawTreeExpired) {
+      const deadTree = state.entities.find(e => e.id === nearTree.id);
+      if (deadTree) {
+        deadTree.decayTicks = 1;
+        stepGame(state);
+        expect(state.entities.find(e => e.id === nearTree.id)).toBeUndefined();
+        const coldPost = JSON.parse(JSON.stringify({ ...state, rules: undefined })) as GameState;
+        coldPost.rules = state.rules;
+        for (let i = 0; i < 5; i++) { stepGame(state); stepGame(coldPost); }
+        expect(checksumState(state)).toBe(checksumState(coldPost));
+      }
+    }
+  });
 });
