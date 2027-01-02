@@ -8,7 +8,8 @@ import { FALLBACK_RULES, isUnit, LAND_RESTRICTION, lingersInFog } from './data';
 import { applyCommand, createGame, stepGame } from './game';
 import { hasGarrisonFlag } from './garrison';
 import {
-  buildNavGrid, entityGrid, findPath, isBlocked, nearestFreeTile, terrainLayer, tileOf, type NavGrid,
+  beginNavStep, buildNavGrid, endNavStep, entityGrid, findPath, invalidateSolidPiles,
+  isBlocked, nearestFreeTile, sharedEntityGrid, solidPilesFor, terrainLayer, tileOf, type NavGrid,
 } from './nav';
 import { observe } from './observe';
 import { buildingRulesFor, playerAttributeFor, unitRulesFor, withRulesCache } from './rules';
@@ -458,6 +459,51 @@ describe('nav bit-identical parity and performance', () => {
         expect(allScores[seat]).toEqual(calculateScore(state, seat));
         expect(JSON.stringify(observe(state, seat))).toBe(JSON.stringify(observe(clone, seat)));
       }
+    }
+  });
+
+  it('invalidates steady-tick (>512 resources) solid-pile and obstacle-grid caches immediately on invalidateSolidPiles', () => {
+    const state = createGame(29, FALLBACK_RULES, undefined, 'black-forest');
+    state.solidResourceVersion = 2;
+    expect(state.entities.filter(e => e.kind === 'resource' && !e.dead).length).toBeGreaterThan(512);
+    const land = terrainLayer(state, LAND_RESTRICTION, 1);
+
+    // Warm steady-tick caches inside beginNavStep/endNavStep across ticks 1 -> 2 -> 3.
+    for (let tick = 1; tick <= 3; tick++) {
+      state.tick = tick;
+      beginNavStep(state);
+      try {
+        const piles = solidPilesFor(state);
+        const grid = sharedEntityGrid(state, 1, land, false);
+        expect(piles.length).toBeGreaterThan(512);
+        expect(grid.blocked).toEqual(entityGrid(state, -1, 1, land, false).blocked);
+      } finally {
+        endNavStep();
+      }
+    }
+
+    // Tick 4: fell a tree mid-step and call invalidateSolidPiles (matching game.ts kill/gather/blast).
+    state.tick = 4;
+    beginNavStep(state);
+    try {
+      const pilesBefore = solidPilesFor(state);
+      const tree = state.entities.find(e => e.kind === 'resource' && e.node === 'tree' && !e.dead)!;
+      const treeTile = Math.floor(tree.position.y) * state.width + Math.floor(tree.position.x);
+      expect(sharedEntityGrid(state, 1, land, false).blocked[treeTile]).toBe(1);
+
+      tree.amount = 0;
+      tree.dead = true;
+      invalidateSolidPiles(state);
+
+      const pilesAfter = solidPilesFor(state);
+      expect(pilesAfter.length).toBe(pilesBefore.length - 1);
+      expect(pilesAfter.some(p => p.id === tree.id)).toBe(false);
+      const gridAfter = sharedEntityGrid(state, 1, land, false);
+      const refAfter = entityGrid(state, -1, 1, land, false);
+      expect(gridAfter.blocked).toEqual(refAfter.blocked);
+      expect(gridAfter.solidOnly).toEqual(refAfter.solidOnly);
+    } finally {
+      endNavStep();
     }
   });
 });
