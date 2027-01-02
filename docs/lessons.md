@@ -38,9 +38,6 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
   place, not a small one. Two independent facts pin a frame -- the sun's
   glint and the texture's streak angle settled this one; one fact leaves a
   mirror open, and "behind the camera" was the mirror.
-- **Two facts pin a frame; one leaves a mirror open.** The water's sun
-  and its streak angle together fixed the shader's world frame; the sun
-  alone had put it "behind the camera", the mirror of the truth.
 - **A statistic of a picture is not the picture.** The foam's crest
   *position* traced smoothly through all 128 frames while the 128th to the
   first was a cut five times any other step; a continuity check compares
@@ -156,6 +153,27 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
 - **A tie-break added on intuition re-creates the bug.** "Prefer the living"
   made carcasses unclickable again, because eaters stand on them.
 
+## Before trusting a browser GPU
+
+- **A cold GPU process answers the first `requestAdapter()` with null; retry
+  before declaring WebGPU unavailable.** On Linux Chrome 162 the first call
+  fails once with a transient `kTransientFailure` while the GPU process
+  binds Vulkan, and Three.js r180 falls straight back to WebGL2 on the first
+  null — a single-shot probe mislabels a healthy RTX 5000 Ada as
+  unsupported. Warm up with a bounded retry, reject `isFallbackAdapter`, and
+  describe adapters by vendor/architecture: `info.description` is empty by
+  privacy redaction.
+- **A library's default device limits are the spec minimums, not the
+  adapter's.** r180 hands every renderer 8192 texture dimension and 256 array
+  layers — barely our widest atlas page; request `requiredLimits` from
+  `adapter.limits` before blaming the hardware for a library default.
+- **In Three.js r180, `storage(...).toReadOnly()` mutates the node in
+  place.** Sharing one storage node between a compute write pass and a
+  vertex read pass fails WGSL validation (`cannot store into a read-only
+  type`); build two nodes over the same buffer. Same trap family: read-write
+  storage is illegal in the vertex stage, and
+  `renderer.info.render.drawCalls` does not auto-reset per frame.
+
 ## Before changing the simulation or the generator
 
 - **Anything a tile grid reads is snapped when placed, not rounded when
@@ -210,6 +228,15 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
 - **Map resolution and simulation density are separate decisions**
   (`bakedTreeStride`), and **minimap dots scale with the board**, one-pixel
   floor.
+- **A cache is invalidated by every input it derives from, not the one you
+  remember.** The visibility LOS cache keyed on the rules epoch, but a seat's
+  age, research and civilisation change its sight without touching rules;
+  tracking those per seat (and resetting that seat's LOS on change) is the
+  fix, not a rules-epoch bump.
+- **Read shared state live where it is owned, or do not copy it at all.**
+  The army-teams index copied each seat's team number at build time, so an
+  in-place team update left `sameSide` answering from the stale copy;
+  reading live `bySeat[seat].team` at use keeps the MRU cache honest.
 
 ## Before tuning a strategy
 
@@ -271,6 +298,12 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
   delete without repointing symlinks.** `createRelease` symlinks `node_modules`
   and non-JSON `public/` assets back to the source root, breaking the service
   once the scratch worktree is removed.
+- **A golden frozen against today's default breaks when the default
+  advances.** The mapgen-perf table was frozen at Format-20 checksums without
+  pinning `solidResourceVersion`; format 21 moved the default to 3 and the
+  golden stopped matching until the test pinned `= 2` explicitly. Pin every
+  policy version a frozen fixture depends on, or derive it from the
+  recording the golden claims to be.
 
 ## Before starting, waiting on, or restarting a job
 
@@ -388,3 +421,10 @@ re-recorded — it becomes a tool, a test or a hook (`docs/reviews/2026-09-19.md
   fails under tsx's CommonJS transform; write probes as `.mts` under
   `.local/probes/`, where puppeteer also resolves.** Both cost a failed call
   in three sessions.
+- **On a feature worktree, `--no-verify` is the contract, not a bypass — and
+  the run leaves orphans.** The main checkout's guard refuses any
+  `git commit` inside a shell command, so a `w4/*` worker passes
+  `--no-verify` explicitly: Markdown-only commits need no checkpoint, and
+  the coordinator owns `verify:owned`. A finished `opencode run` child
+  leaves session records and processes behind — list and clean them rather
+  than assuming they vanished with the wrapper.
