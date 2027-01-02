@@ -1,5 +1,87 @@
 # Ledger of approximations
 
+## Blacksmith chimney smoke and building ambient particles (#441)
+
+- **Owned:** the DAT attaches standing-art particle deltas to buildings — the
+  Western Blacksmith's delta 5314 plays `smoke_chimney` at (-84,-110) on the
+  Feudal picture and (-84,-108) on the Castle one (the Inca Andean art places
+  the chimney at (-93,-130)/(-70,-145)), and the Dock plays `dock_seagulls`.
+  `import_content.py` publishes them as `ambientParticles` keyed by idle art
+  name beside `damageStages`, and the particle flipbooks (`smoke_chimney` is a
+  3 s loop) publish in the same regeneration. Source definitions carry no
+  `DisplayInFog`, so emitters are collected only for buildings the viewer can
+  see right now — remembered fog ghosts keep their art but lose their smoke.
+- **Chosen fallback, not owned art:** open content and manifests published
+  before `ambientParticles` carry no flipbook, so a Blacksmith may instead
+  play a subtle procedural rising smoke wisp — hand-authored grey puffs, an
+  invented placeholder, never a substitute for the published flipbook. A
+  resolved `ambientParticles` table always wins, and a regenerated manifest
+  naming a building with no emitters is the source's answer, not a gap; the
+  `BLACKSMITH_CHIMNEY_FALLBACK` compat table bridges pre-#441 manifests with
+  the DAT's own chimney offsets, blacksmith only. Per-chimney phase offsets
+  are deterministic from entity id so neighbouring chimneys do not breathe in
+  lockstep. Presentation-only: no simulation, save or replay change.
+
+## Trebuchet pack/unpack construction animation (#442)
+
+- **Owned:** the DAT gives the packed (331) and unpacked (42) engine one
+  shared `construction_graphic_id` (137, `u_sie_construction_trebuchet`,
+  'Foundation Trebuchet') whose three zero-duration frames are the assembly
+  stages, and task 125 (`cTaskTypeUnpackAndAttack`, the packed unit's own
+  task) names no graphics — all four task graphic slots are -1. The frames
+  advance by the work the task clocks (`packingWork` over `workRate`), not by
+  their own timer, so the published entry carries `frameSeconds` 0 exactly as
+  a building foundation's does.
+- **Inferred playback:** the view plays the shared three-stage sheet forward
+  (0→1→2) while unpacking and in reverse (2→1→0) while repacking, driven by
+  the simulation's own packing duration (`unpacked.seconds` at 20 Hz) through
+  `packingProgress`/`packingFrameInDirection`; a secondary pose piece
+  cross-fades packed↔unpacked art when `animations.pack` is absent.
+  Reversing the same sheet for repacking is our runtime interpretation — no
+  owned source states the native scheduler's frame order. View-only: packing
+  work, timings, saves and replay hashes are unchanged.
+
+## Shallows terrain, passability and the manifest-slot-4 fallback (#435)
+
+- **Owned:** DAT terrains Shallows (4) and Shallows Azure (59) have
+  `is_water = 8` (walkable shallows); every shipped restriction row that
+  admits the beach (2) also admits them, except walls (row 10) — verified
+  across all 22 DAT rows and applied in `terrainAllows` without mutating
+  frozen fallback hashes. Boat rows (3, 13) and the dock row (6) list the
+  beach as the DAT does, and it is the closed engine that keeps hulls off
+  the sand; movement and spawning (`groundAllows`) therefore admit shallows
+  for boat rows too — a walkable and ship-navigable ford.
+- **Chosen rendering fallback:** when an imported manifest ships the water
+  slot but no dedicated `Shallows` (id 4) entry, the view synthesizes one
+  from the shallow water tile (blend priority 155, blend type 4, waterClass
+  `walkable`) so navigable river fords render as translucent sandy water
+  instead of flat fallback grass; a published slot always wins. In the
+  continuous shoreline wetness field (#431) shallows count as half-wet
+  (`SHALLOWS_WETNESS 0.5`) between open water (1.0) and dry land (0).
+- **Chosen mapgen use:** Windsor's multi-seat Thames carving converts narrow
+  water components and 2×2 diagonal pinches into slot 4 before
+  beachification so ships sail cleanly, and deals deterministic shore/deep
+  fish (#432); native river shapes and RNG are not claimed.
+
+## Ring-0 gather-slot priority (#427; match format 21)
+
+**Measured on Steam DE (hands-free telemetry), not our own tuning:**
+co-gatherers on one node work the inner rim at about `0.701t` of clearance
+(0.70–0.76t band across resource kinds); all four #427 DE clearance gaps are
+now flywheel calibration targets.
+
+- **Chosen slot-selection bias, `solidResourceVersion: 3` (format 21):**
+  candidate standing slots come from two rings — Ring 0, the inner working
+  rim at `reach + 1e-3` (≈0.701t), and Ring 1, an outer overflow ring at
+  `reach + 0.30` (≈1.000t). Ring 1 candidates carry a `+0.45t` approach-cost
+  bias that strictly overcomes Ring 1's 0.30t radial head start (and
+  adjacent-slot chord offset), so free Ring 0 slots win and co-gatherers match
+  DE's rim clearance, while an unobstructed near-side Ring 1 slot still beats
+  a >0.45t detour around an adjacent pile in a clustered bank. The version
+  also requires a free entry as well as exit for a slot to qualify, and
+  returning co-gatherers are allocated by longest outstanding journey.
+  Formats through 20 keep their recorded slot choices byte-identically.
+
 ## In-game chat relay and overlay (#318)
 
 **Our own chat surface, not imported widget art or DE multiplayer parity.**
@@ -1339,7 +1421,7 @@ comes from untouched1c316d8; see `src/headless/fixtures/README.md` and
   also clicks Warwolf and verifies damage to a neighbouring unit. Its targets
   are inside the splash boundary, rather than on a floating-point boundary.
 
-## Block-compressed sprite evaluation (#163)
+## Block-compressed sprite pages (#163)
 
 **Measured on native RTX4060 WebGPU, 2026-09-30:** direct source BC1/BC4
 substitution is not pixel-identical to the existing CPU decode/PNG path. Main
@@ -1347,10 +1429,19 @@ samples differ by up to7/255 in unorm data space (16/255 in linear-light readbac
 from sRGB textures); shadow data differs by up to5/255. PNG agrees with the
 current decoder. An isolated eight-texture experiment measures about 128MiB of
 dedicated GPU allocation for RGBA8 versus 16MiB for BC1; physical allocation is
-not inferred from file size. **Decision:** keep PNG in production, reconcile
-decode semantics under#256 before any compressed rollout. No approximation or
-production decoder change was introduced. Scope, hashes, colour spaces and
-reproduction: [evaluation](block-compression-evaluation.md).
+not inferred from file size. BC1/BC4 bytes are the SLD's own blocks, copied
+without re-encoding; a page is advertised only when the copy is lossless
+(aligned inheritance, transparent or zero fringe), and geometry, hotspots and
+simulation are unchanged. Scope, hashes, colour spaces and reproduction:
+[evaluation](block-compression-evaluation.md).
+
+**Rollout status after Wave 1 (#438):** BC4 shadow and building-damage sheets
+are the first deployed consumer — the renderer samples `bc4-r-unorm` where the
+adapter offers `texture-compression-bc`, with a pixel-identical PNG fallback
+(`?textures=png`); decoration scatter shadows stay PNG. Colour art and
+player-colour masks remain PNG (masks per decision #323), and hardware decode
+legitimately differing from the portable 8-bit decode stays accepted per the
+#256 contract below. No re-encoding was introduced.
 
 **#256 follow-up:** the primary D3D11.3 specification requires high-bit
 replication for RGB565 promotion. `_rgb565` now implements it: source white is
@@ -1713,7 +1804,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 
 | What | Shipped as | Source | Where | Issue |
 |---|---|---|---|---|
-| Sprite page residency | 512 MiB soft budget, 60 s warm grace, 120 s idle expiry, 1 s sweep; scene requests override the budget, terrain/water pinned | **chosen** application memory policy, not DE runtime constants. #170's normal-gathering soak increased grace from 10 s: 586 → 44 evictions over seven-minute windows, at 1,051 → 1,459 MiB resident sprite data. Owned x2 dimensions supply byte estimates. Off-camera and remembered art remain active. Living units hold their previous complete pose during cold frame loads (#287); retained locomotion follows position/elevation/depth, stationary poses hold their anchor (#381). First appearance waits for body, colour, shadow and composite layers together. This is a **chosen** asynchronous presentation policy, not an inferred native animation rule; owned frame timing continues and optional contours load independently. Other expired art may be absent during PNG reload. Compressed upload remains #163 | `sprite-residency.ts`, `sprites.ts` | #152, #170, #287 |
+| Sprite page residency | VRAM-aware soft budget — 2 GiB on high-VRAM hardware GPUs (1 GiB base default), 512 MiB on software/low-memory adapters — 60 s warm grace, 120 s idle expiry, 1 s sweep; scene requests override the budget, terrain/water pinned | **chosen** application memory policy, not DE runtime constants. #170's normal-gathering soak increased grace from 10 s: 586 → 44 evictions over seven-minute windows, at 1,051 → 1,459 MiB resident sprite data. Owned x2 dimensions supply byte estimates. Off-camera and remembered art remain active. Living units hold their previous complete pose during cold frame loads (#287); retained locomotion follows position/elevation/depth, stationary poses hold their anchor (#381). First appearance waits for body, colour, shadow and composite layers together. This is a **chosen** asynchronous presentation policy, not an inferred native animation rule; owned frame timing continues and optional contours load independently. Other expired art may be absent during PNG reload. BC4 shadow/damage sheets now upload compressed (#163's Wave 1 rollout, #438); colour pages remain PNG | `sprite-residency.ts`, `sprites.ts`, `assets.ts` | #152, #170, #287, #438 |
 | Order-flash cadence and colour | 0.2 s on/off for 1.2 s, marker colour | chosen; `unit_selection_color_1/2` hold palette 0, no widget | `main.ts` `ORDER_FLASH_*` | — |
 | Occlusion contour threshold | ≥ half the sprite's box covered | chosen (stands in for the per-pixel test) | `sprites.ts` `HIDDEN_FRACTION` | — |
 | World render-pass ordering | existing pass bases with each old within-pass depth/piece key mapped by `k / (1 + abs(k))`; bodies/scatter, projectiles, contours and rally flags cannot cross into other passes or placement overlays | **chosen** rendering implementation, extending the existing ground-layer policy rather than recovering the DE compositor. Relative body/piece ordering is preserved; piece offsets belong inside the bounded key. Near/far owned readbacks agree (321 Galley / 147 villager blue pixels), placement overlays cover every opaque contour sample, camera round trips and fog checks pass | `render-order.ts`, `sprites.ts`, `scatter.ts`; full reference compositor remains #149 | #238 |
@@ -1737,6 +1828,7 @@ freshly extracted TC metadata in memory without publishing a partial import).
 | Whole sprites at a fog boundary | ground fog below bodies; current visibility admits the whole sprite; last-seen sprites retain opaque silhouettes with RGB ×0.5; scenery obeys its anchor tile too | **human** comparison supplied for #88 shows whole trees over the ground contour; reusing Default's explored-ground multiplier for remembered sprites is **inferred**, pending the full reference compositor | `world.ts`, `sprites.ts` `dimFogSnapshot`, `scatter.ts` | #88, #149 |
 | Blend shapes | all eight mapped land/farm/road/snow/ice/water families compose every configuration's window from the family's own authored fade ramp, plus its authored four-edge hole; each missing family falls back to classic diamond masks | **Owned:** `terrain/blends/*.png` red channel, with source hashes. **Measured:** each sheet fades along its borders; the top and left bands are complete fades, the bottom/right run off the sheet part-faded, so the published ramp is the mean of the two complete bands normalized (endpoints forced 0/1). **Inferred:** windows composed as edge fades `r(±u/±v)`, corner wedges = products of adjacent edge fades, configuration field = max over contributions, one window per neighbour-bit pattern; the classic per-column variant selection and corner suppression become redundant under the max. **Why:** the old hand-cut windows disagreed across shared edges — adjoining watershore 22/19 jumped 0.360 alpha and landland 22/8 jumped 0.359 at the same edge point (#320/#284's pale tile-grid seams), and a tile compositing an edge plus corner window disagreed with the union its neighbour presented. One world-anchored field per family closes every join: the blend-join test enumerates all 1969 adjoining two-sided boards × both edge orientations byte for byte, and the authored shore cuts (which stopped mid-fade, up to 15.2% exposed sand) are gone because every edge a water neighbour touches reads exactly 1.0. No synthetic noise, contrast gain or alpha remapping; the hole is published as authored because it meets only water. `TerrainBlend_vs` passes UVs through and does not establish the engine's own window UVs; source sampling is not DE parity; `herbwatershore`/`reserved` remain unmapped. See `terrain-blend-coverage.md` | `world.ts`, `assets.ts`, `blend-windows.ts`, `import_blends.py`, `tools/land_blend_smoke.mts`, `tools/shore_blend_smoke.mts` | #284/#320/#148/#116/#113 |
 | Land crossings through the overlay masks, both ways | the higher terrain over the lower's tile at shape × its `overlay_mask_name`, and the lower back over the higher's tile the same way | **Owned:** `TerrainBlend_ps` uses an RGB lerp through `g_MaskTexture` at terrain UV and independent shape alpha. **Inferred:** texture-role assignments, the equivalent coverage model at overlaps, the reverse pass and land-on/water-off gating. **Sampler correction,2026-10-01:** reflection/instructions bind mask/blend through `sBilinear` s1 and terrain pictures through `sAnisotropic` s4; overlay masks now use anisotropy 1 rather than 16. The existing two-way-policy probe's error falls 0.030495→0.001896 without widening its limit. Exact mip/minification state and native junction ordering remain uncalibrated | `world.ts` `masked`, `assets.ts`; `terrain-blend-coverage.md` | #116 |
+| Smooth shoreline water and two-way land crossings (#431) | a continuous tile-grid wet-coverage field (open water `1`, shallows `0.5`, dry land `0`) is sampled bilinearly and mapped to shoreline water opacity through `smoothstep(0.18, 0.72)`, cutting across protruding 0.25 diagonal shore corners and filling 0.75 recessed notches while leaving open-water interior unchanged; land overlays take complementary crossing weights `0.5 + 0.5 * (M_there - M_here)` (clamped), which sum to `1` at every pixel so constant masks such as `beach_soft.png` (149/255) show no straight tile-edge seam against grass or leaves | **Chosen** render constants atop the authored blend fade ramps (#320/#284): no synthetic noise, contrast gain or alpha remapping; the beach/grass joins measure `maxSeamExposure=0`. Native DE shoreline compositing remains uncalibrated (#149) | `world.ts` `shoreWaterAlpha`/`landCrossingWeight`, `world.test.ts` | #431 |
 | Farm blend families and corners | select the receiving terrain pair's family, refresh moved previews, use native diagonal corner windows; classic fallback retains the side-only ring | Farm7/construction29 blend type 1 and absent overlay mask are **owned**. Pair-table use fixes confusing a terrain category with a family index (farm/grass uses 3, not watershore 1). Native25-tile versus classic 21-tile patch coverage follows the existing inferred neighbour topology, not a recovered engine UV table. Mixed-family material groups and preview invalidation are **implementation**. Both stages pass 450 source-alpha samples; furrow scale/orientation are preserved | `world.ts`, `sprites.ts`, `tools/land_blend_smoke.mts` | #116 |
 | Water surface arithmetic | `Water_ps`'s SM2 build, read: height field summed over rgb, three drifting layers, central difference at 0.05, normal over 0.1, dome through `skyDomeMtx`, glint at `specularPower` | owned; register map c0 = (seaFloorIntensity, skyIntensity, specularIntensity, specularPower), c1 = (waveAnimationSpeed, waveRepeatLength, waveAmplitude, mapScale), c2 = (seaFloorScale, lightDirection), c3-c5 specularColor/waterColour/skyColor, c6-c7.xy skyDomeMtx, c7.z time, c7.w terrainScale, c8.x SampleBlendTexture; s4 surface, s5 floor, s0 dome, s1 visibility, s2 depth, s3 beach blend | `water.ts` | #94 |
 | Water world frame | world x = tile -x, world y = tile +y; the eye looks along world (1, -1) at 30 degrees | measured: the sun `(0.7, -0.68, 0.45)` reaches the eye only from beyond the surface, and the surface's rows lie at the down-left tile axis's 155 degrees in the reference | `water.ts` `VIEW` | #94 |
@@ -2265,16 +2357,6 @@ when the result looks right. When a row is later read from a file, delete it
   counted queue buttons (add 1/5 farms) are separate (#345).
   Recording format 13 gates Settlement acceptance: earlier recordings may contain rejected
   commands. Marker-less saved matches/checkpoints remain Mill-only until restarted.
-
-## Block-compressed sprite pages (#163)
-
-- **Source-backed:** BC1/BC4 bytes are the SLD's own blocks, copied without re-encoding;
-  a page is advertised only when the copy is lossless (aligned inheritance, transparent
-  or zero fringe). Geometry, hotspots and simulation are unchanged.
-- **Inferred / approximate:** hardware BC1 decoding legitimately differs from the
-  portable 8-bit decode, by up to 5/255 per channel in the RTX 4060 fleet probe.
-  Accepted per the #256 contract (no blanket image threshold). Masks remain PNG
-  (decision #323).
 
 ## Grid-locked load-time unit placement (#325, owner clarification 2026-10-12)
 

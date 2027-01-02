@@ -19,7 +19,7 @@ and [research decisions](research-directions.md) guide the next playable subset.
 
 `createArmyGame` supports 2–5 occupied seats on fixed teams, on the flat
 prototype board by default or an opt-in generated Arabia (v5) or Black Forest
-(v4) board with one start per seat on team arcs (#366). Allies share sight from
+(v5) board with one start per seat on team arcs (#366). Allies share sight from
 tick zero, not command authority. Conquest eliminates individual seats and ends
 with `teamVictory` or a draw. `observe` includes allies, enemies and defeated
 seats; `teamScores` sums seat totals. Army Regicide and Wonder victory are
@@ -28,7 +28,7 @@ unavailable. See
 and `src/sim/team-rules.test.ts`. A loopback-only private five-seat lobby with
 host settings, Start gating and pre-authorized model seats shipped as dev
 tooling (#380, [ledger](ledger.md#private-loopback-live-lobby-380)); match
-records v1–v19 remain strictly two-player, so no army wire format, household
+records v1–v21 remain strictly two-player, so no army wire format, household
 multi-seat service or public lobby exists.
 
 ## Smallest playable two-human co-op scenario (#316)
@@ -61,7 +61,10 @@ can Ready and Start directly, and allied flares render in both the marker board
 and isometric (`?view=iso`) views. Authored historical co-op scenarios
 (Hastings 1066 2v1, Windsor 1216 2v2, Grand Siege of Windsor 2v3) are playable
 through the setup picker and verified deterministically via
-`tools/campaign-cli.mjs --verify`. Limits: Regicide and Wonder victory stay
+`tools/campaign-cli.mjs --verify`, alongside ready-to-launch five-player
+200×200 Dark-Age Black Forest v5 co-op presets (2v3/3v2) with per-seat
+clearing ponds and home-bank shore fish (#432; 41 multi-seed QA gates). Limits:
+Regicide and Wonder victory stay
 unavailable in army matches, and opponents in `tools/lobby_live.mts --coop-*`
 default to the local example AI unless `--live-model` is explicitly authorized.
 
@@ -88,17 +91,17 @@ resources.
 
 | Area | Working scope | Evidence and limits |
 | --- | --- | --- |
-| Simulation | Fixed-20Hz deterministic economy, construction/repair, production/refunds, gathering/hunting/farms, combat/projectiles/armour/elevation, garrisons/transports, research (queued per building, paid at queue time, #293) and fog memory; manual-derived player score (#139); per-step cost-effect rounding (#301) and floored discounted research (#302/#260); DAT-derived trebuchet packing (#259); packed idle trebuchets no longer auto-deploy (#131); Siphons charge kept vs buildings (#242); first-full/half-extra monk healing stacking (#267); Mangonel-family automatic friendly-blast avoidance; DAT building-prerequisite chains, Shift-queued plan preemption, solid gold/stone/berries stand-off with 6-co-miner unstack spacing, and gate lock/unlock (formats 19–20, #405/#406/#413); sparse per-seat state accessors (#382); walking/settling/boarding separation and melee approach spacing (formats 16–18, #373/#384/#383/#365); cached blocked-endpoint path queries (#175) | `src/sim/`; public-command outcome tests and deterministic replay; behaviour changes are recording-version gated (legacy recordings replay unchanged); targeting prediction/legacy-order boundaries in ledger |
+| Simulation | Fixed-20Hz deterministic economy, construction/repair, production/refunds, gathering/hunting/farms, combat/projectiles/armour/elevation, garrisons/transports, research (queued per building, paid at queue time, #293) and fog memory; manual-derived player score (#139); per-step cost-effect rounding (#301) and floored discounted research (#302/#260); DAT-derived trebuchet packing (#259); packed idle trebuchets no longer auto-deploy (#131); Siphons charge kept vs buildings (#242); first-full/half-extra monk healing stacking (#267); Mangonel-family automatic friendly-blast avoidance; DAT building-prerequisite chains, Shift-queued plan preemption, solid gold/stone/berries stand-off with 6-co-miner unstack spacing, and gate lock/unlock (formats 19–20, #405/#406/#413); sparse per-seat state accessors (#382); walking/settling/boarding separation and melee approach spacing (formats 16–18, #373/#384/#383/#365); cached blocked-endpoint path queries (#175); Steam DE-calibrated unit/builder/Gaia collision avoidance (#439), Ring-0 solid-resource gather clearance (format 21, #427), shepherd/TC sheep-rally continuation, DAT drop-off auto-gather including the Inca Settlement, and one-worker-per-farm distribution (#429/#430/#436) | `src/sim/`; public-command outcome tests and deterministic replay; behaviour changes are recording-version gated (legacy recordings replay unchanged); 41 multi-seed BF-200 co-op QA gates in `map-quality.test.ts`; targeting prediction/legacy-order boundaries in ledger |
 | Civilisations | Britons, Franks, Goths, Teutons, Japanese, Chinese, Byzantines, Saracens, Turks, Vikings, Mongols, Celts and Inca (first playable slice, #199) with roster/research/bonus/art integration | [coverage](civilization-coverage.md), [bonus contract](civilization-bonuses.md); October 5–6 current-build (185872) calibrations: Turks #302, Vikings #301, Mongols #305 (Nomads persistent housing), Byzantines #267, Chinese #260, Saracen Bimaristan #285, conversion stats #178; Celts livestock #304 and Stronghold geometry #306 remain open, shared Trade Cart audio gaps #271; Inca free-llama team bonus delivered (observation v12, shared v10); Settlement auto-reseed toggle delivered (#321, recording v13/shared v11; marker-less saves remain Mill-only), counted farm queues remain #345; wider catalogue is inventory only |
 | Buildings/specialists | Additional TCs, fortifications with authoritative automatic gate state, monasteries/relics (stored relics raise the building flag, #291), siege, ram foot-gunner crews (#302), conversion snapshots, nested cargo capacity and owner-preserving mobile-carrier conversion | [buildings](civ-buildings-integration.md), [specialists](civ-specialists-integration.md), [conversion](conversion-reference-checklist.md); gate trigger distance/timing remain inferred ([ledger](ledger.md), [gate calibration](gate-calibration.md)) |
 | Naval | Briton dock roster, transports, trade cogs and fish traps; enabled profiles' regional ships; distinct snapper/salmon/dorado and shore fish | Owned DAT/task/art imports; all four fish identities gather/deplete/bank in open and imported modes and retain original art in fog; no claim of every native exception |
 | Modes/shared play | Solo and household two-seat play (including an owner-run live model player 2 through a verified OpenCode session, #397), reconnect/checkpoints, Regicide/Treason, locked diplomacy/tribute, configurable population ceilings and opt-in Wonder victory through menu/headless/replays; in-game chat with team/all audiences on the household host and the private live lobby (#318); opt-in private live lobby (#380) dealing the hand-authored two-human co-op scenario (#316: separate allied seats, shared allied vision, allied flares, team victory) as 2v1/2v2 presets | [shared play](shared-play.md), [Wonder evidence](wonder-victory.md), [co-op scenario](#smallest-playable-two-human-co-op-scenario-316); chat is relayed out of band and never enters commands, checkpoints, replays or checksums (`src/shared/chat.*`, relay tests in `server.test.ts`/`lobby-live.test.ts`); the installed Ysgramor release is in [shared play](shared-play.md#installed-arrangement) |
-| Maps | Arabia, Black Forest, Islands, Windsor, Senlac and painted proof; RMS-inspired phases, surveys, elevation, relics and corrected spacing; global Islands fish reach both resource-islet coasts; new matches deal all eleven Arabia biomes (#118), place Islands deep-water fish offshore per RMS zone clearance (#95) and use Arabia's DE-calibrated v5 opening — straggler trees, starting rings, woodlines and level pond skirts (#398/#399) | [generation design](map-generation-design.md); home-land mirroring and native placement/slope semantics remain inferred; native Islands seasons/additional objects tracked in #274; Arabia snow dusting (#118), native fish counts/water mask (#95) and relic masks (#130) remain open; legacy seeds unchanged via map markers |
-| Rendering | Owned x1/x2 sprites and ordinary A/B attack graphics, masks/contours/shadows, fog memory, source-backed water/foam, native blend families with composed blend windows joined across tile edges (#320, the #284 tile-grid seams) and shoreline tile-grid correction (#284), terrain plants and their shadows, Town Center DAT cast-shadow deltas and annex shadows (#288), ground-cast tree/unit/ship/rally-flag/scatter shadows through the shared clamp-and-double pass (#395/#396), and draped sloped farms over world hillshade (#404/#417); multi-layer projectiles (#297), staged farm construction terrains (#296) and per-age annex player colour (#294) | [blend coverage and shoreline evidence](terrain-blend-coverage.md), [decode contract](block-decode-contract.md), October 5 smokes in [handoff](handoff.md); farm stage thresholds are inferred; native compositor and exact calibration remain open |
-| UI | Native command cells/icons/cursors, garrison/training/production controls, notifications/confirmation/end screens, map menu and persistent options; units selectable over farms while right-click retains crop targeting (#289); research shown in the production slot and cancelled with a refund (#295), with queued research icons and indexed cancel (#293); in-game command help with the immediate next age's prerequisite status (#392), minimap right-click and Shift-queued ground orders (#391), the one-shot flare with exclusive armed intents (#389) and the ram Garrison board intent (#418); score panel totals (#139); owned-mode technology tree from CivTechTrees (#138); top-bar labels from the owned distance-font atlas (#92); `Ctrl+Alt+R` solo resource cheat for testing | [UI reference](ui-reference.md), [feedback review](reviews/2026-09-24-issue58.md), owned/fallback `tools/farm_selection_smoke.mts`, `tools/research_cancel_smoke.mts`; browser text rasterisation and some surfaces remain approximations |
+| Maps | Arabia, Black Forest, Islands, Windsor, Senlac and painted proof; RMS-inspired phases, surveys, elevation, relics and corrected spacing; global Islands fish reach both resource-islet coasts; new matches deal all eleven Arabia biomes (#118), place Islands deep-water fish offshore per RMS zone clearance (#95) and use Arabia's DE-calibrated v5 opening — straggler trees, starting rings, woodlines and level pond skirts (#398/#399); five-player 200×200 Black Forest v5 army boards deal per-seat clearing ponds and home-bank shore fish (#432), Inca Champi guards fix the Windsor accounts (#433), and multi-seat Windsor boards carve navigable `TERRAIN_SHALLOWS` rivers with clumped groves (#435) | [generation design](map-generation-design.md); home-land mirroring and native placement/slope semantics remain inferred; native Islands seasons/additional objects tracked in #274; Arabia snow dusting (#118), native fish counts/water mask (#95) and relic masks (#130) remain open; legacy seeds unchanged via map markers |
+| Rendering | Owned x1/x2 sprites and ordinary A/B attack graphics, masks/contours/shadows, fog memory, source-backed water/foam, native blend families with composed blend windows joined across tile edges (#320, the #284 tile-grid seams) and shoreline tile-grid correction (#284), terrain plants and their shadows, Town Center DAT cast-shadow deltas and annex shadows (#288), ground-cast tree/unit/ship/rally-flag/scatter shadows through the shared clamp-and-double pass (#395/#396), and draped sloped farms over world hillshade (#404/#417); BC4-compressed shadow and building-damage sheets with a pixel-identical PNG fallback, GPU-instanced static trees/resources and scatter behind viewport culling, coalesced fog/scatter/minimap texture uploads and native WebGPU adapter warm-up with hardware limits (#438); smooth curved shorelines over a continuous wet-coverage field with zero-seam beach/grass joins (#431); live Blacksmith `smoke_chimney` and three-stage Trebuchet pack/unpack animations (#441/#442); multi-layer projectiles (#297), staged farm construction terrains (#296) and per-age annex player colour (#294) | [blend coverage and shoreline evidence](terrain-blend-coverage.md), [decode contract](block-decode-contract.md), October 5 smokes in [handoff](handoff.md); farm stage thresholds are inferred; native compositor and exact calibration remain open |
+| UI | Native command cells/icons/cursors, garrison/training/production controls, notifications/confirmation/end screens, map menu and persistent options; units selectable over farms while right-click retains crop targeting (#289); research shown in the production slot and cancelled with a refund (#295), with queued research icons and indexed cancel (#293); in-game command help with the immediate next age's prerequisite status (#392), minimap right-click and Shift-queued ground orders (#391), the one-shot flare with exclusive armed intents (#389) and the ram Garrison board intent (#418); score panel totals (#139); owned-mode technology tree from CivTechTrees (#138); top-bar labels from the owned distance-font atlas (#92), non-overlapping Market Buy/Sell layout and fitted Age Advance banner (#437/#440), pixel-exact screen-space marquee box (#434); `Ctrl+Alt+R` solo resource cheat for testing | [UI reference](ui-reference.md), [feedback review](reviews/2026-09-24-issue58.md), owned/fallback `tools/farm_selection_smoke.mts`, `tools/research_cancel_smoke.mts`; browser text rasterisation and some surfaces remain approximations |
 | Audio | Voices, combat/construction/ambient playback, layered action timing, herdable-discovery cue and villager work foley (#400), and 27-track soundtrack | [audio reference](audio-reference.md); missing streams and native mix/spatial behaviour remain tracked |
-| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return, bounded late-game castle/trebuchet production and attacks, and the #124 finishing repertoire: full blacksmith attack/armour lines, the four economy technologies, unit upgrades (pinned Britons/Inca prices, `finishing` A/B control) and a Castle-Age siege-workshop/ram follow-through | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege and ram chains pass; AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281); deterministic repertoire, ram-plan and faster-decisive-victory tests in `src/sim/ai-finishing.test.ts`; #124 closed and Dark-Age integrated acceptance passes under `AI_PROGRESS_ACCEPTANCE=1` (`src/sim/economy-strategy.test.ts`) |
-| Agents/replays | Browser/Node share commands; versioned observations (protocol 12: research queues, scores, own effective ceiling, announced Wonder timers and optional livestock identity) and records (format 20: gate lock/unlock, co-miner unstack, DAT building prerequisites, Shift-queue preemption, manual drop-off, tower aim, fallow-reseed patience and solid resource stand-off; formats 14–18 added in-field farm motion and the separation family; historical formats retain their simulation policies), subprocess/WebSocket/MCP agents, deterministic batch/replay tools | Provider-dependent tests opt-in; open fallback stops at Castle Age |
+| AI | Observation-only economy/building/combat strategy, coastal fishing, public-command sheep return, staggered multi-seat AI decision ticks (#438), bounded late-game castle/trebuchet production and attacks, and the #124 finishing repertoire: full blacksmith attack/armour lines, the four economy technologies, unit upgrades (pinned Britons/Inca prices, `finishing` A/B control) and a Castle-Age siege-workshop/ram follow-through | [fishing](ai-fishing.md), [siege](trebuchet-automation.md), herding outcomes; staged siege and ram chains pass; AI stops housing at the effective population ceiling and answers announced enemy Wonder deadlines (#281); deterministic repertoire, ram-plan and faster-decisive-victory tests in `src/sim/ai-finishing.test.ts`; #124 closed and Dark-Age integrated acceptance passes under `AI_PROGRESS_ACCEPTANCE=1` (`src/sim/economy-strategy.test.ts`) |
+| Agents/replays | Browser/Node share commands; versioned observations (protocol 12: research queues, scores, own effective ceiling, announced Wonder timers and optional livestock identity) and records (format 21 adds Ring-0 solid-resource gather clearance, `solidResourceVersion: 3`; format 20: gate lock/unlock, co-miner unstack, DAT building prerequisites, Shift-queue preemption, manual drop-off, tower aim, fallow-reseed patience and solid resource stand-off; formats 14–18 added in-field farm motion and the separation family; historical formats retain their simulation policies), subprocess/WebSocket/MCP agents, deterministic batch/replay tools | Provider-dependent tests opt-in; open fallback stops at Castle Age |
 
 <!-- current-claims:start -->
 - #179 (CLOSED): Briton scoped roster/research completion; native conversion exceptions remain separate.
@@ -163,14 +166,18 @@ were recovered and installed. A newly consumed Slavic x1 file still needs defaul
 depot copy-back (#277); its existing original recovery copy validates. See
 [source integrity](source-integrity.md).
 
-Production uses PNG. Hardware block compression was evaluated, not deployed.
-RGB565 endpoint promotion is corrected; permitted vendor interpolation is distinct
-from that bug. [Compression evaluation](block-compression-evaluation.md) records
-the measured allocation benefit and pixel-equivalence limits.
+Production colour art uses PNG; BC4 shadow and building-damage sheets decode
+on-GPU where the adapter offers `texture-compression-bc`, with a
+pixel-identical PNG fallback (`?textures=png`) and decoration scatter shadows
+kept on PNG — the first #163 rollout (#438). Player-colour masks stay PNG
+(#323). RGB565 endpoint promotion is corrected; permitted vendor interpolation
+is distinct from that bug. [Compression evaluation](block-compression-evaluation.md)
+records the measured allocation benefit and pixel-equivalence limits.
 
-Sprites load on demand. Scene-required pages may exceed the 512MiB soft residency
-budget; it is not a hard total-memory cap. Eviction, warm grace and idle expiry
-are chosen application policies. Living units retain their last complete pose
+Sprites load on demand. Scene-required pages may exceed the soft residency
+budget — now VRAM-aware, 512 MiB on software/low-memory adapters up to 2 GiB
+on hardware GPUs; it is not a hard total-memory cap. Eviction, warm grace and
+idle expiry are chosen application policies. Living units retain their last complete pose
 while a cold body/colour/shadow/composite page loads, following position and
 depth; first appearance waits for those layers together (#287). Other first-use
 or expired art can still be temporarily absent. The private-browser regression
@@ -248,12 +255,37 @@ housing ([population calibration](population-calibration.md)); pinned-build
 runtime remains unverified. [Population/Wonder evidence](wonder-victory.md) records
 the checkpoint verification; latest checkpoint results come from session startup.
 
-Established historical measurements, with their original scope:
+### Waves 1–3 measured receipts (`91a0c95`)
 
-- Three 12,000-tick simulation runs: 50.087→34.025s with checked state equivalence.
-- Batch 14's bit-identical hot-loop speedup: the 8,000-tick simulation benchmark
-  ran 17.1→8.9s with an identical state hash (`460d8531`), letting every heavy
-  suite pass under its original unchanged test clock (#399).
+- **Renderer (#438):** a bounded `requestAdapter` warm-up (6×100 ms) survives
+  Linux Chrome 162's one-shot cold-start GPU-process failure and requests
+  hardware limits above r180's 8192/256 defaults; 2,216 BC4 shadow sheets
+  decode on-GPU (decoration scatter shadows stay PNG); static trees, resources
+  and scatter draw as GPU-instanced batches behind viewport culling — a dense
+  forest pan fell 3,639→148 draw calls and rose 4.0→58.0 FPS; six view scanners
+  on the spatial `nonResRefs` index run 32.4× faster, and coalesced
+  fog/scatter/minimap uploads make eco-counters 92×, score 11.8× and
+  construction cues 160× faster.
+- **Simulation/playback (#438, #443):** heavy-tick `TickPlayback` pacing keeps
+  one heavy tick plus its hash per frame; late-Windsor `stepGame` runs
+  22.44→5.39 ms/tick and `synchronizationHash` 160→15 ms; lean resync
+  snapshots are 80% smaller and 250-tick delta catch-up 99.98% faster;
+  Late-Windsor play moved 6.2→40.6 FPS (p50 16.7 ms) and a 5-player BF-200
+  board holds p50/p90/p99 = 16.7 ms with 55% idle. The simulation still runs
+  on the render thread: the measured next lever is a Web Worker sim split,
+  not WASM leaf kernels (only 1.06–1.36× on this host).
+- **Playtest QA (#432/#433/#435):** 41 multi-seed 5-player BF-200 v5 co-op
+  gates pass across seeds 523–532 — fair reachable openings, legal Inca
+  rosters, wet-pond/dock gates and 2,000–20,000-tick five-AI-seat runs.
+- **Steam AoE2:DE telemetry flywheel** (`tools/native-telemetry/flywheel.mjs`):
+  23/23 regression gates and 9/9 calibration targets are green across the
+  Arabia opening (#349), gather clearance (#427, 0.701t), unit/builder/Gaia
+  collision (#439, 0.390t/0.246t/0.388t) and live active combat (#272,
+  +5/+5 kills, −4 HP at 2.0 s, 18.0 s/18.4 s time-to-kill), captured
+  hands-free with zero install-tree writes.
+
+Durable pre-Wave measurements, with their original scope:
+
 - Ten-ship estimated RGBA residency: 3.88GB→0.875GB, identical rendered pixels.
 - 156.67-minute browser soak: no invalid bindings; peak estimated sprite data
   3,329.88MiB; the Windsor 10× spike was later traced to repeated blocked-endpoint path searches and reduced (p95 131→42ms, #175). See [performance report](reviews/2026-09-23-performance.md).
