@@ -945,8 +945,18 @@ const MAX_COMPILED_CACHE = 128;
 /**
  * Compile and cache a JS skill strictly as a function body inside the hardened,
  * locked-global `node:vm` realm via `vm.compileFunction`. Zero user code runs at compile time.
+ *
+ * Fast path: exact `(id, rawCode)` cache hits return in O(1) before re-running
+ * static linting or SHA-256 hashing; entries are inserted ONLY after passing
+ * `lintSkillCode` and `vm.compileFunction`.
  */
 export function compileSkill(id: string, rawCode: string): { ok: true; compiled: CompiledSkill } | { ok: false; securityViolations: string[]; error: string } {
+  if (typeof rawCode === 'string') {
+    const rawKey = `${id}\0${rawCode}`;
+    const cached = COMPILED_CACHE.get(rawKey);
+    if (cached) return { ok: true, compiled: cached };
+  }
+
   const securityViolations = lintSkillCode(rawCode);
   if (securityViolations.length > 0) {
     return {
@@ -957,9 +967,6 @@ export function compileSkill(id: string, rawCode: string): { ok: true; compiled:
   }
   const normalized = normalizeSkillCode(rawCode);
   const hash = createHash('sha256').update(normalized).digest('hex');
-  const cacheKey = `${id}:${hash}`;
-  const cached = COMPILED_CACHE.get(cacheKey);
-  if (cached) return { ok: true, compiled: cached };
 
   const context = getSharedVmContext();
   let fn: unknown;
@@ -981,7 +988,7 @@ export function compileSkill(id: string, rawCode: string): { ok: true; compiled:
     const oldest = COMPILED_CACHE.keys().next().value;
     if (oldest !== undefined) COMPILED_CACHE.delete(oldest);
   }
-  COMPILED_CACHE.set(cacheKey, compiled);
+  COMPILED_CACHE.set(`${id}\0${rawCode}`, compiled);
   return { ok: true, compiled };
 }
 
