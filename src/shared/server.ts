@@ -1525,6 +1525,9 @@ export function sharedMatchPlugin(
       let lastSavedSpeed: number | undefined;
       let asyncSaveInFlight = false;
       let periodicSaveScheduled = false;
+      let serverClosed = false;
+      let periodicSaveImmediate: ReturnType<typeof setImmediate> | undefined;
+      let asyncSavePromise: Promise<void> | undefined;
       const checkpointPayload = () => {
         const { stateJson } = serializeStateJson(match.state, rules, rulesJson, {
           omitRules: true,
@@ -1567,24 +1570,32 @@ export function sharedMatchPlugin(
         }
       };
       const savePeriodic = () => {
-        if (pristine || asyncSaveInFlight || periodicSaveScheduled || !checkpointDirty()) return;
+        if (serverClosed || pristine || asyncSaveInFlight || periodicSaveScheduled || !checkpointDirty()) return;
         periodicSaveScheduled = true;
         // Defer off active tick/timer bursts onto the next check phase so
         // checkpoint assembly never blocks an in-flight tick broadcast (#443).
-        setImmediate(() => {
+        periodicSaveImmediate = setImmediate(() => {
+          periodicSaveImmediate = undefined;
           periodicSaveScheduled = false;
-          if (pristine || asyncSaveInFlight || !checkpointDirty()) return;
+          if (serverClosed || pristine || asyncSaveInFlight || !checkpointDirty()) return;
           asyncSaveInFlight = true;
           const payload = checkpointPayload();
           const sidecar = controlledSeats.length > 0 ? buildAiMemorySidecar() : undefined;
           markSaved();
           const tmp = `${checkpoint}.async.tmp`;
-          void mkdir(resolve(root, '.local'), { recursive: true })
-            .then(() => writeFile(tmp, payload))
-            .then(() => rename(tmp, checkpoint))
-            .then(() => (sidecar ? saveAiMemoryAsync(checkpoint, sidecar).catch(() => {}) : undefined))
+          const pending = mkdir(resolve(root, '.local'), { recursive: true })
+            .then(() => {
+              if (serverClosed) return;
+              return writeFile(tmp, payload)
+                .then(() => (serverClosed ? undefined : rename(tmp, checkpoint)))
+                .then(() => (!serverClosed && sidecar ? saveAiMemoryAsync(checkpoint, sidecar).catch(() => {}) : undefined));
+            })
             .catch(() => { lastSavedTick = -1; })
-            .finally(() => { asyncSaveInFlight = false; });
+            .finally(() => {
+              asyncSaveInFlight = false;
+              if (asyncSavePromise === pending) asyncSavePromise = undefined;
+            });
+          asyncSavePromise = pending;
         });
       };
       const seatStatusFor = (seat: PlayerId): SharedLiveSeatStatus | undefined => {
@@ -2276,6 +2287,12 @@ export function sharedMatchPlugin(
       // shutdown still perform an atomic synchronous save().
       const saver = setInterval(savePeriodic, PERIODIC_SAVE_INTERVAL_MS);
       cleanup = () => {
+        serverClosed = true;
+        if (periodicSaveImmediate) {
+          clearImmediate(periodicSaveImmediate);
+          periodicSaveImmediate = undefined;
+          periodicSaveScheduled = false;
+        }
         clearInterval(timer);
         clearInterval(saver);
         for (const unsub of mindUnsubscribes.splice(0)) unsub();
@@ -2296,10 +2313,19 @@ export function sharedMatchPlugin(
       server.httpServer!.on('close', () => { cleanup?.(); cleanup = undefined; });
       const origClose = server.close.bind(server);
       server.close = async () => {
+        serverClosed = true;
+        if (periodicSaveImmediate) {
+          clearImmediate(periodicSaveImmediate);
+          periodicSaveImmediate = undefined;
+          periodicSaveScheduled = false;
+        }
         try {
           await origClose();
         } finally {
-          await matchLogger?.close();
+          await Promise.all([
+            asyncSavePromise?.catch(() => {}),
+            matchLogger?.close().catch(() => {}),
+          ]);
         }
       };
     },
