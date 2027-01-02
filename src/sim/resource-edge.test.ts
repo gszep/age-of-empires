@@ -1272,3 +1272,52 @@ it('v21 overflows cleanly to outer Ring 1 when Ring 0 is full or locally blocked
   expect(fallbackSlot.point).toBeDefined();
   expect(distance(fallbackSlot.point!, bPile.position)).toBeGreaterThan(0.95);
 });
+
+it('solidWorkSlot allocates deterministic non-overlapping slots across shared-origin returning cohorts (v20 & v21, #438)', () => {
+  for (const solidVersion of [2, 3] as const) {
+    const scene = miningScene('gold', { cluster: true, workers: 6, workerAt: i => ({ x: 29.0 + i * 0.25, y: 65.5 + (i % 3) * 0.5 }) });
+    const { state, workers, piles: [pile], camp } = scene;
+    state.solidResourceVersion = solidVersion;
+    const grid = buildNavGrid(state);
+
+    // Stage 5 returning co-workers sharing the exact same camp drop-off pathGoal
+    // so both the early-exit path (<=3 shared) and cached-full path (>=4 shared) run.
+    for (let i = 0; i < 5; i++) {
+      const w = workers[i]!;
+      w.order = { kind: 'gather', targetId: pile.id };
+      w.activity = 'carrying';
+      w.carrying = { kind: 'gold', node: 'gold', task: 'goldminer', amount: 10 };
+      w.pathGoal = { ...camp.position };
+    }
+    const requester = workers[5]!;
+    requester.order = { kind: 'gather', targetId: pile.id };
+    requester.activity = 'moving';
+
+    const ctx = solidContext(state);
+    const slot5 = solidWorkSlot(state, grid, requester, pile, ctx);
+    expect(slot5.standing).toBe(true);
+    expect(slot5.point).toBeDefined();
+    expect(solidWorkSlot(state, grid, requester, pile, ctx)).toEqual(slot5);
+
+    // Repeat with 2 returning co-workers (exercises bounded early-exit shared-origin path).
+    for (let i = 2; i < 5; i++) {
+      workers[i]!.activity = 'idle';
+      delete workers[i]!.carrying;
+      delete workers[i]!.pathGoal;
+    }
+    const slot2 = solidWorkSlot(state, grid, requester, pile, ctx);
+    expect(slot2.standing).toBe(true);
+    expect(slot2.point).toBeDefined();
+    expect(distance(slot2.point!, pile.position)).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+    expect(distance(slot2.point!, pile.position)).toBeLessThanOrEqual(STAND_OFF + 0.3 + 1e-7);
+
+    // Verify solidContext reflects newly spawned & killed units immediately on the same tick.
+    const countBefore = solidContext(state).units.length;
+    const spawned = { ...requester, id: state.nextId++, position: { x: 26.5, y: 66.5 } };
+    state.entities.push(spawned);
+    expect(solidContext(state).units.length).toBe(countBefore + 1);
+    spawned.dead = true;
+    state.tick++;
+    expect(solidContext(state).units.length).toBe(countBefore);
+  }
+});
