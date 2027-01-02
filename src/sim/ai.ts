@@ -34,24 +34,30 @@ let siteObsNext = new Int32Array(2048);
 let siteCellHead = new Int32Array(16384).fill(-1);
 let siteTouchedCells = new Int32Array(4096);
 let siteTouchedCount = 0;
+let siteGridOwner: object | undefined;
 
 /** Observation-only zero-allocation RLE terrain + lazy flat spatial-grid
  * placement screen matching `observedBuildingSites(observation)` bit-for-bit:
  * small spot lists (<= 12 terrain-passing checks, e.g. FARM_SPOTS/HOUSE_SPOTS)
  * scan entities directly with a 2-branch bounding reject; larger searches
  * (camp fans / fallbackSite) promote lazily to a reusable 4x4 Int32Array grid (#438). */
-function fastObservedBuildingSites(observation: SimulationObservation) {
+export function fastObservedBuildingSites(observation: SimulationObservation) {
   const { mapWidth: width, mapHeight: height, terrain } = observation;
   if (!terrain || !Number.isInteger(width) || !Number.isInteger(height)
     || width <= 0 || height <= 0 || terrain.length !== height) {
     return () => false;
   }
   const validatedRows = new Uint8Array(height); // 0 = unchecked, 1 = valid, 2 = invalid
+  // Per-decision prefix ends: placement fans revisit the same rows, often
+  // near the far edge of a large explored map. Validate once, then seek the
+  // first intersecting run instead of walking every preceding run each time.
+  const rowEnds: (number[] | undefined)[] = new Array(height);
   const validateRow = (y: number): boolean => {
     const st = validatedRows[y];
     if (st === 1) return true;
     if (st === 2) return false;
     const rowRuns = terrain[y];
+    const ends = new Array<number>(rowRuns.length);
     let x = 0;
     for (let i = 0, rLen = rowRuns.length; i < rLen; i++) {
       const [length, tile, level] = rowRuns[i];
@@ -61,15 +67,18 @@ function fastObservedBuildingSites(observation: SimulationObservation) {
         return false;
       }
       x += length;
+      ends[i] = x;
     }
     if (x !== width) { validatedRows[y] = 2; return false; }
     validatedRows[y] = 1;
+    rowEnds[y] = ends;
     return true;
   };
 
   const obsEntities = observation.entities;
   const obsMemory = observation.memory;
   const fallbackBuildings = FALLBACK_RULES.buildings;
+  const gridOwner = {};
   let gridBuilt = false;
   let gridCols = 0;
   let gridRows = 0;
@@ -78,8 +87,9 @@ function fastObservedBuildingSites(observation: SimulationObservation) {
   let obstacleCheckCalls = 0;
 
   const ensureSpatialGrid = () => {
-    if (gridBuilt) return;
+    if (gridBuilt && siteGridOwner === gridOwner) return;
     gridBuilt = true;
+    siteGridOwner = gridOwner;
     const maxObs = obsEntities.length + obsMemory.length;
     if (siteObsX.length < maxObs) {
       let cap = siteObsX.length * 2;
@@ -156,11 +166,12 @@ function fastObservedBuildingSites(observation: SimulationObservation) {
   };
 
   const dispose = () => {
-    if (gridBuilt && siteTouchedCount > 0) {
+    if (siteGridOwner === gridOwner && siteTouchedCount > 0) {
       const cellHead = siteCellHead;
       for (let i = 0; i < siteTouchedCount; i++) cellHead[siteTouchedCells[i]] = -1;
       siteTouchedCount = 0;
     }
+    if (siteGridOwner === gridOwner) siteGridOwner = undefined;
   };
 
   const check = (kind: BuildingKind, at: Point): boolean => {
@@ -179,22 +190,24 @@ function fastObservedBuildingSites(observation: SimulationObservation) {
     for (let y = minY; y <= maxY; y++) {
       if (!validateRow(y)) return false;
       const rowRuns = terrain[y];
-      let runStart = 0;
-      for (let i = 0, rLen = rowRuns.length; i < rLen; i++) {
-        const [length, tile, level] = rowRuns[i];
-        const runEnd = runStart + length - 1;
-        if (runEnd >= minX) {
-          if (runStart > maxX) break;
-          if (tile < 0 || !terrainAllows(FALLBACK_RULES, restriction, tile)) return false;
-          if (hillMode !== 0) {
-            const sample = level !== -1 ? level : -1;
-            const lv = Number.isFinite(sample) ? sample : 0;
-            if (lv < low) low = lv;
-            if (lv > high) high = lv;
-            if (high - low > allowance) return false;
-          }
+      const ends = rowEnds[y]!;
+      let lo = 0, hi = ends.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ends[mid] <= minX) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = lo, rLen = rowRuns.length; i < rLen; i++) {
+        const [, tile, level] = rowRuns[i];
+        if (i > 0 && ends[i - 1] > maxX) break;
+        if (tile < 0 || !terrainAllows(FALLBACK_RULES, restriction, tile)) return false;
+        if (hillMode !== 0) {
+          const sample = level !== -1 ? level : -1;
+          const lv = Number.isFinite(sample) ? sample : 0;
+          if (lv < low) low = lv;
+          if (lv > high) high = lv;
+          if (high - low > allowance) return false;
         }
-        runStart = runEnd + 1;
       }
     }
     if (!gridBuilt && obstacleCheckCalls < 12) {
@@ -571,7 +584,9 @@ export function exampleAiCommands(
   const mine: OwnEntity[] = [];
   const villagers: OwnEntity[] = [];
   const resourceNodesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
-  const nonFishResourcesByKind: Record<ResourceKind, Spotted[]> = { food: [], wood: [], gold: [], stone: [] };
+  // Only food differs. These lists are read-only after classification, so
+  // don't append every remembered tree to two identical arrays each decision.
+  const nonFishResourcesByKind: Record<ResourceKind, Spotted[]> = { ...resourceNodesByKind, food: [] };
   const visibleResourceById = new Map<number, Spotted>();
   const dinnerAnimals: Spotted[] = [];
   const dinnerAnimalIds = new Set<number>();
@@ -587,7 +602,7 @@ export function exampleAiCommands(
       if (res && (e.amount ?? 1) > 0) {
         resourceNodesByKind[res].push(e);
         visibleResourceById.set(e.id, e);
-        if (res !== 'food' || !isFishKind(e.node)) nonFishResourcesByKind[res].push(e);
+        if (res === 'food' && !isFishKind(e.node)) nonFishResourcesByKind.food.push(e);
       }
       continue;
     }
@@ -614,7 +629,7 @@ export function exampleAiCommands(
       const res = m.resource;
       if (res && (m.amount ?? 1) > 0) {
         resourceNodesByKind[res].push(m);
-        if (res !== 'food' || !isFishKind(m.node)) nonFishResourcesByKind[res].push(m);
+        if (res === 'food' && !isFishKind(m.node)) nonFishResourcesByKind.food.push(m);
       }
     } else {
       if (observedEnemy(observation, m.owner) && isBuilding(kind as EntityKind)) {
@@ -1102,6 +1117,9 @@ export function exampleAiCommands(
       for (let s = 0; s < sLen; s++) {
         const d = distance(sites[s], node);
         if (d < walk) walk = d;
+        // This node is skipped regardless of the remaining banks. Keep the
+        // exact distance calculation/comparator for every node we do visit.
+        if (unservedOnly && walk <= CAMP_RANGE) break;
       }
       if (unservedOnly && walk <= CAMP_RANGE) continue;
       if (isWood && !hasWoodCompany(node, nodes)) continue;
@@ -1170,10 +1188,18 @@ export function exampleAiCommands(
   let foragePlan: { target: { x: number; y: number }; builder: typeof idleBuilder } | undefined;
   if (woodIsHandy && foodCamps.length < CAMPS_PER_RESOURCE
     && (barracks || !foodCamps.length) && !foodCamps.some(e => e.buildProgress !== undefined)) {
+    // The candidate pass does not issue orders until it finishes: membership
+    // is fixed here. Preserve villager order within each target's bucket.
+    const foragersByTarget = new Map<number, OwnEntity[]>();
+    for (const v of villagers) {
+      if (v.order !== 'gather' || v.gatherTargetId === undefined || constructionWorkers.has(v.id)) continue;
+      let bucket = foragersByTarget.get(v.gatherTargetId);
+      if (!bucket) { bucket = []; foragersByTarget.set(v.gatherTargetId, bucket); }
+      bucket.push(v);
+    }
     forEachSupply('food', true, node => {
-      const foragers = villagers.filter(v => v.order === 'gather' && v.gatherTargetId === node.id
-        && !constructionWorkers.has(v.id));
-      if (!foragers.length) return false;
+      const foragers = foragersByTarget.get(node.id);
+      if (!foragers?.length) return false;
       for (let i = 0; i < CAMP_RADII.length * CAMP_FAN.length; i++) {
         const target = campTarget(foodCamp, foodCamps, node, step + i);
         if (!target) continue;

@@ -114,6 +114,41 @@ function referenceUpdateVisibility(state: GameState): void {
 }
 
 describe('persistent cross-tick rules cache (#438)', () => {
+  it('keeps hot hits scoped across nested states, replaced players/rules and exceptions', () => {
+    const first = createGame(4386, structuredClone(FALLBACK_RULES));
+    const second = createGame(4387, structuredClone(FALLBACK_RULES));
+    playerFor(first, 1).researched.push('loom');
+    playerFor(second, 1).researched.push('loom');
+    second.rules.units.villager.hp += 10;
+    const check = (state: GameState) => {
+      const u = unitRulesFor(state, 1, 'villager');
+      const b = buildingRulesFor(state, 1, 'house');
+      withRulesCache(() => {
+        expect(unitRulesFor(state, 1, 'villager')).toEqual(u);
+        expect(buildingRulesFor(state, 1, 'house')).toEqual(b);
+      });
+    };
+    check(first); check(second);
+    withRulesCache(() => {
+      const u = unitRulesFor(first, 1, 'villager'), b = buildingRulesFor(first, 1, 'house');
+      withRulesCache(() => unitRulesFor(second, 1, 'villager'));
+      expect(unitRulesFor(first, 1, 'villager')).toBe(u);
+      expect(buildingRulesFor(first, 1, 'house')).toBe(b);
+      first.players = structuredClone(first.players);
+      playerFor(first, 1).researched = [];
+      expect(unitRulesFor(first, 1, 'villager').hp).toBe(first.rules.units.villager.hp);
+      first.rules = structuredClone(first.rules);
+      first.rules.buildings.house.hp += 17;
+      expect(buildingRulesFor(first, 1, 'house').hp).toBe(first.rules.buildings.house.hp);
+    });
+    check(first); check(second);
+    expect(() => withRulesCache(() => { throw new Error('scope exit'); })).toThrow('scope exit');
+    expect(activeRulesCacheEpoch()).toBe(0);
+    first.rules.units.villager.hp += 13;
+    first.rules.buildings.house.cost.wood += 7;
+    check(first);
+  });
+
   it('reuses memoized rule objects across ticks and invalidates on every state/rule mutation', () => {
     const rules = structuredClone(FALLBACK_RULES);
     rules.technologies['hp-boost'] = {
