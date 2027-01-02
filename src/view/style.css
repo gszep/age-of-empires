@@ -502,10 +502,17 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #selection-panel.placed .stat-icon { position: absolute; left: 0; top: 0; width: calc(44px * var(--ui-scale)); height: calc(44px * var(--ui-scale)); background-size: contain; background-repeat: no-repeat; background-position: center; }
 #selection-panel.placed .stat-value { position: absolute; left: calc(52px * var(--ui-scale)); top: 0; height: 100%; display: flex; align-items: center; font-size: calc(30px * var(--text-scale)); color: #f3ead2; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #selection-panel.placed .object-name { white-space: nowrap; line-height: 1; display: flex; align-items: center; }
-/* A group's portraits at the command button's own 80x80 pitch (the
-   `QueueButtons` anchor gives the origin and no size of its own). */
-#selection-panel.placed .selection-grid { gap: calc(6px * var(--ui-scale)); padding: 0; height: 100%; }
-#selection-panel.placed .selection-member { width: calc(80px * var(--ui-scale)); height: calc(80px * var(--ui-scale)); }
+/* A group's portraits inside the parchment (`multiSelectionGridBox`, #448):
+   72x72 tiles with 6px gaps (exact integer 24px/36px/48px at 720p/1080p/1440p)
+   fit 14x3 = 42 units strictly inside both WEST and ANDE parchment bezels. */
+#selection-panel.placed .selection-grid { gap: calc(6px * var(--ui-scale)); padding: 0; height: 100%; scrollbar-width: thin; }
+#selection-panel.placed .selection-member { width: calc(72px * var(--ui-scale)); height: calc(72px * var(--ui-scale)); }
+#selection-panel.placed .selection-count {
+  top: 1px;
+  left: 1px;
+  padding: 0 calc(3px * var(--ui-scale));
+  font-size: max(10px, calc(36px * var(--text-scale)));
+}
 #selection-panel.placed .hp-bar, #selection-panel.placed .progress-bar { margin: 0; }
 #selection-panel.placed .object-owner, #selection-panel.placed .object-detail, #selection-panel.placed .object-hp,
 #selection-panel.placed .progress-label { white-space: nowrap; display: flex; align-items: center; margin: 0; }
@@ -1083,6 +1090,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   flex-wrap: wrap;
   gap: 3px;
   align-content: flex-start;
+  overflow-x: hidden;
   overflow-y: auto;
   max-height: 100%;
   padding: 2px 0;
@@ -1095,6 +1103,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   border: 1px solid rgba(0, 0, 0, 0.55);
   background: rgba(0, 0, 0, 0.25);
   cursor: pointer;
+  flex: none;
 }
 .selection-member:hover { border-color: rgba(255, 226, 150, 0.9); }
 .member-portrait {
@@ -1102,6 +1111,26 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   inset: 0;
   background-size: cover;
   background-position: center;
+}
+/* AoE2:DE total selected unit count badge on the first multi-selection portrait (#448):
+   top-left opposite the portrait's top-right carry icon and well above the bottom HP bar. */
+.selection-count {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: bold;
+  line-height: 1.05;
+  color: #ffffff;
+  background: rgba(10, 8, 6, 0.72);
+  border-radius: 2px;
+  text-shadow:
+    1px 0 0 #000, -1px 0 0 #000, 0 1px 0 #000, 0 -1px 0 #000,
+    1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 2;
 }
 .member-hp {
   position: absolute;
@@ -1135,6 +1164,13 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   pointer-events: none;
   z-index: 1;
   font-variant-numeric: tabular-nums;
+}
+/* Keep the control-group badge clear of the top-left total selection count on portrait #0 (#448). */
+.selection-member-first > .control-group-badge {
+  top: auto;
+  left: auto;
+  right: 1px;
+  bottom: 5px;
 }
 .portrait > .control-group-badge {
   top: calc(4px * var(--ui-scale));

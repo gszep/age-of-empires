@@ -22,7 +22,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UiAssets, UiLayout } from './assets';
-import { detailBoxBelowProgress, Hud, type SelectionInfo } from './hud';
+import { detailBoxBelowProgress, Hud, multiSelectionGridBox, type SelectionInfo } from './hud';
 import { widgetBox } from './layout';
 import './style.css';
 
@@ -75,6 +75,7 @@ const MARKET_RATES = 'Buy/Sell: Food 130/70 · Wood 130/70 · Stone 169/91';
 function boxesOf(layout: UiLayout) {
   return {
     clip: widgetBox(layout, 'BackgroundRight', 'Clipped')!,
+    image: widgetBox(layout, 'BackgroundRight', 'ObjectImage')!,
     progress: widgetBox(layout, 'BackgroundRight', 'Progress')!,
     status: widgetBox(layout, 'BackgroundRight', 'StatusLabel')!,
     owner: widgetBox(layout, 'BackgroundRight', 'ObjectOwnerNameCulture')!,
@@ -251,6 +252,89 @@ describe('Town Center HP number clears the carved border and the stat column (#4
     expect(start - CARVED_LEFT_BORDER_X).toBeGreaterThanOrEqual(28);
     // With the imported faces (the shipped @font-face pair) the gap is generous.
     expect(start + HP_EM.imported * font * textScale).toBeLessThanOrEqual(iconX - 40);
+  });
+});
+
+describe('multi-selection portrait grid & total count badge stay strictly inside the parchment (#448)', () => {
+  const cssRule = (selector: RegExp): string => {
+    const css = readFileSync('src/view/style.css', 'utf8');
+    const rule = css.match(selector);
+    expect(rule, `style.css rule ${selector} not found`).not.toBeNull();
+    return rule![1];
+  };
+  const pxOf = (body: string, prop: string): number => {
+    const match = new RegExp(`${prop}:\\s*(?:calc\\()?(\\d+(?:\\.\\d+)?)(?:px)?`).exec(body);
+    expect(match, `${prop} not found in rule body: ${body}`).not.toBeNull();
+    return Number(match![1]);
+  };
+
+  /** Measured inner parchment edges of the shipped 1368x413 selection-panel PNGs. */
+  const PANEL_BEZELS = [
+    ['Britons (WEST iron bezel)', SHIPPED_COMMAND_PANEL, { rightBezel: 1221, rightTrim: 1190, bottomBezel: 377 }],
+    ['Incas (ANDE stone bezel & woven trim)', SHIPPED_COMMAND_PANEL, { rightBezel: 1203, rightTrim: 1180, bottomBezel: 375 }],
+  ] as const;
+
+  it.each(PANEL_BEZELS)(
+    'keeps every portrait column and row clear of right/bottom bezels at 1280x720 and 1920x1080 — %s',
+    (_civ, layout, bezels) => {
+      const { clip, image, owner } = boxesOf(layout);
+      const grid = multiSelectionGridBox(clip, image, owner, layout.viewPort!.height)!;
+
+      // Grid box right edge matches ObjectOwnerNameCulture's parchment margin (1190), never Clipped (1310).
+      expect(grid.left + grid.width).toBe(owner.left + owner.width);
+      expect(grid.left + grid.width).toBeLessThan(bezels.rightBezel);
+      expect(grid.top + grid.height).toBeLessThan(bezels.bottomBezel);
+
+      const gridCss = cssRule(/#selection-panel\.placed\s+\.selection-grid\s*\{([^}]*)\}/);
+      const memberCss = cssRule(/#selection-panel\.placed\s+\.selection-member\s*\{([^}]*)\}/);
+      const gap = pxOf(gridCss, 'gap');
+      const tileW = pxOf(memberCss, 'width');
+      const tileH = pxOf(memberCss, 'height');
+      expect(tileW).toBe(tileH);
+
+      // Compute exact column count and rightmost portrait edge inside grid.width.
+      const cols = Math.floor((grid.width + gap) / (tileW + gap));
+      expect(cols).toBeGreaterThanOrEqual(10);
+      const rightmostX = grid.left + cols * tileW + (cols - 1) * gap;
+      expect(rightmostX).toBeLessThanOrEqual(bezels.rightTrim);
+      expect(rightmostX).toBeLessThan(bezels.rightBezel);
+
+      // Compute exact visible rows inside grid.height (3 full rows clear of bottom bezel).
+      const rows = Math.floor((grid.height + gap) / (tileH + gap));
+      expect(rows).toBeGreaterThanOrEqual(3);
+      const bottommostY = grid.top + rows * tileH + (rows - 1) * gap;
+      expect(bottommostY).toBeLessThan(bezels.bottomBezel);
+
+      // Tile dimensions remain exact integer CSS pixels at both 1280x720 and 1920x1080.
+      for (const [vw, vh] of [[1280, 720], [1920, 1080]] as const) {
+        const uiScale = Math.max(0.24, Math.min(vh / 2160, vw / 3840));
+        expect(Number.isInteger(Math.round(tileW * uiScale * 1000) / 1000)).toBe(true);
+        expect(rightmostX * uiScale).toBeLessThan(bezels.rightBezel * uiScale);
+      }
+    },
+  );
+
+  it('places the total count badge top-left with control-group badge moved off top-left on portrait #0 (#448)', () => {
+    const countCss = cssRule(/(?:^|\n)\.selection-count\s*\{([^}]*)\}/);
+    expect(countCss).toContain('top: 1px');
+    expect(countCss).toContain('left: 1px');
+    expect(countCss).toContain('pointer-events: none');
+    const placedCountCss = cssRule(/#selection-panel\.placed\s+\.selection-count\s*\{([^}]*)\}/);
+    expect(placedCountCss).toContain('top: 1px');
+    expect(placedCountCss).toContain('left: 1px');
+    const firstCgCss = cssRule(/\.selection-member-first\s*>\s*\.control-group-badge\s*\{([^}]*)\}/);
+    expect(firstCgCss).toContain('top: auto');
+    expect(firstCgCss).toContain('left: auto');
+    expect(firstCgCss).toContain('right: 1px');
+    expect(firstCgCss).toContain('bottom: 5px');
+  });
+
+  it.skipIf(!ownedManifestPath)('matches the real imported commandpanel manifest for multiSelectionGridBox (#448)', () => {
+    const layout = (JSON.parse(readFileSync(ownedManifestPath!, 'utf8')) as { layouts: Record<string, UiLayout> })
+      .layouts.commandpanel;
+    const { clip, image, owner } = boxesOf(layout);
+    const grid = multiSelectionGridBox(clip, image, owner, layout.viewPort?.height);
+    expect(grid).toEqual({ left: 70, top: 130, width: 1120, height: 243 });
   });
 });
 

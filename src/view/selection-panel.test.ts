@@ -10,6 +10,7 @@ import {
   detailBoxBelowProgress,
   formatOwnerCultureLabel,
   formatSelectionHp,
+  multiSelectionGridBox,
   selectionStatsForEntity,
   type SelectionInfo,
 } from './hud';
@@ -352,5 +353,83 @@ describe('selection panel formatting and AoE2:DE layout (#415, #416)', () => {
     // in the wider serif fallback of a failed font load (#437 QA).
     expect(rule![1]).toContain('padding-left: calc(4px * var(--ui-scale))');
     expect(rule![1]).toContain('font-size: calc(28px * var(--text-scale))');
+  });
+
+  it('renders the AoE2:DE total selected unit count badge only on the first multi-selection icon (#448)', () => {
+    const makeMembers = (count: number) => Array.from({ length: count }, (_, idx) => ({
+      id: 100 + idx,
+      name: 'Villager',
+      icon: "url('shepherd.png')",
+      hp: 25,
+      maxHp: 25,
+    }));
+
+    for (const placed of [true, false]) {
+      const { hud, selectionPanel } = mountSelectionHud(placed);
+
+      // 10 selected villagers: badge "10" appears once, on the first portrait only.
+      hud.setSelection({
+        name: 'Villager',
+        details: ['10 selected'],
+        members: makeMembers(10),
+      });
+      const html = selectionPanel.innerHTML;
+      const badgeMatches = html.match(/class="selection-count"/g) ?? [];
+      expect(badgeMatches).toHaveLength(1);
+      expect(html).toContain('class="selection-member selection-member-first" data-id="100"');
+      expect(html).toContain('<span class="selection-count" aria-label="10 selected">10</span>');
+      // Subsequent portraits never carry a count badge or first-member class.
+      expect(html).toContain('class="selection-member" data-id="101"');
+      expect(html).not.toContain('class="selection-member selection-member-first" data-id="101"');
+
+      // Explicit totalCount overrides displayed portrait count when capped (e.g. 60 selected, 40 portraits shown).
+      hud.setSelection({
+        name: 'Villager',
+        details: ['60 selected'],
+        members: makeMembers(40),
+        totalCount: 60,
+      });
+      expect(selectionPanel.innerHTML).toContain('<span class="selection-count" aria-label="60 selected">60</span>');
+      expect(selectionPanel.innerHTML.match(/class="selection-count"/g) ?? []).toHaveLength(1);
+
+      // Single-unit selection never shows a multi-selection count badge.
+      hud.setSelection({
+        name: 'Villager',
+        icon: "url('shepherd.png')",
+        hp: 25,
+        maxHp: 25,
+        details: [],
+      });
+      expect(selectionPanel.innerHTML).not.toContain('selection-count');
+    }
+  });
+
+  it('bounds the placed multi-selection grid inside the owner right margin and above the bottom bezel (#448)', () => {
+    const { hud, selectionPanel } = mountSelectionHud(true);
+    const clip = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'Clipped')!;
+    const image = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'ObjectImage')!;
+    const owner = widgetBox(COMMAND_PANEL_LAYOUT, 'BackgroundRight', 'ObjectOwnerNameCulture')!;
+    const grid = multiSelectionGridBox(clip, image, owner, COMMAND_PANEL_LAYOUT.viewPort!.height)!;
+
+    expect(grid).toEqual({ left: 70, top: 130, width: 1120, height: 243 });
+    expect(grid.left + grid.width).toBe(owner.left + owner.width);
+    expect(grid.left + grid.width).toBeLessThan(clip.left + clip.width);
+    expect(grid.top + grid.height).toBeLessThan(COMMAND_PANEL_LAYOUT.viewPort!.height);
+
+    hud.setSelection({
+      name: 'Villager',
+      details: ['10 selected'],
+      members: Array.from({ length: 10 }, (_, idx) => ({
+        id: 200 + idx,
+        name: 'Villager',
+        icon: "url('shepherd.png')",
+        hp: 25,
+        maxHp: 25,
+      })),
+    });
+    expect(selectionPanel.innerHTML).toContain(
+      `style="left:calc(${grid.left}px * var(--ui-scale));top:calc(${grid.top}px * var(--ui-scale));`
+      + `width:calc(${grid.width}px * var(--ui-scale));height:calc(${grid.height}px * var(--ui-scale));"`,
+    );
   });
 });
