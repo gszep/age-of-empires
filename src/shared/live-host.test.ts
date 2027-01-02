@@ -356,3 +356,107 @@ describe('private lobby live seats (#380)', () => {
     await strategy.stop?.();
   });
 });
+
+describe('multi-seat co-op live host config & pluggable skills strategy (#457)', () => {
+  it('parses MATCH_LIVE_MODEL_1..5, MATCH_LIVE_STRATEGY_1..5 (grove/direct/skills) and MATCH_LIVE_SKILL_LIBRARY fail-closed', () => {
+    const parsed = parseLiveHost({
+      MATCH_LIVE_MODEL_3: 'openai/test-1.0#high',
+      MATCH_LIVE_STRATEGY_3: 'skills',
+      MATCH_LIVE_MODEL_5: 'anthropic/claude-opus',
+      MATCH_LIVE_STRATEGY_5: 'grove',
+      MATCH_LIVE_SKILL_LIBRARY: '.local/ai-skills/library.json',
+      MATCH_LIVE_AUTHORIZE: '1',
+      MATCH_LIVE_LIMIT: '64',
+      MATCH_LIVE_MIND: '1',
+    });
+    expect(parsed).toEqual({
+      agents: 2,
+      liveMind: true,
+      skillLibraryPath: '.local/ai-skills/library.json',
+      seats: {
+        3: { strategy: 'skills', model: { providerID: 'openai', id: 'test-1.0', variant: 'high' } },
+        5: { strategy: 'grove', model: { providerID: 'anthropic', id: 'claude-opus' } },
+      },
+      lifetimeRequestCap: 64,
+      decisionIntervalMs: undefined,
+      timeoutMs: undefined,
+    });
+
+    // Rejects mismatched agent count, orphaned strategy without model, invalid library path, mixed MATCH_LIVE_MODEL, and bad strategy.
+    for (const bad of [
+      { MATCH_LIVE_AGENTS: '3', MATCH_LIVE_MODEL_3: 'openai/m', MATCH_LIVE_MODEL_5: 'anthropic/m', MATCH_LIVE_AUTHORIZE: '1', MATCH_LIVE_LIMIT: '8' },
+      { MATCH_LIVE_STRATEGY_3: 'grove', MATCH_LIVE_MODEL_5: 'anthropic/m', MATCH_LIVE_AUTHORIZE: '1', MATCH_LIVE_LIMIT: '8' },
+      { MATCH_LIVE_MODEL_3: 'openai/m', MATCH_LIVE_MODEL: 'openai/m', MATCH_LIVE_AUTHORIZE: '1', MATCH_LIVE_LIMIT: '8' },
+      { MATCH_LIVE_MODEL_3: 'openai/m', MATCH_LIVE_STRATEGY_3: 'invalid', MATCH_LIVE_AUTHORIZE: '1', MATCH_LIVE_LIMIT: '8' },
+      { MATCH_LIVE_MODEL_3: 'openai/m', MATCH_LIVE_SKILL_LIBRARY: '   ', MATCH_LIVE_AUTHORIZE: '1', MATCH_LIVE_LIMIT: '8' },
+      { MATCH_LIVE_MODEL_3: 'openai/m', MATCH_LIVE_AUTHORIZE: '0', MATCH_LIVE_LIMIT: '8' },
+    ]) {
+      expect(() => parseLiveHost(bad)).toThrow(LiveHostError);
+    }
+  });
+
+  it('refuses skills strategy before discovery unless skillStrategyFactory is provided, and enforces OAuth guards when wired', async () => {
+    const multiEnv = {
+      MATCH_LIVE_MODEL_3: 'openai/test-1.0',
+      MATCH_LIVE_STRATEGY_3: 'skills',
+      MATCH_LIVE_MODEL_5: 'anthropic/claude-opus',
+      MATCH_LIVE_STRATEGY_5: 'grove',
+      MATCH_LIVE_SKILL_LIBRARY: '.local/ai-skills/test.json',
+      MATCH_LIVE_AUTHORIZE: '1',
+      MATCH_LIVE_LIMIT: '12',
+      MATCH_LIVE_MIND: '1',
+    };
+    const catalogue = {
+      data: [
+        { id: 'test-1.0', providerID: 'openai', enabled: true, type: 'chat' },
+        { id: 'claude-opus', providerID: 'anthropic', enabled: true, type: 'chat' },
+      ],
+    };
+
+    // Without skillStrategyFactory -> fails closed before any discovery.
+    const fNoFactory = fixture(rows, catalogue);
+    await expect(liveHostOptions(multiEnv, fNoFactory.discover)).rejects.toThrow(/skillStrategyFactory/);
+    expect(fNoFactory.discover).not.toHaveBeenCalled();
+
+    // API key environment variable still fails closed even with factory supplied.
+    const factory = vi.fn(async opts => ({
+      commandSeat: opts.player,
+      createStrategy: () => ({ decide: () => [] }),
+    }));
+    const fApiKey = fixture(rows, catalogue);
+    await expect(liveHostOptions({ ...multiEnv, OPENAI_API_KEY: secret }, fApiKey.discover, { skillStrategyFactory: factory }))
+      .rejects.toThrow(/API key/);
+    expect(fApiKey.discover).not.toHaveBeenCalled();
+    expect(factory).not.toHaveBeenCalled();
+
+    // With approved OAuth routes + factory -> admits Seat 3 (skills) and Seat 5 (grove),
+    // forwarding skillLibraryPath, mind store, and per-decision OAuth re-verification!
+    const fOk = fixture(rows, catalogue);
+    const live = (await liveHostOptions(multiEnv, fOk.discover, { skillStrategyFactory: factory }))!;
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(factory.mock.calls[0][0]).toMatchObject({
+      player: 3,
+      skillLibraryPath: '.local/ai-skills/test.json',
+      authorize: true,
+    });
+    expect(live.seats?.[3]?.commandSeat).toBe(3);
+    expect(live.seats?.[3]?.seat).toMatchObject({ providerID: 'openai', modelID: 'test-1.0', strategy: 'skills', requestLimit: 12 });
+    expect(live.seats?.[3]?.liveMind).toBe(true);
+    expect(live.seats?.[5]?.commandSeat).toBe(5);
+    expect(live.seats?.[5]?.seat).toMatchObject({
+      providerID: 'anthropic',
+      modelID: 'claude-opus',
+      strategy: 'grove',
+      civilization: 'britons',
+      civilizations: ['britons', 'incas', 'inca'],
+    });
+    expect(live.seats?.[5]?.liveMind).toBe(true);
+
+    // Revoking OAuth after admission MUST still fail closed on the skills seat!
+    const skillStrat = live.seats![3]!.createStrategy();
+    fOk.route.mockResolvedValueOnce({ providerID: 'openai', integrationID: 'google', disabled: false, integrations: rows });
+    await expect(skillStrat.decide({} as StrategyInputMessage)).rejects.toThrow(/selected integration/);
+    await skillStrat.stop?.();
+    expect(fOk.generateText).not.toHaveBeenCalled();
+  });
+});

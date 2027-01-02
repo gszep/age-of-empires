@@ -310,3 +310,102 @@ describe('LiveAiMindStore failure handling (#402)', () => {
     expect(store.snapshot({ phase: 'idle' }).currentPlan).toEqual({ stance: 'defend' });
   });
 });
+
+describe('multi-seat LiveAiMindStore, skill telemetry & /api/live-mind endpoints (#457)', () => {
+  it('tracks skill telemetry and exposes per-seat /api/live-mind?seat=N and multi-seat summary map', async () => {
+    mkdirSync('/tmp/opencode', { recursive: true });
+    const root = mkdtempSync('/tmp/opencode/empires-ai-mind-multi-');
+    const checkpoint = resolve(root, 'match.json');
+
+    const mind3 = new LiveAiMindStore({ seat: 3, strategy: 'skills', providerID: 'openai', modelID: 'gpt-5', requestLimit: 24 });
+    const mind5 = new LiveAiMindStore({ seat: 5, strategy: 'grove', providerID: 'anthropic', modelID: 'claude-4', requestLimit: 24 });
+    mind3.updateSkills({
+      activeSkills: [{ id: 'escort_flare', name: 'Escort Flare', version: 2, author: 'llm', invocations: 9, avgMs: 0.7, errors: 0 }],
+      skillLibraryCount: 11,
+      lastSkillEvent: 'Improved escort_flare to v2',
+      skillEvent: { gameTime: 185, action: 'improve_skill', skillId: 'escort_flare', version: 2, summary: 'Improved escort_flare to v2' },
+    });
+
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { host: '127.0.0.1', port: 0 },
+      plugins: [sharedMatchPlugin(root, checkpoint, {
+        createStrategy: () => ({ decide: () => [] }),
+        seats: {
+          3: {
+            createStrategy: () => ({ decide: () => [] }),
+            seat: { providerID: 'openai', modelID: 'gpt-5', strategy: 'skills', requestLimit: 24, requestsUsed: () => 2 },
+            mind: mind3,
+            liveMind: true,
+          },
+          5: {
+            createStrategy: () => ({ decide: () => [] }),
+            seat: { providerID: 'anthropic', modelID: 'claude-4', strategy: 'grove', requestLimit: 24, requestsUsed: () => 1 },
+            mind: mind5,
+            liveMind: true,
+          },
+        },
+      })],
+    });
+    cleanups.push(async () => {
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    await server.listen();
+    const address = server.httpServer!.address();
+    if (!address || typeof address === 'string') throw new Error('Missing port');
+    const base = `http://127.0.0.1:${address.port}`;
+
+    // Config exposes additive strategy + activeSkills on liveSeats without breaking schema.
+    const cfg = await (await fetch(`${base}/__match/config`)).json();
+    expect(cfg.liveSeats[3]).toMatchObject({
+      mind: true,
+      providerID: 'openai',
+      modelID: 'gpt-5',
+      strategy: 'skills',
+      activeSkills: ['Escort Flare'],
+    });
+    expect(cfg.liveSeats[5]).toMatchObject({
+      mind: true,
+      providerID: 'anthropic',
+      modelID: 'claude-4',
+      strategy: 'grove',
+    });
+
+    // Default GET /api/live-mind returns first active seat (3) plus multi-seat `seats` summary map.
+    const summary = await (await fetch(`${base}/api/live-mind`)).json();
+    expect(summary).toMatchObject({
+      active: true,
+      seat: 3,
+      strategy: 'skills',
+      skillLibraryCount: 11,
+      lastSkillEvent: 'Improved escort_flare to v2',
+    });
+    expect(summary.activeSkills).toEqual([
+      { id: 'escort_flare', name: 'Escort Flare', version: 2, author: 'llm', invocations: 9, avgMs: 0.7, errors: 0 },
+    ]);
+    expect(Object.keys(summary.seats).sort()).toEqual(['3', '5']);
+    expect(summary.seats['5']).toMatchObject({ seat: 5, strategy: 'grove', modelID: 'claude-4' });
+
+    // Per-seat queries work on both /api/live-mind?seat=N and /__match/ai/status?seat=N; absent seat returns 404.
+    const seat5 = await (await fetch(`${base}/api/live-mind?seat=5`)).json();
+    expect(seat5).toMatchObject({ active: true, seat: 5, modelID: 'claude-4', strategy: 'grove' });
+    expect(seat5.seats).toBeUndefined();
+    const seat3Alt = await (await fetch(`${base}/__match/ai/status?seat=3`)).json();
+    expect(seat3Alt).toMatchObject({ active: true, seat: 3, modelID: 'gpt-5', skillLibraryCount: 11 });
+    expect((await fetch(`${base}/api/live-mind?seat=4`)).status).toBe(404);
+
+    // Targeted POST prompt routes strictly to the named seat.
+    const postRes = await fetch(`${base}/__match/ai/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seat: 5, text: 'Boom on Inca Settlements' }),
+    });
+    expect(postRes.status).toBe(200);
+    expect(mind5.hasPendingDirectives()).toBe(true);
+    expect(mind3.hasPendingDirectives()).toBe(false);
+    expect(mind5.consumeDirectives()).toEqual(['Boom on Inca Settlements']);
+  });
+});

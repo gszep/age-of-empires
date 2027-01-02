@@ -6,11 +6,19 @@ import { OpenCodeClient, type OpenCodeModelRef } from '../../headless/opencode-c
 import type { StrategyInputMessage } from '../../protocol/types';
 import { TICKS_PER_SECOND } from '../../sim/data';
 import { createGame } from '../../sim/game';
+import { createArmyGame } from '../../sim/army-scenario';
+import { FALLBACK_RULES } from '../../sim/data';
 import { observe } from '../../sim/observe';
-import type { Command, Entity } from '../../sim/types';
+import { playerFor, visibilityFor } from '../../sim/army-teams';
+import type { BuildingKind, Command, Entity, Point } from '../../sim/types';
 import { LiveController, MAX_LIVE_COMMANDS, type LiveStrategy } from '../live-controller';
+import { LiveAiMindStore } from '../live-mind';
 import { SharedMatch } from '../match';
+import { validateCommandForState } from '../../protocol/validate';
 import { groveLiveFactory, groveLockstep } from './seat';
+import { opposition } from './opposition';
+import { economy } from './eco';
+import { createPrompt } from './prompt';
 import { OPENING } from './plan';
 import frozen from './frozen.json';
 
@@ -356,5 +364,192 @@ describe('Grove on a shared live seat', () => {
     expect(reviews).toEqual(frozen.reviews);
     expect(commands).toStrictEqual(frozen.commands);
     expect(prompts).toEqual(frozen.prompts);
+  });
+});
+
+describe('Grove multi-seat (1..5), team opposition & Inca generalization (#457)', () => {
+  it('treats same-team seats as allies (never enemies) across allies, teams, and players metadata while preserving 1v1 fallback', () => {
+    const baseObs = observe(createGame(374), 2);
+    // Legacy 1v1 without teams: player 1 is enemy, player 2 & gaia are not.
+    const duel = opposition(baseObs);
+    expect(duel.hasTeams).toBe(false);
+    expect(duel.enemy({ owner: 1, hp: 40 })).toBe(true);
+    expect(duel.enemy({ owner: 2, hp: 40 })).toBe(false);
+    expect(duel.enemy({ owner: 0, hp: 40 })).toBe(false);
+    expect(duel.enemy({ owner: 1, hp: 0 })).toBe(false);
+
+    // Explicit `teams` map on seat 3 (Team 1 = seats 1,2,3; Team 2 = seats 4,5).
+    const withTeams = opposition({
+      ...baseObs,
+      player: 3,
+      teams: { 1: 1, 2: 1, 3: 1, 4: 2, 5: 2 },
+    } as typeof baseObs);
+    expect(withTeams.hasTeams).toBe(true);
+    expect(withTeams.allySeats).toEqual([1, 2]);
+    expect(withTeams.enemySeats).toEqual([4, 5]);
+    expect(withTeams.enemy({ owner: 1, hp: 50 })).toBe(false);
+    expect(withTeams.enemy({ owner: 2, hp: 50 })).toBe(false);
+    expect(withTeams.enemy({ owner: 3, hp: 50 })).toBe(false);
+    expect(withTeams.enemy({ owner: 4, hp: 50 })).toBe(true);
+    expect(withTeams.enemy({ owner: 5, hp: 50 })).toBe(true);
+    expect(withTeams.ally({ owner: 1, hp: 50 })).toBe(true);
+    expect(withTeams.ally({ owner: 4, hp: 50 })).toBe(false);
+
+    // Explicit `players` team metadata on seat 5 (Team 2 = seats 4,5; Team 1 = seats 1,2,3).
+    const withPlayers = opposition({
+      ...baseObs,
+      player: 5,
+      players: { 1: { team: 1 }, 2: { team: 1 }, 3: { team: 1 }, 4: { team: 2 }, 5: { team: 2 } },
+    } as typeof baseObs);
+    expect(withPlayers.allySeats).toEqual([4]);
+    expect(withPlayers.enemySeats).toEqual([1, 2, 3]);
+    expect(withPlayers.enemy({ owner: 4, hp: 50 })).toBe(false);
+    expect(withPlayers.enemy({ owner: 3, hp: 50 })).toBe(true);
+  });
+
+  it('drives Britons Seat 3 (ally) and Inca Seat 5 (enemy) in a 5-seat 3v2 match, rejects unsupported civs, and never attacks allies', async () => {
+    const civRules = {
+      ...FALLBACK_RULES,
+      civilizations: {
+        britons: { ...FALLBACK_RULES, civilization: { ...FALLBACK_RULES.civilization, key: 'britons' } },
+        incas: { ...FALLBACK_RULES, civilization: { ...FALLBACK_RULES.civilization, key: 'incas' } },
+      },
+    };
+    const state = createArmyGame(457, civRules, [
+      { id: 1, team: 1, civ: 'britons' },
+      { id: 2, team: 1, civ: 'incas' },
+      { id: 3, team: 1, civ: 'britons' },
+      { id: 4, team: 2, civ: 'britons' },
+      { id: 5, team: 2, civ: 'incas' },
+    ]);
+
+    // Place an allied Seat 1 villager right next to Seat 3's militia so any ally-targeting bug would fire.
+    const tc3 = state.entities.find(e => e.owner === 3 && e.kind === 'town-center')!;
+    const allyVilId = state.nextId++;
+    state.entities.push({
+      id: allyVilId, kind: 'villager', owner: 1, hp: 25, maxHp: 25, radius: 0.35,
+      position: { x: tc3.position.x + 3, y: tc3.position.y }, activity: 'idle', order: { kind: 'idle' },
+    });
+    const militia3Id = state.nextId++;
+    state.entities.push({
+      id: militia3Id, kind: 'militia', owner: 3, hp: 40, maxHp: 40, radius: 0.35,
+      position: { x: tc3.position.x + 1.5, y: tc3.position.y }, activity: 'idle', order: { kind: 'idle' },
+    });
+
+    const { client, calls } = deferredClient();
+    const mind3 = new LiveAiMindStore({ seat: 3, strategy: 'grove', providerID: model.providerID, modelID: model.id, requestLimit: 4 });
+    const mind5 = new LiveAiMindStore({ seat: 5, strategy: 'grove', providerID: model.providerID, modelID: model.id, requestLimit: 4 });
+    const opt3 = await groveLiveFactory({
+      player: 3, client, model, authorize: true, lifetimeRequestCap: 4, timeoutMs: 5000, mind: mind3,
+      validateCommand: c => c.player === 3 && validateCommandForState(state, c),
+    });
+    const opt5 = await groveLiveFactory({
+      player: 5, client, model, authorize: true, lifetimeRequestCap: 4, timeoutMs: 5000, mind: mind5,
+      validateCommand: c => c.player === 5 && validateCommandForState(state, c),
+    });
+    const c3 = new LiveController(opt3);
+    const c5 = new LiveController(opt5);
+    cleanups.push(() => {
+      c3.stop();
+      c5.stop();
+      for (const call of calls) call.resolve(wire(OPENING));
+    });
+
+    // Queue an allied flare/chat directive for Seat 3 before its first review.
+    mind3.enqueueDirective('[Ally Flare from Seat 1 at (42, 58)]', 'Seat 1');
+
+    const obs3 = observe(state, 3);
+    const obs5 = observe(state, 5);
+    await vi.advanceTimersByTimeAsync(100);
+    await c3.requestDecision({ type: 'observation', observation: obs3, text: '', rejected: [] }, state.tick, 0);
+    await c5.requestDecision({ type: 'observation', observation: obs5, text: '', rejected: [] }, state.tick, 0);
+
+    expect(c3.failureReason).toBeUndefined();
+    expect(c5.failureReason).toBeUndefined();
+    const cmds3 = c3.dequeueCommands(state.tick, 0);
+    const cmds5 = c5.dequeueCommands(state.tick, 0);
+    expect(cmds3.length).toBeGreaterThan(0);
+    expect(cmds5.length).toBeGreaterThan(0);
+    expect(cmds3.every(c => c.player === 3)).toBe(true);
+    expect(cmds5.every(c => c.player === 5)).toBe(true);
+    // Seat 3 MUST NEVER attack allied Seat 1's villager!
+    expect(cmds3.some(c => c.kind === 'order' && c.targetId === allyVilId)).toBe(false);
+
+    // Check prompts: Seat 3 includes allied flare context & team info; Seat 5 includes Inca roster/Settlement notes.
+    expect(calls).toHaveLength(2);
+    expect(calls[0].prompt).toContain('[Ally Flare from Seat 1 at (42, 58)]');
+    expect(calls[0].prompt).toContain('Allied teammate chat / map flare');
+    expect(calls[0].prompt).toContain('Shared team match, Britons seat 3');
+    expect(calls[1].prompt).toContain('Shared team match, Inca seat 5');
+    expect(calls[1].prompt).toContain('Inca civilization notes: Settlements');
+
+    // Also verify singular `'inca'` civ key works and unsupported civs fail closed.
+    const stratInca = opt5.createStrategy();
+    const obsIncaAlias = { ...obs5, civilization: 'inca', time: obs5.time + 3 };
+    expect(() => stratInca.decide({ type: 'observation', observation: obsIncaAlias, text: '', rejected: [] })).not.toThrow();
+    for (const call of calls) call.resolve(wire(OPENING));
+    await stratInca.stop?.();
+
+    const stratBad = opt5.createStrategy();
+    const obsBadCiv = { ...obs5, civilization: 'franks', time: obs5.time + 6 };
+    expect(() => stratBad.decide({ type: 'observation', observation: obsBadCiv, text: '', rejected: [] }))
+      .toThrow(/supported Britons or Inca/);
+    await stratBad.stop?.();
+  });
+
+  it('handles Inca Settlement drop-offs and eco upgrades in eco.ts without affecting Britons prompts', () => {
+    const state = createGame(4570);
+    state.entities = state.entities.filter(e => e.kind === 'town-center');
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    const tc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+    tc.position = { x: 40, y: 40 };
+    const vis = visibilityFor(state, 2);
+    vis.visible.fill(1);
+    vis.explored.fill(1);
+    const p2 = playerFor(state, 2);
+    p2.age = 1;
+    p2.food = 300;
+    p2.wood = 200;
+    p2.gold = 100;
+    p2.population = 14;
+    state.populationLimit = 30;
+
+    const addBuilding = (kind: BuildingKind, at: Point) => {
+      state.entities.push({
+        id: state.nextId++, kind, owner: 2, hp: 600, maxHp: 600, radius: 1,
+        position: { ...at }, order: { kind: 'idle' }, activity: 'idle',
+      } as Entity);
+    };
+    const farTree: Entity = {
+      id: state.nextId++, kind: 'resource', owner: 0, radius: 0.5, hp: 1, maxHp: 1,
+      amount: 500, node: 'tree', resourceKind: 'wood', position: { x: 54, y: 40 },
+      order: { kind: 'idle' }, activity: 'idle',
+    } as Entity;
+    state.entities.push(farTree);
+    for (let i = 0; i < 14; i++) {
+      state.entities.push({
+        id: state.nextId++, kind: 'villager', owner: 2, hp: 25, maxHp: 25, radius: 0.35,
+        position: i === 0 ? { x: 53.3, y: 40 } : { x: 37 + (i % 5), y: 36 + Math.floor(i / 5) },
+        order: i === 0 ? { kind: 'gather', targetId: farTree.id } : { kind: 'idle' },
+        activity: i === 0 ? 'gathering' : 'idle',
+      } as Entity);
+    }
+
+    // Without a Settlement yet, Inca Feudal economy places a Settlement (not a Lumber Camp) near unserved wood.
+    const incaObsNoCamp = { ...observe(state, 2), civilization: 'inca' as const };
+    const first = economy(incaObsNoCamp, { workerCap: 26, investSmith: true, development: 'balanced' }, []);
+    expect(first.some(c => c.kind === 'build' && c.building === 'settlement')).toBe(true);
+    expect(first.some(c => c.kind === 'build' && c.building === 'lumber-camp')).toBe(false);
+
+    // With a completed Settlement, Inca researches Double-Bit Axe at the Settlement.
+    addBuilding('settlement', { x: 52, y: 40 });
+    const incaObsWithSettlement = { ...observe(state, 2), civilization: 'incas' as const };
+    const second = economy(incaObsWithSettlement, { workerCap: 26, investSmith: true, development: 'balanced' }, []);
+    expect(second.some(c => c.kind === 'research' && c.tech === 'double-bit-axe')).toBe(true);
+
+    // Frozen Britons prompt stays free of Inca notes.
+    const frozenPrompt = createPrompt(true)({ ...observe(state, 2), civilization: 'britons' }, null);
+    expect(frozenPrompt).not.toContain('Inca civilization notes');
   });
 });

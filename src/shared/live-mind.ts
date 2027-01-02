@@ -7,6 +7,7 @@
  * model reasoning/thinking excerpts, and player directives queued for the
  * next live AI review turn.
  */
+import type { PlayerId } from '../sim/types';
 import type { LiveControllerStatus } from './live-controller';
 
 export const DEFAULT_MAX_LOG_ENTRIES = 50;
@@ -47,9 +48,45 @@ export interface QueuedDirective {
   sender: string;
 }
 
+export type LiveAiMindStrategy = 'grove' | 'direct' | 'skills' | 'custom';
+
+export interface LiveAiActiveSkillSummary {
+  id: string;
+  name: string;
+  version: number;
+  author?: 'builtin' | 'llm';
+  invocations: number;
+  avgMs: number;
+  errors: number;
+  description?: string;
+}
+
+export interface LiveAiSkillEvent {
+  gameTime: number;
+  action: 'compose' | 'author_skill' | 'improve_skill' | 'verify_failed';
+  skillId?: string;
+  version?: number;
+  summary: string;
+}
+
+export interface LiveAiSkillTelemetry {
+  activeSkills?: LiveAiActiveSkillSummary[];
+  skillLibraryCount?: number;
+  lastSkillEvent?: string;
+  skillEvents?: LiveAiSkillEvent[];
+}
+
 export interface LiveAiMindSnapshot {
   active: boolean;
-  strategy: 'grove' | 'direct' | 'custom';
+  /** Seat ID this snapshot belongs to when hosted in multi-seat mode (#457). */
+  seat?: PlayerId;
+  /** Optional civilization key for this seat (e.g. 'britons' | 'incas'). */
+  civilization?: string;
+  /** Optional team index for team/co-op matches. */
+  team?: number;
+  /** True when this live seat is allied with host Seat 1 in a team/co-op match (#457). */
+  ally?: boolean;
+  strategy: LiveAiMindStrategy | (string & {});
   providerID?: string;
   modelID?: string;
   phase: string;
@@ -63,6 +100,16 @@ export interface LiveAiMindSnapshot {
   pendingDirectives: QueuedDirective[];
   entries: LiveAiReviewEntry[];
   failureReason: string | null;
+  /** Optional active JS skill metrics for skill-driven commanders (#457). */
+  activeSkills?: LiveAiActiveSkillSummary[];
+  /** Total verified skills available in this seat's SkillLibrary (#457). */
+  skillLibraryCount?: number;
+  /** Summary of the most recent skill library mutation or compose event (#457). */
+  lastSkillEvent?: string;
+  /** Recent bounded skill evolution events (#457). */
+  skillEvents?: LiveAiSkillEvent[];
+  /** Optional multi-seat summary map when multiple live seats are active (#457). */
+  seats?: Partial<Record<PlayerId, LiveAiMindSnapshot>>;
 }
 
 export interface LiveAiMindHooks {
@@ -82,14 +129,18 @@ export interface LiveAiMindHooks {
     summary?: string;
     errorCode?: string;
   }): void;
+  /** Optional hook for skill-driven commanders to publish active JS skills and evolution events (#457). */
+  updateSkills?(info: LiveAiSkillTelemetry & { skillEvent?: LiveAiSkillEvent }): void;
 }
 
 export interface LiveAiMindStoreOptions {
-  strategy?: 'grove' | 'direct' | 'custom';
+  seat?: PlayerId;
+  strategy?: LiveAiMindStrategy | (string & {});
   providerID?: string;
   modelID?: string;
   requestLimit?: number;
   requestsUsed?: () => number;
+  readSkills?: () => LiveAiSkillTelemetry | undefined;
   maxEntries?: number;
   maxPendingDirectives?: number;
   maxDirectiveLength?: number;
@@ -126,12 +177,16 @@ export function formatPlanSummary(plan: Record<string, unknown>): string {
   return parts.join(' · ') || 'Strategic order updated';
 }
 
+const DEFAULT_MAX_SKILL_EVENTS = 30;
+
 export class LiveAiMindStore implements LiveAiMindHooks {
-  readonly strategy: 'grove' | 'direct' | 'custom';
+  readonly seat?: PlayerId;
+  readonly strategy: LiveAiMindStrategy | (string & {});
   readonly providerID?: string;
   readonly modelID?: string;
   readonly requestLimit: number;
   private readonly readRequestsUsed: () => number;
+  private readonly readSkills?: () => LiveAiSkillTelemetry | undefined;
   private readonly maxEntries: number;
   private readonly maxPendingDirectives: number;
   private readonly maxDirectiveLength: number;
@@ -143,6 +198,10 @@ export class LiveAiMindStore implements LiveAiMindHooks {
   private entries: LiveAiReviewEntry[] = [];
   private pendingDirectives: QueuedDirective[] = [];
   private currentPlan: Record<string, unknown> | null = null;
+  private activeSkills?: LiveAiActiveSkillSummary[];
+  private skillLibraryCount?: number;
+  private lastSkillEvent?: string;
+  private skillEvents: LiveAiSkillEvent[] = [];
   private reviewInFlight = false;
   private reviewStartedAt?: number;
   private activeReviewId?: number;
@@ -152,16 +211,46 @@ export class LiveAiMindStore implements LiveAiMindHooks {
   private readonly reviewEpochs = new Map<number, number>();
 
   constructor(options: LiveAiMindStoreOptions = {}) {
+    this.seat = options.seat;
     this.strategy = options.strategy ?? 'custom';
     this.providerID = options.providerID;
     this.modelID = options.modelID;
     this.requestLimit = options.requestLimit ?? 0;
     this.readRequestsUsed = options.requestsUsed ?? (() => 0);
+    this.readSkills = options.readSkills;
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_LOG_ENTRIES);
     this.maxPendingDirectives = Math.max(1, options.maxPendingDirectives ?? DEFAULT_MAX_PENDING_DIRECTIVES);
     this.maxDirectiveLength = Math.max(16, options.maxDirectiveLength ?? DEFAULT_MAX_DIRECTIVE_LENGTH);
     this.maxThinkingChars = Math.max(64, options.maxThinkingChars ?? DEFAULT_MAX_THINKING_CHARS);
     this.now = options.now ?? (() => Date.now());
+  }
+
+  updateSkills(info: LiveAiSkillTelemetry & { skillEvent?: LiveAiSkillEvent }): void {
+    if (info.activeSkills !== undefined) {
+      this.activeSkills = info.activeSkills.map(s => ({ ...s }));
+    }
+    if (info.skillLibraryCount !== undefined) {
+      this.skillLibraryCount = info.skillLibraryCount;
+    }
+    if (info.lastSkillEvent !== undefined) {
+      this.lastSkillEvent = truncate(info.lastSkillEvent, 240);
+    }
+    if (info.skillEvents !== undefined) {
+      this.skillEvents = info.skillEvents.slice(-DEFAULT_MAX_SKILL_EVENTS).map(e => ({ ...e }));
+    }
+    if (info.skillEvent) {
+      this.skillEvents.push({ ...info.skillEvent });
+      if (this.skillEvents.length > DEFAULT_MAX_SKILL_EVENTS) {
+        this.skillEvents.splice(0, this.skillEvents.length - DEFAULT_MAX_SKILL_EVENTS);
+      }
+      this.lastSkillEvent ??= truncate(info.skillEvent.summary, 240);
+    }
+    this.notify();
+  }
+
+  currentActiveSkillNames(): string[] | undefined {
+    const skills = this.readSkills?.()?.activeSkills ?? this.activeSkills;
+    return skills ? skills.map(s => s.name || s.id) : undefined;
   }
 
   subscribe(listener: () => void): () => void {
@@ -342,6 +431,9 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     this.reviewEpochs.clear();
     this.pendingDirectives = [];
     this.currentPlan = null;
+    this.activeSkills = undefined;
+    this.lastSkillEvent = undefined;
+    this.skillEvents = [];
     this.reviewInFlight = false;
     this.reviewStartedAt = undefined;
     this.activeReviewId = undefined;
@@ -354,14 +446,28 @@ export class LiveAiMindStore implements LiveAiMindHooks {
       reviewsAccepted?: number;
       reviewsRejected?: number;
       failureReason?: string | null;
+      seat?: PlayerId;
+      civilization?: string;
+      team?: number;
+      ally?: boolean;
     },
     sinceId = 0,
   ): LiveAiMindSnapshot {
     const entries = sinceId > 0
       ? this.entries.filter(entry => entry.id > sinceId)
       : [...this.entries];
+    const dynamicSkills = this.readSkills?.();
+    const activeSkills = dynamicSkills?.activeSkills ?? this.activeSkills;
+    const skillLibraryCount = dynamicSkills?.skillLibraryCount ?? this.skillLibraryCount;
+    const lastSkillEvent = dynamicSkills?.lastSkillEvent ?? this.lastSkillEvent;
+    const skillEvents = dynamicSkills?.skillEvents ?? (this.skillEvents.length ? this.skillEvents : undefined);
+    const seat = live.seat ?? this.seat;
     return {
       active: true,
+      ...(seat !== undefined ? { seat } : {}),
+      ...(live.civilization !== undefined ? { civilization: live.civilization } : {}),
+      ...(live.team !== undefined ? { team: live.team } : {}),
+      ...(live.ally !== undefined ? { ally: live.ally } : {}),
       strategy: this.strategy,
       ...(this.providerID ? { providerID: this.providerID } : {}),
       ...(this.modelID ? { modelID: this.modelID } : {}),
@@ -376,6 +482,10 @@ export class LiveAiMindStore implements LiveAiMindHooks {
       pendingDirectives: this.pendingDirectives.map(d => ({ ...d })),
       entries,
       failureReason: live.failureReason ?? null,
+      ...(activeSkills !== undefined ? { activeSkills: activeSkills.map(s => ({ ...s })) } : {}),
+      ...(skillLibraryCount !== undefined ? { skillLibraryCount } : {}),
+      ...(lastSkillEvent !== undefined ? { lastSkillEvent } : {}),
+      ...(skillEvents !== undefined ? { skillEvents: skillEvents.map(e => ({ ...e })) } : {}),
     };
   }
 }

@@ -1,4 +1,4 @@
-import { opposition } from './opposition';
+import { isIncaCivilization, opposition } from './opposition';
 /** #352 measured deposit correction. Pure observation -> ordinary commands.
  * Prices/gates below are the supplied imported Britons profile, not guessed
  * researchCosts availability (that observation field contains price overrides).
@@ -42,6 +42,12 @@ const WOOD_CONTINUATION_RANGE = 12;
 const cost = (food = 0, wood = 0, gold = 0, stone = 0): Cost => ({ food, wood, gold, stone });
 const resources = ['food', 'wood', 'gold', 'stone'] as const;
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+const SETTLEMENT_ACCEPTS: readonly ResourceKind[] = ['food', 'wood', 'gold', 'stone'];
+const SETTLEMENT_COST: Cost = cost(0, 125);
+const buildingCostOf = (kind: BuildingKind): Cost | undefined =>
+  kind === 'settlement' ? SETTLEMENT_COST : FALLBACK_RULES.buildings[kind]?.cost;
+const siteKindOf = (kind: BuildingKind): BuildingKind =>
+  kind === 'settlement' ? 'mill' : kind;
 const techs: Record<string, { at: BuildingKind; age: number; cost: Cost; gate?: string }> = {
   'feudal-age': { at: 'town-center', age: 0, cost: cost(500), gate: 'automatic-659' },
   'castle-age': { at: 'town-center', age: 1, cost: cost(800, 0, 200), gate: 'automatic-660' },
@@ -67,7 +73,11 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   const workers = own.filter(e => e.kind === 'villager').sort((a, b) => a.id - b.id);
   const home = own.find(e => e.kind === 'town-center' && e.buildProgress === undefined);
   if (!home) return commands.slice();
-  const marketPrereq: BuildingKind = o.civilization === 'incas' ? 'settlement' : 'mill';
+  const inca = isIncaCivilization(o.civilization);
+  const marketPrereq: BuildingKind = inca ? 'settlement' : 'mill';
+  const woodCampKind: BuildingKind = inca ? 'settlement' : 'lumber-camp';
+  const mineCampKind: BuildingKind = inca ? 'settlement' : 'mining-camp';
+  const campWoodPrice = inca ? SETTLEMENT_COST.wood : 100;
   const farmUnlocked = () => own.some(e => e.kind === marketPrereq && e.buildProgress === undefined);
   const army = own.filter(e => isUnit(e.kind) && !e.livestock
     && !['villager', 'scout-cavalry', 'sheep', 'deer', 'boar', 'king', 'trade-cart',
@@ -159,7 +169,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   let reserve = hardBank ? agePrice : cost(saving ? 100 : 50);
   const research = (key: string, buildingId: number, held = reserve) => {
     const t = techs[key], at = byId.get(buildingId);
-    if (!t || !at || at.kind !== t.at || busy.has(at.id) || pending.has(key)
+    const expectedAt: BuildingKind | undefined = t && inca && (t.at === 'lumber-camp' || t.at === 'mill' || t.at === 'mining-camp')
+      ? 'settlement'
+      : t?.at;
+    if (!t || !at || at.kind !== expectedAt || busy.has(at.id) || pending.has(key)
       || o.researched.includes(key) || o.age < t.age || (t.gate && !o.researched.includes(t.gate))
       || (t.at === 'blacksmith' && !p.investSmith)) return false;
     if (!pay({ kind: 'research', player: o.player, buildingId, tech: key },
@@ -216,7 +229,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   // The same eight-tile service radius as the input routine's CAMP_RANGE.
   // Price the recurring loaded + empty trip, not just the first walk from TC.
   const banksFor = (resource: ResourceKind) => own.filter(e => isBuilding(e.kind)
-    && e.buildProgress === undefined && FALLBACK_RULES.buildings[e.kind].accepts.includes(resource));
+    && e.buildProgress === undefined
+    && (e.kind === 'settlement'
+      ? SETTLEMENT_ACCEPTS.includes(resource)
+      : FALLBACK_RULES.buildings[e.kind].accepts.includes(resource)));
   const bankDistance = (node: typeof sources[number]) =>
     Math.min(...banksFor(node.resource!).map(b => distance(node, b)));
   const served = (node: typeof sources[number]) => bankDistance(node) <= 8;
@@ -224,12 +240,12 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     .flatMap(w => { const node = known.get(w.gatherTargetId!); return node ? [node] : []; });
   const workedGold = workers.filter(w => w.order === 'gather' && currentResource(w) === 'gold')
     .flatMap(w => { const node = known.get(w.gatherTargetId!); return node ? [node] : []; });
-  const campSites = own.filter(e => e.kind === 'lumber-camp');
-  const mineCampSites = own.filter(e => e.kind === 'mining-camp');
+  const campSites = own.filter(e => e.kind === woodCampKind);
+  const mineCampSites = own.filter(e => e.kind === mineCampKind);
   // Save the actual first-camp price even BEFORE the scout reveals wood.
   // Previously the second farm spent 60 of 90 wood at 57/60s, before discovery.
   // The initial emergency plot remains available; paid camp foundations count.
-  const woodInfrastructure = !campSites.length && farms.length > 0 ? 100 : 0;
+  const woodInfrastructure = !campSites.length && farms.length > 0 ? campWoodPrice : 0;
   const foodWorkers = workers.filter(e => e.order === 'gather' && currentResource(e) === 'food').length;
   const naturalFood = sources.filter(e => e.resource === 'food' && e.kind !== 'farm' && served(e));
   const foodSupply = naturalFood.reduce((n, e) => n + (e.amount ?? 0), 0);
@@ -240,7 +256,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   let site: ReturnType<typeof constructionScreen> | undefined;
   const legalSite = (kind: BuildingKind, at: Point, builders: number[]) => {
     const screen = site ??= constructionScreen(o);
-    return screen.validSite(kind, at) && builders.every(id => {
+    return screen.validSite(siteKindOf(kind), at) && builders.every(id => {
       const worker = byId.get(id);
       return worker && screen.approach(worker, at);
     });
@@ -261,7 +277,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     candidates.sort((a, b) => distance(a, home) - distance(b, home)
       || distance(a, available[0]) - distance(b, available[0]) || a.y - b.y || a.x - b.x);
     for (const at of candidates) {
-      if (danger(at) || !screen.validSite(kind, at)) continue;
+      if (danger(at) || !screen.validSite(siteKindOf(kind), at)) continue;
       const builder = available.find(w => screen.approach(w, at));
       if (!builder) continue;
       if (!pay({ kind: 'build', player: o.player, builderIds: [builder.id], building: kind, target: at }, price)) return false;
@@ -271,12 +287,12 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   };
   // Baseline paid work and critical housing/drop sites precede expansion.
   const critical = (c: typeof builds[number]) =>
-    ['house', 'lumber-camp', 'mill', 'mining-camp'].includes(c.building);
+    ['house', 'lumber-camp', 'mill', 'mining-camp', 'settlement'].includes(c.building);
   const acceptBuild = (c: typeof builds[number]) => {
     if (built || (c.building === 'blacksmith' && !p.investSmith)) return;
     if (c.building === 'farm' && !farmUnlocked()) return;
     if (own.some(e => e.kind === c.building && e.buildProgress !== undefined)) return;
-    const price = FALLBACK_RULES.buildings[c.building]?.cost;
+    const price = buildingCostOf(c.building);
     // Apply the reserve to baseline farm proposals too, not only new farms.
     if (c.building === 'farm' && bank.wood < 60 + Math.max(woodInfrastructure,
       farms.length >= 3 ? buildingReserve : 0)) return;
@@ -305,8 +321,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   builds.filter(critical).forEach(acceptBuild);
   // Once ageing to Feudal or beyond, place a drop-off camp near an unserved
   // woodline or gold patch instead of waiting minutes for a baseline proposal.
-  const placeCamp = (kind: 'lumber-camp' | 'mining-camp', worked: ObservedEntity[]) => {
-    if (built || bank.wood < 100) return;
+  const placeCamp = (kind: 'lumber-camp' | 'mining-camp' | 'settlement', worked: ObservedEntity[]) => {
+    const campPrice = kind === 'settlement' ? SETTLEMENT_COST : cost(0, 100);
+    if (built || bank.wood < campPrice.wood) return;
+    if (own.some(e => e.kind === kind && e.buildProgress !== undefined)) return;
     const unserved = worked.filter(n => bankDistance(n) > 8);
     if (!unserved.length) return;
     const anchor = unserved.slice().sort((a, b) =>
@@ -322,10 +340,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
       - unserved.reduce((n, e) => n + distance(b, e), 0) || distance(a, home) - distance(b, home)
       || a.y - b.y || a.x - b.x);
     for (const at of candidates) {
-      if (distance(at, anchor) > 8 || danger(at) || !screen.validSite(kind, at)) continue;
+      if (distance(at, anchor) > 8 || danger(at) || !screen.validSite(siteKindOf(kind), at)) continue;
       const builder = available.find(w => screen.approach(w, at));
       if (!builder) continue;
-      if (pay({ kind: 'build', player: o.player, builderIds: [builder.id], building: kind, target: at }, cost(0, 100))) {
+      if (pay({ kind: 'build', player: o.player, builderIds: [builder.id], building: kind, target: at }, campPrice)) {
         protectedWorkers.add(builder.id);
         built = true;
       }
@@ -333,8 +351,10 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     }
   };
   if (o.age >= 1 || ageing) {
-    if (!campSites.length) placeCamp('lumber-camp', workedWood);
-    else if (o.age >= 1 && !mineCampSites.length) placeCamp('mining-camp', workedGold);
+    if (!campSites.length) placeCamp(woodCampKind, workedWood);
+    else if (o.age >= 1 && (!mineCampSites.length || (inca && workedGold.some(n => bankDistance(n) > 8)))) {
+      placeCamp(mineCampKind, workedGold);
+    }
   }
   // Reuse the baseline's proposed builder for a farm only if it was proposing a
   // discretionary building; ongoing construction is never interrupted.
@@ -380,7 +400,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   for (const foundation of own.filter(e => isBuilding(e.kind) && e.buildProgress !== undefined)) {
     if (workers.some(e => e.buildTargetId === foundation.id)) continue;
     const screen = site ??= constructionScreen(o);
-    if (!isBuilding(foundation.kind) || !screen.clear(foundation.kind, foundation)) continue;
+    if (!isBuilding(foundation.kind) || !screen.clear(siteKindOf(foundation.kind), foundation)) continue;
     const builder = builders().find(w => screen.approach(w, foundation));
     if (!builder) continue;
     orders.push({ kind: 'order', player: o.player, entityIds: [builder.id],
@@ -418,7 +438,7 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
     // Research Double-Bit Axe as soon as the lumber camp finishes (+20% wood
     // across all of Feudal/Castle); Horse Collar waits behind age banking.
     for (const key of ['double-bit-axe', 'horse-collar']) {
-      const at = ready(techs[key].at);
+      const at = ready(inca ? 'settlement' : techs[key].at);
       const ecoHeld = key === 'double-bit-axe'
         ? cost(50, woodInfrastructure)
         : o.age >= 1 && !saving ? cost(50, woodInfrastructure)
@@ -428,7 +448,14 @@ export function economy(o: PlayerObservation, p: EconomyParams, commands: Comman
   }
   for (const c of commands) if (c.kind === 'train' && c.unit !== 'villager') {
     const at = byId.get(c.buildingId), unit = FALLBACK_RULES.units[c.unit];
-    if (!at || busy.has(at.id) || !unit || (unit.age ?? 0) > o.age || population >= o.populationCap) continue;
+    if (!at || busy.has(at.id) || population >= o.populationCap) continue;
+    if (!unit) {
+      if (!inca || !/^dat-unit-\d+$/.test(c.unit)) continue;
+      const held = { ...reserve, wood: Math.max(needFarm ? 60 : 0, buildingReserve) };
+      if (pay(c, cost(60, 0, 30), held)) { busy.add(at.id); population++; }
+      continue;
+    }
+    if ((unit.age ?? 0) > o.age) continue;
     if (['man-at-arms', 'crossbowman', 'arbalester'].includes(c.unit) && !o.researched.includes(c.unit)) continue;
     if (c.unit === 'militia' && o.researched.includes('man-at-arms')) continue;
     const held = { ...reserve, wood: Math.max(needFarm ? 60 : 0, buildingReserve) };

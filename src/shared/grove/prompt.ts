@@ -1,7 +1,7 @@
 import type { ObservedEntity, PlayerObservation } from '../../protocol/types';
-import { seatValue } from '../../sim/army-teams';
+import { hasSeat, seatValue } from '../../sim/army-teams';
 import { OPENING, type Strategy } from './plan';
-import { opposition } from './opposition';
+import { isIncaCivilization, opposition } from './opposition';
 import { military, idle, type Plan } from './base';
 
 export function createPrompt(frozen: boolean) {
@@ -58,7 +58,16 @@ scout: ring explores; forward sends an idle scout toward the inferred enemy base
     previous = { time, player, food, wood, gold, population };
     const needs = [[500, 0], [800, 200], [1000, 800]][o.age];
     const saving = needs && { foodShortfall: Math.max(0, needs[0] - food), goldShortfall: Math.max(0, needs[1] - gold) };
-    const details = header + `
+    const incaNote = !frozen && isIncaCivilization(o.civilization)
+      ? '\nInca civilization notes: Settlements (125 wood) replace Mills, Lumber Camps, and Mining Camps, accept all four resources, unlock Farms/Market, and research eco upgrades. Houses give +10 pop. Roster features Champi line, Kamayuk, and Slinger alongside infantry/archers (no Stables/cavalry).'
+      : '';
+    const allyNote = !frozen && opponent.hasTeams && opponent.allySeats.length > 0
+      ? `\nTeam allies (never attack allies): ${JSON.stringify({
+        allies: opponent.allySeats,
+        visibleAlliedAssets: count(o.entities.filter(opponent.ally)),
+      })}`
+      : '';
+    const details = header + incaNote + allyNote + `
 Production review: ${JSON.stringify({villagerOrders:job,bankAndPopulationChange:change,nextAgeBudgetOnly:saving})}
 Your previous development and formation: ${JSON.stringify(last&&[last.development,last.formation])}.
 In earlier mirrored self-play the recommended starting policy was balanced / focus; adapt it to your own situation. This is advice only.
@@ -81,7 +90,7 @@ With balanced development, the executor may train villagers 11–14 before the F
 When only food is short for Imperial, balanced development may send one empty-handed gold miner to start a farm while another is being built. This needs at least three miners, surplus gold, spare wood, enough food workers and a screened site. Job counts do not prove food or wood reached the bank.
 In fixed-plan script trials the tested starting order was balanced/focus, 26 worker cap, investSmith=true, scout=ring, wave=6, gatherStone=false, hold before Imperial then push. Adapt to visible danger. Hold allows training and local defense.`;
     let score = '';
-    if (o.scores && opponent.score !== undefined) {
+    if (o.scores && hasSeat(o.scores, o.player) && opponent.score !== undefined) {
       const points = seatValue(o.scores, o.player), theirs = opponent.score, lead = points - theirs;
       const change = lastLead === undefined ? 'first reading' : `${lead - lastLead} since prior review`;
       lastLead = lead;
