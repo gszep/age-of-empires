@@ -296,15 +296,19 @@ describe('the built-in strategy', () => {
     // It used to pick gather targets by `kind === 'resource'`, and an animal
     // is not one — so the whole Dark Age food opening was invisible to it.
     const state = createGame(1, importedRules ?? FALLBACK_RULES);
-    const sheep = state.entities.filter(e => e.kind === 'sheep').length;
-    expect(sheep, 'the map put no sheep out').toBeGreaterThan(0);
+    const initialSheep = state.entities.filter(e => e.kind === 'sheep').length;
+    expect(initialSheep, 'the map put no sheep out').toBeGreaterThan(0);
     await play(state, 8 * 60);
-    const claimed = state.entities.filter(e => e.kind === 'sheep' && e.owner === 1);
-    expect(claimed.length, 'no sheep was ever claimed').toBeGreaterThan(0);
-    const eaten = state.entities.filter(
-      e => e.kind === 'sheep' && (e.amount ?? Infinity) < (importedRules?.units.sheep.foodAmount ?? 100),
+    const remainingSheep = state.entities.filter(e => e.kind === 'sheep');
+    // Only player 1 runs the AI in this test, so any sheep completely consumed
+    // and expired from `state.entities` was both claimed and eaten by player 1.
+    const consumed = Math.max(0, initialSheep - remainingSheep.length);
+    const claimed = remainingSheep.filter(e => e.owner === 1);
+    expect(claimed.length + consumed, 'no sheep was ever claimed').toBeGreaterThan(0);
+    const eaten = remainingSheep.filter(
+      e => (e.amount ?? Infinity) < (importedRules?.units.sheep.foodAmount ?? 100),
     );
-    expect(eaten.length, 'a sheep was claimed but never eaten').toBeGreaterThan(0);
+    expect(eaten.length + consumed, 'a sheep was claimed but never eaten').toBeGreaterThan(0);
   }, 30_000);
 
   it('researches its way out of the Dark Age when it can afford to', async () => {
