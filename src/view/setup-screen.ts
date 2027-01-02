@@ -182,6 +182,58 @@ export interface LobbySeatInput {
   civ: string;
 }
 
+export interface LobbyLiveSeatInfo {
+  modelID: string;
+  strategy?: string;
+  providerID?: string;
+}
+
+export type LobbyLiveSeatsMap = Partial<Record<number, LobbyLiveSeatInfo>>;
+
+export interface LobbyAiControllerBadge {
+  kind: 'builtin' | 'llm';
+  label: string;
+  detail?: string;
+  title: string;
+}
+
+/** Normalize server-supplied live AI strategy keys into crisp lobby labels (#457). */
+export function formatLiveAiStrategy(strategy: string | undefined): string {
+  if (!strategy) return 'Live';
+  const norm = strategy.trim().toLowerCase();
+  if (!norm || norm === 'custom') return 'Live';
+  if (norm === 'grove') return 'Grove';
+  if (norm === 'direct') return 'Direct';
+  if (norm === 'skill-coder' || norm === 'skill_coder' || norm === 'skills' || norm === 'skill-library') {
+    return 'Skill Coder';
+  }
+  return norm.split(/[-_\s]+/).filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+}
+
+/**
+ * Resolve honest, read-only AI controller badge metadata for a lobby seat (#457).
+ * Only seats authorized server-side via `liveSeats` display Live LLM status;
+ * all other AI seats clearly show `Built-in AI`.
+ */
+export function formatLobbyAiBadge(info: LobbyLiveSeatInfo | undefined): LobbyAiControllerBadge {
+  const model = info?.modelID?.trim();
+  if (!info || !model) {
+    return {
+      kind: 'builtin',
+      label: 'Built-in AI',
+      title: 'Local built-in deterministic AI commander.',
+    };
+  }
+  const strategy = formatLiveAiStrategy(info.strategy);
+  const providerPrefix = info.providerID?.trim() ? `${info.providerID.trim()}/` : '';
+  return {
+    kind: 'llm',
+    label: `LLM · ${strategy}`,
+    detail: model,
+    title: `Server-authorized Live LLM (${providerPrefix}${model} · ${strategy}). Billing and seat authorization are enforced server-side.`,
+  };
+}
+
 export interface LobbyRosterOptions {
   choices: readonly { id: string; label: string }[];
   seats: readonly LobbySeatInput[];
@@ -189,6 +241,8 @@ export interface LobbyRosterOptions {
   shared: boolean;
   activeScenarioId?: string;
   activeDifficulty?: CampaignDifficulty;
+  /** Optional server-authorized Live LLM seat metadata (read-only in browser UI, #457). */
+  liveSeats?: LobbyLiveSeatsMap;
 }
 
 export const LOBBY_SEAT_COLORS: Record<PlayerId, { bg: string; fg: string; name: string }> = {
@@ -450,6 +504,7 @@ export class SetupScreen {
   private activeTab: 'settings' | 'scenarios' = 'settings';
   private civChoices: { id: string; label: string }[] = [];
   private seats: LobbySeatConfig[] = defaultLobbySeats();
+  private liveSeats: LobbyLiveSeatsMap = {};
   private selectedScenario?: PlayableCampaignEntry;
   private preferRandomSeed = false;
   private difficulty: CampaignDifficulty = 'standard';
@@ -483,12 +538,15 @@ export class SetupScreen {
             <section class="setup-panel lobby-players-panel" aria-labelledby="setup-players-title">
               <div class="lobby-panel-head">
                 <h3 id="setup-players-title">Players</h3>
-                <span id="lobby-active-count" class="lobby-active-count">2 / 5 Active</span>
+                <div class="setup-lobby-panel-meta">
+                  <span id="lobby-llm-count" class="setup-lobby-llm-summary" hidden></span>
+                  <span id="lobby-active-count" class="lobby-active-count">2 / 5 Active</span>
+                </div>
               </div>
-              <div class="lobby-roster-head" aria-hidden="true">
+              <div class="lobby-roster-head setup-lobby-roster-head" aria-hidden="true">
                 <span class="col-ready">Ready</span>
                 <span class="col-color">Color</span>
-                <span class="col-player">Player</span>
+                <span class="col-player">Player / Controller</span>
                 <span class="col-civ">Civilization</span>
                 <span class="col-team">Team</span>
               </div>
@@ -716,6 +774,20 @@ export class SetupScreen {
     return this.sharedSession;
   }
 
+  /**
+   * Update server-authorized Live LLM metadata shown on AI seats (#457).
+   * Strictly read-only in the browser; never elevates authorization client-side.
+   */
+  setLiveSeats(liveSeats?: LobbyLiveSeatsMap): void {
+    this.liveSeats = liveSeats ? { ...liveSeats } : {};
+    this.renderRosterRows();
+    this.refreshSummaryAndControls();
+  }
+
+  get authorizedLiveSeats(): LobbyLiveSeatsMap {
+    return { ...this.liveSeats };
+  }
+
   setActiveTab(tab: 'settings' | 'scenarios'): void {
     this.activeTab = tab;
     const settingsBtn = this.element.querySelector<HTMLButtonElement>('[data-lobby-tab="settings"]');
@@ -756,6 +828,9 @@ export class SetupScreen {
     this.civChoices = [...options.choices];
     this.setupEnabled = options.enabled;
     this.sharedSession = options.shared;
+    if (options.liveSeats !== undefined) {
+      this.liveSeats = { ...options.liveSeats };
+    }
     this.campaignPicker?.setAvailability(options.enabled, options.shared);
     this.updateStatusBadge();
 
@@ -946,6 +1021,31 @@ export class SetupScreen {
     }
   }
 
+  private createAiModeBadge(seatId: PlayerId, hidden = false): HTMLElement {
+    const info = this.liveSeats[seatId];
+    const resolved = formatLobbyAiBadge(info);
+    const badge = document.createElement('span');
+    badge.className = `lobby-ai-badge lobby-ai-badge-${resolved.kind}`;
+    badge.dataset.aiMode = resolved.kind;
+    if (resolved.detail) badge.dataset.model = resolved.detail;
+    if (info?.strategy) badge.dataset.strategy = info.strategy;
+    badge.title = resolved.title;
+    badge.hidden = hidden;
+
+    const labelEl = document.createElement('span');
+    labelEl.className = 'lobby-ai-badge-label';
+    labelEl.textContent = resolved.label;
+    badge.append(labelEl);
+
+    if (resolved.detail) {
+      const modelEl = document.createElement('span');
+      modelEl.className = 'lobby-ai-badge-model';
+      modelEl.textContent = resolved.detail;
+      badge.append(modelEl);
+    }
+    return badge;
+  }
+
   private renderRosterRows(): void {
     const slots = this.element.querySelector<HTMLElement>('#setup-slots');
     if (!slots) return;
@@ -957,7 +1057,7 @@ export class SetupScreen {
 
     for (const seat of this.seats) {
       const row = document.createElement('div');
-      row.className = 'setup-slot lobby-seat-row';
+      row.className = 'setup-slot lobby-seat-row setup-lobby-seat-row';
       row.dataset.seat = String(seat.id);
       row.dataset.seatState = seat.active ? 'active' : 'closed';
 
@@ -977,19 +1077,31 @@ export class SetupScreen {
       colorBadge.style.backgroundColor = palette.bg;
       colorBadge.style.color = palette.fg;
 
-      // Col 3: Player identity or AI/Closed selector
+      // Col 3: Player identity or AI/Closed selector + honest Built-in AI / Live LLM badge
       const playerCell = document.createElement('div');
       playerCell.className = 'lobby-player-cell';
       if (seat.id === 1 || seat.id === 2) {
         const nameEl = document.createElement('span');
         nameEl.className = 'lobby-player-name';
         nameEl.textContent = seat.id === 1 ? 'Ysgramor' : 'Artemis';
-        const rolePill = document.createElement('span');
-        const roleText = seat.id === 1 ? 'Host' : (this.sharedSession ? 'Human' : 'AI');
-        rolePill.className = `lobby-role-pill lobby-role-${roleText.toLowerCase()}`;
-        rolePill.textContent = roleText;
-        playerCell.append(nameEl, rolePill);
+        const liveSeat = this.liveSeats[seat.id];
+        if (liveSeat?.modelID?.trim()) {
+          playerCell.append(nameEl, this.createAiModeBadge(seat.id, false));
+        } else if (seat.id === 1) {
+          const rolePill = document.createElement('span');
+          rolePill.className = 'lobby-role-pill lobby-role-host';
+          rolePill.textContent = 'Host';
+          playerCell.append(nameEl, rolePill);
+        } else if (this.sharedSession) {
+          const rolePill = document.createElement('span');
+          rolePill.className = 'lobby-role-pill lobby-role-human';
+          rolePill.textContent = 'Human';
+          playerCell.append(nameEl, rolePill);
+        } else {
+          playerCell.append(nameEl, this.createAiModeBadge(seat.id, false));
+        }
       } else {
+        playerCell.className = 'lobby-player-cell setup-lobby-ai-cell';
         const ctrlSelect = document.createElement('select');
         ctrlSelect.id = `controller-${seat.id}`;
         ctrlSelect.className = 'lobby-select lobby-controller-select';
@@ -997,14 +1109,15 @@ export class SetupScreen {
         ctrlSelect.append(new Option('AI', 'ai'), new Option('Closed', 'closed'));
         ctrlSelect.value = seat.active ? 'ai' : 'closed';
         ctrlSelect.disabled = !this.setupEnabled;
+        const aiBadge = this.createAiModeBadge(seat.id, !seat.active);
         ctrlSelect.addEventListener('change', () => {
           seat.active = ctrlSelect.value === 'ai';
           this.sound();
-          this.syncRowVisualState(row, seat, readyCell, civSelect, teamSelect);
+          this.syncRowVisualState(row, seat, readyCell, civSelect, teamSelect, aiBadge);
           this.clearValidationError();
           this.refreshSummaryAndControls();
         });
-        playerCell.append(ctrlSelect);
+        playerCell.append(ctrlSelect, aiBadge);
       }
 
       // Col 4: Civilization dropdown
@@ -1049,6 +1162,7 @@ export class SetupScreen {
     readyCell: HTMLElement,
     civSelect: HTMLSelectElement,
     teamSelect: HTMLSelectElement,
+    aiBadge?: HTMLElement,
   ): void {
     row.dataset.seatState = seat.active ? 'active' : 'closed';
     readyCell.className = `lobby-ready-cell ${seat.active ? 'is-ready' : 'is-closed'}`;
@@ -1056,6 +1170,7 @@ export class SetupScreen {
     readyCell.title = seat.active ? 'Ready' : 'Closed slot';
     civSelect.disabled = !this.setupEnabled || !seat.active;
     teamSelect.disabled = !this.setupEnabled || !seat.active;
+    if (aiBadge) aiBadge.hidden = !seat.active;
   }
 
   private refreshSummaryAndControls(): void {
@@ -1076,10 +1191,22 @@ export class SetupScreen {
       pill.disabled = !this.setupEnabled;
     }
 
-    // Active count readout in Players header.
+    // Active count + authorized Live LLM count readout in Players header.
     const activeCountEl = this.element.querySelector<HTMLElement>('#lobby-active-count');
     if (activeCountEl) {
       activeCountEl.textContent = `${activeSeats.length} / ${PLAYER_IDS.length} Active`;
+    }
+    const llmCountEl = this.element.querySelector<HTMLElement>('#lobby-llm-count');
+    if (llmCountEl) {
+      const llmActive = activeSeats.filter(s => Boolean(this.liveSeats[s.id]?.modelID?.trim())).length;
+      if (llmActive > 0) {
+        llmCountEl.hidden = false;
+        llmCountEl.textContent = `${llmActive} Live LLM`;
+        llmCountEl.title = 'Server-authorized Live LLM commanders active in this lobby.';
+      } else {
+        llmCountEl.hidden = true;
+        llmCountEl.textContent = '';
+      }
     }
 
     // Map & Format readout + summary inset.
