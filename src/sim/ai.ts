@@ -1081,7 +1081,7 @@ export function exampleAiCommands(
     const repairTargetCount = (b: OwnEntity): number => {
       const ratio = b.hp / b.maxHp;
       if (b.kind === 'town-center' || b.kind === 'castle') {
-        if (ratio >= 0.90) return 0;
+        if (b.hp >= b.maxHp) return 0;
         return ratio < 0.50 ? 3 : ratio < 0.70 ? 2 : 1;
       }
       if (ratio >= 0.75) return 0;
@@ -1105,7 +1105,7 @@ export function exampleAiCommands(
         if (enemyOnIt) continue;
       }
       repairable.push({ building: b, tier, desired });
-      if (tier <= 1 && b.hp < b.maxHp * 0.70) {
+      if (tier <= 1 && b.hp < b.maxHp) {
         const wCost = FALLBACK_RULES.buildings[b.kind as BuildingKind]?.cost.wood ?? 0;
         if (wCost > 0) {
           repairWoodReserve = Math.max(
@@ -1330,27 +1330,44 @@ export function exampleAiCommands(
   const allowFallbackBase = observation.time >= 10 || observation.age >= 1 || farmsCount > 0 || farmVenue !== undefined;
   const fallbackOrderCmds: { villagerId: number; command: Command }[] = [];
   if (!bellActive) {
+    // Pass 1: assign every idle villager its primary wanted resource first so
+    // food-slot villagers claim free farms before non-food slots fall back to them.
+    const unassignedIdle: { index: number; villager: OwnEntity; wanted: ResourceKind }[] = [];
     for (const [index, villager] of villagers.entries()) {
       if (villager.order !== 'idle' || constructionWorkers.has(villager.id) || repairWorkers.has(villager.id)) continue;
       const wanted = wantedResource(index);
-      let node = findNearestNode(villager, wanted);
-      let usedFallback = false;
-      if (!node && allowFallbackBase && !(wanted === 'food' && incomingNear)) {
-        const fallbacks = FALLBACK_RESOURCES[wanted];
-        for (let fi = 0; fi < fallbacks.length; fi++) {
-          node = findNearestNode(villager, fallbacks[fi]);
-          if (node) { usedFallback = true; break; }
-        }
+      const node = findNearestNode(villager, wanted);
+      if (node) {
+        if (node.id === dinner?.id) dinnerAssigned = true;
+        if (node.kind === 'farm') reservedFarms.add(node.id);
+        commands.push({
+          kind: 'order', player, entityIds: [villager.id],
+          target: { x: node.x, y: node.y }, targetId: node.id,
+        });
+      } else if (allowFallbackBase && !(wanted === 'food' && incomingNear)) {
+        unassignedIdle.push({ index, villager, wanted });
+      }
+    }
+    // Pass 2: assign fallback resources to any idle villager whose primary slot
+    // had no available node (#450).
+    for (let ui = 0; ui < unassignedIdle.length; ui++) {
+      const { villager, wanted } = unassignedIdle[ui];
+      const fallbacks = FALLBACK_RESOURCES[wanted];
+      let node: Spotted | undefined;
+      for (let fi = 0; fi < fallbacks.length; fi++) {
+        node = findNearestNode(villager, fallbacks[fi]);
+        if (node) break;
       }
       if (node) {
         if (node.id === dinner?.id) dinnerAssigned = true;
         if (node.kind === 'farm') reservedFarms.add(node.id);
-        const command: Command = {
-          kind: 'order', player, entityIds: [villager.id],
-          target: { x: node.x, y: node.y }, targetId: node.id,
-        };
-        if (usedFallback) fallbackOrderCmds.push({ villagerId: villager.id, command });
-        else commands.push(command);
+        fallbackOrderCmds.push({
+          villagerId: villager.id,
+          command: {
+            kind: 'order', player, entityIds: [villager.id],
+            target: { x: node.x, y: node.y }, targetId: node.id,
+          },
+        });
       }
     }
   }
@@ -1983,7 +2000,10 @@ export function exampleAiCommands(
     // beside home first (#405); the farm itself follows once it completes.
     // A comfortable stockpile still buys nothing, so a shore-fish economy
     // keeps its #147 contract of not paying for a land mill.
-    const spot = clearSpot(VENUE_SPOTS, foodCamp) ?? fallbackSite(foodCamp);
+    // Do not fall back to a r=3 mill beside the TC during the opening before
+    // wood is handy and the scout has revealed starting food (#450, bfB).
+    const spot = clearSpot(VENUE_SPOTS, foodCamp)
+      ?? (woodIsHandy && (observation.age >= 1 || observation.time >= 30) ? fallbackSite(foodCamp) : undefined);
     if (spot) build(foodCamp, spot, idleBuilder, true);
   }
 

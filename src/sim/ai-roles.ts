@@ -303,11 +303,14 @@ export function coopAiCommands(
       }
     }
     if (homeDefendingIds.size) {
-      filteredDefense = defense.flatMap(c => {
-        if (c.kind !== 'order') return [c];
+      const keptDefense: Command[] = [];
+      for (let i = 0; i < defense.length; i++) {
+        const c = defense[i];
+        if (c.kind !== 'order') { keptDefense.push(c); continue; }
         const kept = c.entityIds.filter(id => !homeDefendingIds.has(id));
-        return kept.length ? [{ ...c, entityIds: kept }] : [];
-      });
+        if (kept.length) keptDefense.push({ ...c, entityIds: kept });
+      }
+      filteredDefense = keptDefense;
     }
     const defendedIds = new Set<number>();
     for (let i = 0; i < filteredDefense.length; i++) {

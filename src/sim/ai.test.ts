@@ -328,14 +328,14 @@ describe('AI idle-villager recovery and farm placement fallback (#450)', () => {
     // 1 occupied farm, zero local berries/sheep, plenty of wood and gold.
     putBuilding('mill', 8, 8);
     putBuilding('barracks', -10, 8);
-    putBuilding('lumber-camp', -12, -10);
-    putBuilding('mining-camp', 12, -10);
+    putBuilding('lumber-camp', -6, -5);
+    putBuilding('mining-camp', 10, -8);
     const farm1 = putBuilding('farm', -4, 3);
     for (let i = 0; i < 8; i++) {
-      addNode(state, 'tree', { x: tc.position.x - 14.5 - (i % 4), y: tc.position.y - 10.5 - Math.floor(i / 4) });
+      addNode(state, 'tree', { x: tc.position.x - 8.5 - (i % 4), y: tc.position.y - 5.5 - Math.floor(i / 4) });
     }
     for (let i = 0; i < 3; i++) {
-      addNode(state, 'gold', { x: tc.position.x + 14.5 + i, y: tc.position.y - 10.5 });
+      addNode(state, 'gold', { x: tc.position.x + 12.5 + i, y: tc.position.y - 8.5 });
     }
     const workers = spawnVillagers(10);
     workers[0].order = { kind: 'gather', targetId: farm1.id };
@@ -359,10 +359,11 @@ describe('AI idle-villager recovery and farm placement fallback (#450)', () => {
     expect(workers.filter(v => v.order.kind === 'idle')).toHaveLength(0);
     expect(workers.filter(v => v.order.kind === 'gather')).toHaveLength(10);
 
-    // Step forward: the extra woodcutters stay busy and bank wood toward range.
+    // Step forward through a full harvest cycle (~513 ticks for 10 wood at 0.39/s + walk):
+    // extra woodcutters stay busy, bank wood, and unblock the archery-range.
     const startWood = playerFor(state, 1).wood;
     let builtRange = false;
-    for (let tick = 0; tick < 600; tick++) {
+    for (let tick = 0; tick < 1100; tick++) {
       if (tick % 10 === 0) {
         for (const c of exampleAiCommands(observe(state, 1), { fishing: false, siege: false })) {
           if (c.kind === 'build' && c.building === 'archery-range') builtRange = true;
