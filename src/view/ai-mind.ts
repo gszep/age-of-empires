@@ -8,6 +8,7 @@
  */
 import './ai-mind.css';
 import type { LiveAiMindSnapshot, LiveAiReviewEntry } from '../shared/live-mind';
+import type { PlayerId } from '../sim/types';
 
 export interface LiveAiSkillSummary {
   id: string;
@@ -36,21 +37,15 @@ export interface LiveAiSkillEvent {
 
 /** Per-seat live AI Mind payload (backward-compatible superset of `LiveAiMindSnapshot`). */
 export interface LiveAiMindSeatSnapshot extends LiveAiMindSnapshot {
-  seat?: number;
   playerName?: string;
-  civilization?: string;
   civ?: string;
-  team?: number;
-  ally?: boolean;
   relation?: 'ally' | 'enemy' | 'self' | 'neutral';
-  activeSkills?: LiveAiSkillSummary[];
-  skillEvents?: LiveAiSkillEvent[];
 }
 
 /** Multi-seat or single-seat payload returned by `/__match/ai/status`. */
-export interface ExtendedLiveAiMindSnapshot extends LiveAiMindSeatSnapshot {
+export interface ExtendedLiveAiMindSnapshot extends Omit<LiveAiMindSeatSnapshot, 'seats'> {
   activeSeat?: number;
-  seats?: Record<number, LiveAiMindSeatSnapshot>;
+  seats?: Partial<Record<number, LiveAiMindSeatSnapshot>>;
 }
 
 export interface AiMindTransport {
@@ -535,15 +530,18 @@ export class AiMindDrawer {
 
     if (snapshot.seats) {
       const incoming = Object.entries(snapshot.seats)
-        .map(([key, seatSnap]) => [seatSnap.seat ?? Number(key), seatSnap] as const)
-        .filter(([id, seatSnap]) => Number.isFinite(id) && Boolean(seatSnap) && seatSnap.active !== false)
+        .flatMap(([key, seatSnap]): Array<[number, LiveAiMindSeatSnapshot]> => {
+          if (!seatSnap || seatSnap.active === false) return [];
+          const id = seatSnap.seat ?? Number(key);
+          return Number.isFinite(id) ? [[id, seatSnap]] : [];
+        })
         .sort((a, b) => a[0] - b[0]);
 
       if (incoming.length > 1) {
         this.seatOrder = incoming.map(([id]) => id);
         this.seatSnapshots.clear();
         for (const [id, seatSnap] of incoming) {
-          this.seatSnapshots.set(id, { ...seatSnap, seat: id });
+          this.seatSnapshots.set(id, { ...seatSnap, seat: id as PlayerId });
         }
         if (this.selectedSeat === undefined || !this.seatSnapshots.has(this.selectedSeat)) {
           this.selectedSeat = snapshot.activeSeat !== undefined && this.seatSnapshots.has(snapshot.activeSeat)
@@ -559,7 +557,7 @@ export class AiMindDrawer {
       const targetSeat = snapshot.seat ?? requestedSeat!;
       const existing = this.seatSnapshots.get(targetSeat);
       if (existing) {
-        this.seatSnapshots.set(targetSeat, { ...existing, ...snapshot, seat: targetSeat });
+        this.seatSnapshots.set(targetSeat, { ...existing, ...snapshot, seat: targetSeat as PlayerId });
       }
     } else {
       this.seatOrder = [];

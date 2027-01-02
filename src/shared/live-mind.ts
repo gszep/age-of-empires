@@ -243,7 +243,9 @@ export class LiveAiMindStore implements LiveAiMindHooks {
       if (this.skillEvents.length > DEFAULT_MAX_SKILL_EVENTS) {
         this.skillEvents.splice(0, this.skillEvents.length - DEFAULT_MAX_SKILL_EVENTS);
       }
-      this.lastSkillEvent ??= truncate(info.skillEvent.summary, 240);
+      if (info.lastSkillEvent === undefined) {
+        this.lastSkillEvent = truncate(info.skillEvent.summary, 240);
+      }
     }
     this.notify();
   }

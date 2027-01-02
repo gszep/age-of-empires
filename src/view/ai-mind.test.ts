@@ -225,7 +225,7 @@ describe('AiMindDrawer HUD component (#402)', () => {
         modelID: 'gemini-2.5-pro',
         entries: [{ id: 10, at: 1000, gameTime: 185, kind: 'review-result', event: 'Skill review', summary: 'Holding ridge with Longbowmen.' }],
       }),
-      seat: 3,
+      seat: 3 as const,
       civ: 'britons',
       ally: true,
       activeSkills: [
@@ -243,7 +243,7 @@ describe('AiMindDrawer HUD component (#402)', () => {
         modelID: 'astra-live',
         entries: [{ id: 20, at: 1000, gameTime: 190, kind: 'review-result', event: 'Grove review', summary: 'Fast Castle boom.' }],
       }),
-      seat: 4,
+      seat: 4 as const,
       civ: 'britons',
     };
     const seat5 = {
@@ -252,7 +252,7 @@ describe('AiMindDrawer HUD component (#402)', () => {
         modelID: 'claude-sonnet-4',
         entries: [{ id: 30, at: 1000, gameTime: 195, kind: 'review-result', event: 'Inca review', summary: 'Massing Eagles + Slingers on north flank.' }],
       }),
-      seat: 5,
+      seat: 5 as const,
       civ: 'inca',
       activeSkills: [
         { id: 'eagle-raider-pack', name: 'eagle-raider-pack', version: 3, author: 'llm' as const, invocations: 64, avgMs: 1.4, errors: 1 },
@@ -326,7 +326,7 @@ describe('AiMindDrawer HUD component (#402)', () => {
     const root = stubDom();
     const snap: ExtendedLiveAiMindSnapshot = {
       ...makeSnapshot({ strategy: 'custom', modelID: 'gemini-2.5-pro' }),
-      seat: 3,
+      seat: 3 as const,
       civ: 'britons',
       ally: true,
       activeSkills: [
