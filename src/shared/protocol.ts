@@ -3,7 +3,7 @@ import type { BattleAccountSpec } from '../sim/battle-account';
 import type { CampaignDifficulty } from '../sim/historical-scenarios';
 import type { Command, GameState, PlayerId } from '../sim/types';
 import type { MatchSetup } from '../match-setup';
-import type { ChatWire } from './chat';
+import type { ChatAudience, ChatWire } from './chat';
 
 /** v11: Inca Settlement offers farm reseeding (#321).
  * v10: Settlement/llama; v9: offshore Islands fish; v8: Arabia biomes.
@@ -79,6 +79,15 @@ export type HostMessage =
   | { type: 'error'; reason: string }
   /** Transport-only chat (#318): delivered out of band, never a tick command. */
   | { type: 'chat'; chat: ChatWire };
+
+/** Transport-only client-to-host chat packet (#318, #462). */
+export interface ClientChatMessage {
+  type: 'chat';
+  audience: ChatAudience;
+  text: string;
+  /** Target seat when `audience === 'whisper'`. */
+  to?: PlayerId;
+}
 
 /** Host-only client request to launch a 2–5 seat co-op campaign or custom team match (#444). */
 export interface RestartCampaignMessage {

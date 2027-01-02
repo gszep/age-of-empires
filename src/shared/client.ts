@@ -511,10 +511,15 @@ export class SharedClient {
   }
 
   /** Send one chat line. Needs no tick sync: the host relays it to every
-   * seat the audience covers, this one included (#318). */
-  chat(audience: ChatAudience, text: string): boolean {
+   * seat the audience covers, this one included (#318, #462). */
+  chat(audience: ChatAudience, text: string, to?: PlayerId): boolean {
     if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(JSON.stringify({ type: 'chat', audience, text }));
+    this.socket.send(JSON.stringify({
+      type: 'chat',
+      audience,
+      text,
+      ...(to !== undefined ? { to } : {}),
+    }));
     return true;
   }
 

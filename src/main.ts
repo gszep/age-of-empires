@@ -181,6 +181,7 @@ import { applySelectionMemberClick, countResourceWorkers } from './view/eco-coun
 import { MatchStatsTracker, buildPostGameSummary } from './view/post-game';
 import { attachScoreBreakdownTooltips } from './view/score-breakdown';
 import type { ChatDraft } from './view/chat';
+import { buildMentionTargets } from './shared/chat';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
 import { PerfOverlay, PerfTelemetry, formatPerfReport, parseFpsUrlParam } from './view/perf-telemetry';
 
@@ -1360,13 +1361,20 @@ let matchEngaged = !startBoot.show || startBoot.liveMatch;
 if (matchEngaged && setupKnown && !shared && !restored) saveMapPreference(activeSetup);
 let ended = false;
 let activeCampaign: { scenarioId?: HistoricalScenarioId; roles: Map<PlayerId, CoopAiRole>; difficulty?: CampaignDifficulty } | undefined;
-/** Chat lines wear their sender's score-panel name and colour (#318), also
- * after a HUD rebuild. */
+/** Chat lines wear their sender's score-panel name and colour (#318), and
+ * `@mention` Tab-completion tracks occupied seats & team mode (#462). */
 function wireHudChat(): void {
   hud.chat.presence = seat => {
     const presence = seatPresence(seat as PlayerId);
     return { name: presence.name, color: presence.color };
   };
+  hud.chat.mentionTargets = () => buildMentionTargets(
+    occupiedSeats(game).map(seat => {
+      const presence = seatPresence(seat);
+      return { seat, name: presence.name, color: presence.color };
+    }),
+    game.armies !== undefined,
+  );
 }
 
 let hud = createHud();
@@ -1542,10 +1550,17 @@ function setPaused(value: boolean): void {
  * reference's own local-only chat. */
 function sendChat(draft: ChatDraft): void {
   if (shared) {
-    if (!shared.chat(draft.audience, draft.text)) hud.showMessage('Chat was not sent — reconnecting to the host…');
+    if (!shared.chat(draft.audience, draft.text, draft.to as PlayerId | undefined)) {
+      hud.showMessage('Chat was not sent — reconnecting to the host…');
+    }
     return;
   }
-  hud.chat.show({ from: localPlayer, audience: draft.audience, text: draft.text });
+  hud.chat.show({
+    from: localPlayer,
+    audience: draft.audience,
+    ...(draft.to !== undefined ? { to: draft.to } : {}),
+    text: draft.text,
+  });
 }
 
 if (shared) {
