@@ -51,7 +51,7 @@ function queuedBuildStream(version: 13 | 17 | 18): GameState {
 }
 
 
-it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
+it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21] as const)('browser/headless v%s initialization selects every historical boundary and packed policy', version => {
   const rules = trebuchetReplayRules(), original = JSON.stringify(rules);
   const state = createReplayGame({ version, seed: 131, civilizations: { 1: 'open', 2: 'open' },
     mode: version === 1 ? undefined : 'random-map' }, rules);
@@ -72,7 +72,7 @@ it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] 
   expect(state.orderQueueVersion).toBe(version >= 19 ? 1 : undefined);
   expect(state.buildingPrereqVersion).toBe(version >= 19 ? 1 : undefined);
   expect(state.controlFeelVersion).toBe(version >= 19 ? 1 : undefined);
-  expect(state.solidResourceVersion).toBe(version >= 20 ? 2 : version === 19 ? 1 : undefined);
+  expect(state.solidResourceVersion).toBe(version >= 21 ? 3 : version === 20 ? 2 : version === 19 ? 1 : undefined);
   expect(state.rules.units.trebuchet.unpacked!.seconds).toBeCloseTo(version >= 6 ? 50 / 4.5 : 4.5);
   const tc = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
   expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'trebuchet' }).ok).toBe(true);
@@ -179,4 +179,46 @@ it('preserves format-19 wood-gathering checksums byte-identically while format 2
   }
   expect(minPair).toBeGreaterThanOrEqual(0.4 - 1e-7);
   expect(minClearance).toBeGreaterThanOrEqual(-1e-7);
+});
+
+it('keeps v20 solidResourceVersion=2 outer-ring selection unchanged while v21 prioritizes inner Ring 0 (#427)', () => {
+  const runGather = (version: 20 | 21) => {
+    const state = createReplayGame({ version, seed: 7, civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
+    state.entities = state.entities.filter(e => (e.owner === 1 && e.kind === 'villager') || e.kind === 'town-center');
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!.position = { x: 22, y: 60 };
+    const [v1, v2] = state.entities.filter(e => e.owner === 1 && e.kind === 'villager');
+    const gold: Entity = {
+      id: state.nextId++, kind: 'resource', owner: 0, position: { x: 28.5, y: 60.5 }, radius: 0.5,
+      hp: 1, maxHp: 1, node: 'gold', resourceKind: 'gold', amount: 800, activity: 'idle', order: { kind: 'idle' },
+    };
+    state.entities.push(gold);
+    v1.position = { x: 24.5, y: 60.2 };
+    v2.position = { x: 24.5, y: 60.8 };
+    expect(applyCommand(state, { kind: 'order', player: 1, entityIds: [v1.id, v2.id],
+      target: gold.position, targetId: gold.id })).toEqual({ ok: true });
+    let minWorkingDist = Infinity;
+    let minPair = Infinity;
+    for (let t = 0; t < 260; t++) {
+      stepGame(state);
+      for (const v of [v1, v2]) {
+        if (v.activity === 'gathering') {
+          minWorkingDist = Math.min(minWorkingDist, Math.hypot(v.position.x - gold.position.x, v.position.y - gold.position.y));
+        }
+      }
+      if (v1.activity === 'gathering' && v2.activity === 'gathering') {
+        minPair = Math.min(minPair, Math.hypot(v1.position.x - v2.position.x, v1.position.y - v2.position.y));
+      }
+    }
+    return { version: state.solidResourceVersion, minWorkingDist, minPair };
+  };
+  const v20 = runGather(20);
+  const v21 = runGather(21);
+  expect(v20.version).toBe(2);
+  expect(v20.minWorkingDist).toBeGreaterThan(0.95);
+  expect(v21.version).toBe(3);
+  expect(v21.minWorkingDist).toBeGreaterThanOrEqual(0.7 - 1e-7);
+  expect(v21.minWorkingDist).toBeLessThan(0.71);
+  expect(v21.minPair).toBeGreaterThanOrEqual(0.4 - 1e-7);
 });

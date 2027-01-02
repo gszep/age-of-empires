@@ -396,9 +396,10 @@ export interface GameState {
   controlFeelVersion?: 1;
   /** v19 (`1`) stands miners and foragers off from gold/stone/berries piles
    * (#413); v20 (`2`) extends solid stand-off and co-gatherer perimeter slots
-   * to trees (#381). Absent in pre-v19 recordings/snapshots keeps the v17
-   * anchored-gatherer rules. */
-  solidResourceVersion?: 1 | 2;
+   * to trees (#381); v21 (`3`) prioritizes inner-rim Ring 0 working slots
+   * ahead of outer Ring 1 overflow (#427). Absent in pre-v19
+   * recordings/snapshots keeps the v17 anchored-gatherer rules. */
+  solidResourceVersion?: 1 | 2 | 3;
   /** 1: Arabia biomes; 2: Islands offshore fish; 3: Black Forest185872 clumping;
    * 4: detailed Black Forest; 5: DE-calibrated Arabia woodlines/stragglers/ponds and Black Forest flat-skirt ponds (no tilted water).
    * Absent retains the legacy map, including Black Forest48987 land parameters. */

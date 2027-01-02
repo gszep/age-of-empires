@@ -211,6 +211,11 @@ export class MatchView {
       snapshot.start.mapgenVersion ?? 3,
     );
     let initial = checksumState(state);
+    // v20 starts used solidResourceVersion: 2 (before #427 inner-rim Ring 0 priority).
+    if (initial !== snapshot.start.initialChecksum) {
+      state.solidResourceVersion = 2;
+      initial = checksumState(state);
+    }
     // v19 starts used solidResourceVersion: 1 (minerals/berries only, before #381 trees).
     if (initial !== snapshot.start.initialChecksum) {
       state.solidResourceVersion = 1;

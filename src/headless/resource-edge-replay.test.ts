@@ -120,7 +120,7 @@ it('a current-format mining record replays with the stand-off marker intact', ()
   const { record, finalHash } = recordedMatch(MATCH_FORMAT_VERSION);
   expect(record.version).toBe(MATCH_FORMAT_VERSION);
   const state = createReplayGame(record);
-  expect(state.solidResourceVersion).toBe(2);
+  expect(state.solidResourceVersion).toBe(3);
   for (const entry of record.commands) {
     while (state.tick < entry.tick) stepGame(state);
     expect(applyCommand(state, entry.command as never).ok).toBe(true);
@@ -170,10 +170,10 @@ it.each([17, 18] as const)('replays the independently frozen v%i mining checksum
   expect(playerFor(state, 1).gold).toBe(130);
 });
 
-it('MatchView restores published v18/v19 starts and keeps the new marker for v20', () => {
+it('MatchView restores published v18/v19/v20 starts and keeps the new marker for v21', () => {
   const modern = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: SEED,
     mode: 'random-map', civilizations: { 1: 'open', 2: 'open' } });
-  expect(modern.solidResourceVersion).toBe(2);
+  expect(modern.solidResourceVersion).toBe(3);
   const snapshot = (initialChecksum: string, tick: number): AgentMatchSnapshot => ({
     matchId: 'match-413',
     status: 'running',
@@ -208,9 +208,16 @@ it('MatchView restores published v18/v19 starts and keeps the new marker for v20
   expect(v19View.summary().viewError).toBeUndefined();
   expect(v19View.summary().verified).toBe(true);
   expect(v19View.gameState?.solidResourceVersion).toBe(1);
+  const v20 = createReplayGame({ version: 20, seed: SEED,
+    mode: 'random-map', civilizations: { 1: 'open', 2: 'open' } });
+  const v20View = new MatchView();
+  v20View.apply({ type: 'snapshot', snapshot: snapshot(checksumState(v20), 0) });
+  expect(v20View.summary().viewError).toBeUndefined();
+  expect(v20View.summary().verified).toBe(true);
+  expect(v20View.gameState?.solidResourceVersion).toBe(2);
   const modernView = new MatchView();
   modernView.apply({ type: 'snapshot', snapshot: snapshot(checksumState(modern), 0) });
   expect(modernView.summary().viewError).toBeUndefined();
   expect(modernView.summary().verified).toBe(true);
-  expect(modernView.gameState?.solidResourceVersion).toBe(2);
+  expect(modernView.gameState?.solidResourceVersion).toBe(3);
 });

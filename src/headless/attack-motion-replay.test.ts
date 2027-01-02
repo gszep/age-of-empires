@@ -27,8 +27,8 @@ it('replays the original v14 combat recording, including its moving swings', () 
   expect(replayRecord({ ...record, version: 15 }).ok).toBe(false);
 });
 
-it('writes v20 from a legacy launch and replays only stationary attacks, with real damage', async () => {
-  expect(MATCH_FORMAT_VERSION).toBe(20);
+it('writes v21 from a legacy launch and replays only stationary attacks, with real damage', async () => {
+  expect(MATCH_FORMAT_VERSION).toBe(21);
   expect(PROTOCOL_VERSION).toBe(12);
   const old = frozen as MatchRecord;
   const config = { version: 14 as const, seed: old.seed, maxTimeSeconds: old.maxTimeSeconds };

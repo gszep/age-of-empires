@@ -110,11 +110,13 @@ it('refuses a snapshot whose initial checksum does not verify, and applies nothi
   expect(view.gameState).toBeUndefined();
 });
 
-it('verifies format-19, format-18 and format-17 starts by peeling one marker per step (#405, #381)', () => {
+it('verifies format-20, format-19, format-18 and format-17 starts by peeling one marker per step (#405, #381, #427)', () => {
   // A genuine Batch 12 format-18 start still carries the v18 boarding and
   // melee-spacing markers but predates the v19 building-prerequisite marker.
   // Deleting all three together could never rebuild its checksum, so each
   // format's marker must peel in its own step, newest first.
+  const v20 = createGame(seed);
+  v20.solidResourceVersion = 2;
   const v19 = createGame(seed);
   v19.solidResourceVersion = 1;
   const v18 = createGame(seed);
@@ -129,7 +131,7 @@ it('verifies format-19, format-18 and format-17 starts by peeling one marker per
   delete v17.buildingPrereqVersion;
   delete v17.controlFeelVersion;
   delete v17.solidResourceVersion;
-  for (const [label, state] of [['v19', v19], ['v18', v18], ['v17', v17]] as const) {
+  for (const [label, state] of [['v20', v20], ['v19', v19], ['v18', v18], ['v17', v17]] as const) {
     const view = new MatchView();
     const snapshot = fakeSnapshot();
     snapshot.start.initialChecksum = checksumState(state);
