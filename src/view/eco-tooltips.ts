@@ -78,11 +78,13 @@ export function resourceSlotTooltips(
     gatherer: 0,
   };
   let tradeCarts = 0;
+  let tradeCogs = 0;
   let storedRelics = 0;
 
   for (const entity of nonRes) {
     if (entity.dead || entity.owner !== owner) continue;
     if (entity.kind === 'trade-cart') tradeCarts++;
+    else if (entity.kind === 'trade-cog') tradeCogs++;
     if (entity.kind === 'monastery' && entity.buildProgress === undefined && entity.relics?.length) {
       storedRelics += entity.relics.length;
     }
@@ -118,6 +120,7 @@ export function resourceSlotTooltips(
 
   const goldExtras: string[] = [];
   if (tradeCarts > 0) goldExtras.push(plural(tradeCarts, 'trade cart'));
+  if (tradeCogs > 0) goldExtras.push(plural(tradeCogs, 'trade cog'));
   if (storedRelics > 0) goldExtras.push(plural(storedRelics, 'Relic'));
   const goldSuffix = goldExtras.length ? ` · ${goldExtras.join(' · ')}` : '';
 

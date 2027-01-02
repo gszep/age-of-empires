@@ -11,6 +11,9 @@ import {
   detectQuickTeam,
   formatLiveAiStrategy,
   formatLobbyAiBadge,
+  formatLobbyCivLabel,
+  isSupportedLobbyCiv,
+  lobbyCivChoicesForSeat,
   mapDimensionsText,
   mapSummaryText,
   quickTeamTemplate,
@@ -443,5 +446,124 @@ describe('Unranked Lobby AI / Authorized Live LLM controller indicators (#457)',
     expect(llmCount.hidden).toBe(true);
     const updatedRows = slots.querySelectorAll('.setup-lobby-seat-row');
     expect(updatedRows[2].querySelector('.lobby-ai-badge')?.dataset.aiMode).toBe('builtin');
+  });
+
+  it('marks deferred civs clearly in the Unranked Lobby and restricts Live LLM seats to supported civs (#463)', () => {
+    const allChoices = [
+      { id: 'britons', label: 'Britons' },
+      { id: 'byzantines', label: 'Byzantines' },
+      { id: 'celts', label: 'Celts' },
+      { id: 'chinese', label: 'Chinese' },
+      { id: 'franks', label: 'Franks' },
+      { id: 'goths', label: 'Goths' },
+      { id: 'incas', label: 'Inca' },
+      { id: 'japanese', label: 'Japanese' },
+      { id: 'mongols', label: 'Mongols' },
+      { id: 'saracens', label: 'Saracens' },
+      { id: 'teutons', label: 'Teutons' },
+      { id: 'turks', label: 'Turks' },
+      { id: 'vikings', label: 'Vikings' },
+    ];
+
+    expect(isSupportedLobbyCiv('britons')).toBe(true);
+    expect(isSupportedLobbyCiv('incas')).toBe(true);
+    expect(isSupportedLobbyCiv('inca')).toBe(true);
+    expect(isSupportedLobbyCiv('open')).toBe(true);
+    expect(isSupportedLobbyCiv('franks')).toBe(false);
+    expect(isSupportedLobbyCiv('byzantines')).toBe(false);
+
+    expect(formatLobbyCivLabel({ id: 'britons', label: 'Britons' })).toBe('Britons');
+    expect(formatLobbyCivLabel({ id: 'incas', label: 'Inca' })).toBe('Inca');
+    expect(formatLobbyCivLabel({ id: 'franks', label: 'Franks' })).toBe('Franks (Deferred)');
+
+    // Non-LLM seats list Britons & Inca first, followed by all 11 deferred civs clearly marked (Deferred).
+    const normalOptions = lobbyCivChoicesForSeat(allChoices, false);
+    expect(normalOptions.slice(0, 2)).toEqual([
+      { id: 'britons', label: 'Britons', deferred: false },
+      { id: 'incas', label: 'Inca', deferred: false },
+    ]);
+    const deferredOptions = normalOptions.slice(2);
+    expect(deferredOptions).toHaveLength(11);
+    for (const opt of deferredOptions) {
+      expect(opt.deferred).toBe(true);
+      expect(opt.label).toMatch(/\(Deferred\)$/);
+    }
+
+    // Live LLM seats ONLY allow supported civs (Britons, Inca).
+    expect(lobbyCivChoicesForSeat(allChoices, true)).toEqual([
+      { id: 'britons', label: 'Britons', deferred: false },
+      { id: 'incas', label: 'Inca', deferred: false },
+    ]);
+
+    // DOM rendering: Live LLM seat restricts dropdown options & auto-clamps a deferred civ to Britons.
+    const parent = new MiniDomNode('div');
+    const slots = new MiniDomNode('div');
+    slots.id = 'setup-slots';
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        const el = new MiniDomNode(tag);
+        if (tag === 'dialog') el.append(slots);
+        return el;
+      },
+    });
+    vi.stubGlobal('Option', class extends MiniDomNode {
+      constructor(label: string, value: string) {
+        super('option');
+        this.textContent = label;
+        this.value = value;
+      }
+    });
+
+    const setup = new SetupScreen(parent as unknown as HTMLElement, () => {});
+    setup.configureRoster({
+      choices: allChoices,
+      seats: [
+        { id: 1, team: 1, civ: 'franks' },
+        { id: 2, team: 2, civ: 'franks' }, // live LLM seat given deferred civ -> must clamp!
+        { id: 3, team: 2, civ: 'incas' },  // live LLM seat given supported civ -> stays Inca!
+      ],
+      enabled: true,
+      shared: false,
+      liveSeats: {
+        2: { modelID: 'gemini-2.5-pro', strategy: 'skill-coder' },
+        3: { modelID: 'astra-live', strategy: 'grove' },
+      },
+    });
+
+    const civ1 = slots.querySelector('#civilization-1')!;
+    expect(civ1.options).toHaveLength(13);
+    expect(civ1.options[0].textContent).toBe('Britons');
+    expect(civ1.options[1].textContent).toBe('Inca');
+    expect(civ1.options.find(o => o.value === 'franks')?.textContent).toBe('Franks (Deferred)');
+    expect(civ1.options.find(o => o.value === 'franks')?.dataset.deferred).toBe('true');
+    expect(civ1.value).toBe('franks');
+
+    const civ2 = slots.querySelector('#civilization-2')!;
+    expect(civ2.dataset.liveRestricted).toBe('true');
+    expect(civ2.options.map(o => o.value)).toEqual(['britons', 'incas']);
+    expect(civ2.value).toBe('britons'); // auto-clamped from unsupported 'franks'
+
+    const civ3 = slots.querySelector('#civilization-3')!;
+    expect(civ3.dataset.liveRestricted).toBe('true');
+    expect(civ3.options.map(o => o.value)).toEqual(['britons', 'incas']);
+    expect(civ3.value).toBe('incas');
+
+    // buildLobbyLaunchPlan also fails closed if an unsupported civ is forced onto a Live LLM seat.
+    const badPlan = buildLobbyLaunchPlan({
+      seats: [
+        { id: 1, active: true, team: 1, civ: 'britons' },
+        { id: 2, active: true, team: 2, civ: 'franks' },
+        { id: 3, active: false, team: 2, civ: 'britons' },
+        { id: 4, active: false, team: 2, civ: 'britons' },
+        { id: 5, active: false, team: 2, civ: 'britons' },
+      ],
+      map: 'arabia',
+      regicide: false,
+      wonderVictory: false,
+      difficulty: 'standard',
+      liveSeats: { 2: { modelID: 'gemini-2.5-pro' } },
+    });
+    expect(badPlan.ok).toBe(false);
+    if (!badPlan.ok) expect(badPlan.error).toMatch(/Live LLM.*Britons or Inca/i);
   });
 });

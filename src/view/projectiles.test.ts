@@ -1,7 +1,8 @@
 import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
+import type { Projectile } from '../sim/types';
 import { type Atlas, type ContentAssets } from './assets';
-import { createProjectileView, updateProjectileView } from './sprites';
+import { createProjectileView, renderShotPosition, updateProjectileView } from './sprites';
 import { worldToIso } from './iso';
 
 const atlas = (image: string, widths = [8, 12]): Atlas => ({ image, size: [32, 8], framesInFile: widths.length, scale: 2,
@@ -73,5 +74,67 @@ describe('composite projectile flight (#297)', () => {
     expect(view.annexes[0].mesh.visible).toBe(false);
     draw('missing-art');
     expect(view.body.textureImage).toBe('arrow'); // existing imported-arrow fallback
+  });
+
+  it('recovers true parabolic arc & heading for attack-ground / dead-target siege shots and fans cosmetic secondary stones (#463)', () => {
+    const assets = fixture();
+    assets.textures.set('rock', new THREE.Texture());
+    assets.entities['trebuchet-rock'] = {
+      category: 'projectile',
+      projectile: { arc: 0.65 },
+      animations: { idle: { frames: 2, directions: 1, frameSeconds: 0.0155, mirroringMode: 0 } },
+      atlases: { idle: atlas('rock', [32, 32]) },
+    };
+    assets.entities['dat-projectile-369'] = {
+      category: 'projectile',
+      projectile: { arc: 0.4 },
+      animations: { idle: { frames: 2, directions: 1, frameSeconds: 0.0167, mirroringMode: 0 } },
+      atlases: { idle: atlas('rock', [20, 20]) },
+    };
+
+    // Simulate attack-ground trebuchet boulder mid-flight (targetId: 0 -> caller passes left=0, progress=1, heading=0).
+    const trebView = createProjectileView();
+    const trebShot: Projectile = {
+      id: 101, owner: 1, shooterId: 10, targetId: 0,
+      origin: { x: 40, y: 40 }, position: { x: 47, y: 40 }, aim: { x: 54, y: 40 },
+      speed: 3.5, attacks: [{ class: 11, amount: 250 }], launchHeight: 9.5, art: 'trebuchet-rock',
+    };
+    const pos = renderShotPosition(trebView, trebShot, trebShot.position, undefined, 1);
+    updateProjectileView(trebView, assets, pos, 0, 1, 7, 9.5, 'trebuchet-rock', 0.2, 0);
+    const groundIso = worldToIso(47, 40);
+    // Midpoint (progress=0.5, span=14): height = 9.5*0.5 + 4*0.65*14*0.25 = 13.85 tiles -> +166.2px above ground!
+    expect(trebView.body.mesh.position.y).toBeGreaterThan(groundIso.y + 150);
+
+    // Tick-0 launch with missing target (span=0, progress=0) still lifts to launchHeight!
+    const launchView = createProjectileView();
+    const launchShot: Projectile = {
+      id: 102, owner: 1, shooterId: 11, targetId: 0,
+      origin: { x: 40, y: 40 }, position: { x: 40, y: 40 }, aim: { x: 48, y: 40 },
+      speed: 3.5, attacks: [], launchHeight: 1.8, art: 'dat-projectile-369',
+    };
+    const lPos = renderShotPosition(launchView, launchShot, launchShot.position, undefined, 1);
+    updateProjectileView(launchView, assets, lPos, 0, 0, 0, 1.8, 'dat-projectile-369', 0, 0);
+    expect(launchView.body.mesh.position.y).toBeGreaterThan(worldToIso(40, 40).y + 18);
+
+    // Multiple cosmetic Mangonel/Onager secondary stones (dat-projectile-369) fan out deterministically
+    // instead of collapsing onto a single rigid rail.
+    const ys: number[] = [];
+    const xs: number[] = [];
+    for (const id of [201, 202, 203, 204, 205]) {
+      const v = createProjectileView();
+      const s: Projectile = {
+        id, owner: 1, shooterId: 11, targetId: 0,
+        origin: { x: 40, y: 40 }, position: { x: 44, y: 40 }, aim: { x: 48, y: 40 },
+        speed: 3.5, attacks: [], launchHeight: 1.8, art: 'dat-projectile-369',
+      };
+      const p = renderShotPosition(v, s, s.position, undefined, 1);
+      updateProjectileView(v, assets, p, 0, 1, 4, 1.8, 'dat-projectile-369', 0.1, 0);
+      xs.push(v.body.mesh.position.x);
+      ys.push(v.body.mesh.position.y);
+      // Every stone is lofted high above ground (parabolic arc restored!).
+      expect(v.body.mesh.position.y).toBeGreaterThan(worldToIso(44, 40).y + 35);
+    }
+    expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(4);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(2);
   });
 });

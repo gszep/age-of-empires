@@ -125,7 +125,9 @@ function activeGatherResource(
  * (including hunters, shepherds, farmers, fishers, lumberjacks, miners, and
  * returning carriers) into their current resource bucket without double-counting
  * or misclassifying idle/building villagers that happen to hold leftover cargo.
- * Garrisoned villagers are included in the total `villagers` count.
+ * Actively trading owned Trade Carts and Trade Cogs also count toward the Gold
+ * gatherer counter (matching AoE2:DE, #463) without inflating `villagers` or
+ * `idle`. Garrisoned villagers are included in the total `villagers` count.
  */
 export function countResourceWorkers(state: ReadonlyGameState, player: PlayerId): EcoWorkerCounts {
   const workers: Record<ResourceKind, number> = { wood: 0, food: 0, gold: 0, stone: 0 };
@@ -165,7 +167,15 @@ export function countResourceWorkers(state: ReadonlyGameState, player: PlayerId)
       }
       countGarrisoned(garrison);
     }
-    if (entity.owner !== player || entity.kind !== 'villager') continue;
+    if (entity.owner !== player) continue;
+    if (entity.kind === 'trade-cart' || entity.kind === 'trade-cog') {
+      if (entity.order.kind === 'trade'
+        || (entity.activity === 'carrying' && entity.carrying?.kind === 'gold')) {
+        workers.gold += 1;
+      }
+      continue;
+    }
+    if (entity.kind !== 'villager') continue;
     villagers += 1;
     const order = entity.order;
     if (order.kind === 'gather' || (order.kind === 'attack' && order.targetId !== undefined)) {

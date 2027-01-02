@@ -173,12 +173,18 @@ describe('ProjectileViewPool (#455)', () => {
     };
     renderShotPosition(v, shot, shot.position, { x: 10.5, y: 10.5 }, 0);
     expect(v.launch).toBeDefined();
+    expect(v.shotContext).toBeDefined();
     updateProjectileView(v, assets, { x: 10, y: 10 }, 0, 0.5, 10, 2, 'naval-cannonball', 0.1);
+    expect(v.shotContext).toBeUndefined();
     expect(v.annexes).toHaveLength(1);
     expect(v.annexes[0].mesh.visible).toBe(true);
 
+    // Releasing right after renderShotPosition (before updateProjectileView) also clears shotContext.
+    renderShotPosition(v, shot, shot.position, { x: 10.5, y: 10.5 }, 0);
+    expect(v.shotContext).toBeDefined();
     pool.release(v);
     expect(v.launch).toBeUndefined();
+    expect(v.shotContext).toBeUndefined();
     expect(v.animationState).toBeUndefined();
     expect(v.frameIndex).toBeUndefined();
     expect(v.annexes[0].mesh.visible).toBe(false);

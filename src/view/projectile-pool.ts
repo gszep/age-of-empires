@@ -96,6 +96,7 @@ function resetProjectileViewState(view: EntityView): void {
     piece.textureImage = undefined;
   }
   view.launch = undefined;
+  view.shotContext = undefined;
   view.animationState = undefined;
   view.frameIndex = undefined;
   view.hasPendingTextures = undefined;

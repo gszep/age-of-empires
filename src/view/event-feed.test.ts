@@ -6,6 +6,7 @@ import {
   EVENT_FEED_MAX_ROWS,
   EVENT_FEED_TTL_MS,
   MatchEventFeedTracker,
+  isInternalAutomaticTech,
   renderEventFeed,
 } from './event-feed';
 
@@ -128,5 +129,39 @@ describe('AoE2:DE match milestone event feed', () => {
     renderEventFeed(container, []);
     expect(container.hidden).toBe(true);
     expect(rows).toHaveLength(0);
+  });
+
+  it('filters internal Automatic DAT technologies from Research complete toasts while keeping real technologies (#463)', () => {
+    expect(isInternalAutomaticTech('automatic-138', 'Automatic 138', false, true)).toBe(true);
+    expect(isInternalAutomaticTech('automatic--2', 'Automatic 2', false, true)).toBe(true);
+    expect(isInternalAutomaticTech('dat-tech-425', 'Dat Tech 425', false, false)).toBe(true);
+    expect(isInternalAutomaticTech('custom-auto', 'Automatic Bonus 7', true, false)).toBe(true);
+    expect(isInternalAutomaticTech('loom', 'Loom', true, false)).toBe(false);
+    expect(isInternalAutomaticTech('horse-collar', 'Horse Collar', true, true)).toBe(false);
+
+    const state = createGame(463, FALLBACK_RULES);
+    state.rules = {
+      ...state.rules,
+      civilizationBonuses: {
+        treeEffectId: -1,
+        teamEffectId: -1,
+        nodes: {
+          138: { key: 'automatic-138', automatic: true, requiredTechs: [], requiredTechCount: 0, effects: [] },
+          999: { key: 'hidden-civ-grant', automatic: true, requiredTechs: [], requiredTechCount: 0, effects: [] },
+        },
+      },
+    };
+    const feed = new MatchEventFeedTracker();
+    expect(feed.poll(state, 1, 1000)).toEqual([]);
+
+    // Internal/automatic DAT bonus techs must NEVER surface as player research toasts.
+    playerFor(state, 1).researched.push('automatic-138', 'automatic--2', 'dat-tech-138', 'hidden-civ-grant');
+    expect(feed.poll(state, 1, 1500)).toEqual([]);
+
+    // Real researched technologies still toast cleanly.
+    playerFor(state, 1).researched.push('fletching');
+    const entries = feed.poll(state, 1, 2000);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ kind: 'research', text: 'Research complete: Fletching' });
   });
 });

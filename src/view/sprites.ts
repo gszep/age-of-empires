@@ -314,8 +314,14 @@ export interface EntityView {
   motion?: UnitMotion;
   /** Fixed launch correction for a shot viewed at release, never a live tether. */
   launch?: { shot: Projectile; dx: number; dy: number; point: Point };
+  /** Authoritative shot trajectory passed from `renderShotPosition` to
+   * `updateProjectileView` so attack-ground / dead-target / tree shots preserve
+   * their true parabolic arc and heading (#463). */
+  shotContext?: { id: number; origin: Point; aim: Point; sample: Point; isImpact: boolean };
   /** Last complete pose, distinct from an animation whose pages are pending. */
   poseAnimation?: string;
+  /** Imported art key of the last complete committed pose (#463). */
+  poseArtKey?: string;
   /** Post-release follow-through broken by locomotion/non-attack; never resume at a new tile. */
   swingBroken?: boolean;
   /** Last observed authoritative attackCooldown, so 1-tick releases reset swingBroken. */
@@ -336,6 +342,11 @@ export interface EntityView {
   /** Hysteresis latch for occlusion contour visibility so frame-to-frame
    * animation bbox jitter near HIDDEN_FRACTION does not strobe contours (#445). */
   occluded?: boolean;
+  /** Highest non-flame sprite piece offset (+0.25 margin) drawn on this view at
+   * its depth, recorded directly from `updateEntityView`'s actual piece orders
+   * so `updateOcclusion` stays in lockstep with both `annexes` and
+   * `animationLayers` buildings (#463). */
+  occluderTopPiece?: number;
   /** Last `group.visible` observed by the scene's ground-shadow dirty gate. */
   syncedGroupVisible?: boolean;
   /** True for pooled projectile views (`createProjectileView`). */
@@ -1715,6 +1726,13 @@ export function createProjectileView(): EntityView {
 export function renderShotPosition(
   view: EntityView, shot: Projectile, sample: Point, shooter: Point | undefined, launchFraction: number,
 ): Point {
+  view.shotContext = {
+    id: shot.id,
+    origin: shot.origin,
+    aim: shot.aim,
+    sample,
+    isImpact: Boolean(shot.impact),
+  };
   // updateProjectiles has already swept the release step. Any later step
   // can hit unexpectedly, even before aim. Join the authoritative path at
   // the end of that first clear segment, never by guessing the eventual hit.
@@ -1749,6 +1767,34 @@ export function updateProjectileView(
   groundHeightPixels = 0,
   impactEffect?: string,
 ): void {
+  const shotCtx = view.shotContext;
+  view.shotContext = undefined;
+  let effectiveHeading = heading;
+  let effectiveProgress = progress;
+  let effectiveSpan = span;
+  if (!impactEffect && shotCtx && !shotCtx.isImpact) {
+    const aimFlown = Math.hypot(shotCtx.sample.x - shotCtx.origin.x, shotCtx.sample.y - shotCtx.origin.y);
+    const aimLeft = Math.hypot(shotCtx.aim.x - shotCtx.sample.x, shotCtx.aim.y - shotCtx.sample.y);
+    const aimSpan = aimFlown + aimLeft;
+    // Callers that compute `left` from `targetId` pass `progress=1, heading=0`
+    // (or `span=0` on tick 0) whenever `targetId` is missing (attack-ground,
+    // tree target, or target killed mid-flight), collapsing the parabolic arc
+    // and launch height to 0 (#463). Recover the authoritative `origin -> aim`
+    // trajectory so siege boulders and arrows keep their true lofted arc.
+    const missingTargetDegenerate =
+      (effectiveProgress >= 1 - 1e-6 && aimLeft > 1e-3)
+      || (effectiveSpan <= 1e-6 && aimSpan > 1e-3);
+    if (missingTargetDegenerate && aimSpan > 1e-6) {
+      effectiveSpan = aimSpan;
+      effectiveProgress = Math.max(0, Math.min(1, aimFlown / aimSpan));
+      const dxAim = shotCtx.aim.x - shotCtx.origin.x;
+      const dyAim = shotCtx.aim.y - shotCtx.origin.y;
+      if (Math.hypot(dxAim, dyAim) > 1e-6) {
+        effectiveHeading = Math.atan2(dyAim, dxAim);
+      }
+    }
+  }
+
   const arrow = assets?.entities[projectileKey] ?? assets?.entities['arrow'];
   // A composite flight may become a one-piece impact effect. Retire all old
   // layers, including pending pages, before choosing this frame's art.
@@ -1761,11 +1807,11 @@ export function updateProjectileView(
   const flame = impactEffect ? assets?.particles?.[impactEffect]
     : arrow?.particleEffect ? assets?.particles?.[arrow.particleEffect] : undefined;
   if (assets && flame) {
-    const frame = Math.min(flame.atlas.framesInFile - 1, Math.floor(progress * flame.atlas.framesInFile));
+    const frame = Math.min(flame.atlas.framesInFile - 1, Math.floor(effectiveProgress * flame.atlas.framesInFile));
     applyFrame(view.body, assets, flame.atlas, frame, position, 0xffffff);
     (view.body.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
     const height = !impactEffect && projectileKey.endsWith('fire-charge')
-      ? launchHeight * (1 - progress) + 4 * Math.abs(arrow?.projectile?.arc ?? 0) * span * progress * (1 - progress)
+      ? launchHeight * (1 - effectiveProgress) + 4 * Math.abs(arrow?.projectile?.arc ?? 0) * effectiveSpan * effectiveProgress * (1 - effectiveProgress)
       : launchHeight;
     view.body.mesh.position.y += groundHeightPixels + height * HEIGHT_PIXELS;
     view.body.mesh.renderOrder = projectileLayerOrder(isoDepth(position.x, position.y));
@@ -1777,6 +1823,23 @@ export function updateProjectileView(
   const atlas = arrow?.atlases['idle'];
   const animation = arrow?.animations['idle'];
   if (!assets || !atlas || !animation) { view.body.mesh.visible = false; return; }
+  // Cosmetic secondary Mangonel/Onager scatter stones (DAT unit 369: zero
+  // damage, zero blast) share the primary boulder's aim line in sim; give them
+  // a deterministic 3D visual fan so they read as a catapult stone cluster
+  // rather than a single-file dotted bead line (#463).
+  let renderPos = position;
+  let arcScale = 1;
+  if (!impactEffect && (projectileKey === 'dat-projectile-369' || projectileKey.endsWith('/dat-projectile-369'))) {
+    const seed = shotCtx?.id ?? (Math.round(position.x * 131 + position.y * 257) | 0);
+    const laneHash = (Math.imul(seed | 0, 0x9e3779b1) >>> 0) / 4294967296;
+    const arcHash = (Math.imul((seed | 0) ^ 0x85ebca6b, 0xc2b2ae35) >>> 0) / 4294967296;
+    const lateral = (laneHash * 2 - 1) * 0.45 * effectiveProgress;
+    renderPos = {
+      x: position.x - Math.sin(effectiveHeading) * lateral,
+      y: position.y + Math.cos(effectiveHeading) * lateral,
+    };
+    arcScale = 1 + (arcHash * 2 - 1) * 0.16;
+  }
   // The frames within a direction are the shaft's pitch along the arc, from
   // steeply up through level to steeply down, so the frame tracks how far the
   // arrow has flown. Holding one frame is what made shots look rigid.
@@ -1787,14 +1850,14 @@ export function updateProjectileView(
   // so a close shot is descending the whole way and never points up, while a
   // long one still lobs. The sign of `arc` varies between units in ways the
   // import does not interpret, so use its magnitude.
-  const arc = Math.abs(arrow?.projectile?.arc ?? 0);
-  const bulge = 4 * arc * span;
-  const height = launchHeight * (1 - progress) + bulge * progress * (1 - progress);
+  const arc = Math.abs(arrow?.projectile?.arc ?? 0) * arcScale;
+  const bulge = 4 * arc * effectiveSpan;
+  const height = launchHeight * (1 - effectiveProgress) + bulge * effectiveProgress * (1 - effectiveProgress);
   // Pitch is the trajectory's slope in screen space, where the ground track is
   // foreshortened by the projection but height is not.
-  const climbPerFlight = -launchHeight + bulge * (1 - 2 * progress);
-  const dxSpan = Math.cos(heading) * span;
-  const dySpan = Math.sin(heading) * span;
+  const climbPerFlight = -launchHeight + bulge * (1 - 2 * effectiveProgress);
+  const dxSpan = Math.cos(effectiveHeading) * effectiveSpan;
+  const dySpan = Math.sin(effectiveHeading) * effectiveSpan;
   const groundScreen = Math.hypot((dySpan - dxSpan) * HALF_TILE_W, -(dxSpan + dySpan) * HALF_TILE_H);
   const angle = Math.atan2(climbPerFlight * HEIGHT_PIXELS, Math.max(1e-6, groundScreen));
   const normalized = Math.max(-1, Math.min(1, angle / (Math.PI / 2)));
@@ -1816,16 +1879,16 @@ export function updateProjectileView(
     if (!sheet || !anim) continue;
     const framesPerDirection = Math.max(1, anim.frames);
     const directionsInFile = Math.max(1, Math.floor(sheet.framesInFile / framesPerDirection));
-    const direction = directionIndex(heading, anim.directions) % directionsInFile;
+    const direction = directionIndex(effectiveHeading, anim.directions) % directionsInFile;
     const pitch = Math.round((1 - normalized) / 2 * (framesPerDirection - 1));
     const frame = anim.frameSeconds > 0
       ? Math.floor(timeSeconds / anim.frameSeconds) % framesPerDirection : pitch;
     const frameIndex = direction * framesPerDirection + frame;
     const piece = index === 0 ? view.body : view.annexes[index - 1];
-    applyFrame(piece, assets, sheet, frameIndex, position, 0xffffff);
+    applyFrame(piece, assets, sheet, frameIndex, renderPos, 0xffffff);
     piece.mesh.position.x += layer.x;
     piece.mesh.position.y += height * HEIGHT_PIXELS + groundHeightPixels - layer.y;
-    piece.mesh.renderOrder = projectileLayerOrder(isoDepth(position.x, position.y));
+    piece.mesh.renderOrder = projectileLayerOrder(isoDepth(renderPos.x, renderPos.y));
     (piece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
     if (index === 0) view.frameIndex = frameIndex;
   }
@@ -1846,20 +1909,62 @@ const OCCLUSION_BUCKET_PX = 128;
 
 interface OccluderBox {
   depth: number;
+  topPiece: number;
   left: number;
   right: number;
   bottom: number;
   top: number;
+  /** World-space front footprint edges (`cx + hx`, `cy + hy`) and horizontal
+   * isometric column span (`cy - cx`, `hx + hy + margin`) for buildings (#463).
+   * Prevents foreground units standing along SW/SE walls or outside transparent
+   * rectangular sprite corners from triggering behind-building silhouettes. */
+  frontX?: number;
+  frontY?: number;
+  centerDiff?: number;
+  halfSpanDiff?: number;
 }
 
 interface OcclusionUnitCandidate {
   view: EntityView;
+  wx: number;
+  wy: number;
   depth: number;
   left: number;
   right: number;
   bottom: number;
   top: number;
   minOverlapArea: number;
+}
+
+/**
+ * Highest solid sprite piece offset drawn at `depth` for an occluding building
+ * (excluding burning flames at piece 9 so flames render naturally over hidden
+ * outlines). Placing an occluded unit's contour at `spriteLayerOrder(o.depth,
+ * topPiece)` keeps it clearly visible through the occluding building while
+ * staying strictly underneath foreground units standing in front of it (#463).
+ */
+function occluderTopPieceForView(view: EntityView, isBuildingOccluder: boolean): number {
+  if (!isBuildingOccluder) return 0.5;
+  if (view.occluderTopPiece !== undefined) return view.occluderTopPiece;
+  let top = 0.25;
+  if (view.color.mesh.visible) top = 1.25;
+  if (view.damage?.mesh.visible) top = 1.75;
+  if (view.garrisonFlags) {
+    for (let i = 0; i < view.garrisonFlags.length; i++) {
+      if (view.garrisonFlags[i].mesh.visible) { top = 2.35; break; }
+    }
+  }
+  for (let i = 0; i < view.annexes.length; i++) {
+    const pieceTop = view.layerDamage?.[i]?.mesh.visible
+      ? 2 + i * 2 + 1.75
+      : view.annexColors[i]?.mesh.visible
+        ? 3 + i * 2 + 0.25
+        : view.annexes[i].mesh.visible
+          ? 2 + i * 2 + 0.25
+          : 0;
+    if (pieceTop > top) top = pieceTop;
+  }
+  return top;
 }
 
 let occlusionCellMinDepth = new Float64Array(1024);
@@ -1930,7 +2035,7 @@ export function updateOcclusion(
     if (top > maxUnitY) maxUnitY = top;
     if (depth < minUnitDepth) minUnitDepth = depth;
     candidates.push({
-      view, depth, left, right, bottom, top,
+      view, wx: at.x, wy: at.y, depth, left, right, bottom, top,
       minOverlapArea: area * (view.occluded ? HIDDEN_EXIT_FRACTION : HIDDEN_FRACTION),
     });
   }
@@ -1958,7 +2063,10 @@ export function updateOcclusion(
   }
 
   const buckets: (OccluderBox[] | undefined)[] = new Array(cellCount);
-  const addBoxOccluder = (depth: number, left: number, right: number, bottom: number, top: number) => {
+  const addBoxOccluder = (
+    depth: number, left: number, right: number, bottom: number, top: number,
+    topPiece = 0.5, frontX?: number, frontY?: number, centerDiff?: number, halfSpanDiff?: number,
+  ) => {
     if (right <= minUnitX || left >= maxUnitX) return;
     if (top <= minUnitY || bottom >= maxUnitY) return;
     const c0 = Math.max(0, Math.floor((left - minUnitX) / OCCLUSION_BUCKET_PX));
@@ -1973,7 +2081,7 @@ export function updateOcclusion(
       }
     }
     if (!anyActiveCell) return;
-    const box: OccluderBox = { depth, left, right, bottom, top };
+    const box: OccluderBox = { depth, topPiece, left, right, bottom, top, frontX, frontY, centerDiff, halfSpanDiff };
     for (let r = r0; r <= r1; r++) {
       const rowBase = r * cols;
       for (let c = c0; c <= c1; c++) {
@@ -1985,30 +2093,55 @@ export function updateOcclusion(
       }
     }
   };
-  const addPieceOccluder = (mesh: THREE.Mesh, depth: number) => {
+  const addPieceOccluder = (
+    mesh: THREE.Mesh, depth: number, topPiece: number,
+    frontX?: number, frontY?: number, centerDiff?: number, halfSpanDiff?: number,
+  ) => {
     if (!mesh.visible) return;
     const halfW = mesh.scale.x * 0.5;
     const halfH = mesh.scale.y * 0.5;
-    addBoxOccluder(depth, mesh.position.x - halfW, mesh.position.x + halfW, mesh.position.y - halfH, mesh.position.y + halfH);
+    addBoxOccluder(
+      depth, mesh.position.x - halfW, mesh.position.x + halfW,
+      mesh.position.y - halfH, mesh.position.y + halfH,
+      topPiece, frontX, frontY, centerDiff, halfSpanDiff,
+    );
   };
 
   const occluderSource = visibleLiveEntities ?? state.entities;
   for (let i = 0, occluderCount = occluderSource.length; i < occluderCount; i++) {
     const entity = occluderSource[i];
     if (entity.dead) continue;
-    const tall = entity.kind === 'resource' ? entity.resourceKind === 'wood' : isBuilding(entity.kind);
+    const buildingOccluder = isBuilding(entity.kind);
+    const tall = entity.kind === 'resource' ? entity.resourceKind === 'wood' : buildingOccluder;
     if (!tall) continue;
     const depth = isoDepth(entity.position.x, entity.position.y);
     if (depth <= minUnitDepth) continue;
     const view = views.get(entityViewKey(entity.id));
     if (!view) continue;
+    const topPiece = occluderTopPieceForView(view, buildingOccluder);
+    let frontX: number | undefined;
+    let frontY: number | undefined;
+    let centerDiff: number | undefined;
+    let halfSpanDiff: number | undefined;
+    if (buildingOccluder) {
+      const hx = entity.footprint?.x ?? entity.radius;
+      const hy = entity.footprint?.y ?? entity.radius;
+      frontX = entity.position.x + hx;
+      frontY = entity.position.y + hy;
+      centerDiff = entity.position.y - entity.position.x;
+      halfSpanDiff = hx + hy + 0.15;
+    }
     // Annexes are the building's art too — the town center's roofs are all
     // annex, and they are what a unit walks behind.
-    addPieceOccluder(view.body.mesh, depth);
-    for (let j = 0; j < view.annexes.length; j++) addPieceOccluder(view.annexes[j].mesh, depth);
+    addPieceOccluder(view.body.mesh, depth, topPiece, frontX, frontY, centerDiff, halfSpanDiff);
+    for (let j = 0; j < view.annexes.length; j++) {
+      addPieceOccluder(view.annexes[j].mesh, depth, topPiece, frontX, frontY, centerDiff, halfSpanDiff);
+    }
   }
   if (extraOccluders) {
-    extraOccluders(minUnitX, maxUnitX, minUnitY, maxUnitY, minUnitDepth, addBoxOccluder);
+    extraOccluders(minUnitX, maxUnitX, minUnitY, maxUnitY, minUnitDepth, (depth, left, right, bottom, top) => {
+      addBoxOccluder(depth, left, right, bottom, top, 0.5);
+    });
   }
 
   for (let i = 0; i < candidates.length; i++) {
@@ -2017,37 +2150,48 @@ export function updateOcclusion(
     const c1 = Math.min(cols - 1, Math.floor((u.right - minUnitX) / OCCLUSION_BUCKET_PX));
     const r0 = Math.max(0, Math.floor((u.bottom - minUnitY) / OCCLUSION_BUCKET_PX));
     const r1 = Math.min(rows - 1, Math.floor((u.top - minUnitY) / OCCLUSION_BUCKET_PX));
-    let covered = false;
+    let bestOrder = -Infinity;
+    const unitDiff = u.wy - u.wx;
+    const unitTieBreak = 0.001 * (u.depth / (1 + Math.abs(u.depth)));
     // Most of the unit has to be behind the thing, not a sliver of it: a
     // sprite's box includes its transparent margins, so brushing past a tree
     // would otherwise light the contour up.
-    for (let r = r0; r <= r1 && !covered; r++) {
+    for (let r = r0; r <= r1; r++) {
       const rowBase = r * cols;
-      for (let c = c0; c <= c1 && !covered; c++) {
+      for (let c = c0; c <= c1; c++) {
         const list = buckets[rowBase + c];
         if (!list) continue;
         for (let k = 0; k < list.length; k++) {
           const o = list[k];
           if (o.depth <= u.depth) continue;
+          if (o.frontX !== undefined) {
+            if (u.wx >= o.frontX || u.wy >= o.frontY!) continue;
+            if (Math.abs(unitDiff - o.centerDiff!) >= o.halfSpanDiff!) continue;
+          }
           const overlapX = Math.min(o.right, u.right) - Math.max(o.left, u.left);
           if (overlapX <= 0) continue;
           const overlapY = Math.min(o.top, u.top) - Math.max(o.bottom, u.bottom);
           if (overlapY > 0 && overlapX * overlapY >= u.minOverlapArea) {
-            covered = true;
-            break;
+            const order = spriteLayerOrder(o.depth, o.topPiece + unitTieBreak);
+            if (order > bestOrder) bestOrder = order;
           }
         }
       }
     }
+    const covered = bestOrder > -Infinity;
     // Occlusion may choose to show a contour, but cannot make an absent,
     // pending or retired frame drawable. Its old texture may be evicted (#172).
     const view = u.view;
     view.occluded = covered;
-    view.outline.mesh.visible = covered && !!view.outline.textureImage && !view.outline.pendingTexture;
+    const showMain = covered && !!view.outline.textureImage && !view.outline.pendingTexture;
+    view.outline.mesh.visible = showMain;
+    if (showMain) view.outline.mesh.renderOrder = bestOrder;
     if (view.layerOutlines) {
       for (let j = 0; j < view.layerOutlines.length; j++) {
         const part = view.layerOutlines[j];
-        part.mesh.visible = covered && !!part.textureImage && !part.pendingTexture;
+        const showPart = covered && !!part.textureImage && !part.pendingTexture;
+        part.mesh.visible = showPart;
+        if (showPart) part.mesh.renderOrder = bestOrder;
       }
     }
   }
@@ -2575,6 +2719,7 @@ export function updateEntityView(
     return;
   }
   if (view.fallback || !assets) {
+    view.occluderTopPiece = 0.25;
     retireAllExtraShadows();
     if (shadowChanged) bumpShadowVersion(view);
     retirePackGhost();
@@ -2912,6 +3057,7 @@ export function updateEntityView(
   // transition blinked the body off, and the colour could arrive a frame later.
   // Request every layer of this pose together and keep the previous complete
   // pose until they all arrive. Only retained locomotion can travel (#381).
+  let usedUnpackedIdleFallback = false;
   if (coherentUnit) {
     let ready = true;
     const request = (sheet: Atlas | undefined, index: number) => {
@@ -2932,6 +3078,38 @@ export function updateEntityView(
     for (const layer of imported?.animationLayers?.[choice.name]?.slice(1) ?? []) {
       const anim = imported!.animations[layer.animation], sheet = imported!.atlases[layer.animation];
       if (anim && sheet) requestLayers(layer.animation, layerFrameIndex(anim, sheet, facing, swing ?? elapsed, swing !== undefined));
+    }
+    // Deployed siege engines (e.g. unpacked trebuchet) whose multi-page attack
+    // atlas is still cold must not hold onto a stale packed/pack pose while
+    // firing if the compact unpacked idle sheet is already resident (#463).
+    if (!ready && entity.unpacked && !packing && choice.name !== 'idle'
+      && (view.poseArtKey !== choice.key || view.poseAnimation === 'pack')) {
+      const idleAnim = imported?.animations.idle;
+      const idleAtlas = imported?.atlases.idle;
+      if (idleAnim && idleAtlas) {
+        const idleFrames = Math.max(1, idleAnim.frames);
+        const idleDirs = Math.max(1, Math.floor(idleAtlas.framesInFile / idleFrames));
+        const idleIndex = (directionIndex(facing, idleAnim.directions) % idleDirs) * idleFrames;
+        let idleReady = true;
+        const probeIdle = (sheet: Atlas | undefined) => {
+          const f = sheet?.frames[Math.min(idleIndex, sheet.frames.length - 1)];
+          if (sheet && f && f.w > 0 && f.h > 0 && !spriteTexture(assets, atlasPage(sheet, f).image)) {
+            idleReady = false;
+          }
+        };
+        probeIdle(idleAtlas);
+        probeIdle(imported?.atlases['idle-shadow']);
+        if (entity.owner !== 0) probeIdle(imported?.atlases['idle-playercolor']);
+        if (idleReady) {
+          choice.name = 'idle';
+          animation = idleAnim;
+          atlas = idleAtlas;
+          frameIndex = idleIndex;
+          swing = undefined;
+          usedUnpackedIdleFallback = true;
+          ready = true;
+        }
+      }
     }
     if (!ready) {
       // Do not publish sound events for a cold pose whose pages are still
@@ -2993,6 +3171,7 @@ export function updateEntityView(
     }
     motion?.commit();
     view.poseAnimation = choice.name;
+    view.poseArtKey = choice.key;
     clearOutlines();
   }
 
@@ -3212,6 +3391,27 @@ export function updateEntityView(
   // technology as the building itself, so each follows the same chain.
   const annexAge = isBuilding(entity.kind) ? ageChain(state, entity) : ['idle'];
   let hasAnimatedExtraLayers = false;
+  let maxNonFlamePiece = 0;
+  if (view.color.mesh.visible || view.color.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, 1);
+  if (view.damage && (view.damage.mesh.visible || view.damage.pendingTexture)) {
+    maxNonFlamePiece = Math.max(maxNonFlamePiece, 1.5);
+  }
+  if (view.garrisonColors) {
+    for (let i = 0; i < view.garrisonColors.length; i++) {
+      if (view.garrisonColors[i].mesh.visible || view.garrisonColors[i].pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2.1);
+        break;
+      }
+    }
+  }
+  if (maxNonFlamePiece < 2 && view.garrisonFlags) {
+    for (let i = 0; i < view.garrisonFlags.length; i++) {
+      if (view.garrisonFlags[i].mesh.visible || view.garrisonFlags[i].pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2);
+        break;
+      }
+    }
+  }
   for (let index = 0, len = view.annexes.length; index < len; index++) {
     const piece = view.annexes[index];
     const shadowPiece = view.annexShadows?.[index];
@@ -3236,6 +3436,7 @@ export function updateEntityView(
       applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise, layer.x, -layer.y);
       piece.mesh.renderOrder = order;
       (piece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
+      if (piece.mesh.visible || piece.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder);
       const layerShadowSheet = imported.atlases[`${layer.animation}-shadow`];
       if (layerShadowPiece && layer.shadow !== false && layerShadowSheet && !entity.dead) {
         if (applyFrame(layerShadowPiece, assets, layerShadowSheet, frame, position, SHADOW_TINT_DEFERRED, raise, layer.x, -layer.y)) {
@@ -3261,6 +3462,9 @@ export function updateEntityView(
         applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise, layer.x, -layer.y);
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);
         (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
+        if (colorPiece.mesh.visible || colorPiece.pendingTexture) {
+          maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder + 1);
+        }
       }
       const lost = buildingDamageFraction(entity);
       const damage = view.layerDamage?.[index];
@@ -3269,6 +3473,9 @@ export function updateEntityView(
         applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000, raise, layer.x, -layer.y);
         damage.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1.5);
         (damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
+        if (damage.mesh.visible || damage.pendingTexture) {
+          maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder + 1.5);
+        }
       }
       continue;
     }
@@ -3285,9 +3492,11 @@ export function updateEntityView(
     }
     // Annex art is anchored by its own frame hotspot; the DAT misplacement
     // is display-order metadata here, not an additional world offset.
-    const order = spriteLayerOrder(depth, 1 + index * 2);
+    const annexPieceOrder = 1 + index * 2;
+    const order = spriteLayerOrder(depth, annexPieceOrder);
     applyFrame(piece, assets, annexAtlas, 0, entity.position, 0xffffff, raise);
     piece.mesh.renderOrder = order;
+    if (piece.mesh.visible || piece.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, annexPieceOrder);
     // A mask fits only the art it was decoded with. The Asian Castle/Imperial
     // front pieces have no player-colour layer, and borrowing the Dark Age
     // mask drew stray bands across their roofs (#294).
@@ -3299,6 +3508,9 @@ export function updateEntityView(
       );
       colorPiece.mesh.renderOrder = spriteLayerOrder(depth, 2 + index * 2);
       (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
+      if (colorPiece.mesh.visible || colorPiece.pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2 + index * 2);
+      }
     } else if (colorPiece) {
       colorPiece.mesh.visible = false;
     }
@@ -3318,6 +3530,7 @@ export function updateEntityView(
       if (retirePiece(shadowPiece)) shadowChanged = true;
     }
   }
+  view.occluderTopPiece = maxNonFlamePiece + 0.25;
   if (view.annexShadows) {
     for (let i = view.annexes.length; i < view.annexShadows.length; i++) {
       if (retirePiece(view.annexShadows[i])) shadowChanged = true;
@@ -3334,7 +3547,7 @@ export function updateEntityView(
 
   // Cache settled living buildings and stationary same-frame units so unchanged
   // animation frames skip chooseAnimation / wallShape / applyFrame / updateDamage.
-  if (!hasPending && !entity.dead && !packing && !packFallback
+  if (!hasPending && !usedUnpackedIdleFallback && !entity.dead && !packing && !packFallback
     && !motion?.translating && !motion?.snapped
     && entity.kind !== 'resource' && !hasGarrison && !view.garrisonFlags?.length
     && (view.flameStage === undefined || view.flameStage < 0)
