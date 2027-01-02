@@ -35,9 +35,10 @@ const server = await startServer({ port: 5295, plugins: [{
       assert(code.includes(anchor));
       assert(code.includes('if (!shared && !paused && !matchOver(game))'));
       return code.replace('if (!shared && !paused && !matchOver(game))', 'if (false && !shared && !paused && !matchOver(game))')
-        .replace(anchor, `Object.assign(globalThis, {
-          __audioStep: (n: number) => { for (let i=0;i<n;i++) { stepGame(game); syncScene(gameTimeSeconds(game)); } },
-          __audioLive: () => [...(audioPlayer as any).active.keys()].map((e: HTMLAudioElement) => ({src:e.src,volume:e.volume,time:e.currentTime,
+        .replace(anchor, `audioPlayer.onPlay = record => { ((window as any).__audioPlays ??= []).push(record); };
+        Object.assign(globalThis, {
+          __audioStep: (n: number) => { for (let i=0;i<n;i++) { stepGame(game); motionTime = gameTimeSeconds(game); syncScene(gameTimeSeconds(game)); } },
+          __audioLive: () => [...(audioPlayer as any).active.keys()].map((e: any) => ({src:e.src,volume:e.volume,time:e.currentTime,
             paused:e.paused,ready:e.readyState,fade:(audioPlayer as any).fades.get(e)})),
           __audioPoint: (p: Point) => { const q=elevatedWorldToIso(game,p.x,p.y); return {
             x:(q.x-cameraCenter.x)*zoom+innerWidth/2, y:-(q.y-cameraCenter.y)*zoom+innerHeight/2 }; }
@@ -116,7 +117,11 @@ try {
   since = (await sounds()).length;
   p = await point(target.position); await page.mouse.click(p.x, p.y, { button: 'right' });
   await heard('militia-attack', since);
-  await step(60);
+  for (let k = 0; k < 4; k++) {
+    await step(40);
+    await page.waitForNetworkIdle({ idleTime: 300, timeout: 30000 });
+    if ((await sounds()).slice(since).some(p => p.playing && p.url.includes('/events/542552093-'))) break;
+  }
   assert((await query({ type: 'snapshot' })).entities.find((e: any) => e.id === target.id).hp < target.hp);
   await heard('events/542552093', since);
   console.log('AUDIO COMBAT GREEN: actual select/move/attack gestures, owned frame cue and terrain media playing');

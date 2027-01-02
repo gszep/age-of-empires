@@ -330,6 +330,10 @@ export interface EntityView {
   syncedShadowVersion?: number;
   /** Last `group.visible` observed by the scene's ground-shadow dirty gate. */
   syncedGroupVisible?: boolean;
+  /** True for pooled projectile views (`createProjectileView`). */
+  isProjectile?: boolean;
+  /** False when this view casts no ground shadow (e.g. projectiles). */
+  hasShadow?: boolean;
 }
 
 /**
@@ -920,7 +924,7 @@ function findStateEntityById(state: ReadonlyGameState, targetId: number): DeepRe
   const first = entities[0];
   const last = entities[len - 1];
   if (!cached || cached.entitiesRef !== entities || cached.length !== len
-    || cached.nextId !== state.nextId || cached.first !== first || cached.last !== last) {
+    || cached.first !== first || cached.last !== last) {
     const byId = new Map<number, EntityLookupEntry>();
     for (let i = 0; i < len; i++) {
       const e = entities[i];
@@ -1513,6 +1517,20 @@ export function sceneryVariantIndex(
 }
 
 /**
+ * Shared inert piece for unused slots (`shadow`/`color`/`outline` on projectiles,
+ * `outline` on rally flags) that are never mounted in `group`. Prevents leaking
+ * off-group `PlaneGeometry` and `MeshBasicMaterial` instances on disposal (#455).
+ */
+let sharedInertPiece: Piece | undefined;
+function inertPiece(): Piece {
+  return sharedInertPiece ??= makePiece();
+}
+
+const DEFAULT_PROJECTILE_LAYERS: readonly { readonly animation: string; readonly x: number; readonly y: number }[] = [
+  { animation: 'idle', x: 0, y: 0 },
+];
+
+/**
  * The gather-point flag. Like an arrow it is not simulation state, so it draws
  * from the order it marks rather than through the entity path — but it is the
  * owner's flag, so it gets the same player-colour ramp a unit does.
@@ -1527,7 +1545,7 @@ export function createFlagView(assets: ContentAssets | undefined, owner: number)
   const color = ramp ? makeRampPiece(ramp) : makePiece();
   group.add(color.mesh);
   return {
-    group, owner, shadow, body, color, outline: makePiece(), annexes: [], annexColors: [], flames: [],
+    group, owner, shadow, body, color, outline: inertPiece(), annexes: [], annexColors: [], flames: [],
     fallback: false, facing: 0, playerColor: playerColorHex(assets, owner),
   };
 }
@@ -1592,12 +1610,13 @@ export function updateFlagView(
  */
 export function createProjectileView(): EntityView {
   const group = new THREE.Group();
-  const shadow = makePiece();
   const body = makePiece();
   group.add(body.mesh);
+  const inert = inertPiece();
   return {
-    group, owner: 0, shadow, body, color: makePiece(), outline: makePiece(),
+    group, owner: 0, shadow: inert, body, color: inert, outline: inert,
     annexes: [], annexColors: [], flames: [], fallback: false, facing: 0,
+    isProjectile: true, hasShadow: false,
   };
 }
 
@@ -1641,7 +1660,8 @@ export function updateProjectileView(
   const arrow = assets?.entities[projectileKey] ?? assets?.entities['arrow'];
   // A composite flight may become a one-piece impact effect. Retire all old
   // layers, including pending pages, before choosing this frame's art.
-  for (const piece of view.annexes) {
+  for (let i = 0; i < view.annexes.length; i++) {
+    const piece = view.annexes[i];
     piece.mesh.visible = false;
     piece.pendingTexture = undefined;
     piece.textureImage = undefined;
@@ -1681,15 +1701,16 @@ export function updateProjectileView(
   // Pitch is the trajectory's slope in screen space, where the ground track is
   // foreshortened by the projection but height is not.
   const climbPerFlight = -launchHeight + bulge * (1 - 2 * progress);
-  const ground = worldToIso(Math.cos(heading) * span, Math.sin(heading) * span);
-  const groundScreen = Math.hypot(ground.x, ground.y);
+  const dxSpan = Math.cos(heading) * span;
+  const dySpan = Math.sin(heading) * span;
+  const groundScreen = Math.hypot((dySpan - dxSpan) * HALF_TILE_W, -(dxSpan + dySpan) * HALF_TILE_H);
   const angle = Math.atan2(climbPerFlight * HEIGHT_PIXELS, Math.max(1e-6, groundScreen));
   const normalized = Math.max(-1, Math.min(1, angle / (Math.PI / 2)));
   // The Cannon Galleon's DAT graphic3382 includes shadow graphic3383. The
   // imported layer order starts with that shadow-only SLD (empty main frames);
   // the ball itself is idle-layer-1. Draw every imported main layer, not just
   // idle, using each layer's own timing/directions and native pixel offsets.
-  const layers = arrow?.animationLayers?.idle ?? [{ animation: 'idle', x: 0, y: 0 }];
+  const layers = arrow?.animationLayers?.idle ?? DEFAULT_PROJECTILE_LAYERS;
   while (view.annexes.length < layers.length - 1) {
     const piece = makePiece();
     view.annexes.push(piece); view.group.add(piece.mesh);
@@ -1697,7 +1718,8 @@ export function updateProjectileView(
   view.body.mesh.visible = false;
   view.frameIndex = undefined;
   view.animationState = `${projectileKey}/flight`;
-  for (const [index, layer] of layers.entries()) {
+  for (let index = 0; index < layers.length; index++) {
+    const layer = layers[index];
     const sheet = arrow?.atlases[layer.animation], anim = arrow?.animations[layer.animation];
     if (!sheet || !anim) continue;
     const framesPerDirection = Math.max(1, anim.frames);

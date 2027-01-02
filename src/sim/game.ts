@@ -2322,12 +2322,24 @@ export function swingSeconds(state: GameState, entity: Entity): number | undefin
     reloadSeconds = attack.reloadSeconds;
   } else {
     const rules = unitRulesForEntity(state, entity);
-    const target = 'targetId' in entity.order
-      ? state.entities.find(e => e.id === (entity.order as { targetId: number }).targetId)
-      : undefined;
-    releaseSeconds = entity.attackWeapon === 'alternate' ? combatOf(state, entity).releaseSeconds
-      : attackProfile(state, entity, target).releaseSeconds ?? rules.attackReleaseSeconds;
-    reloadSeconds = combatOf(state, entity).reloadSeconds;
+    const combat = combatOf(state, entity);
+    if (entity.attackWeapon === 'alternate' || (!rules.hunt && !rules.alternateAttack)) {
+      releaseSeconds = combat.releaseSeconds ?? rules.attackReleaseSeconds;
+    } else {
+      let target: Entity | undefined;
+      if ('targetId' in entity.order) {
+        const targetId = (entity.order as { targetId: number }).targetId;
+        if (typeof state.width === 'number' && typeof state.height === 'number') {
+          const nonRes = getSpatialEntities(state).nonResRefs;
+          for (let i = 0, len = nonRes.length; i < len; i++) {
+            if (nonRes[i].id === targetId) { target = nonRes[i]; break; }
+          }
+        }
+        if (!target) target = findEntity(state, targetId);
+      }
+      releaseSeconds = attackProfile(state, entity, target).releaseSeconds ?? rules.attackReleaseSeconds;
+    }
+    reloadSeconds = combat.reloadSeconds;
   }
   const releaseTicks = Math.max(1, Math.round(releaseSeconds * TICKS_PER_SECOND));
   const cooldownTicks = Math.max(1, Math.round(reloadSeconds * TICKS_PER_SECOND) - releaseTicks);

@@ -43,7 +43,7 @@ import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoi
 import { matchOver, TREASON_GOLD } from './sim/regicide';
 import { IdleSpritePrewarmer, loadAudioAssets, loadContentAssets, loadUiAssets } from './view/assets';
 import { worldToIso, isoToWorld, snapPlacement, wallLine, TILE_W, TILE_H } from './view/iso';
-import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity } from './sim/rules';
+import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity, withRulesCache } from './sim/rules';
 import { researchSecondsFor } from './sim/technologies';
 import { COMMODITIES, marketQuote, tributeFee, resolveTributeTransfers, type Commodity } from './sim/market';
 import { buildMarketCommandButtons, formatMarketRatesSummary } from './view/market-panel';
@@ -135,6 +135,7 @@ import { evaluatePlacementGhost, evaluateWallDragPreview } from './view/build-gh
 import { createScatter, fillScatter, type ScatterBatchData } from './view/scatter';
 import { createStaticResources, STATIC_RESOURCE_MIN_COUNT } from './view/static-resources';
 import { buildingShadowPass } from './view/building-shadows';
+import { PROJECTILE_CULL_MARGINS, ProjectileViewPool, viewAffectsGroundShadows } from './view/projectile-pool';
 import { createCueWatcher, createWorldAlertWatcher, defeatedSeats, formatWorldAlert, matchOutcome, pollCues, pollWorldAlerts } from './view/cues';
 import { MatchEventFeedTracker } from './view/event-feed';
 import { ConstructionCues } from './view/construction-cues';
@@ -497,7 +498,10 @@ function startReplay(raw: unknown): boolean {
   garrisonActors = [];
   paused = false;
   hud.hideEnd();
-  for (const entityView of views.values()) retireEntityView(entityView);
+  for (const entityView of views.values()) {
+    if (entityView.isProjectile) projectilePool.release(entityView);
+    else retireEntityView(entityView);
+  }
   views.clear();
   replay = {
     record,
@@ -752,6 +756,9 @@ function resetFeedbackEffects(): void {
 }
 
 const views = new Map<string, EntityView>();
+const projectilePool = new ProjectileViewPool(scene, {
+  create: () => view.createProjectileView(),
+});
 const ringPool: THREE.Mesh[] = [];
 const outlinePool: THREE.Mesh[] = [];
 // The group must keep the default renderOrder: a Group's renderOrder becomes
@@ -3378,6 +3385,7 @@ function helpFor(key: string, cost: Cost): string | undefined {
 }
 
 function selectionInfo(): SelectionInfo | undefined {
+  if (selectedIds.length === 0) return undefined;
   const selection = ownSelected().length
     ? ownSelected()
     : [...contextTargets(game, localPlayer, revealMap)].map(candidate => candidate.entity as Entity)
@@ -3584,6 +3592,14 @@ let cachedVpHeight = -1;
 let cachedViewportBounds: ViewportIsoBounds = computeViewportIsoBounds(cameraCenter, zoom, 1, 1);
 let cachedKeepBounds: ViewportIsoBounds = expandViewportIsoBounds(cachedViewportBounds, VIEWPORT_CULL_HYSTERESIS);
 let cachedStaticResourceBounds: ViewportIsoBounds = computeViewportIsoBounds(cameraCenter, zoom, 1, 1, STATIC_RESOURCE_CULL_MARGINS);
+let cachedProjectileBounds: ViewportIsoBounds = computeViewportIsoBounds(cameraCenter, zoom, 1, 1, PROJECTILE_CULL_MARGINS);
+let cachedProjectileKeepBounds: ViewportIsoBounds = expandViewportIsoBounds(cachedProjectileBounds, VIEWPORT_CULL_HYSTERESIS);
+const nonResById = new Map<number, Entity>();
+let lastNonResMapGame: GameState | undefined;
+let lastNonResMapRef: readonly Entity[] | undefined;
+let lastNonResMapTick = -1;
+let lastNonResMapLen = -1;
+let lastNonResMapNextId = -1;
 
 let terrainSoundAssets: typeof assets;
 const terrainSoundById = new Map<number, number>();
@@ -3724,12 +3740,18 @@ function invalidateFrameCaches(): void {
   lastAmbientGame = undefined;
   lastAnnouncedGame = undefined;
   lastSelPruneGame = undefined;
+  lastNonResMapGame = undefined;
+  lastNonResMapRef = undefined;
   staticResources.invalidate();
   groundShadowVersion++;
   groundShadowGate?.markDirty();
 }
 
 function syncScene(time: number): void {
+  withRulesCache(() => syncSceneBody(time));
+}
+
+function syncSceneBody(time: number): void {
   musicPlayer.update(preferences.music > 0 && !paused && !matchOver(game) && !document.hidden);
 
   const localVis = visibilityFor(game, localPlayer);
@@ -3758,6 +3780,10 @@ function syncScene(time: number): void {
     cachedStaticResourceBounds = computeViewportIsoBounds(
       cameraCenter, zoom, viewportWidth, viewportHeight, STATIC_RESOURCE_CULL_MARGINS,
     );
+    cachedProjectileBounds = computeViewportIsoBounds(
+      cameraCenter, zoom, viewportWidth, viewportHeight, PROJECTILE_CULL_MARGINS,
+    );
+    cachedProjectileKeepBounds = expandViewportIsoBounds(cachedProjectileBounds, VIEWPORT_CULL_HYSTERESIS);
   }
   const viewportBounds = cachedViewportBounds;
   const keepBounds = cachedKeepBounds;
@@ -3971,33 +3997,47 @@ function syncScene(time: number): void {
   rallyOverlayOptions.reveal = revealMap;
   rallyOverlay.update(game, localPlayer, selectedIds, rallyOverlayOptions);
 
+  // O(1) non-resource entity lookup shared by projectiles, construction cues,
+  // selection markers, and target flashes (#455).
+  if (lastNonResMapRef !== nonResRefs || lastNonResMapGame !== game
+    || lastNonResMapTick !== game.tick || lastNonResMapLen !== nonResRefs.length
+    || lastNonResMapNextId !== game.nextId) {
+    lastNonResMapRef = nonResRefs;
+    lastNonResMapGame = game;
+    lastNonResMapTick = game.tick;
+    lastNonResMapLen = nonResRefs.length;
+    lastNonResMapNextId = game.nextId;
+    nonResById.clear();
+    for (let i = 0, len = nonResRefs.length; i < len; i++) {
+      const entity = nonResRefs[i];
+      nonResById.set(entity.id, entity);
+    }
+  }
+
   // Keep simulation timing/progress separate from the visual launch anchor.
   // Shared playback can drain at 2x. Finish the launch within its shortest
   // tick, before a new contact can be reported. Solo uses the full tick.
   const launchFraction = shared ? 2 * (motionTime - time + TICK_SECONDS) / TICK_SECONDS
     : (motionTime - time) / TICK_SECONDS;
+  const projectileBounds = cachedProjectileBounds;
+  const projectileKeepBounds = cachedProjectileKeepBounds;
   for (let pIdx = 0, pLen = game.projectiles.length; pIdx < pLen; pIdx++) {
     const projectile = game.projectiles[pIdx];
-    if (!revealMap && !isTileVisible(game, localPlayer, projectile.position.x, projectile.position.y)) continue;
-    const key = `p${projectile.id}`;
+    if (!revealMap && !syncTileSeenFast(projectile.position.x, projectile.position.y)) continue;
     const sample = shared?.renderProjectile(projectile) ?? projectile.position;
-    wanted.add(key);
+    const key = `p${projectile.id}`;
     let entityView = views.get(key);
+    const bounds = entityView ? projectileKeepBounds : projectileBounds;
+    if (!isWorldPointInViewport(sample.x, sample.y, bounds, elevation, mapW, mapH)) continue;
+    wanted.add(key);
     if (!entityView) {
-      entityView = view.createProjectileView();
+      entityView = projectilePool.acquire();
       views.set(key, entityView);
-      scene.add(entityView.group);
     }
-    let shooter: Entity | undefined;
-    let target: Entity | undefined;
-    for (let i = 0, len = nonResRefs.length; i < len; i++) {
-      const candidate = nonResRefs[i];
-      if (candidate.id === projectile.shooterId) shooter = candidate;
-      if (candidate.id === projectile.targetId) target = candidate;
-      if (shooter && target) break;
-    }
+    const shooter = nonResById.get(projectile.shooterId);
+    const target = nonResById.get(projectile.targetId);
     const position = renderShotPosition(entityView, projectile, sample,
-      shooter && game.attackMotionVersion && entityVisible(shooter) ? renderPosition(shooter) : undefined,
+      shooter && game.attackMotionVersion && syncEntityVisibleFast(shooter) ? renderPosition(shooter) : undefined,
       launchFraction);
     const targetPosition = target ? renderPosition(target) : undefined;
     const heading = targetPosition
@@ -4053,7 +4093,8 @@ function syncScene(time: number): void {
   if (views.size !== wanted.size) {
     for (const [key, entityView] of views) {
       if (!wanted.has(key)) {
-        retireEntityView(entityView);
+        if (entityView.isProjectile) projectilePool.release(entityView);
+        else retireEntityView(entityView);
         views.delete(key);
       }
     }
@@ -4061,7 +4102,7 @@ function syncScene(time: number): void {
 
   announceTrained(nonResRefs);
   for (const id of constructionCues.poll(game, localPlayer)) {
-    const building = nonResRefs.find(entity => entity.id === id);
+    const building = nonResById.get(id);
     if (building) playUnitSound(building, 'construction');
   }
   const herdableCue = resolveHerdableCollectionCue(herdableCues.poll(game, localPlayer, time), game, assets, audioAssets);
@@ -4120,11 +4161,8 @@ function syncScene(time: number): void {
   if (selectedIds.length > 0) {
     for (let s = 0; s < selectedIds.length; s++) {
       const id = selectedIds[s];
-      let entity: Entity | undefined;
-      for (let i = 0, len = nonResRefs.length; i < len; i++) {
-        const candidate = nonResRefs[i];
-        if (candidate.id === id && (!candidate.dead || isCarcass(candidate))) { entity = candidate; break; }
-      }
+      let entity = nonResById.get(id);
+      if (entity && entity.dead && !isCarcass(entity)) entity = undefined;
       if (!entity) {
         entity = game.entities.find(e => e.id === id && (!e.dead || isCarcass(e)));
       }
@@ -4158,10 +4196,7 @@ function syncScene(time: number): void {
   for (const flash of targetFlashes.sample(game, localPlayer, flashClock(), targetFlashSampleOptions)) {
     if (!flash.visible) continue;
     if (flash.entityId !== undefined) {
-      let entity: Entity | undefined;
-      for (let i = 0, len = nonResRefs.length; i < len; i++) {
-        if (nonResRefs[i].id === flash.entityId) { entity = nonResRefs[i]; break; }
-      }
+      let entity = nonResById.get(flash.entityId);
       if (!entity) entity = game.entities.find(e => e.id === flash.entityId);
       if (entity) drawSyncMarker(entity, flash.color, flash.opacity, flash.radiusScale);
     } else {
@@ -4519,7 +4554,7 @@ function disposeObject(object: THREE.Object3D): void {
 function retireEntityView(entityView: EntityView): void {
   scene.remove(entityView.group);
   disposeObject(entityView.group);
-  groundShadowVersion++;
+  if (viewAffectsGroundShadows(entityView)) groundShadowVersion++;
 }
 
 /** Recreate every view-owned object from the current simulation state. */
@@ -4552,8 +4587,11 @@ function rebuildPresentation(): void {
   fog.update(game);
   invalidateFrameCaches();
 
-  for (const entityView of views.values()) retireEntityView(entityView);
+  for (const entityView of views.values()) {
+    if (!entityView.isProjectile) retireEntityView(entityView);
+  }
   views.clear();
+  projectilePool.disposeAll();
   disposeGhost();
 
   const menuWasOpen = hud.menuOpen;
