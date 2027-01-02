@@ -1572,6 +1572,7 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
       t.minFilter = THREE.LinearFilter;
       t.wrapS = THREE.ClampToEdgeWrapping;
       t.wrapT = THREE.ClampToEdgeWrapping;
+      t.generateMipmaps = false;
       return t;
     };
     for (const img of ['v/p0.png', 'v/p1.png', 'v/s0.png', 'v/s1.png', 'v/c0.png', 'v/c1.png']) {
@@ -1621,6 +1622,66 @@ describe('camera viewport culling, instant feedback deduplication, UnitMotion, H
     updateEntityView(view, assets, state, vil, 0.15);
     expect(uvAttr.version).toBe(uvVerBefore);
     expect(view.shadowVersion).toBe(shVerBefore);
+
+    // Incompatible format (RGBA -> BC4), generateMipmaps, minFilter, colorSpace,
+    // flipY, anisotropy, or type swaps MUST each independently bump
+    // material.version (needsUpdate = true) so WebGPU rebuilds state safely (#455).
+    const bc4Shadow = new THREE.CompressedTexture(
+      [{ data: new Uint8Array(8), width: 4, height: 4 }],
+      4, 4, THREE.RED_RGTC1_Format, THREE.UnsignedByteType,
+    );
+    bc4Shadow.magFilter = THREE.LinearFilter;
+    bc4Shadow.minFilter = THREE.LinearFilter;
+    bc4Shadow.wrapS = THREE.ClampToEdgeWrapping;
+    bc4Shadow.wrapT = THREE.ClampToEdgeWrapping;
+    bc4Shadow.generateMipmaps = false;
+    bc4Shadow.flipY = true;
+    assets.textures.set('v/s0.png', bc4Shadow);
+    const shVerBeforeFmt = shadowMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(shadowMat.version).toBe(shVerBeforeFmt + 1);
+
+    const mipBody = makeSpriteTex();
+    mipBody.generateMipmaps = true;
+    assets.textures.set('v/p1.png', mipBody);
+    const bodyVerBeforeMip = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeMip + 1);
+
+    const nearColor = makeSpriteTex();
+    nearColor.minFilter = THREE.NearestFilter;
+    assets.textures.set('v/c0.png', nearColor);
+    const colorVerBeforeFilter = colorMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(colorMat.version).toBe(colorVerBeforeFilter + 1);
+
+    const srgbBody = makeSpriteTex();
+    srgbBody.colorSpace = THREE.SRGBColorSpace;
+    assets.textures.set('v/p1.png', srgbBody);
+    const bodyVerBeforeCs = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeCs + 1);
+
+    const noFlipShadow = makeSpriteTex();
+    noFlipShadow.flipY = false;
+    assets.textures.set('v/s0.png', noFlipShadow);
+    const shVerBeforeFlip = shadowMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(shadowMat.version).toBe(shVerBeforeFlip + 1);
+
+    const anisoBody = makeSpriteTex();
+    anisoBody.anisotropy = 4;
+    assets.textures.set('v/p1.png', anisoBody);
+    const bodyVerBeforeAniso = bodyMat.version;
+    updateEntityView(view, assets, state, vil, 0.15);
+    expect(bodyMat.version).toBe(bodyVerBeforeAniso + 1);
+
+    const halfColor = makeSpriteTex();
+    halfColor.type = THREE.HalfFloatType;
+    assets.textures.set('v/c0.png', halfColor);
+    const colorVerBeforeType = colorMat.version;
+    updateEntityView(view, assets, state, vil, 0);
+    expect(colorMat.version).toBe(colorVerBeforeType + 1);
   });
 
   it('decouples dynamic unit shadows from static buildingShadowPass, gates scatter pending probes, caches fallow farms, and culls offscreen static-resource diagonals (#455)', () => {

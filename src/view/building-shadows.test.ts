@@ -274,6 +274,13 @@ describe('shared ground shadow pass (#379, #395, #396)', () => {
       expect(view.shadow.mesh.renderOrder).toBeLessThan(GROUND_FOG_ORDER);
     }
 
+    // Switching a previously dynamic view back to static include() must reset dynamicShadowUniform to 0.
+    shadows.include(vilView);
+    expectShadowPassMesh(vilView.shadow.mesh);
+    expect(vilView.shadow.dynamicShadowUniform?.value).toBe(0);
+    shadows.includeEntity(vilView);
+    expectDynamicShadowPiece(vilView.shadow);
+
     // Unit death hides shadow immediately and clears texture handles so corpses never cast or revive a shadow.
     villager.dead = true;
     updateEntityView(vilView, assets, state, villager, 1);

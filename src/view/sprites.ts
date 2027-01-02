@@ -414,7 +414,14 @@ function samplerDiffers(a: THREE.Texture | null | undefined, b: THREE.Texture): 
     || a.minFilter !== b.minFilter
     || a.wrapS !== b.wrapS
     || a.wrapT !== b.wrapT
-    || a.mapping !== b.mapping;
+    || (a as { wrapR?: unknown }).wrapR !== (b as { wrapR?: unknown }).wrapR
+    || a.mapping !== b.mapping
+    || a.format !== b.format
+    || a.type !== b.type
+    || a.generateMipmaps !== b.generateMipmaps
+    || a.colorSpace !== b.colorSpace
+    || a.anisotropy !== b.anisotropy
+    || a.flipY !== b.flipY;
 }
 
 /**
