@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { addNode, addStartingEntity, applyCommand, createGame, stepGame } from './game';
 import { createArmyGame, type ArmySeatSetup } from './army-scenario';
+import { BLACK_FOREST_COOP_2V3_ACCOUNT, compileBattleAccountToGame } from './battle-account';
 import { canonicalSnapshot, checksumState, checksumText, orderedSnapshotValue } from './checksum';
 import { synchronizationHash } from '../shared/checksum';
 import { FALLBACK_RULES, TICK_SECONDS, isAnimal, isUnit, lingersInFog } from './data';
@@ -599,6 +600,108 @@ describe('hardening guards for the streaming hash and the LOS stamp (#386 review
     expect(checksumState(state)).toBe(referenceChecksumState(state));
     Object.setPrototypeOf(cachedMem, Object.prototype);
     cachedMem.amount = savedMemAmt;
+
+    // Replacing a known own key with a non-enumerable property + adding an extra
+    // enumerable property preserves key count (12/2/1 for resource, 11 for memory)
+    // but must bypass the fast path and match reference FNV-1a bit-for-bit.
+    Object.defineProperty(cachedTree, 'node', { value: 'tree', enumerable: false, configurable: true, writable: true });
+    cachedTree.sneaky = 99;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete cachedTree.sneaky;
+    Object.defineProperty(cachedTree, 'node', { value: 'tree', enumerable: true, configurable: true, writable: true });
+
+    const treePos = (added[0] as Entity).position as unknown as Record<string, unknown>;
+    const savedPosX = treePos.x;
+    Object.defineProperty(treePos, 'x', { value: savedPosX, enumerable: false, configurable: true, writable: true });
+    treePos.sneaky = 7;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete treePos.sneaky;
+    Object.defineProperty(treePos, 'x', { value: savedPosX, enumerable: true, configurable: true, writable: true });
+
+    const treeOrd = (added[0] as Entity).order as unknown as Record<string, unknown>;
+    Object.defineProperty(treeOrd, 'kind', { value: 'idle', enumerable: false, configurable: true, writable: true });
+    treeOrd.sneaky = 3;
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete treeOrd.sneaky;
+    Object.defineProperty(treeOrd, 'kind', { value: 'idle', enumerable: true, configurable: true, writable: true });
+
+    Object.defineProperty(cachedMem, 'node', { value: 'tree', enumerable: false, configurable: true, writable: true });
+    cachedMem.sneaky = 'boom';
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+    delete cachedMem.sneaky;
+    Object.defineProperty(cachedMem, 'node', { value: 'tree', enumerable: true, configurable: true, writable: true });
   });
+
+  it('maintains 100% bit-exact parity on 5-player BF-200 (seed 523) ticks 0..500 with chopping, spawns, deletes, and terrain >= 100 (#443)', () => {
+    const compiled = compileBattleAccountToGame(BLACK_FOREST_COOP_2V3_ACCOUNT, {
+      seed: 523,
+      rules: FALLBACK_RULES,
+      fallbackCiv: true,
+    });
+    const state = compiled.state;
+    expect(state.width).toBe(200);
+    expect(state.height).toBe(200);
+    expect(state.entities.length).toBeGreaterThan(20_000);
+
+    // Exercise uint8 terrain IDs >= 100 (such as DLC terrain 100 on Black Forest) and 255 boundary.
+    state.terrain[0] = 100;
+    state.terrain[17] = 100;
+    state.terrain[state.terrain.length - 1] = 255;
+
+    // Issue tree-chopping & villager training orders so ticks 0..500 exercise live mutations, spawns, and depletion.
+    const v1 = state.entities.find(e => e.owner === 1 && e.kind === 'villager')!;
+    const nearTree = state.entities
+      .filter(e => e.kind === 'resource' && e.node === 'tree')
+      .sort((a, b) => Math.hypot(a.position.x - v1.position.x, a.position.y - v1.position.y)
+        - Math.hypot(b.position.x - v1.position.x, b.position.y - v1.position.y))[0]!;
+    applyCommand(state, {
+      kind: 'order', player: 1, entityIds: [v1.id],
+      target: { x: nearTree.position.x, y: nearTree.position.y }, targetId: nearTree.id,
+    });
+    const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    applyCommand(state, { kind: 'train', player: 1, buildingId: tc1.id, unit: 'villager' });
+
+    // Cold parity at tick 0.
+    expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    expect(checksumState(state)).toBe(referenceChecksumState(state));
+
+    for (let tick = 1; tick <= 500; tick++) {
+      stepGame(state);
+      if (tick === 150) {
+        // Spawn a new resource with id > 22000 and deplete an existing tree mid-stream.
+        addNode(state, 'gold', { x: 100.5, y: 100.5 });
+        nearTree.amount = Math.max(0, (nearTree.amount ?? 100) - 37);
+      }
+      if (tick === 300) {
+        // Delete a resource from the middle of state.entities.
+        const idx = state.entities.findIndex(e => e.kind === 'resource' && e.id > 10_000);
+        if (idx >= 0) state.entities.splice(idx, 1);
+      }
+      if (tick % 100 === 0) {
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+      }
+    }
+
+    // Exercise 32-bit bit-array boundaries (lengths 31..67) and non-binary values at mod-32 offsets.
+    const vis1 = visibilityFor(state, 1);
+    const savedVis = vis1.visible;
+    for (const len of [31, 32, 33, 48, 64, 65, 67]) {
+      for (const fill of [0, 1] as const) {
+        vis1.visible = new Array(len).fill(fill);
+        expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+        expect(checksumState(state)).toBe(referenceChecksumState(state));
+      }
+      const bad = new Array<unknown>(len).fill(0);
+      bad[len - 1] = 2;
+      vis1.visible = bad as number[];
+      expect(synchronizationHash(state)).toBe(referenceSynchronizationHash(state));
+    }
+    vis1.visible = savedVis;
+  }, 60_000);
 });
 

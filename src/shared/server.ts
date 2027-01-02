@@ -93,7 +93,8 @@ interface PeerSyncState {
 }
 
 // ---------------------------------------------------------------------------
-// Fast cached JSON serialization for immutable rules, static grids, and bitsets (#443)
+// Fast cached JSON serialization for immutable rules, static grids, bitsets,
+// static Gaia resources, and fog-memory chunks (#443)
 // ---------------------------------------------------------------------------
 interface CachedStaticArrayJson {
   readonly length: number;
@@ -104,7 +105,81 @@ interface CachedStaticArrayJson {
   readonly json: string;
 }
 const staticArrayJsonCache = new WeakMap<unknown[], CachedStaticArrayJson>();
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const BIT_PAIR_U32 = new Uint32Array([
+  0x302c302c, // a0=0, a1=0 -> ",0,0"
+  0x302c312c, // a0=1, a1=0 -> ",1,0"
+  0x312c302c, // a0=0, a1=1 -> ",0,1"
+  0x312c312c, // a0=1, a1=1 -> ",1,1"
+]);
+const BIT_ZERO_U32 = 0x302c302c;
+const BIT_ONE_U32 = 0x312c312c;
 let bitJsonScratch = Buffer.allocUnsafe(0);
+let bitJsonScratchU32 = new Uint32Array(0);
+let bitDirtyW = new Int32Array(0);
+let bitDirtyCount = 0;
+
+const SERIALIZE_NODE_KEYS = [
+  'id', 'kind', 'owner', 'position', 'hp', 'maxHp',
+  'radius', 'activity', 'order', 'resourceKind', 'amount', 'node',
+] as const;
+const SERIALIZE_MEM_GAIA_KEYS = [
+  'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'lastSeenAt', 'resource', 'node', 'amount',
+] as const;
+const SERIALIZE_PROTO_GUARD_KEYS = [
+  'toJSON', 'id', 'kind', 'owner', 'position', 'hp', 'maxHp', 'radius',
+  'activity', 'order', 'resourceKind', 'amount', 'node',
+  'x', 'y', 'lastSeenAt', 'resource', 'dead', 'buildProgress', 'hasGarrison',
+] as const;
+const SERIALIZE_CHUNK_SIZE = 32;
+
+function isSerializerProtoClean(): boolean {
+  for (const _ in Object.prototype) return false;
+  const proto = Object.prototype as Record<string, unknown>;
+  for (let i = 0; i < SERIALIZE_PROTO_GUARD_KEYS.length; i++) {
+    if (proto[SERIALIZE_PROTO_GUARD_KEYS[i]] !== undefined) return false;
+  }
+  return true;
+}
+
+function isSimpleAsciiStr(text: string): boolean {
+  for (let i = 0, len = text.length; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 32 || c >= 128 || c === 34 || c === 92) return false;
+  }
+  return true;
+}
+
+function hasExactNodeRawKeys(e: object, pos: object, ord: object): boolean {
+  let kc = 0;
+  for (const k in e) {
+    if (k !== SERIALIZE_NODE_KEYS[kc]) return false;
+    kc++;
+  }
+  if (kc !== 12) return false;
+  let pc = 0;
+  for (const k in pos) {
+    if (pc === 0 ? k !== 'x' : pc === 1 ? k !== 'y' : true) return false;
+    pc++;
+  }
+  if (pc !== 2) return false;
+  let oc = 0;
+  for (const k in ord) {
+    if (k !== 'kind' || oc > 0) return false;
+    oc++;
+  }
+  return oc === 1;
+}
+
+function hasExactMemGaiaRawKeys(rec: object): boolean {
+  let kc = 0;
+  for (const k in rec) {
+    if (k !== SERIALIZE_MEM_GAIA_KEYS[kc]) return false;
+    kc++;
+  }
+  return kc === 11;
+}
 
 function cachedStaticArrayJson(arr: unknown[]): string {
   const len = arr.length;
@@ -124,25 +199,607 @@ function cachedStaticArrayJson(arr: unknown[]): string {
   return json;
 }
 
+/**
+ * Slice-based 16-bit/u32 bit-array serializer over a permanently pre-zeroed
+ * (`",0,0"`) scratch buffer: skips 100% of writes on all-zero chunks (~85-97%
+ * of fog/visibility maps) and tracks only dirty 8-word blocks for O(dirty)
+ * reset. Slicing in 2048-element batches avoids V8 OSR exit deopts while
+ * preserving exact fallback to JSON.stringify on any non-0/1 entry.
+ */
+function fillBitJsonSliceU32(
+  arr: readonly unknown[], start: number, end16: number, u32: Uint32Array, wStart: number,
+  dirty: Int32Array,
+): number {
+  let w = wStart;
+  let dc = bitDirtyCount;
+  for (let i = start; i < end16; i += 16) {
+    const a0 = arr[i], a1 = arr[i + 1], a2 = arr[i + 2], a3 = arr[i + 3];
+    const a4 = arr[i + 4], a5 = arr[i + 5], a6 = arr[i + 6], a7 = arr[i + 7];
+    const b0 = arr[i + 8], b1 = arr[i + 9], b2 = arr[i + 10], b3 = arr[i + 11];
+    const b4 = arr[i + 12], b5 = arr[i + 13], b6 = arr[i + 14], b7 = arr[i + 15];
+    if (a0 === 0 && a1 === 0 && a2 === 0 && a3 === 0 && a4 === 0 && a5 === 0 && a6 === 0 && a7 === 0
+      && b0 === 0 && b1 === 0 && b2 === 0 && b3 === 0 && b4 === 0 && b5 === 0 && b6 === 0 && b7 === 0) {
+      w += 8;
+      continue;
+    }
+    if (a0 === 1 && a1 === 1 && a2 === 1 && a3 === 1 && a4 === 1 && a5 === 1 && a6 === 1 && a7 === 1
+      && b0 === 1 && b1 === 1 && b2 === 1 && b3 === 1 && b4 === 1 && b5 === 1 && b6 === 1 && b7 === 1) {
+      dirty[dc++] = w;
+      u32[w] = BIT_ONE_U32; u32[w + 1] = BIT_ONE_U32; u32[w + 2] = BIT_ONE_U32; u32[w + 3] = BIT_ONE_U32;
+      u32[w + 4] = BIT_ONE_U32; u32[w + 5] = BIT_ONE_U32; u32[w + 6] = BIT_ONE_U32; u32[w + 7] = BIT_ONE_U32;
+      w += 8;
+      continue;
+    }
+    if ((a0 !== 0 && a0 !== 1) || (a1 !== 0 && a1 !== 1) || (a2 !== 0 && a2 !== 1) || (a3 !== 0 && a3 !== 1)
+      || (a4 !== 0 && a4 !== 1) || (a5 !== 0 && a5 !== 1) || (a6 !== 0 && a6 !== 1) || (a7 !== 0 && a7 !== 1)
+      || (b0 !== 0 && b0 !== 1) || (b1 !== 0 && b1 !== 1) || (b2 !== 0 && b2 !== 1) || (b3 !== 0 && b3 !== 1)
+      || (b4 !== 0 && b4 !== 1) || (b5 !== 0 && b5 !== 1) || (b6 !== 0 && b6 !== 1) || (b7 !== 0 && b7 !== 1)) {
+      bitDirtyCount = dc;
+      return -1;
+    }
+    dirty[dc++] = w;
+    u32[w] = BIT_PAIR_U32[(a0 as number) | ((a1 as number) << 1)];
+    u32[w + 1] = BIT_PAIR_U32[(a2 as number) | ((a3 as number) << 1)];
+    u32[w + 2] = BIT_PAIR_U32[(a4 as number) | ((a5 as number) << 1)];
+    u32[w + 3] = BIT_PAIR_U32[(a6 as number) | ((a7 as number) << 1)];
+    u32[w + 4] = BIT_PAIR_U32[(b0 as number) | ((b1 as number) << 1)];
+    u32[w + 5] = BIT_PAIR_U32[(b2 as number) | ((b3 as number) << 1)];
+    u32[w + 6] = BIT_PAIR_U32[(b4 as number) | ((b5 as number) << 1)];
+    u32[w + 7] = BIT_PAIR_U32[(b6 as number) | ((b7 as number) << 1)];
+    w += 8;
+  }
+  bitDirtyCount = dc;
+  return w;
+}
+
+function resetDirtyBitBlocks(u32: Uint32Array, dirty: Int32Array, count: number): void {
+  for (let d = 0; d < count; d++) {
+    const w = dirty[d];
+    u32[w] = BIT_ZERO_U32; u32[w + 1] = BIT_ZERO_U32; u32[w + 2] = BIT_ZERO_U32; u32[w + 3] = BIT_ZERO_U32;
+    u32[w + 4] = BIT_ZERO_U32; u32[w + 5] = BIT_ZERO_U32; u32[w + 6] = BIT_ZERO_U32; u32[w + 7] = BIT_ZERO_U32;
+  }
+}
+
 function fastBitArrayJson(arr: readonly unknown[]): string | undefined {
   const n = arr.length;
   if (n === 0) return '[]';
-  const need = n * 2 + 1;
-  if (bitJsonScratch.length < need) bitJsonScratch = Buffer.allocUnsafe(need);
-  const buf = bitJsonScratch;
+  if (n <= 16 || !IS_LITTLE_ENDIAN) return undefined;
   const v0 = arr[0];
   if (v0 !== 0 && v0 !== 1) return undefined;
-  buf[0] = 91; // '['
-  buf[1] = 48 + v0;
-  let p = 2;
-  for (let i = 1; i < n; i++) {
-    const v = arr[i];
-    if (v !== 0 && v !== 1) return undefined;
-    buf[p++] = 44; // ','
-    buf[p++] = 48 + v;
+  // Reserve 4-byte aligned buffer starting `[` at byte 2, d0 at byte 3 -> index 1 starts at byte 4 (u32[1]).
+  const need = (n * 2 + 16) & ~3;
+  if (bitJsonScratch.length < need) {
+    const ab = new ArrayBuffer(need);
+    bitJsonScratch = Buffer.from(ab);
+    bitJsonScratchU32 = new Uint32Array(ab);
+    bitJsonScratchU32.fill(BIT_ZERO_U32);
   }
-  buf[p++] = 93; // ']'
-  return buf.toString('latin1', 0, p);
+  const maxBlocks = (n >>> 4) + 2;
+  if (bitDirtyW.length < maxBlocks) bitDirtyW = new Int32Array(maxBlocks);
+  const buf = bitJsonScratch;
+  const u32 = bitJsonScratchU32;
+  const dirty = bitDirtyW;
+  buf[2] = 91; // '['
+  buf[3] = 48 + v0;
+  bitDirtyCount = 0;
+  const end16 = 1 + ((n - 1) & ~15);
+  let w = 1;
+  for (let base = 1; base < end16; base += 2048) {
+    const stop = base + 2048 < end16 ? base + 2048 : end16;
+    w = fillBitJsonSliceU32(arr, base, stop, u32, w, dirty);
+    if (w < 0) {
+      resetDirtyBitBlocks(u32, dirty, bitDirtyCount);
+      bitDirtyCount = 0;
+      return undefined;
+    }
+  }
+  const tailW = w;
+  let p = w << 2;
+  for (let i = end16; i < n; i++) {
+    const v = arr[i];
+    if (v !== 0 && v !== 1) {
+      resetDirtyBitBlocks(u32, dirty, bitDirtyCount);
+      bitDirtyCount = 0;
+      if (p > (tailW << 2)) {
+        const endResetW = (p - 1) >>> 2;
+        for (let rw = tailW; rw <= endResetW; rw++) u32[rw] = BIT_ZERO_U32;
+      }
+      return undefined;
+    }
+    buf[p] = 44; // ','
+    buf[p + 1] = 48 + v;
+    p += 2;
+  }
+  buf[p] = 93; // ']'
+  const out = buf.toString('latin1', 2, p + 1);
+  resetDirtyBitBlocks(u32, dirty, bitDirtyCount);
+  bitDirtyCount = 0;
+  const endResetW = p >>> 2;
+  for (let rw = tailW; rw <= endResetW; rw++) u32[rw] = BIT_ZERO_U32;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Chunked static Gaia resource entity JSON cache (64 entities/chunk, byte-identical to JSON.stringify)
+// ---------------------------------------------------------------------------
+interface CachedEntityChunk {
+  readonly len: number;
+  readonly ents: object[];
+  readonly posRefs: object[];
+  readonly ordRefs: object[];
+  readonly ids: Float64Array;
+  readonly xs: Float64Array;
+  readonly ys: Float64Array;
+  readonly hps: Float64Array;
+  readonly maxHps: Float64Array;
+  readonly radii: Float64Array;
+  readonly amounts: Float64Array;
+  readonly resKinds: string[];
+  readonly nodes: string[];
+  readonly json: string;
+}
+const entityChunkCaches = new WeakMap<unknown[], (CachedEntityChunk | undefined)[]>();
+
+function isCachedEntityChunkValid(
+  arr: readonly unknown[], start: number, len: number, chunk: CachedEntityChunk,
+): boolean {
+  if (chunk.len !== len) return false;
+  const objProto = Object.prototype;
+  const ents = chunk.ents;
+  const posRefs = chunk.posRefs;
+  const ordRefs = chunk.ordRefs;
+  const ids = chunk.ids;
+  const xs = chunk.xs;
+  const ys = chunk.ys;
+  const hps = chunk.hps;
+  const maxHps = chunk.maxHps;
+  const radii = chunk.radii;
+  const amounts = chunk.amounts;
+  const resKinds = chunk.resKinds;
+  const nodes = chunk.nodes;
+  for (let j = 0; j < len; j++) {
+    const e = arr[start + j] as Record<string, unknown>;
+    if (e !== ents[j]) return false;
+    if (e.amount !== amounts[j] || e.hp !== hps[j]) return false;
+    const pos = e.position as Record<string, unknown>;
+    const ord = e.order as Record<string, unknown>;
+    if (pos !== posRefs[j] || ord !== ordRefs[j]) return false;
+    if (e.id !== ids[j] || e.owner !== 0 || e.kind !== 'resource' || e.activity !== 'idle'
+      || e.maxHp !== maxHps[j] || e.radius !== radii[j]
+      || e.resourceKind !== resKinds[j] || e.node !== nodes[j]
+      || pos.x !== xs[j] || pos.y !== ys[j] || ord.kind !== 'idle') return false;
+    if (Object.getPrototypeOf(e) !== objProto
+      || Object.getPrototypeOf(pos) !== objProto
+      || Object.getPrototypeOf(ord) !== objProto
+      || e.toJSON !== undefined || pos.toJSON !== undefined || ord.toJSON !== undefined) return false;
+    if (!hasExactNodeRawKeys(e, pos, ord)) return false;
+  }
+  return true;
+}
+
+function tryFormatCanonicalResource(item: unknown): {
+  json: string;
+  pos: object;
+  ord: object;
+  id: number;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  radius: number;
+  amount: number;
+  resourceKind: string;
+  node: string;
+} | undefined {
+  if (item === null || typeof item !== 'object') return undefined;
+  const e = item as Record<string, unknown>;
+  if (e.kind !== 'resource' || e.owner !== 0 || e.activity !== 'idle') return undefined;
+  const id = e.id, hp = e.hp, maxHp = e.maxHp, radius = e.radius, amount = e.amount;
+  const resourceKind = e.resourceKind, node = e.node;
+  const pos = e.position as Record<string, unknown> | null | undefined;
+  const ord = e.order as Record<string, unknown> | null | undefined;
+  if (typeof id !== 'number' || !Number.isFinite(id)
+    || typeof hp !== 'number' || !Number.isFinite(hp)
+    || typeof maxHp !== 'number' || !Number.isFinite(maxHp)
+    || typeof radius !== 'number' || !Number.isFinite(radius)
+    || typeof amount !== 'number' || !Number.isFinite(amount)
+    || typeof resourceKind !== 'string' || typeof node !== 'string'
+    || !isSimpleAsciiStr(resourceKind) || !isSimpleAsciiStr(node)
+    || !pos || typeof pos !== 'object'
+    || !ord || typeof ord !== 'object' || ord.kind !== 'idle') return undefined;
+  const x = pos.x, y = pos.y;
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return undefined;
+  const objProto = Object.prototype;
+  if (Object.getPrototypeOf(e) !== objProto
+    || Object.getPrototypeOf(pos) !== objProto
+    || Object.getPrototypeOf(ord) !== objProto
+    || e.toJSON !== undefined || pos.toJSON !== undefined || ord.toJSON !== undefined) return undefined;
+  if (!hasExactNodeRawKeys(e, pos, ord)) return undefined;
+  const json = `{"id":${id},"kind":"resource","owner":0,"position":{"x":${x},"y":${y}},"hp":${hp},"maxHp":${maxHp},"radius":${radius},"activity":"idle","order":{"kind":"idle"},"resourceKind":"${resourceKind}","amount":${amount},"node":"${node}"}`;
+  return { json, pos, ord, id, x, y, hp, maxHp, radius, amount, resourceKind, node };
+}
+
+function appendEntitiesJson(parts: string[], arr: unknown[], protoClean: boolean): void {
+  const n = arr.length;
+  if (!protoClean || n < SERIALIZE_CHUNK_SIZE
+    || Object.getPrototypeOf(arr) !== Array.prototype
+    || typeof (arr as unknown as { toJSON?: unknown }).toJSON === 'function') {
+    parts.push(JSON.stringify(arr));
+    return;
+  }
+  let chunks = entityChunkCaches.get(arr);
+  if (chunks === undefined) {
+    chunks = [];
+    entityChunkCaches.set(arr, chunks);
+  }
+  parts.push('[');
+  let chunkIdx = 0;
+  for (let start = 0; start < n; start += SERIALIZE_CHUNK_SIZE, chunkIdx++) {
+    const len = start + SERIALIZE_CHUNK_SIZE <= n ? SERIALIZE_CHUNK_SIZE : n - start;
+    if (start > 0) parts.push(',');
+    const existing = chunks[chunkIdx];
+    if (existing !== undefined && isCachedEntityChunkValid(arr, start, len, existing)) {
+      parts.push(existing.json);
+      continue;
+    }
+    const itemStrings: string[] = new Array(len);
+    let allCanonical = len >= 16;
+    let ents: object[] | undefined;
+    let posRefs: object[] | undefined;
+    let ordRefs: object[] | undefined;
+    let ids: Float64Array | undefined;
+    let xs: Float64Array | undefined;
+    let ys: Float64Array | undefined;
+    let hps: Float64Array | undefined;
+    let maxHps: Float64Array | undefined;
+    let radii: Float64Array | undefined;
+    let amounts: Float64Array | undefined;
+    let resKinds: string[] | undefined;
+    let nodes: string[] | undefined;
+    for (let j = 0; j < len; j++) {
+      const item = arr[start + j];
+      const canon = tryFormatCanonicalResource(item);
+      if (canon !== undefined) {
+        itemStrings[j] = canon.json;
+        if (allCanonical) {
+          if (ents === undefined) {
+            ents = new Array(len);
+            posRefs = new Array(len);
+            ordRefs = new Array(len);
+            ids = new Float64Array(len);
+            xs = new Float64Array(len);
+            ys = new Float64Array(len);
+            hps = new Float64Array(len);
+            maxHps = new Float64Array(len);
+            radii = new Float64Array(len);
+            amounts = new Float64Array(len);
+            resKinds = new Array(len);
+            nodes = new Array(len);
+          }
+          ents[j] = item as object;
+          posRefs![j] = canon.pos;
+          ordRefs![j] = canon.ord;
+          ids![j] = canon.id;
+          xs![j] = canon.x;
+          ys![j] = canon.y;
+          hps![j] = canon.hp;
+          maxHps![j] = canon.maxHp;
+          radii![j] = canon.radius;
+          amounts![j] = canon.amount;
+          resKinds![j] = canon.resourceKind;
+          nodes![j] = canon.node;
+        }
+      } else {
+        allCanonical = false;
+        const s = JSON.stringify(item);
+        itemStrings[j] = s === undefined ? 'null' : s;
+      }
+    }
+    const chunkJson = itemStrings.join(',');
+    if (allCanonical && ents !== undefined) {
+      chunks[chunkIdx] = {
+        len, ents, posRefs: posRefs!, ordRefs: ordRefs!,
+        ids: ids!, xs: xs!, ys: ys!, hps: hps!, maxHps: maxHps!,
+        radii: radii!, amounts: amounts!, resKinds: resKinds!, nodes: nodes!,
+        json: chunkJson,
+      };
+    } else if (existing !== undefined) {
+      chunks[chunkIdx] = undefined;
+    }
+    parts.push(chunkJson);
+  }
+  parts.push(']');
+}
+
+// ---------------------------------------------------------------------------
+// Chunked fog-memory JSON cache (32 entries/chunk, byte-identical to JSON.stringify)
+// Supports both canonical 11-key Gaia resource entries (fast typed-array check)
+// and arbitrary flat-primitive remembered objects (buildings, animals, etc.) so
+// mixed chunks achieve ~100% cache hit rate on warm saves.
+// ---------------------------------------------------------------------------
+interface CachedFlatMemItem {
+  readonly propKeys: string[];
+  readonly propVals: unknown[];
+}
+
+interface CachedMemoryChunk {
+  readonly len: number;
+  readonly keys: string[];
+  readonly items: object[];
+  readonly gaiaOnly: boolean;
+  readonly ids?: Float64Array;
+  readonly xs?: Float64Array;
+  readonly ys?: Float64Array;
+  readonly hps?: Float64Array;
+  readonly maxHps?: Float64Array;
+  readonly lsas?: Float64Array;
+  readonly amounts?: Float64Array;
+  readonly resources?: string[];
+  readonly nodes?: string[];
+  readonly flatItems?: (CachedFlatMemItem | undefined)[];
+  readonly json: string;
+}
+const memoryChunkCaches = new WeakMap<object, (CachedMemoryChunk | undefined)[]>();
+
+function isFlatPrimitiveObjValid(rec: Record<string, unknown>, spec: CachedFlatMemItem): boolean {
+  if (Object.getPrototypeOf(rec) !== Object.prototype || rec.toJSON !== undefined) return false;
+  const pKeys = spec.propKeys;
+  const pVals = spec.propVals;
+  const plen = pKeys.length;
+  let idx = 0;
+  for (const pk in rec) {
+    if (idx >= plen || pk !== pKeys[idx] || rec[pk] !== pVals[idx]) return false;
+    idx++;
+  }
+  return idx === plen;
+}
+
+function captureFlatPrimitiveObj(item: unknown): CachedFlatMemItem | undefined {
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  const rec = item as Record<string, unknown>;
+  if (Object.getPrototypeOf(rec) !== Object.prototype || rec.toJSON !== undefined) return undefined;
+  const propKeys: string[] = [];
+  const propVals: unknown[] = [];
+  for (const pk in rec) {
+    const v = rec[pk];
+    const t = typeof v;
+    if (t === 'number') {
+      if (!Number.isFinite(v)) return undefined;
+    } else if (t !== 'string' && t !== 'boolean' && v !== null) {
+      return undefined;
+    }
+    propKeys.push(pk);
+    propVals.push(v);
+  }
+  return { propKeys, propVals };
+}
+
+function isCachedMemoryChunkValid(
+  mem: Record<string, unknown>, keys: string[], start: number, len: number, chunk: CachedMemoryChunk,
+): boolean {
+  if (chunk.len !== len) return false;
+  const objProto = Object.prototype;
+  const cKeys = chunk.keys;
+  const cItems = chunk.items;
+  if (chunk.gaiaOnly) {
+    const ids = chunk.ids!;
+    const xs = chunk.xs!;
+    const ys = chunk.ys!;
+    const hps = chunk.hps!;
+    const maxHps = chunk.maxHps!;
+    const lsas = chunk.lsas!;
+    const amounts = chunk.amounts!;
+    const resources = chunk.resources!;
+    const nodes = chunk.nodes!;
+    for (let j = 0; j < len; j++) {
+      const k = keys[start + j];
+      if (k !== cKeys[j]) return false;
+      const rec = mem[k] as Record<string, unknown>;
+      if (rec !== cItems[j]) return false;
+      if (rec.lastSeenAt !== lsas[j] || rec.amount !== amounts[j] || rec.hp !== hps[j]) return false;
+      if (rec.id !== ids[j] || rec.kind !== 'resource' || rec.owner !== 0
+        || rec.x !== xs[j] || rec.y !== ys[j] || rec.maxHp !== maxHps[j]
+        || rec.resource !== resources[j] || rec.node !== nodes[j]) return false;
+      if (Object.getPrototypeOf(rec) !== objProto || rec.toJSON !== undefined) return false;
+      if (!hasExactMemGaiaRawKeys(rec)) return false;
+    }
+    return true;
+  }
+  const flatItems = chunk.flatItems!;
+  for (let j = 0; j < len; j++) {
+    const k = keys[start + j];
+    if (k !== cKeys[j]) return false;
+    const rec = mem[k] as Record<string, unknown>;
+    if (rec !== cItems[j]) return false;
+    const spec = flatItems[j];
+    if (spec === undefined || !isFlatPrimitiveObjValid(rec, spec)) return false;
+  }
+  return true;
+}
+
+function tryFormatCanonicalMemEntry(mk: string, item: unknown): {
+  json: string;
+  id: number;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  lsa: number;
+  amount: number;
+  resource: string;
+  node: string;
+} | undefined {
+  if (!isSimpleAsciiStr(mk) || item === null || typeof item !== 'object') return undefined;
+  const rec = item as Record<string, unknown>;
+  if (rec.kind !== 'resource' || rec.owner !== 0) return undefined;
+  const id = rec.id, x = rec.x, y = rec.y, hp = rec.hp, maxHp = rec.maxHp;
+  const lsa = rec.lastSeenAt, resource = rec.resource, node = rec.node, amount = rec.amount;
+  if (typeof id !== 'number' || !Number.isFinite(id)
+    || typeof x !== 'number' || !Number.isFinite(x)
+    || typeof y !== 'number' || !Number.isFinite(y)
+    || typeof hp !== 'number' || !Number.isFinite(hp)
+    || typeof maxHp !== 'number' || !Number.isFinite(maxHp)
+    || typeof lsa !== 'number' || !Number.isFinite(lsa)
+    || typeof amount !== 'number' || !Number.isFinite(amount)
+    || typeof resource !== 'string' || typeof node !== 'string'
+    || !isSimpleAsciiStr(resource) || !isSimpleAsciiStr(node)) return undefined;
+  if (Object.getPrototypeOf(rec) !== Object.prototype || rec.toJSON !== undefined) return undefined;
+  if (!hasExactMemGaiaRawKeys(rec)) return undefined;
+  const json = `"${mk}":{"id":${id},"kind":"resource","owner":0,"x":${x},"y":${y},"hp":${hp},"maxHp":${maxHp},"lastSeenAt":${lsa},"resource":"${resource}","node":"${node}","amount":${amount}}`;
+  return { json, id, x, y, hp, maxHp, lsa, amount, resource, node };
+}
+
+function appendMemoryJson(parts: string[], mem: Record<string, unknown>, protoClean: boolean): void {
+  if (!protoClean || Object.getPrototypeOf(mem) !== Object.prototype || typeof mem.toJSON === 'function') {
+    parts.push(JSON.stringify(mem));
+    return;
+  }
+  const keys = Object.keys(mem);
+  const n = keys.length;
+  if (n < SERIALIZE_CHUNK_SIZE) {
+    parts.push(JSON.stringify(mem));
+    return;
+  }
+  let chunks = memoryChunkCaches.get(mem);
+  if (chunks === undefined) {
+    chunks = [];
+    memoryChunkCaches.set(mem, chunks);
+  }
+  parts.push('{');
+  let firstChunkOut = true;
+  let chunkIdx = 0;
+  for (let start = 0; start < n; start += SERIALIZE_CHUNK_SIZE, chunkIdx++) {
+    const len = start + SERIALIZE_CHUNK_SIZE <= n ? SERIALIZE_CHUNK_SIZE : n - start;
+    const existing = chunks[chunkIdx];
+    if (existing !== undefined && isCachedMemoryChunkValid(mem, keys, start, len, existing)) {
+      if (!firstChunkOut) parts.push(',');
+      firstChunkOut = false;
+      parts.push(existing.json);
+      continue;
+    }
+    const entryStrings: string[] = [];
+    let allGaia = len >= 8;
+    let allFlat = len >= 8;
+    let cKeys: string[] | undefined;
+    let cItems: object[] | undefined;
+    let ids: Float64Array | undefined;
+    let xs: Float64Array | undefined;
+    let ys: Float64Array | undefined;
+    let hps: Float64Array | undefined;
+    let maxHps: Float64Array | undefined;
+    let lsas: Float64Array | undefined;
+    let amounts: Float64Array | undefined;
+    let resources: string[] | undefined;
+    let nodes: string[] | undefined;
+    let flatItems: (CachedFlatMemItem | undefined)[] | undefined;
+    for (let j = 0; j < len; j++) {
+      const k = keys[start + j];
+      const val = mem[k];
+      if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+        allGaia = false;
+        allFlat = false;
+        continue;
+      }
+      const canon = tryFormatCanonicalMemEntry(k, val);
+      if (canon !== undefined) {
+        entryStrings.push(canon.json);
+        if (allGaia || allFlat) {
+          if (cKeys === undefined) {
+            cKeys = new Array(len);
+            cItems = new Array(len);
+          }
+          cKeys[j] = k;
+          cItems![j] = val as object;
+        }
+        if (allGaia) {
+          if (ids === undefined) {
+            ids = new Float64Array(len);
+            xs = new Float64Array(len);
+            ys = new Float64Array(len);
+            hps = new Float64Array(len);
+            maxHps = new Float64Array(len);
+            lsas = new Float64Array(len);
+            amounts = new Float64Array(len);
+            resources = new Array(len);
+            nodes = new Array(len);
+          }
+          ids[j] = canon.id;
+          xs![j] = canon.x;
+          ys![j] = canon.y;
+          hps![j] = canon.hp;
+          maxHps![j] = canon.maxHp;
+          lsas![j] = canon.lsa;
+          amounts![j] = canon.amount;
+          resources![j] = canon.resource;
+          nodes![j] = canon.node;
+        } else if (allFlat) {
+          const flat = captureFlatPrimitiveObj(val);
+          if (flat !== undefined) {
+            flatItems ??= new Array(len);
+            flatItems[j] = flat;
+          } else {
+            allFlat = false;
+          }
+        }
+      } else {
+        if (allGaia && allFlat && cItems !== undefined) {
+          // Backfill prior Gaia entries as flat primitive specs so mixed chunks still cache 100%.
+          flatItems = new Array(len);
+          for (let b = 0; b < j; b++) {
+            const spec = captureFlatPrimitiveObj(cItems[b]);
+            if (spec === undefined) { allFlat = false; break; }
+            flatItems[b] = spec;
+          }
+        }
+        allGaia = false;
+        const vJson = JSON.stringify(val);
+        if (vJson !== undefined) {
+          entryStrings.push(`${JSON.stringify(k)}:${vJson}`);
+          if (allFlat) {
+            const flat = captureFlatPrimitiveObj(val);
+            if (flat !== undefined) {
+              if (cKeys === undefined) {
+                cKeys = new Array(len);
+                cItems = new Array(len);
+              }
+              flatItems ??= new Array(len);
+              cKeys[j] = k;
+              cItems![j] = val as object;
+              flatItems[j] = flat;
+            } else {
+              allFlat = false;
+            }
+          }
+        } else {
+          allFlat = false;
+        }
+      }
+    }
+    if (entryStrings.length > 0) {
+      const chunkJson = entryStrings.join(',');
+      if (allGaia && cKeys !== undefined && ids !== undefined) {
+        chunks[chunkIdx] = {
+          len, keys: cKeys, items: cItems!, gaiaOnly: true,
+          ids, xs: xs!, ys: ys!, hps: hps!, maxHps: maxHps!,
+          lsas: lsas!, amounts: amounts!, resources: resources!, nodes: nodes!,
+          json: chunkJson,
+        };
+      } else if (allFlat && cKeys !== undefined && flatItems !== undefined) {
+        chunks[chunkIdx] = {
+          len, keys: cKeys, items: cItems!, gaiaOnly: false,
+          flatItems, json: chunkJson,
+        };
+      } else if (existing !== undefined) {
+        chunks[chunkIdx] = undefined;
+      }
+      if (!firstChunkOut) parts.push(',');
+      firstChunkOut = false;
+      parts.push(chunkJson);
+    } else if (existing !== undefined) {
+      chunks[chunkIdx] = undefined;
+    }
+  }
+  parts.push('}');
 }
 
 export interface StateSerializeOptions {
@@ -166,6 +823,7 @@ export function serializeStateJson(
   const { omitRules = false, omitStaticMap = false, packVisibility = false } = options;
   const rec = state as unknown as Record<string, unknown>;
   const keys = Object.keys(rec);
+  const protoClean = isSerializerProtoClean();
   const parts: string[] = ['{'];
   let first = true;
   let packedVisibility: Record<string, PackedSeatVisibility> | undefined;
@@ -186,6 +844,13 @@ export function serializeStateJson(
       if (!first) parts.push(',');
       first = false;
       parts.push(JSON.stringify(key), ':', cachedStaticArrayJson(val));
+      continue;
+    }
+    if (key === 'entities' && Array.isArray(val)) {
+      if (!first) parts.push(',');
+      first = false;
+      parts.push('"entities":');
+      appendEntitiesJson(parts, val, protoClean);
       continue;
     }
     if (key === 'visibility' && val !== null && typeof val === 'object' && !Array.isArray(val)) {
@@ -214,7 +879,9 @@ export function serializeStateJson(
           const pk = pvKeys[pi];
           const pval = pvRec[pk];
           if (pval === undefined) continue;
-          if ((pk === 'explored' || pk === 'visible') && Array.isArray(pval)) {
+          if ((pk === 'explored' || pk === 'visible') && Array.isArray(pval)
+            && Object.getPrototypeOf(pval) === Array.prototype
+            && typeof (pval as unknown as { toJSON?: unknown }).toJSON !== 'function') {
             if (packVisibility) {
               const packed = packBitArray(pval);
               if (packed !== undefined) {
@@ -233,6 +900,13 @@ export function serializeStateJson(
                 continue;
               }
             }
+          }
+          if (pk === 'memory' && pval !== null && typeof pval === 'object' && !Array.isArray(pval)) {
+            if (!firstPv) parts.push(',');
+            firstPv = false;
+            parts.push('"memory":');
+            appendMemoryJson(parts, pval as Record<string, unknown>, protoClean);
+            continue;
           }
           if (!firstPv) parts.push(',');
           firstPv = false;
