@@ -9,6 +9,12 @@ const NODE_KEYS = [
 const CANONICAL_MEM_GAIA_KEYS = [
   'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'lastSeenAt', 'resource', 'node', 'amount',
 ] as const;
+const CANONICAL_MEM_BLDG_KEYS = [
+  'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'lastSeenAt',
+] as const;
+const CANONICAL_MEM_FARM_KEYS = [
+  'id', 'kind', 'owner', 'x', 'y', 'hp', 'maxHp', 'lastSeenAt', 'resource', 'amount',
+] as const;
 const PROTECTED_PROTO_KEYS = [
   'toJSON', 'id', 'kind', 'owner', 'position', 'hp', 'maxHp', 'radius',
   'activity', 'order', 'resourceKind', 'amount', 'node',
@@ -151,6 +157,15 @@ const AFF_RAW_RES_POS = makeAsciiAffine(',"kind":"resource","owner":0,"position"
 const AFF_MEM_RAW_ID = makeAsciiAffine('":{"id":');
 const AFF_ORDER_IDLE = makeAsciiAffine('{"kind":"idle"}');
 const AFF_ORDER_GATHER = makeAsciiAffine('{"kind":"gather","targetId":');
+const AFF_MEM_BLDG_S0 = makeAsciiAffine('":{"hp":');
+const AFF_MEM_BLDG_S1 = makeAsciiAffine(',"id":');
+const AFF_MEM_BLDG_S2 = makeAsciiAffine(',"kind":');
+const AFF_MEM_BLDG_S3 = makeAsciiAffine(',"lastSeenAt":');
+const AFF_MEM_BLDG_S4 = makeAsciiAffine(',"maxHp":');
+const AFF_MEM_BLDG_S5 = makeAsciiAffine(',"owner":');
+const AFF_MEM_BLDG_S6 = makeAsciiAffine(',"x":');
+const AFF_MEM_FARM_S0 = makeAsciiAffine('":{"amount":');
+const AFF_MEM_FARM_S6 = makeAsciiAffine(',"resource":');
 
 // Generic canonical Gaia resource structural affines (zero-alloc fallback for non-standard amounts/nodes).
 const AFF_GEN_NODE_S0 = makeAsciiAffine('{"activity":"idle","amount":');
@@ -266,6 +281,45 @@ const MEM_TREE_S2_P = MEM_TPL_TREE_100.s2.pPow;
 const MEM_TREE_S2_LUT = MEM_TPL_TREE_100.s2.lut;
 const MEM_TREE_S3_P = MEM_TPL_TREE_100.s3.pPow;
 const MEM_TREE_S3_LUT = MEM_TPL_TREE_100.s3.lut;
+
+// Precompiled L1-resident affine for `lastSeenAt: 0` plus a zero-alloc 1-slot
+// cache for the current `state.tick` (shared by thousands of visible fog-memory
+// trees across all 5 seats — 2 KB total, zero GC/L1 thrashing, #455).
+const MEM_TREE_LSA0_AFF = composeAffine(
+  composeAffine(MEM_TPL_TREE_100.s2, makeAsciiAffine('0')),
+  MEM_TPL_TREE_100.s3,
+);
+const MEM_TREE_LSA0_P = MEM_TREE_LSA0_AFF.pPow;
+const MEM_TREE_LSA0_LUT = MEM_TREE_LSA0_AFF.lut;
+let memCurTick = Number.NaN;
+let memCurTickP = 0;
+const memCurTickLut = new Int32Array(256);
+
+function ensureMemCurTickAffine(tick: number): void {
+  if ((tick | 0) !== tick || tick <= 0) return;
+  if (memCurTick === tick) return;
+  let len = 0;
+  let v = tick;
+  while (v > 0) {
+    const q = (v / 10) | 0;
+    numScratch[len++] = 48 + (v - q * 10);
+    v = q;
+  }
+  const s2Lut = MEM_TREE_S2_LUT;
+  const s3P = MEM_TREE_S3_P;
+  const s3Lut = MEM_TREE_S3_LUT;
+  for (let l = 0; l < 256; l++) {
+    let h = s2Lut[l];
+    for (let i = len - 1; i >= 0; i--) {
+      h = Math.imul(h ^ numScratch[i], FNV_PRIME);
+    }
+    memCurTickLut[l] = (Math.imul(h & ~255, s3P) + s3Lut[h & 255]) | 0;
+  }
+  memCurTickP = Math.imul(Math.imul(MEM_TREE_S2_P, powPrime(len)), s3P);
+  memCurTick = tick;
+}
+
+const OBJ_PROTO = Object.prototype;
 
 // Dynamic promoted affine caches for repeated JSON keys (`"key":`) & string values (`"val"`).
 const keyColonAffines = new Map<string, FnvAffine | number>();
@@ -1607,13 +1661,13 @@ function hashEntitiesSliceSorted(
   protoClean: boolean,
 ): number {
   let h = hash | 0;
-  const objProto = Object.prototype;
+  const objProto = OBJ_PROTO;
   for (let i = start; i < end; i++) {
     const item = val[i];
     if (protoClean && item !== null && typeof item === 'object') {
       const e = item as Entity;
-      if (e.kind === 'resource' && e.owner === 0 && e.amount === 100 && e.hp === 1 && e.maxHp === 1
-        && e.radius === 0.5 && e.activity === 'idle' && e.node === 'tree' && e.resourceKind === 'wood') {
+      if (e.node === 'tree' && e.amount === 100 && e.kind === 'resource' && e.owner === 0 && e.hp === 1 && e.maxHp === 1
+        && e.radius === 0.5 && e.activity === 'idle' && e.resourceKind === 'wood') {
         const id = e.id;
         const pos = e.position;
         const ord = e.order;
@@ -1744,13 +1798,32 @@ function hashEntitiesArrayRaw(
   return Math.imul(h ^ 93, FNV_PRIME); // ']'
 }
 
+function checkMemBldgKeysRawOrder(rec: object): boolean {
+  let kc = 0;
+  for (const k in rec) {
+    if (k !== CANONICAL_MEM_BLDG_KEYS[kc]) return false;
+    kc++;
+  }
+  return kc === 8;
+}
+
+function checkMemFarmKeysRawOrder(rec: object): boolean {
+  let kc = 0;
+  for (const k in rec) {
+    if (k !== CANONICAL_MEM_FARM_KEYS[kc]) return false;
+    kc++;
+  }
+  return kc === 10;
+}
+
 function hashNonTreeMemorySorted(
   hash: number, mk: string, mval: unknown, allIndexKeys: boolean, protoClean: boolean,
 ): number {
   let h = hash | 0;
   if (protoClean && allIndexKeys && mval !== null && typeof mval === 'object') {
     const rec = mval as Record<string, unknown>;
-    if (rec.kind === 'resource' && rec.owner === 0) {
+    const kind = rec.kind;
+    if (kind === 'resource' && rec.owner === 0) {
       const id = rec.id;
       const x = rec.x;
       const y = rec.y;
@@ -1765,12 +1838,77 @@ function hashNonTreeMemorySorted(
         && typeof hp === 'number' && typeof maxHp === 'number'
         && typeof lsa === 'number' && typeof amount === 'number'
         && typeof resource === 'string' && typeof node === 'string'
-        && Object.getPrototypeOf(rec) === Object.prototype
+        && Object.getPrototypeOf(rec) === OBJ_PROTO
         && rec.toJSON === undefined
         && checkMemGaiaKeysRawOrder(rec)) {
         const tpl = selectStaticMemTemplate(amount, hp, maxHp, resource, node);
         if (tpl !== undefined) return hashStaticMemSorted(h, mk, tpl, id, lsa, x, y);
         return hashGenericMemSorted(h, mk, id, amount, hp, maxHp, lsa, resource, node, x, y);
+      }
+    } else if (typeof kind === 'string') {
+      const id = rec.id;
+      const owner = rec.owner;
+      const x = rec.x;
+      const y = rec.y;
+      const hp = rec.hp;
+      const maxHp = rec.maxHp;
+      const lsa = rec.lastSeenAt;
+      if (typeof id === 'number' && (id | 0) === id && id >= 0
+        && typeof owner === 'number' && typeof x === 'number' && typeof y === 'number'
+        && typeof hp === 'number' && typeof maxHp === 'number' && typeof lsa === 'number'
+        && Object.getPrototypeOf(rec) === OBJ_PROTO
+        && rec.toJSON === undefined) {
+        const amount = rec.amount;
+        if (amount === undefined) {
+          if (checkMemBldgKeysRawOrder(rec)) {
+            h = Math.imul(h ^ 34, FNV_PRIME);
+            h = hashString(h, mk);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S0.pPow) + AFF_MEM_BLDG_S0.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, hp);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S1.pPow) + AFF_MEM_BLDG_S1.lut[h & 255]) | 0;
+            h = hashPosInt(h, id);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S2.pPow) + AFF_MEM_BLDG_S2.lut[h & 255]) | 0;
+            h = hashJsonString(h, kind);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S3.pPow) + AFF_MEM_BLDG_S3.lut[h & 255]) | 0;
+            h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S4.pPow) + AFF_MEM_BLDG_S4.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, maxHp);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S5.pPow) + AFF_MEM_BLDG_S5.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, owner);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S6.pPow) + AFF_MEM_BLDG_S6.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, x);
+            h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+            h = hashJsonNumber(h, y);
+            return Math.imul(h ^ 125, FNV_PRIME);
+          }
+        } else if (typeof amount === 'number') {
+          const resource = rec.resource;
+          if (typeof resource === 'string' && checkMemFarmKeysRawOrder(rec)) {
+            h = Math.imul(h ^ 34, FNV_PRIME);
+            h = hashString(h, mk);
+            h = (Math.imul(h & ~255, AFF_MEM_FARM_S0.pPow) + AFF_MEM_FARM_S0.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, amount);
+            h = (Math.imul(h & ~255, AFF_GEN_NODE_S1.pPow) + AFF_GEN_NODE_S1.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, hp);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S1.pPow) + AFF_MEM_BLDG_S1.lut[h & 255]) | 0;
+            h = hashPosInt(h, id);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S2.pPow) + AFF_MEM_BLDG_S2.lut[h & 255]) | 0;
+            h = hashJsonString(h, kind);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S3.pPow) + AFF_MEM_BLDG_S3.lut[h & 255]) | 0;
+            h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S4.pPow) + AFF_MEM_BLDG_S4.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, maxHp);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S5.pPow) + AFF_MEM_BLDG_S5.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, owner);
+            h = (Math.imul(h & ~255, AFF_MEM_FARM_S6.pPow) + AFF_MEM_FARM_S6.lut[h & 255]) | 0;
+            h = hashJsonString(h, resource);
+            h = (Math.imul(h & ~255, AFF_MEM_BLDG_S6.pPow) + AFF_MEM_BLDG_S6.lut[h & 255]) | 0;
+            h = hashJsonNumber(h, x);
+            h = (Math.imul(h & ~255, COMMA_Y_P) + COMMA_Y_LUT[h & 255]) | 0;
+            h = hashJsonNumber(h, y);
+            return Math.imul(h ^ 125, FNV_PRIME);
+          }
+        }
       }
     }
   }
@@ -1786,6 +1924,50 @@ function hashNonTreeMemorySorted(
   return hashJsonValue(h, mval, true);
 }
 
+function hashMemTreeIdPair(h: number, id: number): number {
+  if (id < 1000) {
+    const p0 = DIG1000[id];
+    h = Math.imul(h ^ (p0 & 255), FNV_PRIME);
+    if (p0 > 255) {
+      h = Math.imul(h ^ ((p0 >>> 8) & 255), FNV_PRIME);
+      if (p0 > 65535) h = Math.imul(h ^ (p0 >>> 16), FNV_PRIME);
+    }
+    h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+    h = Math.imul(h ^ (p0 & 255), FNV_PRIME);
+    if (p0 > 255) {
+      h = Math.imul(h ^ ((p0 >>> 8) & 255), FNV_PRIME);
+      if (p0 > 65535) h = Math.imul(h ^ (p0 >>> 16), FNV_PRIME);
+    }
+    return h;
+  }
+  if (id < 1000000) {
+    const hi = (id / 1000) | 0;
+    const lo = id - hi * 1000;
+    const p0 = DIG1000[hi];
+    const p1 = DIG000[lo];
+    h = Math.imul(h ^ (p0 & 255), FNV_PRIME);
+    if (p0 > 255) {
+      h = Math.imul(h ^ ((p0 >>> 8) & 255), FNV_PRIME);
+      if (p0 > 65535) h = Math.imul(h ^ (p0 >>> 16), FNV_PRIME);
+    }
+    h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+    h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+    h = Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
+    h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+    h = Math.imul(h ^ (p0 & 255), FNV_PRIME);
+    if (p0 > 255) {
+      h = Math.imul(h ^ ((p0 >>> 8) & 255), FNV_PRIME);
+      if (p0 > 65535) h = Math.imul(h ^ (p0 >>> 16), FNV_PRIME);
+    }
+    h = Math.imul(h ^ (p1 & 255), FNV_PRIME);
+    h = Math.imul(h ^ ((p1 >>> 8) & 255), FNV_PRIME);
+    return Math.imul(h ^ (p1 >>> 16), FNV_PRIME);
+  }
+  h = hashPosIntLarge(h, id);
+  h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+  return hashPosIntLarge(h, id);
+}
+
 let memFirstOut = true;
 
 function hashMemorySliceSorted(
@@ -1799,11 +1981,12 @@ function hashMemorySliceSorted(
   firstMem: boolean,
 ): number {
   let h = hash | 0;
-  const objProto = Object.prototype;
+  const objProto = OBJ_PROTO;
   let first = firstMem;
   for (let mi = start; mi < end; mi++) {
     const mk = memKeys[mi];
-    const mval = pval[mk];
+    const idNum = allIndexKeys ? +mk : -1;
+    const mval = allIndexKeys ? (pval as Record<number, unknown>)[idNum] : pval[mk];
     if (mval === undefined || typeof mval === 'function' || typeof mval === 'symbol') continue;
     if (!first) h = Math.imul(h ^ 44, FNV_PRIME);
     first = false;
@@ -1820,12 +2003,22 @@ function hashMemorySliceSorted(
           && Object.getPrototypeOf(rec) === objProto && rec.toJSON === undefined
           && checkMemGaiaKeysRawOrder(rec)) {
           h = Math.imul(h ^ 34, FNV_PRIME);
-          h = hashString(h, mk);
-          h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
-          h = hashPosInt(h, id);
-          h = (Math.imul(h & ~255, MEM_TREE_S2_P) + MEM_TREE_S2_LUT[h & 255]) | 0;
-          h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
-          h = (Math.imul(h & ~255, MEM_TREE_S3_P) + MEM_TREE_S3_LUT[h & 255]) | 0;
+          if (idNum === id) {
+            h = hashMemTreeIdPair(h, id);
+          } else {
+            h = hashString(h, mk);
+            h = (Math.imul(h & ~255, MEM_TREE_S1_P) + MEM_TREE_S1_LUT[h & 255]) | 0;
+            h = hashPosInt(h, id);
+          }
+          if (lsa > 0 && lsa === memCurTick) {
+            h = (Math.imul(h & ~255, memCurTickP) + memCurTickLut[h & 255]) | 0;
+          } else if (lsa === 0) {
+            h = (Math.imul(h & ~255, MEM_TREE_LSA0_P) + MEM_TREE_LSA0_LUT[h & 255]) | 0;
+          } else {
+            h = (Math.imul(h & ~255, MEM_TREE_S2_P) + MEM_TREE_S2_LUT[h & 255]) | 0;
+            h = (lsa | 0) === lsa && lsa >= 0 ? hashPosInt(h, lsa) : hashJsonNumber(h, lsa);
+            h = (Math.imul(h & ~255, MEM_TREE_S3_P) + MEM_TREE_S3_LUT[h & 255]) | 0;
+          }
           if (x >= 0 && x < 1000 && y >= 0 && y < 1000) {
             const ix = x | 0;
             const iy = y | 0;
@@ -2035,6 +2228,7 @@ export function hashCanonicalState(state: GameState, sortedKeys: boolean): strin
     if (key === 'visibility' && isPlainObject(val)) {
       if (!firstTop) hash = Math.imul(hash ^ 44, FNV_PRIME);
       firstTop = false;
+      if (sortedKeys && typeof state.tick === 'number') ensureMemCurTickAffine(state.tick);
       hash = hashVisibilityObject(hash, val, sortedKeys, protoClean);
       continue;
     }

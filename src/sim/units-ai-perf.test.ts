@@ -470,4 +470,64 @@ describe('sim units/garrison/nav/observe/AI optimization parity (#438)', () => {
     expect(bfV3Run1.checksum).toBe(bfV3Run2.checksum);
     expect(bfV3Run1.sync).toBe(bfV3Run2.sync);
   });
+
+  it('tracks steady-tick dead/dirty resources, sentinel invalidation, spatial spawnFree, and attack-move kills (#455)', () => {
+    const seats = ([1, 2, 3, 4, 5] as PlayerId[]).map(id => ({
+      id, team: (id <= 2 ? 1 : 2) as 1 | 2, civ: FALLBACK_RULES.civilization.key,
+    }));
+    const state = createArmyGame(455, FALLBACK_RULES, seats, { map: 'black-forest' });
+    expect(state.entities.length).toBeGreaterThan(20_000);
+
+    // Warm steady-tick dense PersistentEntityCache & resource sentinels.
+    for (let i = 0; i < 4; i++) stepGame(state);
+
+    // 1. Direct external depletion on a sentinel resource (index 0) must be caught next tick.
+    const firstRes = state.entities.find(e => e.kind === 'resource' && !e.dead)!;
+    firstRes.amount = 0;
+    stepGame(state);
+    expect(firstRes.dead).toBe(true);
+
+    // 2. Unit training uses spatial spawnFree without overlapping buildings or trees.
+    const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const beforeNextId = state.nextId;
+    expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc1.id, unit: 'villager' }).ok).toBe(true);
+    let spawned: Entity | undefined;
+    for (let i = 0; i < 600 && !spawned; i++) {
+      stepGame(state);
+      spawned = state.entities.find(e => e.id >= beforeNextId && e.owner === 1 && e.kind === 'villager');
+    }
+    expect(spawned).toBeDefined();
+    expect(Math.hypot(spawned!.position.x - tc1.position.x, spawned!.position.y - tc1.position.y)).toBeGreaterThan(tc1.radius);
+
+    // 3. Attack-move uses O(1) findEntity engagement check and resumes advancing after target dies.
+    const mRules = state.rules.units.militia;
+    const attacker: Entity = {
+      id: state.nextId++,
+      kind: 'militia',
+      owner: 1,
+      position: { x: tc1.position.x + 5, y: tc1.position.y },
+      hp: mRules.hp,
+      maxHp: mRules.hp,
+      radius: mRules.radius,
+      activity: 'idle',
+      order: { kind: 'attack-move', target: { x: tc1.position.x + 12, y: tc1.position.y } },
+    };
+    const victim: Entity = {
+      id: state.nextId++,
+      kind: 'villager',
+      owner: 3,
+      position: { x: tc1.position.x + 6, y: tc1.position.y },
+      hp: 1,
+      maxHp: 25,
+      radius: 0.3,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities.push(attacker, victim);
+    for (let i = 0; i < 40 && !victim.dead; i++) stepGame(state);
+    expect(victim.dead).toBe(true);
+    stepGame(state);
+    expect(attacker.order.kind).toBe('attack-move');
+    expect((attacker.order as { engageTargetId?: number }).engageTargetId).toBeUndefined();
+  });
 });

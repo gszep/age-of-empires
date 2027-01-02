@@ -2,6 +2,7 @@ import { applyCommand, stepGame, type CommandResult } from '../sim/game';
 import { resolveTributeTransfers, type TributeTransfer } from '../sim/market';
 import { synchronizationHash } from './checksum';
 import { isAnimal, isUnit, type GameRules } from '../sim/data';
+import { getSpatialEntities } from '../sim/visibility';
 import type { Command, Entity, GameState, PlayerId, Point, Projectile } from '../sim/types';
 import {
   ACK_INTERVAL_TICKS,
@@ -198,9 +199,14 @@ export class SharedClient {
       if (message.type === 'tick') {
         const started = performance.now();
         this.previousEntities.clear(); this.previousProjectiles.clear();
-        for (const entity of this.state.entities) {
+        // Living units and Gaia/owned animals are never `kind === 'resource'`,
+        // so `nonResRefs` covers 100% of interpolated actors without sweeping
+        // tens of thousands of static trees/mines every tick (#455).
+        const nonRes = getSpatialEntities(this.state).nonResRefs;
+        for (let i = 0, len = nonRes.length; i < len; i++) {
+          const entity = nonRes[i];
           if (!entity.dead && (isUnit(entity.kind) || isAnimal(entity.kind))) {
-            this.previousEntities.set(entity.id, { ...entity.position });
+            this.previousEntities.set(entity.id, { x: entity.position.x, y: entity.position.y });
           }
         }
         for (const projectile of this.state.projectiles) this.previousProjectiles.set(projectile.id, { ...projectile.position });
