@@ -10,6 +10,7 @@
  */
 
 import { AGE_NAMES, TICK_SECONDS } from '../sim/data';
+import { activeProductionKind } from '../sim/game';
 import { rulesForPlayer } from '../sim/civilizations';
 import { playerFor } from '../sim/army-teams';
 import { researchSecondsFor, technologyRequirementsMet } from '../sim/technologies';
@@ -39,7 +40,7 @@ export function activeAgeAdvance(state: ReadonlyGameState, owner: PlayerId): Age
     if (entity.dead || entity.owner !== owner || entity.kind !== 'town-center' || entity.buildProgress !== undefined) {
       continue;
     }
-    if (!entity.researching) continue;
+    if (!entity.researching || activeProductionKind(entity) !== 'research') continue;
     const techKey = entity.researching.tech;
     const tech = rules.technologies[techKey];
     if (tech?.grantsAge === undefined) continue;

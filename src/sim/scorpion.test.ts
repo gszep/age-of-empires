@@ -77,9 +77,11 @@ describe('scorpion bolts', () => {
     player.age = 3;
     expect(applyCommand(state, { ...train, unit: 'heavy-scorpion' }).ok).toBe(false);
     scorpion.hp -= 7;
-    workshop.training = { kind: 'scorpion', remainingTicks: 2000 };
-    workshop.trainingQueue = ['scorpion'];
+    // Queue Heavy Scorpion ahead of two scorpions in the shared building queue (#456):
+    // both waiting scorpions promote in place when Heavy Scorpion finishes.
     expect(applyCommand(state, research).ok).toBe(true);
+    expect(applyCommand(state, train).ok).toBe(true);
+    expect(applyCommand(state, train).ok).toBe(true);
     run(state, imported!.technologies['heavy-scorpion'].researchSeconds * 20);
     expect(scorpion.kind).toBe('heavy-scorpion');
     expect(scorpion.hp).toBe(53);

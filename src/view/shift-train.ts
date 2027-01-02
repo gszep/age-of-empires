@@ -6,7 +6,7 @@
  * production buildings by shortest queue.
  */
 import { isBuilding } from '../sim/data';
-import { queuedCount, TRAINING_QUEUE_LIMIT, trainableUnitsAt } from '../sim/game';
+import { productionQueuedCount, TRAINING_QUEUE_LIMIT, trainableUnitsAt } from '../sim/game';
 import { playerFor } from '../sim/army-teams';
 import { unitRulesFor } from '../sim/rules';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, ResourceKind, UnitKind } from '../sim/types';
@@ -41,7 +41,7 @@ export function planTrainBatch(
     stone: player.stone,
     gold: player.gold,
   };
-  const depths = producers.map(b => queuedCount(b));
+  const depths = producers.map(b => productionQueuedCount(b));
   const commands: Extract<Command, { kind: 'train' }>[] = [];
 
   for (let i = 0; i < wanted; i++) {

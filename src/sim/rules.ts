@@ -865,6 +865,7 @@ export function inheritConvertedUnit(state: GameState, entity: Entity, owner: Pl
     entity.researching = undefined;
     entity.researchQueue = undefined;
     entity.researchQueueCosts = undefined;
+    entity.productionQueue = undefined;
     entity.rally = undefined;
   }
   if (isUnit(entity.kind) && !entity.convertedRules) {

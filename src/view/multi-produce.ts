@@ -8,7 +8,7 @@
 import { hasSeat, hostileTarget } from '../sim/army-teams';
 import { rulesForPlayer } from '../sim/civilizations';
 import { isBuilding, isUnit } from '../sim/data';
-import { TRAINING_QUEUE_LIMIT, isLivingHerdable, queuedCount, trainableUnitsAt } from '../sim/game';
+import { TRAINING_QUEUE_LIMIT, isLivingHerdable, productionQueuedCount, trainableUnitsAt } from '../sim/game';
 import type { BuildingKind, Command, Entity, GameState, PlayerId, Point, UnitKind } from '../sim/types';
 
 /**
@@ -49,7 +49,7 @@ export function pickBalancedProducer(
   let best: Entity | undefined;
   let bestDepth = TRAINING_QUEUE_LIMIT;
   for (const building of producers) {
-    const depth = queuedCount(building);
+    const depth = productionQueuedCount(building);
     if (depth < bestDepth) {
       bestDepth = depth;
       best = building;

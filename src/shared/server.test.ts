@@ -257,7 +257,8 @@ it.each([0, 1] as const)('rejects old peers and resumes a v5 checkpoint with Ara
         const resumed: GameState = snapshot.state;
         expect(resumed.mapgenVersion).toBe(mapgenVersion || undefined);
         expect(resumed).not.toHaveProperty('settlementReseedVersion');
-        for (let i = 0; i < 600; i++) { stepGame(expected); stepGame(resumed); }
+        // Shared building queue (#456) runs Loom (500 ticks) then Villager (500 ticks) serially.
+        for (let i = 0; i < 1100; i++) { stepGame(expected); stepGame(resumed); }
         expect(playerFor(resumed, 1).researched).toContain('loom');
         expect(resumed.entities.filter(e => e.owner === 1 && e.kind === 'villager')).toHaveLength(4);
         for (const p of Object.values(resumed.players)) expect(p).not.toHaveProperty('retainedHousing');

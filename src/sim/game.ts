@@ -1673,7 +1673,8 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
     const building = state.entities.find(e => e.id === command.buildingId && e.owner === command.player && !e.dead);
     if (!building) return rejected(`building ${command.buildingId} is not owned`);
     if (building.buildProgress !== undefined) return rejected('building is under construction');
-    if (queuedCount(building) >= TRAINING_QUEUE_LIMIT) return rejected('training queue is full');
+    const queueDepth = sharedProductionQueue(state) ? productionQueuedCount(building) : queuedCount(building);
+    if (queueDepth >= TRAINING_QUEUE_LIMIT) return rejected('training queue is full');
     const unitRules = unitRulesFor(state, command.player, command.unit);
     if (unitRules.trainable === false) return rejected(`${command.unit} cannot be trained`);
     if (upgradedAway(state, command.player, command.unit)) {
@@ -1702,6 +1703,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
     } else {
       building.training = { kind: command.unit, remainingTicks: Math.round(location.seconds * TICKS_PER_SECOND), paidCost: { ...unitRules.cost } };
     }
+    if (sharedProductionQueue(state)) appendProductionQueue(building, 'train');
     return { ok: true };
   }
 
@@ -1754,6 +1756,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
       startNextTraining(state, building);
     }
     if (!refund) return rejected('nothing is being trained');
+    if (building.productionQueue) removeProductionQueueEntry(building, 'train', index);
     const cost = paidCost ?? unitRulesFor(state, command.player, refund).cost;
     const player = playerFor(state, command.player);
     player.food += cost.food; player.wood += cost.wood;
@@ -1821,6 +1824,9 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
     if (!building) return rejected(`building ${command.buildingId} is not owned`);
     if (building.buildProgress !== undefined) return rejected('building is under construction');
     if (!state.researchQueueVersion && building.researching) return rejected('building is already researching');
+    if (sharedProductionQueue(state) && productionQueuedCount(building) >= TRAINING_QUEUE_LIMIT) {
+      return rejected('production queue is full');
+    }
     const technologies = rulesForPlayer(state, command.player).technologies;
     const tech = Object.hasOwn(technologies, command.tech) ? technologies[command.tech as TechKey] : undefined;
     if (state.mode === 'regicide' && tech?.effects.some(e => e.resource === 'spies')) return rejected('Spies is unavailable in Regicide; use Treason');
@@ -1860,6 +1866,7 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
         paidCost: { ...cost },
       };
     }
+    if (sharedProductionQueue(state)) appendProductionQueue(building, 'research');
     return { ok: true };
   }
 
@@ -1888,11 +1895,13 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
       building.researchQueue = queue.filter((_, i) => i !== waitingIndex);
       if (!building.researchQueue.length) building.researchQueue = undefined;
       if (!building.researchQueueCosts?.length) building.researchQueueCosts = undefined;
+      if (building.productionQueue) removeProductionQueueEntry(building, 'research', index);
     } else if (building.researching) {
       // Cancelling current research (index === 0 and researching exists)
       refund = building.researching.tech;
       paidCost = building.researching.paidCost;
       building.researching = undefined;
+      if (building.productionQueue) removeProductionQueueEntry(building, 'research', 0);
       startNextResearch(state, building);
     }
 
@@ -3170,6 +3179,7 @@ function kill(state: GameState, entity: Entity, killer: Entity['owner'] = 0): vo
   if (state.researchQueueVersion) entity.researching = undefined;
   entity.researchQueue = undefined;
   entity.researchQueueCosts = undefined;
+  entity.productionQueue = undefined;
   // The DAT states how long a body lies there, on the corpse unit itself.
   // Never shorter than the death graphic, or the thing vanishes mid-fall.
   entity.decayTicks = corpseLifetimeTicks(state, entity);
@@ -6028,7 +6038,18 @@ function completeResearch(state: GameState, owner: PlayerId, key: string): void 
     if (!to) continue;
     for (const entity of entitiesWithGarrison(state.entities)) {
       if (entity.dead || entity.owner !== owner || entity.convertedRules) continue;
-      if (entity.training?.kind === upgrade.from) entity.training.kind = upgrade.to as UnitKind;
+      if (entity.training?.kind === upgrade.from) {
+        entity.training.kind = upgrade.to as UnitKind;
+        if (sharedProductionQueue(state)) {
+          const upgradedRules = unitRulesFor(state, owner, upgrade.to as UnitKind);
+          const upgradedTicks = Math.round(
+            (trainingAt(upgradedRules, entity.kind)?.seconds ?? upgradedRules.trainSeconds) * TICKS_PER_SECOND,
+          );
+          if (entity.training.remainingTicks > upgradedTicks) {
+            entity.training.remainingTicks = upgradedTicks;
+          }
+        }
+      }
       if (entity.trainingQueue) entity.trainingQueue = entity.trainingQueue.map(kind =>
         kind === upgrade.from ? upgrade.to as UnitKind : kind);
       // The captured building keeps its donor stats, but units ordered by
@@ -6075,12 +6096,23 @@ function completeResearch(state: GameState, owner: PlayerId, key: string): void 
 
 function updateBuildingResearch(state: GameState, entity: Entity): void {
   if (!entity.researching) return;
+  const player = playerFor(state, entity.owner as PlayerId);
+  if (sharedProductionQueue(state) && player.researched.includes(entity.researching.tech)) {
+    const researching = entity.researching;
+    entity.researching = undefined;
+    if (entity.productionQueue) removeProductionQueueEntry(entity, 'research', 0);
+    const cost = researching.paidCost ?? researchCostFor(state, entity.owner as PlayerId, researching.tech);
+    player.food += cost.food; player.wood += cost.wood;
+    player.gold += cost.gold; player.stone += cost.stone;
+    startNextResearch(state, entity);
+    return;
+  }
   entity.researching.remainingTicks -= buildingRulesForEntity(state, entity).workRate ?? 1;
   if (entity.researching.remainingTicks > 0) return;
   const key = entity.researching.tech;
   const researching = entity.researching;
   entity.researching = undefined;
-  const player = playerFor(state, entity.owner as PlayerId);
+  if (entity.productionQueue) removeProductionQueueEntry(entity, 'research', 0);
   const cost = researching.paidCost ?? researchCostFor(state, entity.owner as PlayerId, key);
   if (state.scoreVersion) player.scoreSpentOnResearch = (player.scoreSpentOnResearch ?? 0) + resourceValue(cost);
   completeResearch(state, entity.owner as PlayerId, key);
@@ -6089,12 +6121,128 @@ function updateBuildingResearch(state: GameState, entity: Entity): void {
 }
 
 /** How many units a building has spoken for: the one on the anvil and the queue. */
-export const queuedCount = (entity: Entity): number =>
+export const queuedCount = (entity: { readonly training?: unknown; readonly trainingQueue?: readonly unknown[] }): number =>
   (entity.training ? 1 : 0) + (entity.trainingQueue?.length ?? 0);
 
+/** How many technologies a building has spoken for: active plus waiting queue. */
+export const researchQueuedCount = (entity: { readonly researching?: unknown; readonly researchQueue?: readonly unknown[] }): number =>
+  (entity.researching ? 1 : 0) + (entity.researchQueue?.length ?? 0);
+
+/** Total paid items in a building's shared production queue (units + research). */
+export const productionQueuedCount = (entity: {
+  readonly training?: unknown;
+  readonly trainingQueue?: readonly unknown[];
+  readonly researching?: unknown;
+  readonly researchQueue?: readonly unknown[];
+}): number => queuedCount(entity) + researchQueuedCount(entity);
+
 /**
- * How many units may be waiting at one building, the one being trained
- * included. AoE2's own limit, and the number the request asked for.
+ * Which kind of work currently sits at the head of a building's production
+ * queue and actively advances (#456). When both unit training and technology
+ * research are queued on the same building, `productionQueue[0]` decides the
+ * active slot; absent `productionQueue`, research takes the head (matching
+ * legacy HUD priority when a fixture stages both directly).
+ */
+export function activeProductionKind(entity: {
+  readonly training?: unknown;
+  readonly researching?: unknown;
+  readonly productionQueue?: readonly ('train' | 'research')[];
+}): 'train' | 'research' | undefined {
+  if (!entity.training && !entity.researching) return undefined;
+  if (entity.training && !entity.researching) return 'train';
+  if (entity.researching && !entity.training) return 'research';
+  return entity.productionQueue?.[0] ?? 'research';
+}
+
+/**
+ * Shared FIFO production queue (#456): a building progresses strictly one item
+ * at a time (either unit training or technology research, never both on the
+ * same tick). Active in v21+ matches; omitted in pre-v21 replays so historical
+ * checksums stay byte-identical.
+ */
+function sharedProductionQueue(state: GameState): boolean {
+  return !!state.researchQueueVersion && (state.solidResourceVersion ?? 0) >= 3;
+}
+
+/** Keep `entity.productionQueue` aligned with live training/research counts,
+ * omitting it whenever a building holds only one kind (or neither). */
+function syncProductionQueue(entity: Entity): void {
+  const trainCount = queuedCount(entity);
+  const researchCount = researchQueuedCount(entity);
+  if (trainCount === 0 || researchCount === 0) {
+    entity.productionQueue = undefined;
+    return;
+  }
+  const existing = entity.productionQueue ? [...entity.productionQueue] : [];
+  let haveTrain = 0;
+  let haveResearch = 0;
+  const kept: ('train' | 'research')[] = [];
+  for (const kind of existing) {
+    if (kind === 'train' && haveTrain < trainCount) {
+      kept.push('train');
+      haveTrain++;
+    } else if (kind === 'research' && haveResearch < researchCount) {
+      kept.push('research');
+      haveResearch++;
+    }
+  }
+  while (haveTrain < trainCount) { kept.push('train'); haveTrain++; }
+  while (haveResearch < researchCount) { kept.push('research'); haveResearch++; }
+  entity.productionQueue = kept;
+}
+
+/** Record a newly appended `'train'` or `'research'` entry in FIFO order. */
+function appendProductionQueue(entity: Entity, kind: 'train' | 'research'): void {
+  const trainCount = queuedCount(entity);
+  const researchCount = researchQueuedCount(entity);
+  if (!entity.productionQueue) {
+    const priorTrain = trainCount - (kind === 'train' ? 1 : 0);
+    const priorResearch = researchCount - (kind === 'research' ? 1 : 0);
+    if (kind === 'train') {
+      if (priorResearch <= 0) return;
+      entity.productionQueue = [
+        ...Array<'research'>(priorResearch).fill('research'),
+        ...Array<'train'>(trainCount).fill('train'),
+      ];
+      return;
+    }
+    if (priorTrain <= 0) return;
+    entity.productionQueue = priorResearch > 0
+      ? [
+        ...Array<'research'>(priorResearch).fill('research'),
+        ...Array<'train'>(priorTrain).fill('train'),
+        'research',
+      ]
+      : [
+        ...Array<'train'>(priorTrain).fill('train'),
+        ...Array<'research'>(researchCount).fill('research'),
+      ];
+    return;
+  }
+  entity.productionQueue.push(kind);
+  syncProductionQueue(entity);
+}
+
+/** Remove the `index`-th entry of `kind` (`0` = front of that kind, `1+` = waiting)
+ * from `entity.productionQueue`, pruning when only one kind remains. */
+function removeProductionQueueEntry(entity: Entity, kind: 'train' | 'research', index: number): void {
+  if (!entity.productionQueue) return;
+  let seen = 0;
+  for (let i = 0; i < entity.productionQueue.length; i++) {
+    if (entity.productionQueue[i] === kind) {
+      if (seen === index) {
+        entity.productionQueue.splice(i, 1);
+        break;
+      }
+      seen++;
+    }
+  }
+  syncProductionQueue(entity);
+}
+
+/**
+ * How many items may be waiting at one building, the active item included.
+ * AoE2's own limit, and the number the request asked for.
  */
 export const TRAINING_QUEUE_LIMIT = 15;
 
@@ -6111,6 +6259,7 @@ function updateBuildingProduction(state: GameState, entity: Entity): void {
   }
   const paidCost = entity.training.paidCost;
   entity.training = undefined;
+  if (entity.productionQueue) removeProductionQueueEntry(entity, 'train', 0);
   spawnTrainedUnit(state, entity, kind, paidCost);
   recalculatePopulation(state);
   startNextTraining(state, entity);
@@ -6145,6 +6294,7 @@ function startNextResearch(state: GameState, entity: Entity): void {
       const cost = paidCost ?? researchCostFor(state, entity.owner as PlayerId, tech);
       player.food += cost.food; player.wood += cost.wood;
       player.gold += cost.gold; player.stone += cost.stone;
+      if (entity.productionQueue) removeProductionQueueEntry(entity, 'research', 0);
       continue;
     }
     entity.researching = {
@@ -6467,8 +6617,14 @@ function stepGameBody(state: GameState): void {
         updateUnit(state, gridFor(entity), entity, builderCounts, healedTargets, getUnits);
         movable.push(entity);
       } else if (isBuilding(entity.kind) && entity.buildProgress === undefined) {
-        updateBuildingProduction(state, entity);
-        updateBuildingResearch(state, entity);
+        if (sharedProductionQueue(state)) {
+          const active = activeProductionKind(entity);
+          if (active === 'train') updateBuildingProduction(state, entity);
+          else if (active === 'research') updateBuildingResearch(state, entity);
+        } else {
+          updateBuildingProduction(state, entity);
+          updateBuildingResearch(state, entity);
+        }
         if (entity.kind === 'monastery') updateRelicIncome(state, entity);
         updateGarrison(state, entity);
         updateTower(state, entity);

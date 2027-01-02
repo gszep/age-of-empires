@@ -221,6 +221,10 @@ export interface SelectionInfo {
     buildingId: number; cancelLabel: string; entries: { kind: string; name: string; icon?: string }[];
     /** Active technology followed by FIFO waiting entries; indices are cancellation targets. */
     research?: { name: string; icon?: string; cancelLabel: string }[];
+    /** Which kind (`'train'` or `'research'`) currently sits at the active head (#456). */
+    activeKind?: 'train' | 'research';
+    /** Shared FIFO production order across units and technologies when mixed (#456). */
+    order?: ('train' | 'research')[];
     /** Pre-paid Mill / Settlement farm reseed queue count (#345); clicking subtracts and refunds. */
     reseed?: { count: number; name: string; icon?: string; cancelLabel: string };
   };
@@ -2171,13 +2175,16 @@ export class Hud {
     const active = this.root.querySelector<HTMLElement>('#training-active')!;
     row.replaceChildren();
     active.replaceChildren();
-    // Research holds the active slot, so every training entry waits in the row.
     const research = queue?.research ?? [];
+    const entries = queue?.entries ?? [];
     const reseed = queue?.reseed && queue.reseed.count > 0 ? queue.reseed : undefined;
-    const firstWaiting = research.length ? 0 : 1;
-    row.hidden = !queue || (queue.entries.length <= firstWaiting && research.length <= 1 && !reseed);
-    active.hidden = !queue || (!queue.entries.length && !research.length) || !showActive;
-    if (!queue || (!queue.entries.length && !research.length && !reseed)) return;
+    const activeKind: 'train' | 'research' | undefined = !queue || (!entries.length && !research.length)
+      ? undefined
+      : queue.activeKind ?? (research.length ? 'research' : 'train');
+    const waitingTotal = entries.length + research.length - (activeKind ? 1 : 0);
+    row.hidden = !queue || (waitingTotal <= 0 && !reseed);
+    active.hidden = !queue || !activeKind || !showActive;
+    if (!queue || (!entries.length && !research.length && !reseed)) return;
     const layout = this.ui?.layouts.commandpanel;
     const anchor = widgetBox(layout, 'BackgroundRight', 'QueueButtons');
     const progress = widgetBox(layout, 'BackgroundRight', 'Progress');
@@ -2218,37 +2225,81 @@ export class Hud {
       });
       return button;
     };
-    if (showActive) {
-      const current = research[0];
+    const hasValidOrder = Boolean(
+      queue.order && queue.order.length === entries.length + research.length,
+    );
+    let trainCursor = 0;
+    let researchCursor = 0;
+    if (showActive && activeKind) {
+      const headIsResearch = activeKind === 'research' && research.length > 0;
+      const current = headIsResearch ? research[0] : undefined;
       const button = current
         ? portrait({ kind: 'research', ...current }, 0, 1, current.cancelLabel,
           () => this.callbacks.onCancelResearch?.(queue.buildingId, 0))
-        : portrait(queue.entries[0], 0);
+        : portrait(entries[0], 0);
+      if (headIsResearch) researchCursor = 1;
+      else trainCursor = 1;
       const fill = document.createElement('span');
       fill.className = 'production-progress';
       button.appendChild(fill);
       active.appendChild(button);
+    } else if (activeKind === 'research' && research.length > 0) {
+      researchCursor = 1;
+    } else if (activeKind === 'train' && entries.length > 0) {
+      trainCursor = 1;
     }
-    for (let index = 1; index < research.length; index++) {
-      const entry = research[index];
-      const button = portrait({ kind: 'research', ...entry }, index, 1, entry.cancelLabel,
-        () => this.callbacks.onCancelResearch?.(queue.buildingId, index));
-      button.classList.add('research-portrait');
-      row.appendChild(button);
-    }
-    // Without research, index 0 is already on the anvil and has its own
-    // portrait above. Batch counts and cancellation targets here describe the
-    // units in the row.
-    for (let index = firstWaiting; index < queue.entries.length;) {
-      const entry = queue.entries[index];
-      let end = index + 1;
-      while (end < queue.entries.length && queue.entries[end].kind === entry.kind) end++;
-      // Preserve order: a later run of militia is its own tile, not folded
-      // into an earlier run on the other side of a batch of spearmen.
-      const button = portrait(entry, index, end - index);
-      button.classList.add('training-portrait');
-      row.appendChild(button);
-      index = end;
+    if (hasValidOrder && queue.order) {
+      const startSlot = activeKind ? 1 : 0;
+      for (let slot = startSlot; slot < queue.order.length;) {
+        if (queue.order[slot] === 'research') {
+          const idx = researchCursor++;
+          const entry = research[idx];
+          if (entry) {
+            const button = portrait({ kind: 'research', ...entry }, idx, 1, entry.cancelLabel,
+              () => this.callbacks.onCancelResearch?.(queue.buildingId, idx));
+            button.classList.add('research-portrait');
+            row.appendChild(button);
+          }
+          slot++;
+        } else {
+          const startTrain = trainCursor;
+          const entry = entries[startTrain];
+          if (!entry) { slot++; continue; }
+          let runLength = 1;
+          trainCursor++;
+          while (
+            slot + runLength < queue.order.length
+            && queue.order[slot + runLength] === 'train'
+            && entries[trainCursor]?.kind === entry.kind
+          ) {
+            runLength++;
+            trainCursor++;
+          }
+          const button = portrait(entry, startTrain, runLength);
+          button.classList.add('training-portrait');
+          row.appendChild(button);
+          slot += runLength;
+        }
+      }
+    } else {
+      for (let index = researchCursor; index < research.length; index++) {
+        const entry = research[index];
+        const button = portrait({ kind: 'research', ...entry }, index, 1, entry.cancelLabel,
+          () => this.callbacks.onCancelResearch?.(queue.buildingId, index));
+        button.classList.add('research-portrait');
+        row.appendChild(button);
+      }
+      // Batch counts and cancellation targets here describe the waiting units
+      // in the row, preserving order across mixed runs.
+      for (let index = trainCursor; index < entries.length;) {
+        const entry = entries[index];
+        let end = index + 1;
+        while (end < entries.length && entries[end].kind === entry.kind) end++;
+        const button = portrait(entry, index, end - index);
+        button.classList.add('training-portrait');
+        row.appendChild(button);
+        index = end;
+      }
     }
     if (reseed) {
       const button = portrait(

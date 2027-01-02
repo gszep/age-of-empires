@@ -7,6 +7,7 @@
  */
 
 import { TICK_SECONDS, isBuilding } from '../sim/data';
+import { activeProductionKind } from '../sim/game';
 import { trainingAt, unitRulesFor } from '../sim/rules';
 import { researchSecondsFor } from '../sim/technologies';
 import type { GameState, PlayerId, ReadonlyGameState } from '../sim/types';
@@ -77,14 +78,15 @@ export function ownBuildingQueueStatus(
   entity: ReadonlyGameState['entities'][number],
 ): { kind: 'research' | 'training'; status: QueueItemStatus } | undefined {
   if (entity.dead || entity.owner !== owner || !isBuilding(entity.kind)) return undefined;
-  if (entity.researching) {
+  const active = activeProductionKind(entity);
+  if (active === 'research' && entity.researching) {
     const totalSeconds = researchSecondsFor(state as GameState, owner, entity.researching.tech);
     return {
       kind: 'research',
       status: formatQueueItemStatus(entity.researching, totalSeconds),
     };
   }
-  if (entity.training) {
+  if (active === 'train' && entity.training) {
     const unit = unitRulesFor(state as GameState, owner, entity.training.kind);
     const totalSeconds = trainingAt(unit, entity.kind)?.seconds ?? unit.trainSeconds;
     return {

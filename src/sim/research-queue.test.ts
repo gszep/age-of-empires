@@ -166,13 +166,23 @@ describe('research queueing (#293)', () => {
     }
   });
 
-  it('keeps training and research concurrent rather than silently introducing a mixed queue', () => {
+  it('serializes training and research in one shared FIFO queue (v21+) while preserving legacy pre-v21 concurrent replay', () => {
     const { state, tc } = queued();
     expect(applyCommand(state, { kind: 'train', player: 1, buildingId: tc.id, unit: 'villager' }).ok).toBe(true);
     const researchTicks = tc.researching!.remainingTicks, trainTicks = tc.training!.remainingTicks;
+    expect(tc.productionQueue).toEqual(['research', 'research', 'train']);
     stepGame(state);
-    expect(tc.training!.remainingTicks).toBeLessThan(trainTicks);
     expect(tc.researching!.remainingTicks).toBeLessThan(researchTicks);
+    expect(tc.training!.remainingTicks).toBe(trainTicks);
+
+    // Pre-v21 legacy matches retain historical concurrent progress for replay compatibility.
+    const legacy = queued();
+    legacy.state.solidResourceVersion = 2;
+    expect(applyCommand(legacy.state, { kind: 'train', player: 1, buildingId: legacy.tc.id, unit: 'villager' }).ok).toBe(true);
+    const legacyResearch = legacy.tc.researching!.remainingTicks, legacyTrain = legacy.tc.training!.remainingTicks;
+    stepGame(legacy.state);
+    expect(legacy.tc.training!.remainingTicks).toBeLessThan(legacyTrain);
+    expect(legacy.tc.researching!.remainingTicks).toBeLessThan(legacyResearch);
   });
 
   it('versions new recordings and preserves rejected busy commands in v1/v2 replay', async () => {
