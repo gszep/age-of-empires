@@ -1,8 +1,10 @@
 import type { BuildingKind, Command, EntityKind, PlayerId, Point, ResourceKind, UnitKind } from './types';
-import { BUILDING_RESTRICTION, FALLBACK_RULES, isBuilding, isFishKind, terrainAllows } from './data';
+import { BUILDING_RESTRICTION, FALLBACK_RULES, isBuilding, isFishKind, LAND_RESTRICTION, terrainAllows } from './data';
+import { isOpenWater } from './mapgen';
+import { decodeObservedTerrain } from '../protocol/terrain';
 import { distance } from './nav';
 import type { SimulationObservation } from './observe';
-import { DOCK_WOOD, FISHING_SHIP_WOOD, fishingWater, fishingDockSite, fishingOrders, fishingProducer, plannedWood } from './ai-fishing';
+import { DOCK_WOOD, FISHING_SHIP_WOOD, FISH_SEARCH, fishingWater, fishingDockSite, fishingOrders, fishingProducer, plannedWood, type FishingWater } from './ai-fishing';
 import { CASTLE_STONE, RAM_GOLD, RAM_WOOD, SIEGE_WORKSHOP_WOOD, TREBUCHET_BUDGET, enemyWonderDeadline, observedEnemy, siegePlan } from './ai-siege';
 
 const OBSERVATION_ROUNDING_MARGIN = 0.005 + 1e-6;
@@ -282,6 +284,170 @@ export function fastObservedBuildingSites(observation: SimulationObservation) {
     return true;
   };
   return Object.assign(check, { dispose });
+}
+
+/** Scratch for `observedHomeLand`: one obstacle map and one flood at a time. */
+let reachBlocked = new Uint8Array(0);
+let reachMarks = new Uint8Array(0);
+let reachQueue = new Int32Array(0);
+
+/**
+ * Observation-only, obstacle-aware land reachability from a home seed.
+ *
+ * The shore screen in `fishingDockSite` and the camp placement fan ask only
+ * whether terrain connects a candidate to the town, but trees and buildings
+ * are entities, not terrain: on Black Forest a shore or a forage patch in a
+ * teammate's clearing "connects" straight through the forest wall, because
+ * co-op seats share vision and not ground. The dock and mill foundations
+ * that pass those screens are legal and are paid for, and then never
+ * finish -- measured on the Wave 3 stress boards, a builder stood at the
+ * wall for the rest of the match (seed 524 seat 4: a dock at build progress
+ * 0.00 from tick 6598 to 20000) while 21-37 reachable dock sites sat unused
+ * on the seat's own pond.
+ *
+ * This flood walks only tiles the seat has explored (unexplored ground is
+ * not proof of a path) that no known resource or building stands on, which
+ * is the ground a builder can actually cover. Remembered blockers may be
+ * stale, exactly as in `observedBuildingSites`; the public command stays
+ * final either way.
+ */
+function observedHomeLand(observation: SimulationObservation, home: Point): Uint8Array | undefined {
+  const grid = decodeObservedTerrain(observation);
+  if (!grid) return undefined;
+  const width = grid.width, height = grid.height, cells = width * height;
+  if (reachBlocked.length < cells) {
+    reachBlocked = new Uint8Array(cells);
+    reachMarks = new Uint8Array(cells);
+    reachQueue = new Int32Array(cells);
+  }
+  const blocked = reachBlocked, marks = reachMarks, queue = reachQueue;
+  blocked.fill(0, 0, cells);
+  marks.fill(0, 0, cells);
+  for (let s = 0; s < 2; s++) {
+    const list = s === 0 ? observation.entities : observation.memory;
+    for (let i = 0, len = list.length; i < len; i++) {
+      const e = list[i];
+      let hx: number, hy: number;
+      if (e.kind === 'resource') {
+        hx = hy = (e.node ? FALLBACK_NODE_R[e.node] : undefined) ?? 0.5;
+      } else {
+        const bhx = FALLBACK_BUILDING_HX[e.kind];
+        if (bhx === undefined) continue; // units do not block walking
+        hx = bhx;
+        hy = FALLBACK_BUILDING_HY[e.kind];
+      }
+      const x0 = Math.max(0, Math.floor(e.x - hx)), x1 = Math.min(width - 1, Math.ceil(e.x + hx) - 1);
+      const y0 = Math.max(0, Math.floor(e.y - hy)), y1 = Math.min(height - 1, Math.ceil(e.y + hy) - 1);
+      for (let y = y0; y <= y1; y++) {
+        const row = y * width;
+        for (let x = x0; x <= x1; x++) blocked[row + x] = 1;
+      }
+    }
+  }
+  const tiles = grid.tiles;
+  const passable = (index: number): boolean => tiles[index] >= 0
+    && terrainAllows(FALLBACK_RULES, LAND_RESTRICTION, tiles[index]) && !isOpenWater(tiles[index]);
+  // Home is a town centre's footprint; the seed is the first standable tile
+  // a widening scan finds beside it, which is where its villagers stand.
+  const sx = Math.floor(home.x), sy = Math.floor(home.y);
+  let seed = -1;
+  for (let r = 0; r <= 3 && seed < 0; r++) {
+    for (let dy = -r; dy <= r && seed < 0; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+        const x = sx + dx, y = sy + dy;
+        if (x < 0 || y < 0 || x >= width || y >= height) continue;
+        const index = y * width + x;
+        if (!blocked[index] && passable(index)) { seed = index; break; }
+      }
+    }
+  }
+  if (seed < 0) return undefined;
+  let head = 0, end = 0;
+  queue[end++] = seed;
+  marks[seed] = 1;
+  while (head < end) {
+    const index = queue[head++];
+    const x = index % width;
+    if (x > 0 && !marks[index - 1] && !blocked[index - 1] && passable(index - 1)) {
+      marks[index - 1] = 1; queue[end++] = index - 1;
+    }
+    if (x + 1 < width && !marks[index + 1] && !blocked[index + 1] && passable(index + 1)) {
+      marks[index + 1] = 1; queue[end++] = index + 1;
+    }
+    if (index >= width && !marks[index - width] && !blocked[index - width] && passable(index - width)) {
+      marks[index - width] = 1; queue[end++] = index - width;
+    }
+    if (index + width < cells && !marks[index + width] && !blocked[index + width] && passable(index + width)) {
+      marks[index + width] = 1; queue[end++] = index + width;
+    }
+  }
+  return marks;
+}
+
+/**
+ * The shore enumeration of `fishingDockSite` with the town's own reachability
+ * applied. The rotation in `fishingDockSite` only ever offers the eight
+ * best-scored shores, and it floods from wherever the builder happens to
+ * stand: on a shared-vision board the eight best can all be a teammate's
+ * pond behind the forest wall, and a builder posted at a far lumber camp has
+ * not explored the band back to its own shore at all (seed 524 seat 4
+ * offered no site for the whole match while its own pond -- sixteen tiles
+ * from its town centre, reachable, surveyed, with fish -- never entered the
+ * rotation). This scan keeps only shores `admit` accepts, best score first,
+ * with `fishingDockSite`'s own candidate shape and spacing so the two
+ * screens stay comparable.
+ */
+function reachableFishingDockSite(
+  water: FishingWater, home: Point, admit: (at: Point) => boolean,
+): Point | undefined {
+  const { grid, labels, fish, known } = water;
+  const blocked = known.filter(e => isBuilding(e.kind) || e.kind === 'resource');
+  let best: { x: number; y: number; score: number } | undefined;
+  for (let y = 1; y < grid.height - 1; y++) {
+    for (let x = 1; x < grid.width - 1; x++) {
+      let wet = 0, dry = 0, low = Infinity, high = -Infinity, valid = true;
+      for (let dy = -1; dy <= 1 && valid; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const index = (y + dy) * grid.width + x + dx, terrain = grid.tiles[index];
+        if (terrain < 0 || !terrainAllows(FALLBACK_RULES, 6, terrain)) { valid = false; break; }
+        if (isOpenWater(terrain)) wet++; else dry++;
+        low = Math.min(low, grid.elevation[index]); high = Math.max(high, grid.elevation[index]);
+      }
+      if (!valid || !wet || !dry || high - low > 1) continue;
+      const at = { x: x + 0.5, y: y + 0.5 };
+      if (blocked.some(e => {
+        // Coarse strategy spacing, not a replacement placement rule.
+        const half = e.kind === 'resource' ? 1 : e.kind === 'town-center' || e.kind === 'castle' || e.kind === 'wonder' ? 3 : 2;
+        return Math.abs(at.x - e.x) < 1.5 + half && Math.abs(at.y - e.y) < 1.5 + half;
+      })) continue;
+      // Do not site across two separate pools and assume where the hull spawns.
+      let component = -1;
+      let single = true;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const label = labels[(y + dy) * grid.width + x + dx];
+        if (label >= 0) {
+          if (component === -1) component = label;
+          else if (component !== label) single = false;
+        }
+      }
+      if (!single || component < 0) continue;
+      let nearestFish = Infinity;
+      for (let i = 0, fLen = fish.length; i < fLen; i++) {
+        const f = fish[i];
+        if (labels[Math.floor(f.y) * grid.width + Math.floor(f.x)] !== component) continue;
+        const d = distance(at, f);
+        if (d <= FISH_SEARCH && d < nearestFish) nearestFish = d;
+      }
+      if (!Number.isFinite(nearestFish)) continue;
+      if (!admit(at)) continue;
+      const score = distance(home, at) + nearestFish;
+      if (!best || score < best.score
+        || (score === best.score && (at.y < best.y || (at.y === best.y && at.x < best.x)))) {
+        best = { x: at.x, y: at.y, score };
+      }
+    }
+  }
+  return best ? { x: best.x, y: best.y } : undefined;
 }
 
 interface Spotted {
@@ -818,8 +984,17 @@ export function exampleAiCommands(
       commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: herdHome.x, y: herdHome.y } });
     }
   }
+  // One shared dinner, not the closest live sheep to each worker -- but the
+  // dead-first sort below must not reach past the table. Co-op seats share
+  // vision, and a teammate's kill in the next clearing came ahead of every
+  // live sheep at home: measured, seed 523 seat 3 sent its food workers
+  // 50-75 tiles through the forest wall to shared carcasses while its own
+  // sheep and berries stood unworked, and the seat was still in the Dark
+  // Age at tick 20000. FOOD_WALK is already the rule for what counts as
+  // food you are eating.
   const dinner = dinnerAnimals.length ? dinnerAnimals.filter(e => (e.amount ?? 0) > 0
-    && (e.hp <= 0 || e.owner === player) && !incoming.has(e.id))
+    && (e.hp <= 0 || e.owner === player) && !incoming.has(e.id)
+    && (!tc || distance(e, tc) <= FOOD_WALK))
     .sort((a, b) => Number(a.hp > 0) - Number(b.hp > 0)
       || Number(!foodTargets.has(a.id)) - Number(!foodTargets.has(b.id))
       || (tc ? distance(a, tc) - distance(b, tc) : 0) || a.id - b.id)[0] : undefined;
@@ -847,6 +1022,15 @@ export function exampleAiCommands(
       let bestLimitSq = Infinity;
       for (let i = 0, len = resCandidates.length; i < len; i++) {
         const e = resCandidates[i];
+        // Food beyond a walk from home is not food you are eating. Shared
+        // team vision puts a teammate's patch on this list, and measured
+        // (seed 524 seat 1) the nearest "known" food after the home patch
+        // ran dry was a forage cluster 90 tiles away across the forest: the
+        // food workers spent the rest of the match hiking there and the
+        // seat never left the Dark Age. A seat with no food within the walk
+        // farms beside home instead (#405); a distant patch its workers are
+        // already working still gets its mill (#147 reads their orders).
+        if (wanted === 'food' && tc && distance(e, tc) > FOOD_WALK) continue;
         const nd = e.id !== dinnerId ? 1 : 0;
         const dx = e.x - vx, dy = e.y - vy;
         if (nd >= bestNotDinner && dx * dx + dy * dy > bestLimitSq) continue;
@@ -1003,6 +1187,46 @@ export function exampleAiCommands(
     constructionWorkers.add(builder.id);
     commands.push({ kind: 'build', player, builderIds: [builder.id], building, target });
     return true;
+  };
+  /**
+   * A site is only a site if the town can walk to it: the camps and the dock
+   * below are placed by nodes and shores that can be far from home, and a
+   * legal-but-unreachable foundation is a hundred-plus wood sunk into a
+   * builder that stands at the forest wall for the rest of the match. One
+   * explored, obstacle-free tile a builder can stand on within the engine's
+   * own build reach of the candidate (its footprint excluded: a foundation
+   * blocks the ground under it), on ground connected to the town centre by
+   * `observedHomeLand`. An unverifiable board rejects rather than guesses.
+   */
+  let homeLand: Uint8Array | undefined;
+  let homeLandTried = false;
+  const siteReachable = (kind: BuildingKind, at: Point): boolean => {
+    if (!tc) return false;
+    if (!homeLandTried) {
+      homeLandTried = true;
+      homeLand = observedHomeLand(observation, tc);
+    }
+    if (!homeLand) return false;
+    const half = FALLBACK_BUILDING_HX[kind] ?? 1;
+    // The engine's builder range: site radius + villager radius + 0.4.
+    const reach = half + 0.6;
+    const width = observation.mapWidth, height = observation.mapHeight;
+    const cx = Math.floor(at.x), cy = Math.floor(at.y);
+    const R = Math.ceil(reach);
+    for (let y = cy - R; y <= cy + R; y++) {
+      if (y < 0 || y >= height) continue;
+      for (let x = cx - R; x <= cx + R; x++) {
+        if (x < 0 || x >= width) continue;
+        // The nearest point of this tile to the site centre.
+        const gx = x > at.x ? x - at.x : x + 1 < at.x ? at.x - (x + 1) : 0;
+        const gy = y > at.y ? y - at.y : y + 1 < at.y ? at.y - (y + 1) : 0;
+        if (Math.hypot(gx, gy) > reach) continue;
+        if (x < at.x + half && x + 1 > at.x - half
+          && y < at.y + half && y + 1 > at.y - half) continue;
+        if (homeLand[y * width + x]) return true;
+      }
+    }
+    return false;
   };
   /**
    * The first of these spots with nothing already standing on it.
@@ -1183,7 +1407,7 @@ export function exampleAiCommands(
     const target = { x: node.x + Math.cos(bearing) * reach, y: node.y + Math.sin(bearing) * reach };
     if (kind === 'mill' && built.some(site => distance(site,
       { x: Math.round(target.x), y: Math.round(target.y) }) <= CAMP_RANGE)) return;
-    return legalSite(kind, target) ? target : undefined;
+    return legalSite(kind, target) && siteReachable(kind, target) ? target : undefined;
   };
   let foragePlan: { target: { x: number; y: number }; builder: typeof idleBuilder } | undefined;
   if (woodIsHandy && foodCamps.length < CAMPS_PER_RESOURCE
@@ -1248,12 +1472,52 @@ export function exampleAiCommands(
     });
   }
 
+  /**
+   * A dock serves the town that builds it: the pond it stands on must be
+   * nearer this town than every other town the seat knows of. Team-shared
+   * vision puts allied ponds on the map and forest roads can make them
+   * walkable -- measured, seed 524 seat 2 spent its dock on a teammate's
+   * pond 69 tiles out while its own pond sat unexplored eighteen tiles from
+   * home -- and the builder then stood at the far pond's bank for the rest
+   * of the match. With no other town known (a 1v1 opening), any reachable
+   * shore stands.
+   */
+  let otherTowns: SimulationObservation['entities'] | undefined;
+  const ownPondSite = (at: Point): boolean => {
+    if (!tc) return false;
+    if (!otherTowns) {
+      otherTowns = [];
+      for (let i = 0, len = obsEntities.length; i < len; i++) {
+        const e = obsEntities[i];
+        if (e.kind === 'town-center' && e.owner !== player && e.owner !== 0) otherTowns.push(e);
+      }
+      for (let i = 0, len = obsMemory.length; i < len; i++) {
+        const e = obsMemory[i];
+        if (e.kind === 'town-center' && e.owner !== player && e.owner !== 0) otherTowns.push(e);
+      }
+    }
+    const mine = distance(at, tc);
+    for (let i = 0, len = otherTowns.length; i < len; i++) {
+      if (distance(at, otherTowns[i]) < mine) return false;
+    }
+    return true;
+  };
+
   // A paid foundation and its worker precede any later farm/military order.
   // The owned policy likewise protects housing/wood economy before fishing.
   if (water && !dock && !builderTasked && idleBuilder && woodIsHandy
     && observation.wood >= DOCK_WOOD + militaryWoodReserve) {
-    const target = fishingDockSite(water, idleBuilder, tc ?? idleBuilder);
-    if (target) build('dock', target);
+    // The rotated candidate first, taken only when it is this town's own
+    // pond and the town can walk to its land side. When the rotation offers
+    // nothing acceptable -- its eight best-scored shores can all be a
+    // teammate's pond behind the forest wall -- fall back to the best
+    // acceptable shore this town can actually walk to, so a walled shore
+    // never becomes a permanent 150-wood foundation.
+    const rotated = fishingDockSite(water, idleBuilder, tc ?? idleBuilder);
+    const site = rotated && siteReachable('dock', rotated) && ownPondSite(rotated) ? rotated
+      : tc ? reachableFishingDockSite(water, tc,
+        at => ownPondSite(at) && siteReachable('dock', at)) : undefined;
+    if (site) build('dock', site);
   }
 
   // Not until the wood is banked somewhere near the trees. The starting wood
