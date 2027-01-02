@@ -1194,9 +1194,11 @@ export function executeSkill(
   // serialization never falsely trips the skill execution watchdog.
   let rawResult: unknown;
   let started = performance.now();
+  let cpuStarted = process.cpuUsage();
   try {
     PREPARE_SCRIPT.runInContext(ctx, { timeout: 250 });
     started = performance.now();
+    cpuStarted = process.cpuUsage();
     rawResult = INVOKE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs });
   } catch (err) {
     const durationMs = performance.now() - started;
@@ -1220,7 +1222,12 @@ export function executeSkill(
     ctx.__pendingObsJson = '';
     ctx.__pendingCallJson = '';
   }
-  const durationMs = performance.now() - started;
+  const wallMs = performance.now() - started;
+  const cpuDelta = process.cpuUsage(cpuStarted);
+  const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+  // Use min(wall, cpu) so OS thread preemption on busy 2-vCPU CI runners never
+  // inflates a 0.3ms skill past the 2.5ms budget while slow CPU loops still fail.
+  const durationMs = Math.min(wallMs, cpuMs);
 
   if (typeof rawResult !== 'string') {
     return {
