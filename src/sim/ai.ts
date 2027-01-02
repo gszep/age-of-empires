@@ -1,5 +1,5 @@
 import type { BuildingKind, Command, EntityKind, PlayerId, Point, ResourceKind, UnitKind } from './types';
-import { BUILDING_RESTRICTION, FALLBACK_RULES, isBuilding, isFishKind, LAND_RESTRICTION, terrainAllows } from './data';
+import { BUILDING_RESTRICTION, FALLBACK_RULES, isAnimal, isBuilding, isFishKind, isUnit, LAND_RESTRICTION, terrainAllows } from './data';
 import { isOpenWater } from './mapgen';
 import { decodeObservedTerrain } from '../protocol/terrain';
 import { distance } from './nav';
@@ -332,7 +332,8 @@ function observedHomeLand(observation: SimulationObservation, home: Point): Uint
         hx = hy = (e.node ? FALLBACK_NODE_R[e.node] : undefined) ?? 0.5;
       } else {
         const bhx = FALLBACK_BUILDING_HX[e.kind];
-        if (bhx === undefined) continue; // units do not block walking
+        // Units and passable farms do not block walking (#40, #450).
+        if (bhx === undefined || e.kind === 'farm') continue;
         hx = bhx;
         hy = FALLBACK_BUILDING_HY[e.kind];
       }
@@ -737,6 +738,32 @@ const ARMY_UNIT_KINDS = new Set<string>([
   'archer', 'crossbowman', 'arbalester',
 ]);
 
+/** Secondary resources an idle villager falls back to when its assigned slot
+ * has no locally available node (e.g. berries/sheep exhausted and all farms
+ * staffed, #450). Wood comes first for food slots because wood pays for the
+ * farms, mills/settlements, houses and military buildings that unblock food. */
+const FALLBACK_RESOURCES: Record<ResourceKind, readonly ResourceKind[]> = {
+  food: ['wood', 'gold', 'stone'],
+  wood: ['gold', 'food', 'stone'],
+  gold: ['wood', 'food', 'stone'],
+  stone: ['wood', 'gold', 'food'],
+};
+
+const HOME_DEFENSE_RADIUS = 14;
+const TC_FIRE_RADIUS = 8;
+const TC_BELL_RELEASE_RADIUS = 10;
+const CRITICAL_REPAIR_KINDS = new Set<string>([
+  'town-center', 'castle',
+  'watch-tower', 'guard-tower', 'keep', 'bombard-tower',
+  'stone-gate', 'fortified-gate', 'palisade-gate',
+  'stone-wall', 'fortified-wall', 'palisade-wall',
+]);
+const isMilitaryDefender = (kind: string): boolean =>
+  ARMY_UNIT_KINDS.has(kind)
+  || (isUnit(kind as EntityKind) && !isAnimal(kind as EntityKind)
+    && kind !== 'villager' && kind !== 'trade-cart' && kind !== 'trade-cog'
+    && kind !== 'fishing-ship' && kind !== 'monk' && kind !== 'scout-cavalry' && kind !== 'king');
+
 export function exampleAiCommands(
   observation: SimulationObservation, options: ExampleAiOptions = {},
 ): Command[] {
@@ -754,9 +781,11 @@ export function exampleAiCommands(
   // don't append every remembered tree to two identical arrays each decision.
   const nonFishResourcesByKind: Record<ResourceKind, Spotted[]> = { ...resourceNodesByKind, food: [] };
   const visibleResourceById = new Map<number, Spotted>();
+  const foodNodeIds = new Set<number>();
   const dinnerAnimals: Spotted[] = [];
   const dinnerAnimalIds = new Set<number>();
   const enemyBuildings: Spotted[] = [];
+  const visibleEnemyUnits: OwnEntity[] = [];
   let enemySoldiersCount = 0;
   let enemyTcVisible: Spotted | undefined;
 
@@ -768,7 +797,10 @@ export function exampleAiCommands(
       if (res && (e.amount ?? 1) > 0) {
         resourceNodesByKind[res].push(e);
         visibleResourceById.set(e.id, e);
-        if (res === 'food' && !isFishKind(e.node)) nonFishResourcesByKind.food.push(e);
+        if (res === 'food') {
+          foodNodeIds.add(e.id);
+          if (!isFishKind(e.node)) nonFishResourcesByKind.food.push(e);
+        }
       }
       continue;
     }
@@ -779,8 +811,12 @@ export function exampleAiCommands(
       if (isBuilding(kind as EntityKind)) {
         enemyBuildings.push(e);
         if (kind === 'town-center' && !enemyTcVisible) enemyTcVisible = e;
-      } else if (e.hp > 0 && kind !== 'villager') {
-        enemySoldiersCount++;
+      } else if (e.hp > 0) {
+        if (kind !== 'villager') enemySoldiersCount++;
+        if (isUnit(kind as EntityKind) && !isAnimal(kind as EntityKind) && !e.livestock
+          && kind !== 'trade-cart' && kind !== 'trade-cog' && kind !== 'fishing-ship' && kind !== 'king') {
+          visibleEnemyUnits.push(e);
+        }
       }
     }
     if (e.livestock === true || kind === 'sheep' || kind === 'deer') {
@@ -795,7 +831,10 @@ export function exampleAiCommands(
       const res = m.resource;
       if (res && (m.amount ?? 1) > 0) {
         resourceNodesByKind[res].push(m);
-        if (res === 'food' && !isFishKind(m.node)) nonFishResourcesByKind.food.push(m);
+        if (res === 'food') {
+          foodNodeIds.add(m.id);
+          if (!isFishKind(m.node)) nonFishResourcesByKind.food.push(m);
+        }
       }
     } else {
       if (observedEnemy(observation, m.owner) && isBuilding(kind as EntityKind)) {
@@ -837,6 +876,8 @@ export function exampleAiCommands(
   // Single pass over `mine` to classify army, buildings, scouts, and farms
   // instead of ~15 separate `.filter()`/`.find()`/`.some()` scans (#438).
   const army: OwnEntity[] = [];
+  const allDefenders: OwnEntity[] = [];
+  const damagedCritical: OwnEntity[] = [];
   let tc: OwnEntity | undefined;
   let herdHome: OwnEntity | undefined;
   let dock: OwnEntity | undefined;
@@ -850,6 +891,8 @@ export function exampleAiCommands(
   let farmVenue: OwnEntity | undefined;
   let venueUnderway = false;
   let reseedVenue: OwnEntity | undefined;
+  const ownFarmIds = new Set<number>();
+  const completedFarms: OwnEntity[] = [];
   const foodCamps: OwnEntity[] = [];
   const unfinishedPriority: OwnEntity[] = [];
   const idleScouts: OwnEntity[] = [];
@@ -859,6 +902,14 @@ export function exampleAiCommands(
     const k = e.kind;
     if (ARMY_UNIT_KINDS.has(k) || (inca && CHAMPI.includes(k as UnitKind) && e.id !== champiScout?.id)) {
       army.push(e);
+    }
+    if (e.hp > 0) {
+      if (isMilitaryDefender(k) && !e.livestock && e.id !== champiScout?.id) {
+        allDefenders.push(e);
+      }
+      if (e.buildProgress === undefined && e.hp < e.maxHp && CRITICAL_REPAIR_KINDS.has(k)) {
+        damagedCritical.push(e);
+      }
     }
     if (k === 'town-center') {
       if (!tc) tc = e;
@@ -881,7 +932,11 @@ export function exampleAiCommands(
       if (e.buildProgress !== undefined) unfinishedPriority.push(e);
     } else if (k === 'farm') {
       farmsCount++;
+      ownFarmIds.add(e.id);
       if ((e.buildProgress ?? 1) < 1) farmsUnderway = true;
+      if (e.buildProgress === undefined && e.resource === 'food' && (e.amount ?? 1) > 0) {
+        completedFarms.push(e);
+      }
     }
     if (k === woodCampKind && e.buildProgress === undefined) woodCampComplete = true;
     if (k === foodCamp) {
@@ -918,6 +973,205 @@ export function exampleAiCommands(
   const place = (offset: { x: number; y: number }) =>
     tc ? { x: tc.x + direction * offset.x, y: tc.y + offset.y } : offset;
 
+  // Home base / Town Center threat detection (#453): strictly from currently
+  // visible hostile units (`obsEntities`, never fogged memory).
+  let primaryTcThreat: OwnEntity | undefined;
+  let tcFireTarget: OwnEntity | undefined;
+  let immediateThreatCount = 0;
+  let anyEnemyWithinBellRelease = false;
+  let nearbyMilitaryCount = 0;
+  if (tc && tc.buildProgress === undefined && tc.hp > 0 && visibleEnemyUnits.length) {
+    const tcDamaged = tc.hp < tc.maxHp;
+    let bestThreatScore = Infinity;
+    let bestFireDist = Infinity;
+    for (let i = 0, len = visibleEnemyUnits.length; i < len; i++) {
+      const enemy = visibleEnemyUnits[i];
+      const d = distance(enemy, tc);
+      const isScout = enemy.kind === 'scout-cavalry';
+      const isVil = enemy.kind === 'villager';
+      if (d <= TC_BELL_RELEASE_RADIUS && (isVil ? (d <= 5 || tcDamaged) : isScout ? (d <= 4.5 || tcDamaged) : true)) {
+        anyEnemyWithinBellRelease = true;
+      }
+      if (d <= TC_FIRE_RADIUS) {
+        const threatensTcImmediate = isVil ? (d <= 5 || tcDamaged) : isScout ? (d <= 4.5 || tcDamaged) : true;
+        if (threatensTcImmediate) {
+          immediateThreatCount++;
+          if (d < bestFireDist || (d === bestFireDist && (!tcFireTarget || enemy.id < tcFireTarget.id))) {
+            bestFireDist = d;
+            tcFireTarget = enemy;
+          }
+        }
+      }
+      if (d <= HOME_DEFENSE_RADIUS) {
+        const qualifies = tcDamaged
+          ? (!isVil || d <= TC_FIRE_RADIUS)
+          : ((!isScout && !isVil && d <= 12) || (isVil && d <= 5) || (isScout && d <= 4.5));
+        if (qualifies) {
+          const score = d + (isVil ? 4 : 0);
+          if (score < bestThreatScore || (score === bestThreatScore && (!primaryTcThreat || enemy.id < primaryTcThreat.id))) {
+            bestThreatScore = score;
+            primaryTcThreat = enemy;
+          }
+        }
+      }
+    }
+    if (immediateThreatCount > 0) {
+      for (let i = 0, len = allDefenders.length; i < len; i++) {
+        if (distance(allDefenders[i], tc) <= HOME_DEFENSE_RADIUS) nearbyMilitaryCount++;
+      }
+    }
+  }
+
+  // Ring Town Bell to shelter exposed villagers and fire TC arrows when
+  // enemies are right at the TC with insufficient local military defense,
+  // critically low TC HP, or wounded nearby villagers; release once clear (#453).
+  let exposedWoundedVil = false;
+  if (tc && immediateThreatCount > 0) {
+    for (let i = 0, len = villagers.length; i < len; i++) {
+      const v = villagers[i];
+      if (v.hp < v.maxHp && distance(v, tc) <= 10) { exposedWoundedVil = true; break; }
+    }
+  }
+  const wantTownBell = Boolean(
+    tc && tc.buildProgress === undefined && tc.hp > 0 && immediateThreatCount > 0
+    && (nearbyMilitaryCount < immediateThreatCount || tc.hp < tc.maxHp * 0.70 || exposedWoundedVil),
+  );
+  const bellActive = Boolean(
+    tc && tc.buildProgress === undefined && tc.hp > 0
+    && (wantTownBell || (tc.townBell && anyEnemyWithinBellRelease)),
+  );
+  if (tc && tc.buildProgress === undefined && tc.hp > 0) {
+    if (wantTownBell && !tc.townBell && villagers.length > 0) {
+      commands.push({ kind: 'town-bell', player, buildingId: tc.id, enabled: true });
+    } else if (!anyEnemyWithinBellRelease) {
+      if (tc.townBell) {
+        commands.push({ kind: 'town-bell', player, buildingId: tc.id, enabled: false });
+      } else if ((tc.garrisoned ?? 0) > 0) {
+        commands.push({ kind: 'ungarrison', player, buildingId: tc.id });
+      }
+    }
+    // Aim TC arrows at the nearest threat in range when garrisoned and idle
+    // (never reissue while already attacking so attackWindup is never aborted).
+    if (tcFireTarget && (tc.garrisoned ?? 0) > 0 && tc.order !== 'attack') {
+      commands.push({
+        kind: 'order', player, entityIds: [tc.id],
+        target: { x: tcFireTarget.x, y: tcFireTarget.y }, targetId: tcFireTarget.id,
+      });
+    }
+  }
+
+  // Critical building repair (#453): keep Town Centers, Castles and key
+  // fortifications repaired rather than letting them burn down while wood/stone
+  // sit in the bank. Skip dispatching new repairers while Town Bell is active
+  // so sheltering villagers are not pulled back into enemy fire.
+  const repairWorkers = new Set<number>();
+  let repairWoodReserve = 0;
+  if (!bellActive && damagedCritical.length) {
+    const canAffordRepair = (kind: BuildingKind): boolean => {
+      const cost = FALLBACK_RULES.buildings[kind]?.cost;
+      if (!cost) return false;
+      if (cost.wood > 0 && observation.wood < 1) return false;
+      if (cost.stone > 0 && observation.stone < 1) return false;
+      if (cost.gold > 0 && observation.gold < 1) return false;
+      if (cost.food > 0 && observation.food < 1) return false;
+      return true;
+    };
+    const repairTier = (kind: string): number =>
+      kind === 'town-center' ? 0 : kind === 'castle' ? 1 : 2;
+    const repairTargetCount = (b: OwnEntity): number => {
+      const ratio = b.hp / b.maxHp;
+      if (b.kind === 'town-center' || b.kind === 'castle') {
+        if (ratio >= 0.90) return 0;
+        return ratio < 0.50 ? 3 : ratio < 0.70 ? 2 : 1;
+      }
+      if (ratio >= 0.75) return 0;
+      return ratio < 0.40 && (b.kind.includes('tower') || b.kind.includes('gate')) ? 2 : 1;
+    };
+    const repairable: { building: OwnEntity; tier: number; desired: number }[] = [];
+    for (let i = 0, len = damagedCritical.length; i < len; i++) {
+      const b = damagedCritical[i];
+      const desired = repairTargetCount(b);
+      if (desired <= 0) continue;
+      if (!canAffordRepair(b.kind as BuildingKind)) continue;
+      const tier = repairTier(b.kind);
+      // Do not march villagers across the map or into active melee just to
+      // patch a distant wall/tower; Town Center and Castle always qualify.
+      if (tier === 2) {
+        if (tc && distance(b, tc) > 30) continue;
+        let enemyOnIt = false;
+        for (let ei = 0; ei < visibleEnemyUnits.length; ei++) {
+          if (distance(visibleEnemyUnits[ei], b) <= 6) { enemyOnIt = true; break; }
+        }
+        if (enemyOnIt) continue;
+      }
+      repairable.push({ building: b, tier, desired });
+      if (tier <= 1 && b.hp < b.maxHp * 0.70) {
+        const wCost = FALLBACK_RULES.buildings[b.kind as BuildingKind]?.cost.wood ?? 0;
+        if (wCost > 0) {
+          repairWoodReserve = Math.max(
+            repairWoodReserve,
+            Math.min(100, Math.ceil((1 - b.hp / b.maxHp) * wCost * 0.5)),
+          );
+        }
+      }
+    }
+    if (repairable.length) {
+      repairable.sort((a, b) =>
+        a.tier - b.tier
+        || (a.building.hp / a.building.maxHp) - (b.building.hp / b.building.maxHp)
+        || a.building.id - b.building.id);
+      const existingByBuilding = new Map<number, number>();
+      for (let i = 0, len = villagers.length; i < len; i++) {
+        const v = villagers[i];
+        if (v.order !== 'repair') continue;
+        let nearestId: number | undefined;
+        let bestD = Infinity;
+        for (let j = 0; j < repairable.length; j++) {
+          const b = repairable[j].building;
+          const d = distance(v, b);
+          if (d < bestD || (d === bestD && (nearestId === undefined || b.id < nearestId))) {
+            bestD = d;
+            nearestId = b.id;
+          }
+        }
+        if (nearestId !== undefined) {
+          existingByBuilding.set(nearestId, (existingByBuilding.get(nearestId) ?? 0) + 1);
+        }
+      }
+      for (let ri = 0; ri < repairable.length; ri++) {
+        const { building: target, desired } = repairable[ri];
+        const maxWorkers = Math.min(desired, Math.max(1, villagers.length - 1));
+        let assigned = existingByBuilding.get(target.id) ?? 0;
+        while (assigned < maxWorkers) {
+          let bestWorker: OwnEntity | undefined;
+          let bestPriority = 3; // 0=idle, 1=non-farmer gatherer, 2=farmer
+          let bestDist = Infinity;
+          for (let vi = 0, len = villagers.length; vi < len; vi++) {
+            const v = villagers[vi];
+            if (repairWorkers.has(v.id) || v.order === 'repair' || v.order === 'build' || v.order === 'garrison') continue;
+            if (v.order !== 'idle' && v.order !== 'gather') continue;
+            const onFarm = v.order === 'gather' && v.gatherTargetId !== undefined && ownFarmIds.has(v.gatherTargetId);
+            const prio = v.order === 'idle' ? 0 : onFarm ? 2 : 1;
+            if (prio > bestPriority) continue;
+            const d = distance(v, target);
+            if (prio < bestPriority || d < bestDist || (d === bestDist && (!bestWorker || v.id < bestWorker.id))) {
+              bestWorker = v;
+              bestPriority = prio;
+              bestDist = d;
+            }
+          }
+          if (!bestWorker) break;
+          repairWorkers.add(bestWorker.id);
+          assigned++;
+          commands.push({
+            kind: 'order', player, entityIds: [bestWorker.id],
+            target: { x: target.x, y: target.y }, targetId: target.id,
+          });
+        }
+      }
+    }
+  }
+
   // A foundation is already paid for. Recover unstaffed houses, docks,
   // castles and siege workshops before buying another building or assigning
   // gatherers; a builder walking there counts just as much as one hammering.
@@ -933,28 +1187,31 @@ export function exampleAiCommands(
     foodTargets.add(v.gatherTargetId);
     if (v.order === 'gather') reservedFarms.add(v.gatherTargetId);
   }
-  if (unfinishedPriority.length > 1) unfinishedPriority.sort((a, b) => a.id - b.id);
-  for (let ui = 0; ui < unfinishedPriority.length; ui++) {
-    const house = unfinishedPriority[ui];
-    if (staffed.has(house.id)) continue;
-    let worker: OwnEntity | undefined;
-    let bestNotIdle = 2;
-    let bestDist = Infinity;
-    for (let vi = 0, len = villagers.length; vi < len; vi++) {
-      const e = villagers[vi];
-      if (constructionWorkers.has(e.id) || (e.order !== 'idle' && e.order !== 'gather')) continue;
-      const ni = e.order !== 'idle' ? 1 : 0;
-      if (ni > bestNotIdle) continue;
-      const d = distance(e, house);
-      if (ni < bestNotIdle || d < bestDist || (d === bestDist && (!worker || e.id < worker.id))) {
-        worker = e;
-        bestNotIdle = ni;
-        bestDist = d;
+  if (!bellActive) {
+    if (unfinishedPriority.length > 1) unfinishedPriority.sort((a, b) => a.id - b.id);
+    for (let ui = 0; ui < unfinishedPriority.length; ui++) {
+      const house = unfinishedPriority[ui];
+      if (staffed.has(house.id)) continue;
+      let worker: OwnEntity | undefined;
+      let bestNotIdle = 2;
+      let bestDist = Infinity;
+      for (let vi = 0, len = villagers.length; vi < len; vi++) {
+        const e = villagers[vi];
+        if (constructionWorkers.has(e.id) || repairWorkers.has(e.id)
+          || (e.order !== 'idle' && e.order !== 'gather')) continue;
+        const ni = e.order !== 'idle' ? 1 : 0;
+        if (ni > bestNotIdle) continue;
+        const d = distance(e, house);
+        if (ni < bestNotIdle || d < bestDist || (d === bestDist && (!worker || e.id < worker.id))) {
+          worker = e;
+          bestNotIdle = ni;
+          bestDist = d;
+        }
       }
+      if (!worker) break;
+      constructionWorkers.add(worker.id);
+      commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: house.x, y: house.y }, targetId: house.id });
     }
-    if (!worker) break;
-    constructionWorkers.add(worker.id);
-    commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: house.x, y: house.y }, targetId: house.id });
   }
 
   // One shared dinner, not the closest live sheep to each worker. Keep the
@@ -962,11 +1219,14 @@ export function exampleAiCommands(
   // stable while workers walk or bank food. Promisory/gatherers.per likewise
   // tracks current-livestock by id instead of inferring work from proximity.
   const incoming = new Set<number>();
+  let incomingNear = false;
   if (herdHome && ownLivestock.length) {
     for (let i = 0, len = ownLivestock.length; i < len; i++) {
       const sheep = ownLivestock[i];
-      if (distance(sheep, herdHome) > HERD_HOME_RADIUS) {
+      const d = distance(sheep, herdHome);
+      if (d > HERD_HOME_RADIUS) {
         incoming.add(sheep.id);
+        if (d <= FOOD_WALK) incomingNear = true;
         if (sheep.order === 'idle') {
           commands.push({ kind: 'order', player, entityIds: [sheep.id], target: { x: herdHome.x, y: herdHome.y } });
         }
@@ -976,10 +1236,11 @@ export function exampleAiCommands(
   // A resumed older strategy may already be chasing an incoming animal.
   // Release those gather orders before they kill dinner on the road home.
   const returningShepherds = new Set<number>();
-  if (herdHome && incoming.size) {
+  if (!bellActive && herdHome && incoming.size) {
     for (let i = 0, len = villagers.length; i < len; i++) {
       const worker = villagers[i];
-      if (constructionWorkers.has(worker.id) || worker.order !== 'gather' || !incoming.has(worker.gatherTargetId!)) continue;
+      if (constructionWorkers.has(worker.id) || repairWorkers.has(worker.id)
+        || worker.order !== 'gather' || !incoming.has(worker.gatherTargetId!)) continue;
       returningShepherds.add(worker.id);
       commands.push({ kind: 'order', player, entityIds: [worker.id], target: { x: herdHome.x, y: herdHome.y } });
     }
@@ -999,9 +1260,7 @@ export function exampleAiCommands(
       || Number(!foodTargets.has(a.id)) - Number(!foodTargets.has(b.id))
       || (tc ? distance(a, tc) - distance(b, tc) : 0) || a.id - b.id)[0] : undefined;
   let dinnerAssigned = !!dinner && foodTargets.has(dinner.id);
-  for (const [index, villager] of villagers.entries()) {
-    if (villager.order !== 'idle' || constructionWorkers.has(villager.id)) continue;
-    const wanted = wantedResource(index);
+  const findNearestNode = (villager: OwnEntity, resource: ResourceKind): Spotted | undefined => {
     // Farms are food sources too once complete, so they keep villagers fed
     // after the berries run out.
     // Fishing ships get their own water-component orders below; villagers
@@ -1010,13 +1269,13 @@ export function exampleAiCommands(
     let node: Spotted | undefined;
     let bestNotDinner = 2;
     let bestDist = Infinity;
-    if (dinner && dinner.resource === wanted && (dinner.amount ?? 1) > 0 && !isFishKind(dinner.node)) {
+    if (dinner && dinner.resource === resource && (dinner.amount ?? 1) > 0 && !isFishKind(dinner.node)) {
       node = dinner;
       bestNotDinner = 0;
       bestDist = distance(villager, dinner);
     }
     if (bestNotDinner > 0) {
-      const resCandidates = nonFishResourcesByKind[wanted];
+      const resCandidates = nonFishResourcesByKind[resource];
       const vx = villager.x, vy = villager.y;
       const dinnerId = dinner?.id;
       let bestLimitSq = Infinity;
@@ -1030,7 +1289,7 @@ export function exampleAiCommands(
         // seat never left the Dark Age. A seat with no food within the walk
         // farms beside home instead (#405); a distant patch its workers are
         // already working still gets its mill (#147 reads their orders).
-        if (wanted === 'food' && tc && distance(e, tc) > FOOD_WALK) continue;
+        if (resource === 'food' && tc && distance(e, tc) > FOOD_WALK) continue;
         const nd = e.id !== dinnerId ? 1 : 0;
         const dx = e.x - vx, dy = e.y - vy;
         if (nd >= bestNotDinner && dx * dx + dy * dy > bestLimitSq) continue;
@@ -1043,11 +1302,10 @@ export function exampleAiCommands(
           bestLimitSq = lim * lim;
         }
       }
-      if (wanted === 'food' && bestNotDinner > 0) {
-        for (let i = 0, len = mine.length; i < len; i++) {
-          const e = mine[i];
-          if (e.kind !== 'farm' || e.resource !== 'food' || (e.amount ?? 1) <= 0
-            || e.buildProgress !== undefined || reservedFarms.has(e.id)) continue;
+      if (resource === 'food' && bestNotDinner > 0) {
+        for (let i = 0, len = completedFarms.length; i < len; i++) {
+          const e = completedFarms[i];
+          if (reservedFarms.has(e.id)) continue;
           const dx = e.x - vx, dy = e.y - vy;
           if (1 >= bestNotDinner && dx * dx + dy * dy > bestLimitSq) continue;
           const d = Math.hypot(dx, dy);
@@ -1061,13 +1319,39 @@ export function exampleAiCommands(
         }
       }
     }
-    if (node) {
-      if (node.id === dinner?.id) dinnerAssigned = true;
-      if (node.kind === 'farm') reservedFarms.add(node.id);
-      commands.push({
-        kind: 'order', player, entityIds: [villager.id],
-        target: { x: node.x, y: node.y }, targetId: node.id,
-      });
+    return node;
+  };
+  // Allow an idle villager whose assigned resource has no local node (e.g.
+  // food slots after local berries/sheep run dry while wood is reserved for
+  // range/smith or farms are still being built) to work a fallback resource
+  // instead of standing permanently idle (#450). Preserve the first few
+  // opening seconds while the scout reveals starting sheep/berries, and hold
+  // food slots when an owned sheep is already walking home within FOOD_WALK.
+  const allowFallbackBase = observation.time >= 10 || observation.age >= 1 || farmsCount > 0 || farmVenue !== undefined;
+  const fallbackOrderCmds: { villagerId: number; command: Command }[] = [];
+  if (!bellActive) {
+    for (const [index, villager] of villagers.entries()) {
+      if (villager.order !== 'idle' || constructionWorkers.has(villager.id) || repairWorkers.has(villager.id)) continue;
+      const wanted = wantedResource(index);
+      let node = findNearestNode(villager, wanted);
+      let usedFallback = false;
+      if (!node && allowFallbackBase && !(wanted === 'food' && incomingNear)) {
+        const fallbacks = FALLBACK_RESOURCES[wanted];
+        for (let fi = 0; fi < fallbacks.length; fi++) {
+          node = findNearestNode(villager, fallbacks[fi]);
+          if (node) { usedFallback = true; break; }
+        }
+      }
+      if (node) {
+        if (node.id === dinner?.id) dinnerAssigned = true;
+        if (node.kind === 'farm') reservedFarms.add(node.id);
+        const command: Command = {
+          kind: 'order', player, entityIds: [villager.id],
+          target: { x: node.x, y: node.y }, targetId: node.id,
+        };
+        if (usedFallback) fallbackOrderCmds.push({ villagerId: villager.id, command });
+        else commands.push(command);
+      }
     }
   }
 
@@ -1080,55 +1364,95 @@ export function exampleAiCommands(
   // thirty with zero wood income. So re-pin: a villager whose slot is wood or
   // gold, working something that is not wood or gold -- not carrying it, not
   // standing at a known node of it -- is sent to the nearest known node.
-  for (const [index, villager] of villagers.entries()) {
-    if (constructionWorkers.has(villager.id) || returningShepherds.has(villager.id)) continue;
-    const wanted = wantedResource(index);
-    if (wanted === 'food') continue; // food assigns itself; the herd rule below
-    if (villager.order === 'idle' || villager.order === 'build') continue;
-    if (villager.carrying?.kind === wanted) continue;
-    const nodes = resourceNodesByKind[wanted];
-    if (!nodes.length) continue;
-    const vx = villager.x, vy = villager.y;
-    // O(1) fast path: a villager already gathering a visible `wanted` node within 3 tiles
-    // needs no full scan over 1,000+ trees.
-    if (villager.gatherTargetId !== undefined) {
-      const targetNode = visibleResourceById.get(villager.gatherTargetId);
-      if (targetNode && targetNode.resource === wanted) {
-        const tdx = targetNode.x - vx, tdy = targetNode.y - vy;
-        if (tdx * tdx + tdy * tdy < 9.0001 && Math.hypot(tdx, tdy) < 3) continue;
-      }
+  // Likewise, a food-slot villager temporarily gathering a fallback resource
+  // (wood/gold/stone) returns to food as soon as a completed farm, local
+  // dinner or local forage patch is free (#450).
+  const isGatheringFood = (v: OwnEntity): boolean => {
+    if (v.carrying?.kind === 'food') return true;
+    const gId = v.gatherTargetId;
+    if (gId === undefined) return false;
+    return ownFarmIds.has(gId) || dinnerAnimalIds.has(gId) || foodNodeIds.has(gId);
+  };
+  let hasFreeLocalFood = !!dinner;
+  if (!hasFreeLocalFood) {
+    for (let i = 0, len = completedFarms.length; i < len; i++) {
+      if (!reservedFarms.has(completedFarms[i].id)) { hasFreeLocalFood = true; break; }
     }
-    let nearAny = false;
-    let nearest: Spotted | undefined;
-    let bestDist = Infinity;
-    let bestLimitSq = Infinity;
-    for (let i = 0, len = nodes.length; i < len; i++) {
-      const n = nodes[i];
-      const dx = n.x - vx, dy = n.y - vy;
-      const dSq = dx * dx + dy * dy;
-      if (dSq < 9.0001 && Math.hypot(dx, dy) < 3) { nearAny = true; break; }
-      if (dSq > bestLimitSq) continue;
-      const d = Math.hypot(dx, dy);
-      if (d < bestDist || (d === bestDist && (!nearest || n.id < nearest.id))) {
-        bestDist = d;
-        const lim = d + 1e-6;
-        bestLimitSq = lim * lim;
-        nearest = n;
-      }
+  }
+  if (!hasFreeLocalFood) {
+    const foodRes = nonFishResourcesByKind.food;
+    for (let i = 0, len = foodRes.length; i < len; i++) {
+      if (!tc || distance(foodRes[i], tc) <= FOOD_WALK) { hasFreeLocalFood = true; break; }
     }
-    if (nearAny || !nearest) continue;
-    commands.push({
-      kind: 'order', player, entityIds: [villager.id],
-      target: { x: nearest.x, y: nearest.y }, targetId: nearest.id,
-    });
+  }
+  const reassignedFoodIds = new Set<number>();
+  if (!bellActive) {
+    for (const [index, villager] of villagers.entries()) {
+      if (constructionWorkers.has(villager.id) || repairWorkers.has(villager.id)
+        || returningShepherds.has(villager.id)) continue;
+      const wanted = wantedResource(index);
+      if (wanted === 'food') {
+        if (!hasFreeLocalFood || villager.order !== 'gather' || isGatheringFood(villager)) continue;
+        const foodNode = findNearestNode(villager, 'food');
+        if (!foodNode) continue;
+        if (foodNode.id === dinner?.id) dinnerAssigned = true;
+        if (foodNode.kind === 'farm') reservedFarms.add(foodNode.id);
+        reassignedFoodIds.add(villager.id);
+        commands.push({
+          kind: 'order', player, entityIds: [villager.id],
+          target: { x: foodNode.x, y: foodNode.y }, targetId: foodNode.id,
+        });
+        continue;
+      }
+      if (villager.order === 'idle' || villager.order === 'build'
+        || villager.order === 'repair' || villager.order === 'garrison') continue;
+      if (villager.carrying?.kind === wanted) continue;
+      const nodes = resourceNodesByKind[wanted];
+      if (!nodes.length) continue;
+      const vx = villager.x, vy = villager.y;
+      // O(1) fast path: a villager already gathering a visible `wanted` node within 3 tiles
+      // needs no full scan over 1,000+ trees.
+      if (villager.gatherTargetId !== undefined) {
+        const targetNode = visibleResourceById.get(villager.gatherTargetId);
+        if (targetNode && targetNode.resource === wanted) {
+          const tdx = targetNode.x - vx, tdy = targetNode.y - vy;
+          if (tdx * tdx + tdy * tdy < 9.0001 && Math.hypot(tdx, tdy) < 3) continue;
+        }
+      }
+      let nearAny = false;
+      let nearest: Spotted | undefined;
+      let bestDist = Infinity;
+      let bestLimitSq = Infinity;
+      for (let i = 0, len = nodes.length; i < len; i++) {
+        const n = nodes[i];
+        const dx = n.x - vx, dy = n.y - vy;
+        const dSq = dx * dx + dy * dy;
+        if (dSq < 9.0001 && Math.hypot(dx, dy) < 3) { nearAny = true; break; }
+        if (dSq > bestLimitSq) continue;
+        const d = Math.hypot(dx, dy);
+        if (d < bestDist || (d === bestDist && (!nearest || n.id < nearest.id))) {
+          bestDist = d;
+          const lim = d + 1e-6;
+          bestLimitSq = lim * lim;
+          nearest = n;
+        }
+      }
+      if (nearAny || !nearest) continue;
+      commands.push({
+        kind: 'order', player, entityIds: [villager.id],
+        target: { x: nearest.x, y: nearest.y }, targetId: nearest.id,
+      });
+    }
   }
 
   // Redirect other shepherds to the same dinner, and recruit one forager if
   // nobody has begun it. Do not keep killing a new sheep each decision while
   // the original worker is walking home with a load (#85).
-  if (dinner) {
+  if (dinner && !bellActive) {
     for (const [index, worker] of villagers.entries()) {
-      if (constructionWorkers.has(worker.id) || returningShepherds.has(worker.id) || ASSIGNMENT[index % ASSIGNMENT.length] !== 'food'
+      if (constructionWorkers.has(worker.id) || repairWorkers.has(worker.id)
+        || returningShepherds.has(worker.id) || reassignedFoodIds.has(worker.id)
+        || ASSIGNMENT[index % ASSIGNMENT.length] !== 'food'
         || worker.order !== 'gather' || worker.gatherTargetId === dinner.id) continue;
       const gId = worker.gatherTargetId;
       if (dinnerAssigned && (gId === undefined || !dinnerAnimalIds.has(gId))) continue;
@@ -1164,9 +1488,36 @@ export function exampleAiCommands(
   }
 
   // Keep a worker on its foundation until it finishes, even if a new camp's
-  // automatic gathering means there are no idle builders this decision.
-  const idleBuilder = villagers.find(e => !constructionWorkers.has(e.id) && e.order === 'idle')
-    ?? villagers.find(e => !constructionWorkers.has(e.id) && e.order !== 'build');
+  // automatic gathering means there are no idle builders this decision. When
+  // no villager is idle, avoid pulling an active farmer off a completed farm,
+  // and for new farms prefer a food-slot villager currently working fallback
+  // wood/gold so it transitions straight onto the finished plot (#450).
+  let idleBuilder: OwnEntity | undefined;
+  let fallbackNonFarmer: OwnEntity | undefined;
+  let fallbackAny: OwnEntity | undefined;
+  let farmIdleFood: OwnEntity | undefined;
+  let farmFallbackFood: OwnEntity | undefined;
+  for (let i = 0, len = villagers.length; i < len; i++) {
+    const e = villagers[i];
+    if (constructionWorkers.has(e.id) || repairWorkers.has(e.id)) continue;
+    if (e.order === 'idle') {
+      if (!idleBuilder) idleBuilder = e;
+      if (!farmIdleFood && wantedResource(i) === 'food') farmIdleFood = e;
+      continue;
+    }
+    if (e.order === 'build' || e.order === 'repair' || e.order === 'garrison') continue;
+    if (!fallbackAny) fallbackAny = e;
+    const onFarm = reassignedFoodIds.has(e.id)
+      || (e.order === 'gather' && e.gatherTargetId !== undefined && ownFarmIds.has(e.gatherTargetId));
+    if (!onFarm && !fallbackNonFarmer) fallbackNonFarmer = e;
+    if (!farmFallbackFood && !reassignedFoodIds.has(e.id)
+      && e.order === 'gather' && wantedResource(i) === 'food' && !isGatheringFood(e)) {
+      farmFallbackFood = e;
+    }
+  }
+  const idleDirect = idleBuilder;
+  idleBuilder ??= fallbackNonFarmer ?? fallbackAny;
+  const farmBuilder = farmIdleFood ?? idleDirect ?? farmFallbackFood ?? fallbackNonFarmer ?? fallbackAny;
   /**
    * One building per decision. Every `build` retasks the villager it names, so
    * asking the same one for a camp, then a house, then a barracks in a single
@@ -1174,7 +1525,7 @@ export function exampleAiCommands(
    * foundations nobody is coming back to. Measured: the population sat at 5/5
    * for the first four minutes because the house was always overwritten.
    */
-  let builderTasked = constructionWorkers.size > 0;
+  let builderTasked = bellActive || constructionWorkers.size > 0;
   // Decode once, lazily, only when this decision actually considers a site.
   let siteAllowed: (((kind: BuildingKind, at: Point) => boolean) & { dispose?: () => void }) | undefined;
   const legalSite = (kind: BuildingKind, at: { x: number; y: number }) =>
@@ -1221,7 +1572,7 @@ export function exampleAiCommands(
         const gx = x > at.x ? x - at.x : x + 1 < at.x ? at.x - (x + 1) : 0;
         const gy = y > at.y ? y - at.y : y + 1 < at.y ? at.y - (y + 1) : 0;
         if (Math.hypot(gx, gy) > reach) continue;
-        if (x < at.x + half && x + 1 > at.x - half
+        if (kind !== 'farm' && x < at.x + half && x + 1 > at.x - half
           && y < at.y + half && y + 1 > at.y - half) continue;
         if (homeLand[y * width + x]) return true;
       }
@@ -1252,14 +1603,15 @@ export function exampleAiCommands(
     return undefined;
   };
   /** Observation-only expanding ring fallback when every nominal candidate is
-   * blocked (e.g. tight forest clearing around home, #368). Only admits sites
-   * accepted by `legalSite` (known terrain, flat ground, no observed overlap). */
+   * blocked (e.g. tight forest clearing around home, #368, #450). Only admits
+   * sites accepted by `legalSite` and connected to home via `siteReachable`. */
   const fallbackSite = (kind: BuildingKind) => {
-    for (let r = 4; r <= 16; r++) {
+    for (let r = 3; r <= 16; r++) {
       for (let dx = -r; dx <= r; dx++) {
-        for (const dy of dx === -r || dx === r ? Array.from({ length: 2 * r + 1 }, (_, i) => i - r) : [-r, r]) {
+        const stepY = dx === -r || dx === r ? 1 : 2 * r;
+        for (let dy = -r; dy <= r; dy += stepY) {
           const at = place({ x: dx, y: dy });
-          if (legalSite(kind, at)) return at;
+          if (legalSite(kind, at) && siteReachable(kind, at)) return at;
         }
       }
     }
@@ -1370,7 +1722,7 @@ export function exampleAiCommands(
     // Cycle deterministically through candidate spots so a blocked placement
     // is retried elsewhere on the next decision.
     const spot = clearSpot(HOUSE_SPOTS, 'house') ?? clearSpot(RANGE_SPOTS, 'house')
-      ?? clearSpot(BARRACKS_SPOTS, 'house');
+      ?? clearSpot(BARRACKS_SPOTS, 'house') ?? fallbackSite('house');
     if (spot) build('house', spot, idleBuilder, true);
   }
   // Either the trees are near a drop site already, or a camp has been built
@@ -1390,7 +1742,7 @@ export function exampleAiCommands(
   // before a newly unlocked military building becomes affordable (#86).
   // Keep housing, first drop sites and the first farm available, but reserve
   // the next range/smith's existing price against discretionary expansion.
-  const militaryWoodReserve = Math.max(siege?.reserve ?? 0, observation.age >= 1 && barracks
+  const militaryWoodReserve = Math.max(siege?.reserve ?? 0, repairWoodReserve, observation.age >= 1 && barracks
     ? !range ? 175 : options.blacksmith !== false && !smith ? 150 : 0
     : 0);
   const dockReserve = water && !dock && woodIsHandy ? DOCK_WOOD : 0;
@@ -1410,13 +1762,14 @@ export function exampleAiCommands(
     return legalSite(kind, target) && siteReachable(kind, target) ? target : undefined;
   };
   let foragePlan: { target: { x: number; y: number }; builder: typeof idleBuilder } | undefined;
-  if (woodIsHandy && foodCamps.length < CAMPS_PER_RESOURCE
+  if (!bellActive && woodIsHandy && foodCamps.length < CAMPS_PER_RESOURCE
     && (barracks || !foodCamps.length) && !foodCamps.some(e => e.buildProgress !== undefined)) {
     // The candidate pass does not issue orders until it finishes: membership
     // is fixed here. Preserve villager order within each target's bucket.
     const foragersByTarget = new Map<number, OwnEntity[]>();
     for (const v of villagers) {
-      if (v.order !== 'gather' || v.gatherTargetId === undefined || constructionWorkers.has(v.id)) continue;
+      if (v.order !== 'gather' || v.gatherTargetId === undefined
+        || constructionWorkers.has(v.id) || repairWorkers.has(v.id)) continue;
       let bucket = foragersByTarget.get(v.gatherTargetId);
       if (!bucket) { bucket = []; foragersByTarget.set(v.gatherTargetId, bucket); }
       bucket.push(v);
@@ -1446,7 +1799,7 @@ export function exampleAiCommands(
     if (builderTasked || !idleBuilder || !tc) break;
     const buildingToUse = inca ? 'settlement' : camp.building;
     const campCost = inca ? 125 : CAMP_COST_WOOD;
-    if (observation.wood < campCost) continue;
+    if (observation.wood < campCost + repairWoodReserve) continue;
     if (camp.resource !== 'wood' && !woodIsHandy) continue;
     // Gold waits for the barracks: the mining camp was a hundred wood the
     // barracks was waiting for, and pushed it to minute eleven (measured,
@@ -1526,9 +1879,9 @@ export function exampleAiCommands(
   // twenty tiles from the nearest forest on a full-size map. (`woodIsHandy`
   // asks about a drop site near *known* wood, not the town center: a player
   // whose camp served a different wood once never built a barracks at all.)
-  if (!builderTasked && !range && barracks && barracks.buildProgress === undefined && idleBuilder && observation.age >= 1 && observation.wood >= 175) {
+  if (!builderTasked && !range && barracks && barracks.buildProgress === undefined && idleBuilder && observation.age >= 1 && observation.wood >= 175 + repairWoodReserve) {
     const spot = clearSpot(RANGE_SPOTS, 'archery-range') ?? clearSpot(BARRACKS_SPOTS, 'archery-range')
-      ?? clearSpot(HOUSE_SPOTS, 'archery-range');
+      ?? clearSpot(HOUSE_SPOTS, 'archery-range') ?? fallbackSite('archery-range');
     if (spot) build('archery-range', spot, idleBuilder, true);
   }
 
@@ -1536,15 +1889,15 @@ export function exampleAiCommands(
   // at once, and the strategy had never seen them: its wish list was three
   // technologies long against sixty-six researchable.
   if (!builderTasked && options.blacksmith !== false && !smith && range && idleBuilder
-      && observation.age >= 1 && observation.wood >= 150) {
+      && observation.age >= 1 && observation.wood >= 150 + repairWoodReserve) {
     // Any spot list will do -- on some boards the range's five candidates
     // are down to one, and a strategy with no smith buys no technology.
     const spot = clearSpot(RANGE_SPOTS, 'blacksmith') ?? clearSpot(BARRACKS_SPOTS, 'blacksmith')
-      ?? clearSpot(HOUSE_SPOTS, 'blacksmith');
+      ?? clearSpot(HOUSE_SPOTS, 'blacksmith') ?? fallbackSite('blacksmith');
     if (spot) build('blacksmith', spot, idleBuilder, true);
   }
 
-  if (!builderTasked && !barracks && idleBuilder && observation.wood >= 175 && woodIsHandy) {
+  if (!builderTasked && !barracks && idleBuilder && observation.wood >= 175 + repairWoodReserve && woodIsHandy) {
     // Cycle candidate spots like houses do, and fall back to the other rings
     // plus an observation-only local search when all five nominal sites are
     // blocked so military production is never stranded (#368).
@@ -1556,7 +1909,8 @@ export function exampleAiCommands(
   }
 
   if (!builderTasked && siege?.needsCastle && observation.stone >= CASTLE_STONE && idleBuilder) {
-    const spot = clearSpot(RANGE_SPOTS, 'castle') ?? clearSpot(BARRACKS_SPOTS, 'castle') ?? clearSpot(HOUSE_SPOTS, 'castle');
+    const spot = clearSpot(RANGE_SPOTS, 'castle') ?? clearSpot(BARRACKS_SPOTS, 'castle')
+      ?? clearSpot(HOUSE_SPOTS, 'castle') ?? fallbackSite('castle');
     if (spot) build('castle', spot, idleBuilder, true);
   }
 
@@ -1569,7 +1923,7 @@ export function exampleAiCommands(
       && observation.wood >= SIEGE_WORKSHOP_WOOD + forageReserve
         + Math.max(militaryWoodReserve, dockReserve)) {
     const spot = clearSpot(RANGE_SPOTS, 'siege-workshop') ?? clearSpot(BARRACKS_SPOTS, 'siege-workshop')
-      ?? clearSpot(HOUSE_SPOTS, 'siege-workshop');
+      ?? clearSpot(HOUSE_SPOTS, 'siege-workshop') ?? fallbackSite('siege-workshop');
     if (spot) build('siege-workshop', spot, idleBuilder, true);
   }
 
@@ -1591,7 +1945,9 @@ export function exampleAiCommands(
     if (!foodNearby) {
       for (let i = 0, len = dinnerAnimals.length; i < len; i++) {
         const e = dinnerAnimals[i];
-        if (e.resource === 'food' && (e.amount ?? 0) > 0 && !isFishKind(e.node) && distance(e, tc) <= FOOD_WALK) {
+        if (e.resource === 'food' && (e.amount ?? 0) > 0 && !isFishKind(e.node)
+          && (observation.time < 10 || e.hp <= 0 || e.owner === player)
+          && distance(e, tc) <= FOOD_WALK) {
           foodNearby = true;
           break;
         }
@@ -1613,22 +1969,29 @@ export function exampleAiCommands(
   // a starving opening is not fatal; the rest afterwards. Farms also require
   // a completed Mill or Inca Settlement (#405).
   const mayFarm = farmVenue !== undefined && (barracks !== undefined || farmsCount < 1);
-  if (!builderTasked && (!foodNearby || (observation.age >= 1 && foodShort)) && mayFarm && idleBuilder
+  if (!builderTasked && (!foodNearby || (observation.age >= 1 && foodShort)) && mayFarm && farmBuilder
       && !farmsUnderway && farmsCount < FARM_SPOTS.length
-      && observation.wood >= 60 + forageReserve + (farmsCount ? Math.max(militaryWoodReserve, dockReserve) : 0)) {
-    const spot = clearSpot(FARM_SPOTS, 'farm');
-    if (spot) build('farm', spot, idleBuilder, true);
+      && observation.wood >= 60 + forageReserve + (farmsCount ? Math.max(militaryWoodReserve, dockReserve) : repairWoodReserve)) {
+    const spot = clearSpot(FARM_SPOTS, 'farm') ?? fallbackSite('farm');
+    if (spot) build('farm', spot, farmBuilder, true);
   } else if (!builderTasked && foodShort && (!foodNearby || observation.age >= 1) && farmVenue === undefined
       && !venueUnderway && !foragePlan && idleBuilder && (barracks !== undefined || farmsCount < 1)
-      && observation.wood >= foodCampCost + forageReserve) {
+      && observation.wood >= foodCampCost + forageReserve + repairWoodReserve) {
     // A map whose food never drew a camp has nothing to unlock farms, and
     // measured, those seats boomed visibly slower once the starting food
     // ran out. Under real food pressure, build the Mill or Inca Settlement
     // beside home first (#405); the farm itself follows once it completes.
     // A comfortable stockpile still buys nothing, so a shore-fish economy
     // keeps its #147 contract of not paying for a land mill.
-    const spot = clearSpot(VENUE_SPOTS, foodCamp);
+    const spot = clearSpot(VENUE_SPOTS, foodCamp) ?? fallbackSite(foodCamp);
     if (spot) build(foodCamp, spot, idleBuilder, true);
+  }
+
+  // Emit deferred fallback gather orders for idle villagers that were not
+  // assigned a building foundation in this decision (#450).
+  for (let i = 0, len = fallbackOrderCmds.length; i < len; i++) {
+    const entry = fallbackOrderCmds[i];
+    if (!constructionWorkers.has(entry.villagerId)) commands.push(entry.command);
   }
 
   // Farms go fallow, and the option that re-sows them is off until somebody
@@ -1791,13 +2154,14 @@ export function exampleAiCommands(
   // once the enemy field is clear, villagers join the demolition. Only at
   // march strength: "no soldiers in sight" across a fogged map once sent
   // three militia and the whole economy on a fifteen-minute villager rush.
-  if (!deadline && enemyTcVisible && army.length >= marchAt && enemySoldiersCount === 0) {
+  if (!bellActive && !deadline && !primaryTcThreat && enemyTcVisible && army.length >= marchAt && enemySoldiersCount === 0) {
     // The food villagers stay home. Sending the whole economy stopped every
     // farm for the minutes the town center's twenty-four hundred hit points
     // take to chew through -- which is exactly when the surplus would have
     // paid for the Castle Age.
     const razers = villagers.filter((e, index) =>
-      e.order !== 'attack' && e.order !== 'build' && !constructionWorkers.has(e.id)
+      e.order !== 'attack' && e.order !== 'build' && e.order !== 'repair' && e.order !== 'garrison'
+      && !constructionWorkers.has(e.id) && !repairWorkers.has(e.id)
       && wantedResource(index) !== 'food' && wantedResource(index) !== 'stone');
     if (razers.length) {
       commands.push({
@@ -1808,13 +2172,38 @@ export function exampleAiCommands(
     }
   }
 
+  // Home base defense (#453): when visible enemies threaten our own Town
+  // Center, rally idle or moving home defenders to engage them instead of
+  // ignoring the attack or marching away toward the enemy base.
+  const homeDefendingIds = new Set<number>();
+  if (!deadline && primaryTcThreat && tc) {
+    const urgentTc = tc.hp < tc.maxHp * 0.85;
+    const defenders: number[] = [];
+    for (let i = 0, len = allDefenders.length; i < len; i++) {
+      const unit = allDefenders[i];
+      if (unit.order !== 'idle' && unit.order !== 'move') continue;
+      if (urgentTc ? (unit.order === 'idle' || distance(unit, tc) <= 32) : distance(unit, tc) <= 24) {
+        defenders.push(unit.id);
+        homeDefendingIds.add(unit.id);
+      }
+    }
+    if (defenders.length) {
+      defenders.sort((a, b) => a - b);
+      commands.push({
+        kind: 'order', player, entityIds: defenders,
+        target: { x: primaryTcThreat.x, y: primaryTcThreat.y },
+        targetId: primaryTcThreat.id,
+      });
+    }
+  }
+
   // ...and march in waves, not a trickle. Sending each fresh soldier alone
   // the moment the standing army passed the threshold fed the enemy's front
   // line one meal at a time, and two equal economies ground at a fixed front
   // until the clock (measured: the reseeded farms made the stalemate
   // immortal). Idle soldiers pool at home until there are enough of them to
   // matter, then surge together.
-  const idleMilitia = militia.filter(e => e.order === 'idle');
+  const idleMilitia = militia.filter(e => e.order === 'idle' && !homeDefendingIds.has(e.id));
   // A pooled wave of five marches regardless of the total: requiring the
   // standing army to pass the age threshold first produced forty-minute
   // standoffs, both armies idle at home, pinned below the threshold by

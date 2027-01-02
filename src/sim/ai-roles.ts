@@ -287,10 +287,31 @@ export function coopAiCommands(
 
   const defense = planAlliedDefenseCommands(observation, role);
   let filteredBase = baseCommands;
+  let filteredDefense = defense;
   if (defense.length) {
+    // Keep defenders already rallied to protect our own Town Center (#453)
+    // from being pulled away to an allied base.
+    const ownTc = observation.entities.find(e => e.owner === observation.player && e.kind === 'town-center' && e.hp > 0);
+    const homeDefendingIds = new Set<number>();
+    if (ownTc) {
+      for (let i = 0; i < baseCommands.length; i++) {
+        const c = baseCommands[i];
+        if (c.kind === 'order' && c.targetId !== undefined
+          && Math.hypot(c.target.x - ownTc.x, c.target.y - ownTc.y) <= 14) {
+          for (let j = 0; j < c.entityIds.length; j++) homeDefendingIds.add(c.entityIds[j]);
+        }
+      }
+    }
+    if (homeDefendingIds.size) {
+      filteredDefense = defense.flatMap(c => {
+        if (c.kind !== 'order') return [c];
+        const kept = c.entityIds.filter(id => !homeDefendingIds.has(id));
+        return kept.length ? [{ ...c, entityIds: kept }] : [];
+      });
+    }
     const defendedIds = new Set<number>();
-    for (let i = 0; i < defense.length; i++) {
-      const c = defense[i];
+    for (let i = 0; i < filteredDefense.length; i++) {
+      const c = filteredDefense[i];
       if (c.kind === 'order') {
         for (let j = 0; j < c.entityIds.length; j++) defendedIds.add(c.entityIds[j]);
       }
@@ -300,6 +321,6 @@ export function coopAiCommands(
     }
   }
   const tribute = planAlliedTributeCommands(observation, options);
-  if (!defense.length && !tribute.length) return filteredBase;
-  return [...filteredBase, ...defense, ...tribute];
+  if (!filteredDefense.length && !tribute.length) return filteredBase;
+  return [...filteredBase, ...filteredDefense, ...tribute];
 }
