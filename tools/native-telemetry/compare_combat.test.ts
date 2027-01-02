@@ -51,6 +51,57 @@ function buildNativeCombatBuffer(opts: { engaged?: boolean } = {}): Buffer {
   return buf;
 }
 
+function buildActiveMilitiaCombatBuffer(opts: {
+  strikeDamage?: number;
+  intervalSec?: number;
+  kills?: number;
+} = {}): Buffer {
+  const dmg = opts.strikeDamage ?? 4;
+  const interval = opts.intervalSec ?? 2;
+  const killsTarget = opts.kills ?? 5;
+  const buf = Buffer.alloc(EXPECTED_TOTAL_BYTES);
+  const slot0Strikes = new Set([3, 3 + interval, 3 + interval * 2, 3 + interval * 3, 13, 13 + interval, 18]);
+  let hp0 = 40;
+  let hp1 = 40;
+  for (let seq = 0; seq < EXPECTED_FRAMES; seq += 1) {
+    const t = 1 + seq;
+    if (slot0Strikes.has(t)) hp0 = Math.max(0, hp0 - dmg);
+    if (t === 7 || t === 9 || (t >= 10 && t <= 17)) hp1 = Math.max(0, hp1 - dmg);
+    const kills = killsTarget === 0 ? 0
+      : t < 11 ? 0 : t < 15 ? Math.min(1, killsTarget) : t < 19 ? Math.min(2, killsTarget)
+        : t < 20 ? Math.min(3, killsTarget) : t < 24 ? Math.min(4, killsTarget) : killsTarget;
+    const base = seq * FRAME_BYTES;
+    buf.writeInt32LE(EXPECTED_MAGIC, base);
+    buf.writeInt32LE(seq, base + 4);
+    buf.writeInt32LE(t, base + 8);
+    buf.writeFloatLE(kills, base + 12);
+
+    // Slot 0: stationary 1v1 Militia taking clean single-attacker hits
+    const r0 = base + 16;
+    buf.writeInt32LE(233, r0);
+    buf.writeInt32LE(1, r0 + 4);
+    buf.writeInt32LE(1, r0 + 8);
+    buf.writeInt32LE(74, r0 + 12);
+    buf.writeInt32LE(ROLE_INFANTRY, r0 + 16);
+    buf.writeFloatLE(t >= 16 ? 32.6 : 32.1, r0 + 20);
+    buf.writeFloatLE(t >= 16 ? 33.3 : 32.65, r0 + 24);
+    buf.writeFloatLE(hp0, r0 + 28);
+
+    // Slot 1: Militia decaying 40 -> 36 -> ... -> 0 at t=17, then status=0 redacted
+    const r1 = base + 48;
+    const live1 = t <= 17;
+    buf.writeInt32LE(234, r1);
+    buf.writeInt32LE(live1 ? 1 : 0, r1 + 4);
+    buf.writeInt32LE(live1 ? 1 : -1, r1 + 8);
+    buf.writeInt32LE(live1 ? 74 : -1, r1 + 12);
+    buf.writeInt32LE(live1 ? ROLE_INFANTRY : -1, r1 + 16);
+    buf.writeFloatLE(live1 ? 32.73 : -1, r1 + 20);
+    buf.writeFloatLE(live1 ? 32.96 : -1, r1 + 24);
+    buf.writeFloatLE(live1 ? hp1 : -1, r1 + 28);
+  }
+  return buf;
+}
+
 describe('combat-272 canary vs OEL sim comparison', () => {
   it('verifies roster & starting HP parity on a stationary native baseline without faking active combat', () => {
     const native = validateCombat272Buffer(buildNativeCombatBuffer({ engaged: false }));
@@ -82,6 +133,45 @@ describe('combat-272 canary vs OEL sim comparison', () => {
     expect(report.combat.killsDelta.verdict).toBe('within-tolerance');
     expect(report.actors[0].metrics.startingHp.verdict).toBe('within-tolerance');
     expect(['within-tolerance', 'delta']).toContain(report.actors[0].metrics.hpLoss.verdict);
+  });
+
+  it('verifies live active DE combat kills, -4 HP per-strike delta, 2.0s cadence, and TTK parity vs OEL', () => {
+    const native = validateCombat272Buffer(buildActiveMilitiaCombatBuffer({ strikeDamage: 4, intervalSec: 2, kills: 5 }));
+    expect(native.ok).toBe(true);
+    const manifestPath = 'public/imported/aoe2/manifest.json';
+    const rules = existsSync(manifestPath)
+      ? rulesFromManifest(JSON.parse(readFileSync(manifestPath, 'utf8')))
+      : FALLBACK_RULES;
+    const oel = buildOelCombatSamples({
+      seed: 272,
+      seconds: 121,
+      roles: ['infantry', 'infantry'],
+      mode: 'engage',
+      rules,
+      rulesOrigin: existsSync(manifestPath) ? 'imported' : 'fallback',
+    });
+
+    const report = compareCombat(native.summary!, oel);
+    expect(report.engagementCoverage).toBe('active-combat');
+    expect(report.combat.strikeDamage.verdict).toBe('within-tolerance');
+    expect(report.combat.strikeDamage.delta).toBe(0);
+    expect(report.combat.strikeIntervalSeconds.verdict).toBe('within-tolerance');
+    expect(report.combat.strikeIntervalSeconds.delta).toBe(0);
+    expect(report.combat.ttkSeconds.verdict).toBe('within-tolerance');
+    expect(report.combat.firstKillSecond.verdict).toBe('within-tolerance');
+    expect(report.cadenceAudit!.nativeCombatCadenceVerified).toBe(true);
+    expect(report.cadenceAudit!.nativeAlternateAttackParity).toBe('live-verified-cadence');
+  });
+
+  it('flags mismatched per-strike damage or cadence honestly instead of falsely passing', () => {
+    const badDmg = validateCombat272Buffer(buildActiveMilitiaCombatBuffer({ strikeDamage: 8, intervalSec: 2, kills: 5 }));
+    expect(badDmg.ok).toBe(true);
+    const oel = buildOelCombatSamples({ seed: 272, seconds: 121, roles: ['infantry', 'infantry'], mode: 'engage', rules: FALLBACK_RULES });
+    const report = compareCombat(badDmg.summary!, oel);
+    expect(report.engagementCoverage).toBe('active-combat');
+    expect(report.combat.strikeDamage.verdict).toBe('delta');
+    expect(report.cadenceAudit!.nativeCombatCadenceVerified).toBe(false);
+    expect(report.cadenceAudit!.nativeAlternateAttackParity).toBe('active-capture-needs-calibration');
   });
 
   it('audits real imported alternate-attack and naval recoil cadence when manifest is present', () => {

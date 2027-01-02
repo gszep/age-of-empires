@@ -31,6 +31,20 @@ function round3(value) {
   return Math.round(value * 1000) / 1000;
 }
 
+function median(values) {
+  if (!values || values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? round3(sorted[mid])
+    : round3((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function mean(values) {
+  if (!values || values.length === 0) return null;
+  return round3(values.reduce((sum, v) => sum + v, 0) / values.length);
+}
+
 function roleLabel(role) {
   if (role === ROLE_INFANTRY) return 'infantry';
   if (role === ROLE_WARSHIP) return 'warship';
@@ -176,27 +190,84 @@ export function validateCombat272Buffer(buffer) {
     let minAttr = Infinity;
     let maxAttr = -Infinity;
     const objectIds = new Set();
+    const hpSequence = [];
+    const strikeEvents = [];
+    let prevHp = null;
+    let deathSecond = null;
+    let wasEverLive = false;
+    const liveSteps = [];
 
-    for (const frame of frames) {
+    for (let fIdx = 0; fIdx < frames.length; fIdx += 1) {
+      const frame = frames[fIdx];
       const row = frame.rows[slot];
       if (row.status === 1) {
         liveFrames += 1;
+        wasEverLive = true;
         objectIds.add(row.objectId);
         const pos = { x: round3(row.x), y: round3(row.y) };
         if (!firstPos) firstPos = pos;
+        let step = 0;
         if (prevPos) {
-          const step = Math.hypot(row.x - prevPos.x, row.y - prevPos.y);
+          step = Math.hypot(row.x - prevPos.x, row.y - prevPos.y);
           distanceTiles += step;
           if (step <= 0.05) stationarySamples += 1;
         }
+        liveSteps.push({ frameIndex: fIdx, second: frame.measuredSeconds, step });
         prevPos = { x: row.x, y: row.y };
         lastPos = pos;
+        const hpVal = round3(row.attrHeld);
+        if (hpSequence.length === 0 || Math.abs(hpSequence[hpSequence.length - 1] - hpVal) > 1e-3) {
+          hpSequence.push(hpVal);
+        }
+        if (prevHp !== null && hpVal < prevHp - 1e-3) {
+          strikeEvents.push({
+            frameIndex: fIdx,
+            second: frame.measuredSeconds,
+            fromHp: prevHp,
+            toHp: hpVal,
+            damage: round3(prevHp - hpVal),
+          });
+        }
+        if (hpVal <= 0 && deathSecond === null) {
+          deathSecond = frame.measuredSeconds;
+        }
+        prevHp = hpVal;
         if (row.attrHeld < minAttr) minAttr = row.attrHeld;
         if (row.attrHeld > maxAttr) maxAttr = row.attrHeld;
       } else {
-        if (row.status === 0) missingFrames += 1;
+        if (row.status === 0) {
+          missingFrames += 1;
+          if (wasEverLive && deathSecond === null) {
+            deathSecond = frame.measuredSeconds;
+          }
+        }
         if (row.status === 2) foreignFrames += 1;
         prevPos = null;
+        prevHp = null;
+      }
+    }
+
+    const stepByFrame = new Map(liveSteps.map((entry) => [entry.frameIndex, entry.step]));
+    const strikeSeconds = strikeEvents.map((ev) => ev.second);
+    const strikeDeltas = strikeEvents.map((ev) => ev.damage);
+    const rawIntervals = [];
+    const stationaryIntervals = [];
+    for (let i = 1; i < strikeEvents.length; i += 1) {
+      const prevEv = strikeEvents[i - 1];
+      const curEv = strikeEvents[i];
+      const dt = curEv.second - prevEv.second;
+      rawIntervals.push(dt);
+      let stayedStationary = true;
+      for (let fi = prevEv.frameIndex + 1; fi <= curEv.frameIndex; fi += 1) {
+        const st = stepByFrame.get(fi);
+        if (st === undefined || st > 0.25) {
+          stayedStationary = false;
+          break;
+        }
+      }
+      // Exclude >3s multi-second target-switch pauses (e.g. after an attacker dies).
+      if (stayedStationary && dt > 0 && dt <= 3) {
+        stationaryIntervals.push(dt);
       }
     }
 
@@ -213,8 +284,45 @@ export function validateCombat272Buffer(buffer) {
       distanceTiles: round3(distanceTiles),
       stationarySamples,
       attrHeld: liveFrames > 0 ? { min: round3(minAttr), max: round3(maxAttr) } : null,
+      hpSequence,
+      deathSecond,
+      strikes: {
+        count: strikeEvents.length,
+        seconds: strikeSeconds,
+        deltas: strikeDeltas,
+        medianDamage: median(strikeDeltas),
+        minDamage: strikeDeltas.length > 0 ? round3(Math.min(...strikeDeltas)) : null,
+        maxDamage: strikeDeltas.length > 0 ? round3(Math.max(...strikeDeltas)) : null,
+        rawIntervals,
+        stationaryIntervals,
+        medianInterval: median(stationaryIntervals),
+        meanInterval: mean(stationaryIntervals),
+      },
     };
   });
+
+  const allStrikeDeltas = actors.flatMap((a) => a.strikes.deltas);
+  const singleAttackerIntervals = [];
+  const singleAttackerSourceSlots = [];
+  for (const actor of actors) {
+    // Identify clean single-attacker melee cadence (excludes stacked 2v1 focus fire <= 1.25s).
+    if (actor.strikes.stationaryIntervals.length >= 2 && (actor.strikes.medianInterval ?? 0) >= 1.5) {
+      singleAttackerSourceSlots.push(actor.slot);
+      singleAttackerIntervals.push(...actor.strikes.stationaryIntervals);
+    }
+  }
+  const medianStrikeDamage = median(allStrikeDeltas);
+  const singleAttackerIntervalSeconds = median(singleAttackerIntervals);
+  const startingHpRef = actors.find((a) => a.attrHeld !== null)?.attrHeld.max ?? null;
+  const hitsToKill = startingHpRef !== null && medianStrikeDamage !== null && medianStrikeDamage > 0
+    ? Math.ceil(startingHpRef / medianStrikeDamage)
+    : null;
+  const implied1v1TtkSeconds = hitsToKill !== null && singleAttackerIntervalSeconds !== null
+    ? round3((hitsToKill - 1) * singleAttackerIntervalSeconds)
+    : null;
+  const deathToZeroObserved = actors.some(
+    (a) => a.hpSequence.length > 1 && a.hpSequence[a.hpSequence.length - 1] <= 0,
+  );
 
   const summary = {
     bytes: buffer.length,
@@ -235,6 +343,23 @@ export function validateCombat272Buffer(buffer) {
       killEventSeconds,
     },
     actors,
+    combatCadence: {
+      totalStrikes: allStrikeDeltas.length,
+      medianStrikeDamage,
+      minStrikeDamage: allStrikeDeltas.length > 0 ? round3(Math.min(...allStrikeDeltas)) : null,
+      maxStrikeDamage: allStrikeDeltas.length > 0 ? round3(Math.max(...allStrikeDeltas)) : null,
+      allDeltasConsistent: allStrikeDeltas.length > 0
+        && Math.min(...allStrikeDeltas) === Math.max(...allStrikeDeltas),
+      singleAttackerIntervalSeconds,
+      singleAttackerIntervalMean: mean(singleAttackerIntervals),
+      singleAttackerIntervalSamples: singleAttackerIntervals.length,
+      singleAttackerSourceSlots,
+      deathToZeroObserved,
+      firstKillSecond: killEventSeconds[0] ?? null,
+      medianKillSecond: median(killEventSeconds),
+      hitsToKill,
+      implied1v1TtkSeconds,
+    },
   };
 
   return { ok: true, errors: [], frames, summary };
@@ -256,19 +381,22 @@ function formatHumanReport(path, result) {
     ].join('\n');
   }
   const s = result.summary;
+  const cc = s.combatCadence;
   const lines = [
     `COMBAT-272 VALID: ${path}`,
     `  Bytes / Frames : ${s.bytes} B (${s.frames} x ${FRAME_BYTES} B), magic=${s.magic}, seq=${s.seqRange[0]}..${s.seqRange[1]}`,
     `  Measured Time  : ${s.measuredSeconds.start}s -> ${s.measuredSeconds.end}s (span ${s.measuredSeconds.span}s, max step ${s.measuredSeconds.maxStepSeconds}s, gaps>1s: ${s.measuredSeconds.stepsGreaterThan1s})`,
     `  P1 Kills       : ${s.p1Kills.start} -> ${s.p1Kills.end} (delta +${s.p1Kills.delta}, events=[${s.p1Kills.killEventSeconds.join(',')}])`,
+    `  Combat Cadence : strikes=${cc.totalStrikes} dmg=${cc.medianStrikeDamage ?? 'n/a'}HP/hit interval=${cc.singleAttackerIntervalSeconds ?? 'n/a'}s (n=${cc.singleAttackerIntervalSamples}, slots=[${cc.singleAttackerSourceSlots.join(',')}]) implied1v1TTK=${cc.implied1v1TtkSeconds ?? 'n/a'}s deathToZero=${cc.deathToZeroObserved}`,
     '  Pinned Combat Actors:',
   ];
   for (const actor of s.actors) {
     const from = actor.firstPosition ? `(${actor.firstPosition.x}, ${actor.firstPosition.y})` : 'n/a';
     const to = actor.lastPosition ? `(${actor.lastPosition.x}, ${actor.lastPosition.y})` : 'n/a';
     const attr = actor.attrHeld ? `${actor.attrHeld.min}..${actor.attrHeld.max}` : 'n/a';
+    const hpPath = actor.hpSequence.length > 0 ? actor.hpSequence.join('->') : 'n/a';
     lines.push(
-      `    [${actor.slot}] pin=${actor.pinnedId} role=${actor.role} obj=[${actor.objectIds.join(',')}] live=${actor.liveFrames} missing=${actor.missingFrames} foreign=${actor.foreignFrames} pos=${from}->${to} dist=${actor.distanceTiles}t stationary=${actor.stationarySamples} attr=${attr}`,
+      `    [${actor.slot}] pin=${actor.pinnedId} role=${actor.role} obj=[${actor.objectIds.join(',')}] live=${actor.liveFrames} missing=${actor.missingFrames} foreign=${actor.foreignFrames} pos=${from}->${to} dist=${actor.distanceTiles}t stationary=${actor.stationarySamples} attr=${attr} hp=[${hpPath}] strikes=${actor.strikes.count}(med=${actor.strikes.medianDamage ?? 'n/a'}HP,dt=${actor.strikes.medianInterval ?? 'n/a'}s)`,
     );
   }
   return lines.join('\n');

@@ -16,6 +16,7 @@ import {
 
 const SCRIPT = fileURLToPath(new URL('./validate_combat_272.mjs', import.meta.url));
 const XS_PATH = fileURLToPath(new URL('./OEL272Combat.xs', import.meta.url));
+const FIXTURE_RMS_PATH = fileURLToPath(new URL('./combat_fixture.rms', import.meta.url));
 let scratchDir: string | undefined;
 
 afterEach(() => {
@@ -211,5 +212,68 @@ describe('OEL272Combat.xs read-only safety & binary contract (#272)', () => {
     const badRun = spawnSync(process.execPath, [SCRIPT, badPath], { encoding: 'utf8' });
     expect(badRun.status).toBe(1);
     expect(badRun.stdout).toContain('COMBAT-272 INVALID:');
+  });
+
+  it('extracts per-strike HP decay (40->36->...->0), 2.0s single-attacker cadence, and implied 1v1 TTK', () => {
+    const slot0Strikes = new Set([3, 5, 7, 9, 13, 15, 18]);
+    let hp0 = 40;
+    let hp1 = 40;
+    const buf = buildValidCombatStream((seq, rows, header) => {
+      const t = 1 + seq;
+      header.stamp = t;
+      header.p1Kills = t < 11 ? 0 : t < 15 ? 1 : t < 19 ? 2 : t < 20 ? 3 : t < 24 ? 4 : 5;
+      if (slot0Strikes.has(t)) hp0 = Math.max(0, hp0 - 4);
+      if (t === 7 || t === 9 || (t >= 10 && t <= 17)) hp1 = Math.max(0, hp1 - 4);
+      rows[0] = {
+        pinnedId: 233,
+        status: 1,
+        owner: 1,
+        objectId: 74,
+        slotRole: ROLE_INFANTRY,
+        x: t >= 16 ? 32.6 : 32.1,
+        y: t >= 16 ? 33.3 : 32.65,
+        attrHeld: hp0,
+      };
+      const live1 = t <= 17;
+      rows[1] = {
+        pinnedId: 234,
+        status: live1 ? 1 : 0,
+        owner: live1 ? 1 : -1,
+        objectId: live1 ? 74 : -1,
+        slotRole: live1 ? ROLE_INFANTRY : -1,
+        x: live1 ? 32.73 : -1,
+        y: live1 ? 32.96 : -1,
+        attrHeld: live1 ? hp1 : -1,
+      };
+    });
+
+    const result = validateCombat272Buffer(buf);
+    expect(result.ok).toBe(true);
+    expect(result.summary!.actors[0].hpSequence).toEqual([40, 36, 32, 28, 24, 20, 16, 12]);
+    expect(result.summary!.actors[0].strikes.stationaryIntervals).toEqual([2, 2, 2, 2]);
+    expect(result.summary!.actors[0].strikes.medianInterval).toBe(2);
+    expect(result.summary!.actors[1].hpSequence).toEqual([40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0]);
+    expect(result.summary!.actors[1].deathSecond).toBe(17);
+    expect(result.summary!.combatCadence).toMatchObject({
+      totalStrikes: 17,
+      medianStrikeDamage: 4,
+      allDeltasConsistent: true,
+      singleAttackerIntervalSeconds: 2,
+      singleAttackerSourceSlots: [0],
+      deathToZeroObserved: true,
+      firstKillSecond: 11,
+      medianKillSecond: 19,
+      hitsToKill: 10,
+      implied1v1TtkSeconds: 18,
+    });
+  });
+
+  it('ships a self-contained single-player combat_fixture.rms gladiator pit for hands-free capture', () => {
+    const rms = readFileSync(FIXTURE_RMS_PATH, 'utf8');
+    expect(rms).toContain('override_map_size 64');
+    expect(rms).toContain('#const OEL_MILITIA 74');
+    expect(rms).toContain('#const OEL_OAKTREE 349');
+    expect(rms).toContain('find_closest_to_map_center');
+    expect(rms).toContain('avoid_actor_area 101');
   });
 });

@@ -1,0 +1,74 @@
+/* Private single-player active combat telemetry fixture (#272).
+ * Used as --host-rms with OEL272Combat.xs via run_private_probe.mjs or
+ * x11_menu_driver.mjs.
+ *
+ * Uses a flat 64x64 GRASS map (elevation 0 everywhere so every Militia vs
+ * Militia strike deals exact 4 HP damage at the native 2.0s reload period).
+ * Player 1 and Player 2 home yards (13x13 clearings around each TC + 3
+ * Villagers) spawn opposite each other at circle_radius 28 (~18t from map
+ * center, ~36t apart) so TC arrows never reach the central pit and neither
+ * player resigns or is defeated when fighters die.
+ *
+ * Five P1 Militia and five P2 Militia spawn face-to-face (~1.5-2.5t apart)
+ * at map center (32, 32) inside a compact gladiator pit (actor_area 101,
+ * radius 2) completely sealed on all sides by solid impassable Gaia Oak
+ * Trees so AI Militia cannot flee and both sides fight immediately to the
+ * death without human clicking. */
+override_map_size 64
+
+<PLAYER_SETUP>
+random_placement
+
+<LAND_GENERATION>
+base_terrain GRASS
+
+create_player_lands
+{
+  terrain_type GRASS
+  land_percent 100
+  base_size 6
+  circle_radius 28 0
+  zone 1
+}
+
+<OBJECTS_GENERATION>
+#const OEL_MILITIA 74
+#const OEL_OAKTREE 349
+
+create_object TOWN_CENTER
+{
+  set_place_for_every_player
+  max_distance_to_players 0
+  actor_area 10
+  actor_area_radius 6
+}
+
+create_object VILLAGER
+{
+  number_of_objects 3
+  set_place_for_every_player
+  min_distance_to_players 2
+  max_distance_to_players 3
+  temp_min_distance_group_placement 1
+}
+
+create_object OEL_MILITIA
+{
+  number_of_objects 5
+  set_place_for_every_player
+  min_distance_to_players 12
+  max_distance_to_players 25
+  find_closest_to_map_center
+  temp_min_distance_group_placement 1
+  actor_area 101
+  actor_area_radius 2
+}
+
+create_object OEL_OAKTREE
+{
+  number_of_objects 4096
+  set_gaia_object_only
+  temp_min_distance_group_placement 0
+  avoid_actor_area 10
+  avoid_actor_area 101
+}

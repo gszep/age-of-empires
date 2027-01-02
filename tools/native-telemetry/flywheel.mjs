@@ -77,7 +77,7 @@ export const PROBE_SPECS = {
     stem: 'OEL272Combat',
     expectedBytes: COMBAT_BYTES,
     issue: '#272',
-    hostRms: null,
+    hostRms: join(HERE, 'combat_fixture.rms'),
     script: '',
   },
   collision: {
@@ -407,19 +407,66 @@ export function buildScorecard({ generatedAt, rulesOrigin, suites }) {
           status: cadenceOk ? 'pass' : 'fail',
         });
       }
+      const ncc = cmp.native.combatCadence;
+      const occ = cmp.oel.combatCadence;
+      const activeCombatPass = cmp.engagementCoverage === 'active-combat'
+        && cmp.native.p1Kills.delta >= 2
+        && cmp.combat.killsDelta.verdict === 'within-tolerance'
+        && cmp.combat.strikeDamage?.verdict === 'within-tolerance'
+        && cmp.combat.strikeIntervalSeconds?.verdict === 'within-tolerance'
+        && cmp.combat.ttkSeconds?.verdict === 'within-tolerance';
       pushGate({
         id: 'combat.active_engagement_coverage',
         suite: 'combat',
         issue: '#272',
         tier: 'calibration-target',
-        metric: 'DE active combat engagement & kills delta',
-        native: `${cmp.engagementCoverage} (kills=+${cmp.native.p1Kills.delta})`,
-        oel: `kills=+${cmp.oel.p1Kills.delta}`,
+        metric: 'DE active combat engagement, kills, cadence & TTK',
+        native: cmp.engagementCoverage === 'active-combat'
+          ? `active-combat (kills=+${cmp.native.p1Kills.delta}, -${ncc?.medianStrikeDamage ?? '?'}HP@${ncc?.singleAttackerIntervalSeconds ?? '?'}s, TTK=${ncc?.implied1v1TtkSeconds ?? '?'}s)`
+          : `${cmp.engagementCoverage} (kills=+${cmp.native.p1Kills.delta})`,
+        oel: `kills=+${cmp.oel.p1Kills.delta}, -${occ?.medianStrikeDamage ?? '?'}HP@${occ?.singleAttackerIntervalSeconds ?? '?'}s, TTK=${occ?.ttkSeconds ?? '?'}s`,
         delta: cmp.combat.killsDelta.delta,
-        threshold: 'active combat capture with kills within tolerance',
-        status: cmp.engagementCoverage === 'active-combat' && cmp.combat.killsDelta.verdict === 'within-tolerance'
-          ? 'pass' : 'gap',
+        threshold: 'active combat >=2 kills, -4HP/hit, ~2.0s cadence & TTK within tolerance',
+        status: activeCombatPass ? 'pass' : 'gap',
       });
+      if (cmp.engagementCoverage === 'active-combat') {
+        pushGate({
+          id: 'combat.strike_damage_hp',
+          suite: 'combat',
+          issue: '#272',
+          tier: 'regression-gate',
+          metric: 'Militia per-strike HP delta (HP/hit)',
+          native: ncc?.medianStrikeDamage ?? null,
+          oel: occ?.medianStrikeDamage ?? null,
+          delta: cmp.combat.strikeDamage.delta,
+          threshold: 'within 5% + 0.5 HP (40->36->...->0)',
+          status: cmp.combat.strikeDamage.verdict === 'within-tolerance' ? 'pass' : 'fail',
+        });
+        pushGate({
+          id: 'combat.strike_interval_seconds',
+          suite: 'combat',
+          issue: '#272',
+          tier: 'regression-gate',
+          metric: 'Militia single-attacker strike interval (s)',
+          native: ncc?.singleAttackerIntervalSeconds ?? null,
+          oel: occ?.singleAttackerIntervalSeconds ?? null,
+          delta: cmp.combat.strikeIntervalSeconds.delta,
+          threshold: 'within 15% + 0.35s (~2.0s)',
+          status: cmp.combat.strikeIntervalSeconds.verdict === 'within-tolerance' ? 'pass' : 'fail',
+        });
+        pushGate({
+          id: 'combat.militia_ttk_seconds',
+          suite: 'combat',
+          issue: '#272',
+          tier: 'regression-gate',
+          metric: 'Militia 1v1 TTK (s)',
+          native: ncc?.implied1v1TtkSeconds ?? null,
+          oel: occ?.ttkSeconds ?? null,
+          delta: cmp.combat.ttkSeconds.delta,
+          threshold: 'within 20% + 2.5s (~18.4s)',
+          status: cmp.combat.ttkSeconds.verdict === 'within-tolerance' ? 'pass' : 'fail',
+        });
+      }
     }
   }
 
@@ -549,6 +596,25 @@ export function formatMarkdownScorecard(scorecard) {
       lines.push(`- **Moving pairs:** DE min \`${pw.native.moving.min}t\` (\`<0.28t\`: ${pw.native.moving.under028Count}) vs OEL min \`${pw.oel.moving.min}t\` (\`<0.28t\`: ${pw.oel.moving.under028Count})`);
       lines.push(`- **Same-node stationary working:** DE min \`${pw.native.sameNodeWorking.min}t\` (p50 \`${pw.native.sameNodeWorking.p50}t\`) vs OEL min \`${pw.oel.sameNodeWorking.min}t\` (p50 \`${pw.oel.sameNodeWorking.p50}t\`)`);
       lines.push(`- **Different-node stationary working:** DE min \`${pw.native.differentNodeWorking.min}t\` vs OEL min \`${pw.oel.differentNodeWorking.min}t\``);
+    }
+  }
+
+  const combatCmp = scorecard.suites.combat?.comparison;
+  if (combatCmp?.ok && combatCmp.engagementCoverage === 'active-combat') {
+    const ncc = combatCmp.native.combatCadence;
+    const occ = combatCmp.oel.combatCadence;
+    lines.push('', '## #272 Live Active Combat Calibration (Steam DE vs OEL)', '');
+    lines.push('| Metric | Real Steam AoE2:DE | Current OEL Sim | Delta (DE-OEL) | Verdict |');
+    lines.push('|---|---:|---:|---:|---|');
+    lines.push(`| P1 Kills (timestamps) | +${combatCmp.native.p1Kills.delta} ([${combatCmp.native.p1Kills.killEventSeconds.join(',')}]) | +${combatCmp.oel.p1Kills.delta} ([${combatCmp.oel.p1Kills.killEventSeconds.join(',')}]) | ${cell(combatCmp.combat.killsDelta.delta)} | ${combatCmp.combat.killsDelta.verdict} |`);
+    lines.push(`| First Kill Second (s) | ${cell(ncc?.firstKillSecond)} | ${cell(occ?.firstKillSecond)} | ${cell(combatCmp.combat.firstKillSecond.delta)} | ${combatCmp.combat.firstKillSecond.verdict} |`);
+    lines.push(`| Per-Strike HP Delta (HP) | ${cell(ncc?.medianStrikeDamage)} (n=${ncc?.totalStrikes ?? 0}, consistent=${ncc?.allDeltasConsistent ?? false}) | ${cell(occ?.medianStrikeDamage)} | ${cell(combatCmp.combat.strikeDamage.delta)} | ${combatCmp.combat.strikeDamage.verdict} |`);
+    lines.push(`| Single-Attacker Strike Interval (s) | ${cell(ncc?.singleAttackerIntervalSeconds)} (n=${ncc?.singleAttackerIntervalSamples ?? 0}, slots=[${(ncc?.singleAttackerSourceSlots ?? []).join(',')}]) | ${cell(occ?.singleAttackerIntervalSeconds)} | ${cell(combatCmp.combat.strikeIntervalSeconds.delta)} | ${combatCmp.combat.strikeIntervalSeconds.verdict} |`);
+    lines.push(`| 1v1 Militia TTK (s) | ${cell(ncc?.implied1v1TtkSeconds)} (median kill ${cell(ncc?.medianKillSecond)}s) | ${cell(occ?.ttkSeconds)} | ${cell(combatCmp.combat.ttkSeconds.delta)} | ${combatCmp.combat.ttkSeconds.verdict} |`);
+    for (const a of combatCmp.actors) {
+      const nPath = a.native.hpSequence?.length ? a.native.hpSequence.join(' -> ') : 'n/a';
+      const oPath = a.oel.hpSequence?.length ? a.oel.hpSequence.join(' -> ') : 'n/a';
+      lines.push(`- **Slot ${a.slot} (${a.native.role}, obj=${a.native.objectIds.join(',')}):** DE HP \`${nPath}\` (live=${a.native.liveFrames}f${a.native.deathSecond !== null ? `, dead@${a.native.deathSecond}s` : ''}) vs OEL HP \`${oPath}\` (live=${a.oel.liveFrames}f${a.oel.deathSecond !== null ? `, dead@${a.oel.deathSecond}s` : ''})`);
     }
   }
 
