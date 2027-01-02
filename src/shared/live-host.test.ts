@@ -413,10 +413,17 @@ describe('multi-seat co-op live host config & pluggable skills strategy (#457)',
       ],
     };
 
-    // Without skillStrategyFactory -> fails closed before any discovery.
+    // Explicitly passing skillStrategyFactory: undefined -> fails closed before any discovery.
     const fNoFactory = fixture(rows, catalogue);
-    await expect(liveHostOptions(multiEnv, fNoFactory.discover)).rejects.toThrow(/skillStrategyFactory/);
+    await expect(liveHostOptions(multiEnv, fNoFactory.discover, { skillStrategyFactory: undefined })).rejects.toThrow(/skillStrategyFactory/);
     expect(fNoFactory.discover).not.toHaveBeenCalled();
+
+    // Default built-in skillCommanderFactory works out-of-the-box with approved OAuth routes (zero paid calls).
+    const fBuiltIn = fixture(rows, catalogue);
+    const builtInLive = (await liveHostOptions({ ...multiEnv, MATCH_LIVE_SKILL_LIBRARY: undefined }, fBuiltIn.discover))!;
+    expect(builtInLive.seats?.[3]?.commandSeat).toBe(3);
+    expect(builtInLive.seats?.[3]?.seat).toMatchObject({ providerID: 'openai', modelID: 'test-1.0', strategy: 'skills', requestLimit: 12 });
+    expect(builtInLive.seats?.[3]?.liveMind).toBe(true);
 
     // API key environment variable still fails closed even with factory supplied.
     const factory = vi.fn(async opts => ({

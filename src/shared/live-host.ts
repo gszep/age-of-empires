@@ -4,6 +4,7 @@ import { VerificationError, type LiveControllerOptions, type LiveStrategy } from
 import { LiveAiMindStore } from './live-mind';
 import { opencodeLiveFactory, validateModel, type OpenCodeLiveOptions } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
+import { skillCommanderFactory } from './skills/coder';
 import type { SharedLiveOptions, SharedLiveSeatOptions } from './server';
 import type { AuthorizedModelSeat } from './lobby-live';
 import type { Strategy } from '../headless/runner';
@@ -339,11 +340,25 @@ export async function liveHostOptions(
       return PLAYER_IDS.flatMap(seat => seatsMap[seat] ? [[seat, seatsMap[seat]!] as [PlayerId, ParsedLiveSeat]] : []);
     })()
     : [[2, config]];
+  const skillFactory: SkillStrategyFactory | undefined =
+    extra && 'skillStrategyFactory' in extra
+      ? extra.skillStrategyFactory
+      : (opts => skillCommanderFactory({
+          ...opts,
+          ...(opts.skillLibraryPath !== undefined ? { libraryPath: opts.skillLibraryPath } : {}),
+          ...(opts.mind && 'updateSkills' in opts.mind && typeof (opts.mind as LiveAiMindStore).updateSkills === 'function'
+            ? {
+                onSkillTelemetry: telemetry => {
+                  (opts.mind as LiveAiMindStore).updateSkills(telemetry);
+                },
+              }
+            : {}),
+        }));
   for (const [, seatConfig] of seatConfigs) {
     if (!providers.has(seatConfig.model.providerID)) {
       throw new LiveHostError('Live provider must be openai, anthropic or google-ai-plan');
     }
-    if (seatConfig.strategy === 'skills' && !extra?.skillStrategyFactory) {
+    if (seatConfig.strategy === 'skills' && !skillFactory) {
       throw new LiveHostError('Skill strategy requires a skillStrategyFactory on this host');
     }
   }
@@ -416,7 +431,7 @@ export async function liveHostOptions(
         mind,
       };
       if (skills) {
-        return extra!.skillStrategyFactory!({
+        return skillFactory!({
           ...baseOpts,
           player,
           ...(config.skillLibraryPath !== undefined ? { skillLibraryPath: config.skillLibraryPath } : {}),
