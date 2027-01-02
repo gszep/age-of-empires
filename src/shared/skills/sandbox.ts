@@ -823,13 +823,16 @@ const VM_BOOTSTRAP_SOURCE = `
     enumerable: false,
     configurable: false,
   });
-  _Object_defineProperty(root, '__invokeSkill', {
-    value: function __invokeSkill() {
-      const fn = root.__pendingFn;
+  let pendingMem = null;
+  let pendingParams = null;
+  let pendingApi = null;
+  let pendingFlares = null;
+
+  _Object_defineProperty(root, '__prepareInvocation', {
+    value: function __prepareInvocation() {
       const obsKey = root.__pendingObsKey;
       const obsJson = root.__pendingObsJson;
       const callJson = root.__pendingCallJson;
-      root.__pendingFn = undefined;
       root.__pendingObsJson = '';
       root.__pendingCallJson = '';
       if (obsKey !== cachedObsKey || !cachedObs) {
@@ -840,10 +843,28 @@ const VM_BOOTSTRAP_SOURCE = `
         cachedObsKey = obsKey;
       }
       const callPkg = _JSON_parse(callJson);
-      const mem = callPkg.mem;
-      const params = deepFreeze(callPkg.params);
-      const flares = [];
-      const api = makeApi(cachedObs, callPkg.events, cachedAllies, cachedCiv, cachedUnitKinds, cachedBuildingKinds, flares);
+      pendingMem = callPkg.mem;
+      pendingParams = deepFreeze(callPkg.params);
+      pendingFlares = [];
+      pendingApi = makeApi(cachedObs, callPkg.events, cachedAllies, cachedCiv, cachedUnitKinds, cachedBuildingKinds, pendingFlares);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+
+  _Object_defineProperty(root, '__invokeSkill', {
+    value: function __invokeSkill() {
+      const fn = root.__pendingFn;
+      const mem = pendingMem;
+      const params = pendingParams;
+      const api = pendingApi;
+      const flares = pendingFlares;
+      root.__pendingFn = undefined;
+      pendingMem = null;
+      pendingParams = null;
+      pendingApi = null;
+      pendingFlares = null;
       try {
         const rawCommands = fn(cachedObs, mem, params, api);
         return _JSON_stringify({
@@ -867,6 +888,7 @@ const VM_BOOTSTRAP_SOURCE = `
 `;
 
 const BOOTSTRAP_SCRIPT = new vm.Script(VM_BOOTSTRAP_SOURCE, { filename: 'skill-sandbox-bootstrap.js' });
+const PREPARE_SCRIPT = new vm.Script('__prepareInvocation()', { filename: 'skill-sandbox-prepare.js' });
 const INVOKE_SCRIPT = new vm.Script('__invokeSkill()', { filename: 'skill-sandbox-invoke.js' });
 
 // Build unit/building kind lookup tables once from authoritative sim predicates.
@@ -1166,9 +1188,14 @@ export function executeSkill(
   ctx.__pendingObsJson = prepared.obsPackageJson;
   ctx.__pendingCallJson = callJson;
 
+  // Deserialize and deep-freeze the trusted observation/call payload outside the
+  // untrusted skill's hard VM timeout so slow host GC/CPU preemption on map
+  // serialization never falsely trips the skill execution watchdog.
   let rawResult: unknown;
-  const started = performance.now();
+  let started = performance.now();
   try {
+    PREPARE_SCRIPT.runInContext(ctx, { timeout: 250 });
+    started = performance.now();
     rawResult = INVOKE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs });
   } catch (err) {
     const durationMs = performance.now() - started;

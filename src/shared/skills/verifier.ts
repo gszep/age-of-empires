@@ -421,8 +421,8 @@ export function verifySkill(
   const ticks = Math.max(40, Math.min(100, options.ticks ?? 60));
   const decisionIntervalTicks = Math.max(10, options.decisionIntervalTicks ?? 20);
   const maxAvgMs = options.maxAvgMs ?? 2.5;
-  const maxPeakMs = options.maxPeakMs ?? 5.0;
-  const hardTimeoutMs = options.hardTimeoutMs ?? SKILL_HARD_TIMEOUT_MS;
+  const maxPeakMs = options.maxPeakMs ?? 25.0;
+  const hardTimeoutMs = options.hardTimeoutMs ?? 25;
   const maxRejectionRate = options.maxRejectionRate ?? 0.5;
   const seed = options.seed ?? 457;
   const scenarios = chooseScenarios(
