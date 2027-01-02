@@ -42,7 +42,7 @@ import {
 import { clearSession, loadSession, loadSessionSetup, saveSession } from './dev-session';
 import { launchSeed, restartSetup, loadMapPreference, saveMapPreference, mapChoices, validMatchSetup, validRecordedMode, MAX_MAP_SEED, type MatchSetup } from './match-setup';
 import { matchOver, TREASON_GOLD } from './sim/regicide';
-import { IdleSpritePrewarmer, loadAudioAssets, loadContentAssets, loadUiAssets } from './view/assets';
+import { IdleSpritePrewarmer, loadAudioAssets, loadContentAssets, loadUiAssets, materialUrl } from './view/assets';
 import { worldToIso, isoToWorld, snapPlacement, wallLine, TILE_W, TILE_H } from './view/iso';
 import { buildingLimitReached, buildingRulesFor, buildingRulesForEntity, populationLimitFor, trainingAt, unitRulesFor, unitRulesForEntity } from './sim/rules';
 import { researchSecondsFor } from './sim/technologies';
@@ -177,7 +177,7 @@ import { WaypointOverlay } from './view/waypoint-flags';
 import { StatusBarOverlay } from './view/hpbar-garrison';
 import { Hud, civilizationSelection, matchScoreRows, type CommandButton, type SelectionInfo } from './view/hud';
 import { applySelectionMemberClick, countResourceWorkers } from './view/eco-counters';
-import { buildPostGameSummary } from './view/post-game';
+import { MatchStatsTracker, buildPostGameSummary } from './view/post-game';
 import { attachScoreBreakdownTooltips } from './view/score-breakdown';
 import type { ChatDraft } from './view/chat';
 import { StartScreen, quitToStartAvailable, startScreenBoot } from './view/start-screen';
@@ -354,6 +354,7 @@ const applyCommand: typeof applyLocalCommand = (state, command) => {
     : undefined;
   const result = shared ? shared.command(command) : applyLocalCommand(state, command);
   if (result.ok && localTribute?.ok) {
+    matchStats.recordTribute(localTribute.sender, localTribute.recipient, localTribute.transfers);
     const notice = formatTributeNotice(localTribute, localPlayer, seatNames(scoreRows()));
     if (notice) hud.showMessage(notice);
   }
@@ -1118,7 +1119,7 @@ function createHud(): Hud {
         ended = true;
         hud.setResignEnabled(false, 'the match has already ended');
         hud.showMessage('You have resigned.');
-        hud.showEnd('defeat', !!game.armies);
+        hud.showEnd('defeat', !!game.armies, postGameSummary('defeat'));
       }
     },
     onExportReplay: () => {
@@ -1491,6 +1492,7 @@ if (shared) {
   };
   shared.onNotice = notice => hud.showMessage(notice);
   shared.onTributeApplied = tribute => {
+    matchStats.recordTribute(tribute.sender, tribute.recipient, tribute.transfers);
     const notice = formatTributeNotice(tribute, localPlayer, seatNames(scoreRows()));
     if (notice) hud.showMessage(notice);
   };
@@ -1670,6 +1672,7 @@ function resetMatchView(): void {
   cueWatcher = createCueWatcher();
   worldAlertWatcher = createWorldAlertWatcher();
   eventFeed.reset();
+  matchStats.reset();
   hud.updateEventFeed([]);
   constructionCues = new ConstructionCues();
   worldSounds = new WorldSounds();
@@ -2514,6 +2517,7 @@ let cueWatcher = createCueWatcher();
 let worldAlertWatcher = createWorldAlertWatcher();
 let worldAlertViewer: PlayerId | undefined;
 const eventFeed = new MatchEventFeedTracker();
+const matchStats = new MatchStatsTracker();
 let constructionCues = new ConstructionCues();
 let worldSounds = new WorldSounds();
 let knownOwnUnits = new Set<number>();
@@ -4414,6 +4418,18 @@ function liveUnitCount(): number {
 let announcedDefeats = new Set(defeatedSeats(game));
 let shownAge = playerFor(game, localPlayer).age;
 
+function postGameSummary(outcome: 'victory' | 'defeat' | 'draw') {
+  return buildPostGameSummary(game, activeSetup, {
+    tracker: matchStats,
+    outcome,
+    present: seat => {
+      const info = seatPresence(seat);
+      const civIconUrl = info.civIcon ? materialUrl(uiAssets, info.civIcon) : undefined;
+      return { name: info.name, color: info.color, civIconUrl };
+    },
+  });
+}
+
 /** One owner for the match result, including start-screen return and HUD
  * rebuilds. Same-map recovery replaces the snapshot, not the match. */
 function presentMatchProgress(rows: ScoreRow[], reopen = false): void {
@@ -4434,7 +4450,7 @@ function presentMatchProgress(rows: ScoreRow[], reopen = false): void {
     hud.showPopup(`${(messages.gameOver ?? 'Game over.').split('.')[0]}.\n${game.wonderDraw ? 'Draw: both Wonder countdowns expired together.' : 'Draw: both Kings were lost in the same tick.'}`);
   } else {
     if (!ended && game.winner) hud.showDefeat(rows.find(row => row.number !== game.winner)!);
-    hud.showEnd(outcome, !!game.armies, buildPostGameSummary(game, activeSetup));
+    hud.showEnd(outcome, !!game.armies, postGameSummary(outcome));
   }
   ended = true;
 }
@@ -4597,6 +4613,7 @@ renderer.setAnimationLoop(now => {
     updateSpectatorHud(rows);
     syncClockAndPauseHud();
     hud.updateEventFeed(eventFeed.poll(game, localPlayer, now, names));
+    if (!matchOver(game)) matchStats.observe(game);
     hud.wonders.update(game, localPlayer, names);
     hud.setCommands(currentCommands());
     hud.setSelection(selectionInfo());

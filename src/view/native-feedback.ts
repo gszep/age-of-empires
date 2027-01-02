@@ -71,26 +71,28 @@ export function placeEndScreen(root: HTMLElement, ui: UiAssets | undefined, vict
   const dialog = root.querySelector<HTMLElement>('#end-dialog')!;
   dialog.classList.add('native-end');
   const e = data.end;
-  const frame = dialog.querySelector<HTMLElement>('.end-frame')!;
-  slices(frame, victory ? e.victory : e.defeat, ui, true);
-  // Shiny2 keeps the crest's central width and stretches the outer columns.
-  Object.assign(frame.style, { left: `calc(50% - ${px(e.frame.width / 2)})`, top: px(e.frame.top), width: px(e.frame.width), height: px(e.frame.height) });
-  const content = dialog.querySelector<HTMLElement>('.end-content')!;
-  content.style.top = px(e.gridTop); content.style.height = px(e.gridHeight);
-  content.style.gridTemplateRows = e.rows.map(row => row.Height === '*' ? `minmax(${px(Number(row.MinHeight ?? 0))}, 1fr)`
-    : row.Height.toLowerCase() === 'auto' ? 'auto' : px(Number(row.Height))).join(' ');
-  const titleSpace = dialog.querySelector<HTMLElement>('.end-title-space')!;
-  titleSpace.style.gridTemplateRows = e.titleRows.map(v => v.endsWith('*') ? `${v.slice(0, -1)}fr` : v.toLowerCase()).join(' ');
-  const title = dialog.querySelector<HTMLElement>('#end-title')!;
-  title.style.fontSize = px(e.fontSize);
-  title.style.backgroundImage = gradient(victory ? e.victoryGradient : e.defeatGradient);
-  const separator = dialog.querySelector<HTMLElement>('.end-separator')!;
-  separator.style.width = px(e.separator[0]); separator.style.height = px(e.separator[1]);
-  separator.style.backgroundImage = `url('${ui.base}${data.images[victory ? 'seperator' : 'seperator_grey']}')`;
-  const actions = dialog.querySelector<HTMLElement>('.end-actions')!;
-  actions.style.gap = px(e.buttonGap);
-  for (const button of actions.querySelectorAll<HTMLElement>('button')) {
-    button.classList.add('native-button'); button.style.width = px(e.buttonWidth);
+  const frame = dialog.querySelector<HTMLElement>('.end-frame');
+  const panelFrame = data.options?.frame ?? data.confirm?.frame;
+  if (frame && panelFrame) {
+    slices(frame, panelFrame, ui);
+  }
+  const title = dialog.querySelector<HTMLElement>('#end-title');
+  if (title && e) {
+    title.style.backgroundImage = gradient(victory ? e.victoryGradient : e.defeatGradient);
+  }
+  const separator = dialog.querySelector<HTMLElement>('.end-separator');
+  if (separator && data.images) {
+    const sepPath = data.images[victory ? 'seperator' : 'seperator_grey'];
+    if (sepPath) {
+      separator.classList.add('has-native-separator');
+      separator.style.backgroundImage = `url('${ui.base}${sepPath}')`;
+    }
+  }
+  const actions = dialog.querySelector<HTMLElement>('.end-actions');
+  if (actions) {
+    for (const button of actions.querySelectorAll<HTMLElement>('button')) {
+      button.classList.add('native-button');
+    }
   }
 }
 
