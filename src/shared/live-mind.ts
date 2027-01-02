@@ -13,7 +13,8 @@ import type { LiveControllerStatus } from './live-controller';
 export const DEFAULT_MAX_LOG_ENTRIES = 50;
 export const DEFAULT_MAX_PENDING_DIRECTIVES = 8;
 export const DEFAULT_MAX_DIRECTIVE_LENGTH = 500;
-export const DEFAULT_MAX_THINKING_CHARS = 4000;
+export const DEFAULT_MAX_THINKING_CHARS = 16000;
+export const DEFAULT_MAX_TRACE_CHARS = 32000;
 
 export type LiveAiLogKind =
   | 'review-start'
@@ -33,12 +34,15 @@ export interface LiveAiReviewEntry {
   kind: LiveAiLogKind;
   event?: string;
   summary?: string;
+  prompt?: string;
   thinking?: string;
+  rawReply?: string;
   plan?: Record<string, unknown>;
   directives?: string[];
   durationMs?: number;
   status?: 'accepted' | 'rejected' | 'failed';
   errorCode?: string;
+  skillEvents?: LiveAiSkillEvent[];
 }
 
 export interface QueuedDirective {
@@ -124,14 +128,19 @@ export interface LiveAiMindHooks {
     tick?: number;
     status: 'accepted' | 'rejected' | 'failed';
     durationMs: number;
+    prompt?: string;
     thinking?: string;
+    rawReply?: string;
     plan?: Record<string, unknown>;
     summary?: string;
     errorCode?: string;
+    skillEvents?: LiveAiSkillEvent[];
   }): void;
   /** Optional hook for skill-driven commanders to publish active JS skills and evolution events (#457). */
   updateSkills?(info: LiveAiSkillTelemetry & { skillEvent?: LiveAiSkillEvent }): void;
 }
+
+export type LiveAiMindEntryListener = (entry: LiveAiReviewEntry, store: LiveAiMindStore) => void;
 
 export interface LiveAiMindStoreOptions {
   seat?: PlayerId;
@@ -145,6 +154,8 @@ export interface LiveAiMindStoreOptions {
   maxPendingDirectives?: number;
   maxDirectiveLength?: number;
   maxThinkingChars?: number;
+  maxTraceChars?: number;
+  onEntry?: LiveAiMindEntryListener;
   now?: () => number;
 }
 
@@ -191,6 +202,7 @@ export class LiveAiMindStore implements LiveAiMindHooks {
   private readonly maxPendingDirectives: number;
   private readonly maxDirectiveLength: number;
   private readonly maxThinkingChars: number;
+  private readonly maxTraceChars: number;
   private readonly now: () => number;
 
   private nextEntryId = 1;
@@ -202,10 +214,12 @@ export class LiveAiMindStore implements LiveAiMindHooks {
   private skillLibraryCount?: number;
   private lastSkillEvent?: string;
   private skillEvents: LiveAiSkillEvent[] = [];
+  private pendingLogSkillEvents: LiveAiSkillEvent[] = [];
   private reviewInFlight = false;
   private reviewStartedAt?: number;
   private activeReviewId?: number;
   private listeners = new Set<() => void>();
+  private entryListeners = new Set<LiveAiMindEntryListener>();
   /** Incremented by resetMatch(); reviews started in an older epoch are ignored. */
   private matchEpoch = 0;
   private readonly reviewEpochs = new Map<number, number>();
@@ -222,7 +236,9 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     this.maxPendingDirectives = Math.max(1, options.maxPendingDirectives ?? DEFAULT_MAX_PENDING_DIRECTIVES);
     this.maxDirectiveLength = Math.max(16, options.maxDirectiveLength ?? DEFAULT_MAX_DIRECTIVE_LENGTH);
     this.maxThinkingChars = Math.max(64, options.maxThinkingChars ?? DEFAULT_MAX_THINKING_CHARS);
+    this.maxTraceChars = Math.max(256, options.maxTraceChars ?? DEFAULT_MAX_TRACE_CHARS);
     this.now = options.now ?? (() => Date.now());
+    if (options.onEntry) this.entryListeners.add(options.onEntry);
   }
 
   updateSkills(info: LiveAiSkillTelemetry & { skillEvent?: LiveAiSkillEvent }): void {
@@ -239,9 +255,14 @@ export class LiveAiMindStore implements LiveAiMindHooks {
       this.skillEvents = info.skillEvents.slice(-DEFAULT_MAX_SKILL_EVENTS).map(e => ({ ...e }));
     }
     if (info.skillEvent) {
-      this.skillEvents.push({ ...info.skillEvent });
+      const copy = { ...info.skillEvent };
+      this.skillEvents.push(copy);
       if (this.skillEvents.length > DEFAULT_MAX_SKILL_EVENTS) {
         this.skillEvents.splice(0, this.skillEvents.length - DEFAULT_MAX_SKILL_EVENTS);
+      }
+      this.pendingLogSkillEvents.push(copy);
+      if (this.pendingLogSkillEvents.length > DEFAULT_MAX_SKILL_EVENTS) {
+        this.pendingLogSkillEvents.splice(0, this.pendingLogSkillEvents.length - DEFAULT_MAX_SKILL_EVENTS);
       }
       if (info.lastSkillEvent === undefined) {
         this.lastSkillEvent = truncate(info.skillEvent.summary, 240);
@@ -255,9 +276,27 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     return skills ? skills.map(s => s.name || s.id) : undefined;
   }
 
+  recentReviewSummaries(limit = 16): string[] {
+    const out: string[] = [];
+    for (let i = this.entries.length - 1; i >= 0 && out.length < limit; i--) {
+      const entry = this.entries[i];
+      if ((entry.kind === 'review-result' || entry.kind === 'review-rejected' || entry.kind === 'review-failed')
+        && entry.summary) {
+        out.push(entry.summary);
+      }
+    }
+    return out.reverse();
+  }
+
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  /** Subscribe to every newly pushed AI Mind entry for append-only logging / telemetry (#462). */
+  onEntry(listener: LiveAiMindEntryListener): () => void {
+    this.entryListeners.add(listener);
+    return () => { this.entryListeners.delete(listener); };
   }
 
   private notify(): void {
@@ -271,6 +310,9 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     this.entries.push(record);
     if (this.entries.length > this.maxEntries) {
       this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
+    for (const listener of this.entryListeners) {
+      try { listener(record, this); } catch { /* observer only */ }
     }
     this.notify();
     return record;
@@ -369,10 +411,13 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     tick?: number;
     status: 'accepted' | 'rejected' | 'failed';
     durationMs: number;
+    prompt?: string;
     thinking?: string;
+    rawReply?: string;
     plan?: Record<string, unknown>;
     summary?: string;
     errorCode?: string;
+    skillEvents?: LiveAiSkillEvent[];
   }): void {
     // A review from before resetMatch() belongs to a finished match.
     const startedEpoch = this.reviewEpochs.get(info.reviewId);
@@ -396,6 +441,9 @@ export class LiveAiMindStore implements LiveAiMindHooks {
         : info.status === 'rejected' ? `Review rejected (${info.errorCode ?? 'reply-invalid'})`
         : info.status === 'failed' ? `Review failed (${info.errorCode ?? 'error'})`
         : 'Review complete');
+    const attachedSkillEvents = info.skillEvents?.length
+      ? info.skillEvents.map(e => ({ ...e }))
+      : (this.pendingLogSkillEvents.length ? this.pendingLogSkillEvents.splice(0) : undefined);
     this.pushEntry({
       kind,
       gameTime: info.gameTime,
@@ -403,9 +451,12 @@ export class LiveAiMindStore implements LiveAiMindHooks {
       status: info.status,
       durationMs: Math.max(0, Math.round(info.durationMs)),
       summary,
+      ...(info.prompt ? { prompt: truncate(info.prompt, this.maxTraceChars) } : {}),
       ...(info.thinking ? { thinking: truncate(info.thinking, this.maxThinkingChars) } : {}),
+      ...(info.rawReply ? { rawReply: truncate(info.rawReply, this.maxTraceChars) } : {}),
       ...(info.plan ? { plan: { ...info.plan } } : {}),
       ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+      ...(attachedSkillEvents?.length ? { skillEvents: attachedSkillEvents } : {}),
     });
   }
 
@@ -420,6 +471,17 @@ export class LiveAiMindStore implements LiveAiMindHooks {
         errorCode: status.reason,
         summary: `Live AI stopped: ${status.reason}`,
       });
+    } else if (status.phase === 'discarded') {
+      if (status.reason === 'reply-invalid') {
+        const last = this.entries[this.entries.length - 1];
+        if (last?.kind === 'review-rejected' && this.now() - last.at < 1000) return;
+        this.pushEntry({
+          kind: 'review-rejected',
+          status: 'rejected',
+          errorCode: status.reason,
+          summary: `Review draft discarded (${status.reason})`,
+        });
+      }
     } else if (status.phase === 'stopped') {
       this.reviewInFlight = false;
       this.reviewStartedAt = undefined;
@@ -436,6 +498,7 @@ export class LiveAiMindStore implements LiveAiMindHooks {
     this.activeSkills = undefined;
     this.lastSkillEvent = undefined;
     this.skillEvents = [];
+    this.pendingLogSkillEvents = [];
     this.reviewInFlight = false;
     this.reviewStartedAt = undefined;
     this.activeReviewId = undefined;

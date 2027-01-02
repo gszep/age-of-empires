@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CHAT_TEXT_MAX } from '../shared/chat';
+import { CHAT_TEXT_MAX, buildMentionTargets } from '../shared/chat';
 import {
   CHAT_FEED_LINES, CHAT_LINE_LINGER_MS, CHAT_OPEN_LINES,
   ChatFeed, ChatOverlay, type ChatDraft, type ChatLine,
@@ -167,28 +167,40 @@ describe('chat overlay widget (#318)', () => {
     const widget = new ChatOverlay(parent as unknown as HTMLElement, draft => sent.push(draft), () => clock);
     const list = parent.children.find(node => node.id === 'chat-feed') as StubNode;
     const entry = parent.children.find(node => node.id === 'chat-entry') as StubNode;
+    const suggestions = entry.children.find(node => node.id === 'chat-mention-suggestions') as StubNode;
     const input = entry.children.find(node => node.id === 'chat-input') as StubNode;
     const label = entry.children.find(node => node.id === 'chat-audience') as StubNode;
     const advance = (ms: number) => { clock += ms; vi.advanceTimersByTime(ms); };
-    return { parent, widget, list, entry, input, label, sent, advance, clock: () => clock };
+    return { parent, widget, list, entry, suggestions, input, label, sent, advance, clock: () => clock };
   }
 
-  it('renders routed lines with the sender\'s name and colour, never markup', () => {
+  it('renders routed lines with clear audience badges, sender name and colour, never markup', () => {
     const { widget, list } = overlay();
     widget.presence = seat => ({ name: `Seat ${seat}`, color: '#668dff' });
     widget.show({ from: 2, audience: 'all', text: 'gl <img src=x onerror=alert(1)>' });
     const line = list.children[0] as StubNode;
     expect(line.className).toBe('chat-line');
     expect(line.dataset.audience).toBe('all');
-    const [name, text] = line.children;
+    const [badge, name, text] = line.children;
+    expect(badge.className).toBe('chat-badge');
+    expect(badge.textContent).toBe('[All]');
     expect(name.textContent).toBe('Seat 2:'); // textContent, so the payload is text
     expect(name.style.color).toBe('#668dff');
     expect(text.textContent).toContain('<img src=x onerror=alert(1)>');
-    // A team line marks itself with the sender's colour as its left bar.
+    // A team line carries [Allies] and its sender's colour as its left bar.
     widget.show({ from: 3, audience: 'team', text: 'push mid' });
     const teamLine = list.children[1] as StubNode;
     expect(teamLine.dataset.audience).toBe('team');
     expect(teamLine.style.borderLeftColor).toBe('#668dff');
+    expect(teamLine.children[0].textContent).toBe('[Allies]');
+    // A whisper line carries [To <target>] (or [Whisper] fallback).
+    widget.show({ from: 1, audience: 'whisper', to: 3, text: 'guard gold' });
+    const whisperLine = list.children[2] as StubNode;
+    expect(whisperLine.dataset.audience).toBe('whisper');
+    expect(whisperLine.dataset.to).toBe('3');
+    expect(whisperLine.children[0].textContent).toBe('[To Seat 3]');
+    widget.show({ from: 1, audience: 'whisper', text: 'secret' });
+    expect((list.children[3] as StubNode).children[0].textContent).toBe('[Whisper]');
   });
 
   it('opens the composition box for an audience and labels it', () => {
@@ -268,13 +280,89 @@ describe('chat overlay widget (#318)', () => {
     widget.open('all');
     advance(CHAT_LINE_LINGER_MS + 5);
     expect(list.children).toHaveLength(2); // composing pins the retained history back up
-    expect((list.children[0] as StubNode).children[1].textContent).toBe('history'); // feed order, not render order
-    expect((list.children[1] as StubNode).children[1].textContent).toBe('fresh');
+    expect((list.children[0] as StubNode).children[2].textContent).toBe('history'); // feed order, not render order
+    expect((list.children[1] as StubNode).children[2].textContent).toBe('fresh');
     expect(entry.hidden).toBe(false);
     widget.close();
     advance(CHAT_LINE_LINGER_MS + 5);
     expect(list.children).toHaveLength(0);
     expect(entry.hidden).toBe(true);
+  });
+
+  it('shows inline @mention suggestions, Tab/Shift+Tab cycles targets, updates live audience label, and sends scoped drafts (#462)', () => {
+    const { widget, suggestions, input, label, sent } = overlay();
+    const presenceMap: Record<number, { name: string; color: string }> = {
+      1: { name: 'Ysgramor', color: '#4488ff' },
+      2: { name: 'Artemis', color: '#ff4444' },
+      3: { name: 'P3 · gpt-5', color: '#44cc66' },
+      5: { name: 'P5 · claude-4', color: '#22cccc' },
+    };
+    widget.presence = seat => presenceMap[seat] ?? { name: `Player ${seat}`, color: '#fae6d3' };
+    widget.mentionTargets = () => buildMentionTargets([
+      { seat: 1, name: 'Ysgramor', color: '#4488ff' },
+      { seat: 2, name: 'Artemis', color: '#ff4444' },
+      { seat: 3, name: 'P3 · gpt-5', color: '#44cc66' },
+      { seat: 5, name: 'P5 · claude-4', color: '#22cccc' },
+    ], true);
+
+    widget.open('all');
+    expect(suggestions.hidden).toBe(true);
+
+    // Typing `@` pops up suggestions: @allies + occupied seats.
+    input.value = '@';
+    input.dispatchEvent(new Event('input'));
+    expect(suggestions.hidden).toBe(false);
+    const items = suggestions.children.filter(c => c.className === 'chat-mention-item');
+    expect(items.map(c => c.dataset.handle)).toEqual(['allies', 'Ysgramor', 'Artemis', 'Player3', 'Player5']);
+
+    // First Tab completes `@allies ` and switches audience indicator to `To allies:`.
+    const tab1 = keydown('Tab');
+    input.dispatchEvent(tab1.event);
+    expect(tab1.prevented).toHaveBeenCalled();
+    expect(input.value).toBe('@allies ');
+    expect(label.textContent).toBe('To allies:');
+
+    // Second Tab cycles to `@Ysgramor `, third to `@Artemis `, fourth to `@Player3 `.
+    input.dispatchEvent(keydown('Tab').event);
+    expect(input.value).toBe('@Ysgramor ');
+    expect(label.textContent).toBe('To Ysgramor:');
+
+    input.dispatchEvent(keydown('Tab').event);
+    expect(input.value).toBe('@Artemis ');
+    expect(label.textContent).toBe('To Artemis:');
+
+    input.dispatchEvent(keydown('Tab').event);
+    expect(input.value).toBe('@Player3 ');
+    expect(label.textContent).toBe('To P3 · gpt-5:');
+
+    // Shift+Tab cycles backwards to `@Artemis `.
+    input.dispatchEvent(keydown('Tab', true).event);
+    expect(input.value).toBe('@Artemis ');
+    expect(label.textContent).toBe('To Artemis:');
+
+    // Typing message body hides suggestions and Enter sends a direct whisper to Seat 2!
+    input.value = '@Artemis push north together';
+    input.dispatchEvent(new Event('input'));
+    expect(suggestions.hidden).toBe(true);
+    input.dispatchEvent(keydown('Enter').event);
+    expect(sent).toEqual([{ audience: 'whisper', to: 2, text: 'push north together' }]);
+
+    // Clicking a suggestion pill via mousedown completes without blurring input.
+    widget.open('all');
+    input.value = '@a';
+    input.dispatchEvent(new Event('input'));
+    const filtered = suggestions.children.filter(c => c.className === 'chat-mention-item');
+    expect(filtered.map(c => c.dataset.handle)).toEqual(['allies', 'Artemis']);
+    const click = new Event('mousedown');
+    const prevented = vi.fn();
+    Object.defineProperty(click, 'preventDefault', { value: prevented });
+    filtered[0].dispatchEvent(click);
+    expect(prevented).toHaveBeenCalled();
+    expect(input.value).toBe('@allies ');
+    input.value = '@allies defend west';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(keydown('Enter').event);
+    expect(sent[1]).toEqual({ audience: 'team', text: 'defend west' });
   });
 });
 

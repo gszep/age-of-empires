@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createServer } from 'vite';
-import { LiveAiMindStore, formatPlanSummary } from './live-mind';
+import { DEFAULT_MAX_THINKING_CHARS, LiveAiMindStore, formatPlanSummary, type LiveAiReviewEntry } from './live-mind';
 import { sharedMatchPlugin } from './server';
 import { SHARED_CHECKPOINT_VERSION } from './protocol';
 import { createGame } from '../sim/game';
@@ -407,5 +407,62 @@ describe('multi-seat LiveAiMindStore, skill telemetry & /api/live-mind endpoints
     expect(mind5.hasPendingDirectives()).toBe(true);
     expect(mind3.hasPendingDirectives()).toBe(false);
     expect(mind5.consumeDirectives()).toEqual(['Boom on Inca Settlements']);
+  });
+});
+
+describe('LiveAiMindStore onEntry listener, 16k thinking cap & discarded status (#462)', () => {
+  it('defaults thinking cap to 16000 chars and streams every entry to onEntry listeners with skillEvents', () => {
+    expect(DEFAULT_MAX_THINKING_CHARS).toBe(16000);
+    const seen: LiveAiReviewEntry[] = [];
+    const seenViaMethod: LiveAiReviewEntry[] = [];
+    let t = 5000;
+    const store = new LiveAiMindStore({
+      seat: 3,
+      strategy: 'skills',
+      now: () => (t += 100),
+      onEntry: entry => seen.push(entry),
+    });
+    const unsub = store.onEntry(entry => seenViaMethod.push(entry));
+    // A throwing listener must never break recording or sibling listeners.
+    store.onEntry(() => { throw new Error('observer boom'); });
+
+    const longThinking = 'T'.repeat(12000);
+    const reviewId = store.onReviewStart({ tick: 200, gameTime: 10, event: 'Scheduled review' });
+    store.updateSkills({
+      skillEvent: { gameTime: 10, action: 'compose', summary: 'Selected eco_vils + archers' },
+    });
+    store.onReviewComplete({
+      reviewId,
+      tick: 210,
+      gameTime: 10.5,
+      status: 'accepted',
+      durationMs: 320,
+      prompt: 'Full prompt text',
+      thinking: longThinking,
+      rawReply: '{"action":"compose"}',
+      summary: 'Composed eco + archers',
+    });
+
+    expect(seen).toHaveLength(2);
+    expect(seenViaMethod).toHaveLength(2);
+    expect(seen[1]).toMatchObject({
+      kind: 'review-result',
+      prompt: 'Full prompt text',
+      thinking: longThinking,
+      rawReply: '{"action":"compose"}',
+      summary: 'Composed eco + archers',
+      skillEvents: [{ gameTime: 10, action: 'compose', summary: 'Selected eco_vils + archers' }],
+    });
+    expect(store.recentReviewSummaries()).toEqual(['Composed eco + archers']);
+
+    // Discarded reply-invalid records cleanly in AI Mind without duplicating recent review-rejected entries.
+    unsub();
+    store.recordControllerStatus({ phase: 'discarded', reason: 'reply-invalid' });
+    expect(seen).toHaveLength(3);
+    expect(seenViaMethod).toHaveLength(2); // unsubscribed
+    expect(seen[2]).toMatchObject({ kind: 'review-rejected', status: 'rejected', errorCode: 'reply-invalid' });
+    // Calling again immediately deduplicates against the just-logged review-rejected entry.
+    store.recordControllerStatus({ phase: 'discarded', reason: 'reply-invalid' });
+    expect(seen).toHaveLength(3);
   });
 });

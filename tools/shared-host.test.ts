@@ -227,18 +227,20 @@ it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with 
     }
   }
   const reason = mode === 'cap' ? 'request-cap' : mode === 'malformed' ? 'reply-invalid' : 'route-refused';
-  expect(await p1.wait('error')).toEqual({ type: 'error', reason: `Live player 2: ${reason}` });
   const used = mode === 'before join' ? 0 : 1;
   if (mode === 'malformed') {
+    await until('invalid review counted without error banner', async () => (await host.config()).liveSeat.reviewsRejected === 1);
     const check = checks;
     await until('routine survives invalid review', () => checks >= check + 2);
     const seat = (await host.config()).liveSeat;
     expect(seat.phase).not.toBe('failed');
     expect(seat).toEqual({ providerID: 'openai', modelID: 'test', strategy: 'grove', phase: seat.phase,
       requestsUsed: 1, requestLimit: 1, reviewsAccepted: 0, reviewsRejected: 1, reason });
+    expect(p1.history.some(p => p.type === 'error' && p.reason.includes('reply-invalid'))).toBe(false);
     expect(generateText).toHaveBeenCalledOnce();
     return;
   }
+  expect(await p1.wait('error')).toEqual({ type: 'error', reason: `Live player 2: ${reason}` });
   expect((await host.config()).liveSeat).toEqual({
     providerID: 'openai', modelID: 'test', strategy: 'grove', phase: 'failed', requestsUsed: used, requestLimit: 1,
     reviewsAccepted: used, reviewsRejected: 0, reason,
