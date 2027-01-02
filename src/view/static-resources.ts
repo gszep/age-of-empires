@@ -428,6 +428,8 @@ export class StaticResourceLayer {
   private lastEntitiesLast: DeepReadonly<Entity> | undefined;
   private lastNextId = -1;
   private pendingTextures = false;
+  private _shadowVersion = 0;
+  private readonly resolvedTextures = new Map<string, THREE.Texture | undefined>();
 
   constructor(
     state: ReadonlyGameState,
@@ -622,11 +624,16 @@ export class StaticResourceLayer {
     return isRememberedStandingStatic(state, remembered);
   }
 
+  get shadowVersion(): number {
+    return this._shadowVersion;
+  }
+
   invalidate(): void {
     this.lastLiveGame = undefined;
     this.lastEntitiesRef = undefined;
     this.lastEntitiesLen = -1;
     this.pendingTextures = true;
+    this._shadowVersion++;
   }
 
   private recordLiveSignature(state: ReadonlyGameState): void {
@@ -697,7 +704,8 @@ export class StaticResourceLayer {
     const vpMinY = hasVp ? viewportBounds.minY : -Infinity;
     const vpMaxY = hasVp ? viewportBounds.maxY : Infinity;
 
-    const resolvedTextures = new Map<string, THREE.Texture | undefined>();
+    const resolvedTextures = this.resolvedTextures;
+    resolvedTextures.clear();
     const resolvePageTexture = (page: string): THREE.Texture | undefined => {
       if (resolvedTextures.has(page)) return resolvedTextures.get(page);
       const tex = spriteTexture(assets, page);
@@ -706,22 +714,27 @@ export class StaticResourceLayer {
     };
 
     let pending = false;
+    let shadowChanged = false;
 
     const updateBatches = (batches: readonly InternalBatch[], shadow: boolean): void => {
       for (let b = 0, bLen = batches.length; b < bLen; b++) {
         const batch = batches[b];
+        const mesh = batch.mesh;
+        const prevVisible = mesh.visible;
+        const prevCount = mesh.count;
         const inVp = !hasVp || (
           batch.maxIsoX >= vpMinX && batch.minIsoX <= vpMaxX
           && batch.maxIsoY >= vpMinY && batch.minIsoY <= vpMaxY
         );
         batch.inViewport = inVp;
         if (!inVp) {
-          batch.mesh.visible = false;
-          batch.mesh.count = 0;
+          if (shadow && (prevVisible || prevCount !== 0)) shadowChanged = true;
+          mesh.visible = false;
+          mesh.count = 0;
           continue;
         }
 
-        const { count, entityIds, tiles, isWood, shades, entities, shadeAttr, pageState, mesh } = batch;
+        const { count, entityIds, tiles, isWood, shades, entities, shadeAttr, pageState } = batch;
         let anyVisible = false;
         let lastVisible = -1;
         let dirty = false;
@@ -755,9 +768,13 @@ export class StaticResourceLayer {
 
         batch.anyVisible = anyVisible;
         batch.lastVisibleIndex = lastVisible;
-        if (dirty) shadeAttr.needsUpdate = true;
+        if (dirty) {
+          shadeAttr.needsUpdate = true;
+          if (shadow && anyVisible) shadowChanged = true;
+        }
 
         if (!anyVisible) {
+          if (shadow && (prevVisible || prevCount !== 0)) shadowChanged = true;
           mesh.visible = false;
           mesh.count = 0;
           continue;
@@ -765,6 +782,7 @@ export class StaticResourceLayer {
 
         const texture = resolvePageTexture(batch.page);
         if (!texture) {
+          if (shadow && (prevVisible || prevCount !== 0)) shadowChanged = true;
           mesh.visible = false;
           mesh.count = 0;
           pending = true;
@@ -777,6 +795,7 @@ export class StaticResourceLayer {
             pageState.redChannelUniform.value = isSingleChannelMask(texture) ? 1 : 0;
           }
           pageState.material.needsUpdate = true;
+          if (shadow) shadowChanged = true;
         }
         if (shadow) {
           if (pageState.lastShadowStrength !== shadowStrength
@@ -789,15 +808,19 @@ export class StaticResourceLayer {
             pageState.lastShadowR = shadowR;
             pageState.lastShadowG = shadowG;
             pageState.lastShadowB = shadowB;
+            shadowChanged = true;
           }
         }
 
-        mesh.count = lastVisible + 1;
+        const nextCount = lastVisible + 1;
+        if (shadow && (!prevVisible || prevCount !== nextCount)) shadowChanged = true;
+        mesh.count = nextCount;
         mesh.visible = true;
       }
     };
 
     updateBatches(this.shadowBatches, true);
+    if (shadowChanged) this._shadowVersion++;
     updateBatches(this.bodyBatches, false);
     this.pendingTextures = pending;
     return pending;
@@ -950,6 +973,8 @@ export class StaticResourceLayer {
     this.shadowPages.clear();
     this.records.clear();
     this.liveById.clear();
+    this.resolvedTextures.clear();
+    this._shadowVersion++;
   }
 }
 
