@@ -48,7 +48,7 @@ export const HOTKEY_GUIDE_SECTIONS: readonly HotkeySection[] = [
       { keys: 'F3', action: 'Pause / Resume match' },
       { keys: 'F7', action: 'Diplomacy & Allied Resource Tribute' },
       { keys: 'F10', action: 'In-Game Menu (Restart, Resign, Save Replay)' },
-      { keys: 'F11', action: 'Toggle Match Clock & Speed HUD' },
+      { keys: 'F11', action: 'Toggle Match Clock, Speed & FPS HUD (Shift+F11: FPS only)' },
       { keys: '+ / -', action: 'Increase / decrease game speed' },
       { keys: 'Alt + N / C / R / M', action: 'Minimap Normal / Combat / Economic / Cycle' },
       { keys: 'Space', action: 'Jump camera to last under-attack alert' },

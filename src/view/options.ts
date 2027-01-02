@@ -2,7 +2,13 @@ import type { UiAssets } from './assets';
 import { buttonText, slices } from './native-feedback';
 import { DEFAULT_PREFERENCES, HOTKEY_PROFILES, UI_PALETTES, normalizePreferences, type Preferences } from './preferences';
 
-export interface OptionsModel { preferences: Preferences; speeds: string[]; profiles: readonly string[]; palettes: readonly string[] }
+export interface OptionsModel {
+  preferences: Preferences;
+  speeds: string[];
+  profiles: readonly string[];
+  palettes: readonly string[];
+  showFps?: boolean;
+}
 
 /** Supported options in an owned WPFG-derived panel. Unimplemented engine
  * controls are omitted rather than offered as inert checkboxes.
@@ -11,9 +17,11 @@ export class OptionsDialog {
   readonly element: HTMLDialogElement;
   private form: HTMLFormElement;
   private model?: OptionsModel;
+  private fpsCheckbox: HTMLInputElement;
 
   constructor(parent: HTMLElement, ui: UiAssets | undefined, strings: Record<string, string>,
-    private apply: (preferences: Preferences) => void, private sound: () => void) {
+    private apply: (preferences: Preferences) => void, private sound: () => void,
+    private onShowFps?: (show: boolean) => void) {
     const text = (key: string, fallback: string) => strings[key] ?? fallback;
     const dialog = document.createElement('dialog');
     this.element = dialog; dialog.id = 'options-dialog'; dialog.setAttribute('aria-labelledby', 'options-title');
@@ -49,6 +57,18 @@ export class OptionsDialog {
       input.addEventListener('input', () => { output.value = input.value; });
       row.append(input, output); form.append(row);
     }
+    const fpsLabel = document.createElement('label');
+    fpsLabel.htmlFor = 'option-showFps';
+    fpsLabel.textContent = text('showFpsOverlay', 'FPS & Telemetry Overlay (F11)');
+    fpsLabel.title = 'Toggle live framerate and frame-budget overlay (F11 or Shift+F11)';
+    form.append(fpsLabel);
+    const fpsCheckbox = document.createElement('input');
+    fpsCheckbox.type = 'checkbox';
+    fpsCheckbox.name = 'showFps';
+    fpsCheckbox.id = 'option-showFps';
+    fpsCheckbox.className = 'option-toggle';
+    this.fpsCheckbox = fpsCheckbox;
+    form.append(fpsCheckbox);
     const actions = document.createElement('div'); actions.className = 'options-actions';
     for (const [action, label] of [['apply', text('apply', 'Apply')], ['ok', text('optionsOk', 'OK')], ['cancel', text('optionsCancel', 'Cancel')]]) {
       const button = document.createElement('button'); button.type = 'button'; button.dataset.optionAction = action;
@@ -56,13 +76,21 @@ export class OptionsDialog {
       if (ui?.nativeFeedback) { button.classList.add('native-button'); buttonText(button, label); }
       button.addEventListener('click', () => {
         this.sound();
-        if (action !== 'cancel') this.apply(this.read());
+        if (action !== 'cancel') {
+          this.apply(this.read());
+          this.onShowFps?.(this.fpsCheckbox.checked);
+        }
         if (action !== 'apply') this.close();
       });
       actions.append(button);
     }
     form.append(actions); dialog.append(form); parent.append(dialog);
-    form.addEventListener('submit', event => { event.preventDefault(); this.apply(this.read()); this.close(); });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      this.apply(this.read());
+      this.onShowFps?.(this.fpsCheckbox.checked);
+      this.close();
+    });
     // Only swallow game keys while the dialog is actually open: a closed
     // <dialog> is still an ancestor in the DOM, so an unconditional
     // stopPropagation here keeps eating keys if focus is left inside it (#349).
@@ -94,6 +122,7 @@ export class OptionsDialog {
       input.value = String(value);
       if (key === 'music' || key === 'sound') input.dispatchEvent(new Event('input'));
     }
+    this.fpsCheckbox.checked = Boolean(model.showFps);
     if (!this.element.open) this.element.showModal();
   }
 

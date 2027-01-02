@@ -717,11 +717,18 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 #chat-input::placeholder { color: rgba(250, 230, 211, 0.45); }
 
 /* Messages and dialogs. */
-#match-clock {
+#topright-overlays {
   position: absolute;
   top: calc(120px * var(--ui-scale));
   right: calc(20px * var(--ui-scale));
   z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: calc(8px * var(--ui-scale));
+  pointer-events: none;
+}
+#match-clock {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -753,6 +760,46 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   line-height: 1.1;
   color: var(--text-white);
   text-shadow: 0 0 2px #000;
+}
+
+/* AoE2:DE-style F11 live framerate & frame-budget telemetry badge (#459).
+   Contained so 4 Hz text updates never trigger page layout reflow. */
+#perf-overlay {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 5px 9px;
+  background: rgba(12, 10, 7, 0.82);
+  border: 1px solid rgba(196, 164, 92, 0.52);
+  border-radius: 4px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  contain: layout style;
+}
+#perf-overlay[hidden] { display: none; }
+#perf-overlay[data-tier="good"] { border-color: rgba(118, 206, 128, 0.58); }
+#perf-overlay[data-tier="warn"] { border-color: rgba(240, 194, 78, 0.78); }
+#perf-overlay[data-tier="bad"] { border-color: rgba(236, 98, 86, 0.86); }
+.perf-overlay-primary {
+  font-size: clamp(10px, calc(24px * var(--text-scale)), 12px);
+  line-height: 1.2;
+  color: #f3ead2;
+  text-shadow: 0 1px 2px #000;
+}
+#perf-overlay[data-tier="good"] .perf-overlay-primary { color: #b8f2be; }
+#perf-overlay[data-tier="warn"] .perf-overlay-primary { color: #ffe082; }
+#perf-overlay[data-tier="bad"] .perf-overlay-primary { color: #ff9d94; }
+.perf-overlay-detail {
+  font-size: clamp(9px, calc(20px * var(--text-scale)), 10.5px);
+  line-height: 1.15;
+  color: #d6caa8;
+  opacity: 0.88;
+  text-shadow: 0 1px 2px #000;
 }
 
 #pause-banner {
@@ -830,6 +877,7 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 .option-volume { display: flex; gap: 10px; align-items: center; }
 .option-volume input { min-width: 0; width: 100%; accent-color: var(--native-border-color, #bda45c); }
 .option-volume output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
+.option-toggle { justify-self: start; width: 18px; height: 18px; accent-color: var(--native-border-color, #bda45c); cursor: pointer; }
 .options-actions { grid-column: 1 / -1; display: flex; gap: 12px; margin-top: 12px; }
 .options-actions button { flex: 1; min-width: 0; padding: 8px; font: inherit; }
 #options-dialog.native-options { width: calc(var(--options-width) * 1px * var(--ui-scale));

@@ -255,6 +255,8 @@ export interface SelectionInfo {
 export interface HudCallbacks {
   onWonderFocus?(id: number): void;
   onOptions?(): void;
+  /** Toggle live FPS & frame-budget telemetry overlay from Options (#459). */
+  onShowFps?(show: boolean): void;
   /** A chat line was composed and Enter'd (#318); delivery is the caller's. */
   onChatSend?(draft: ChatDraft): void;
   onPreferences?(preferences: Preferences): void;
@@ -630,7 +632,8 @@ export class Hud {
       (draft, recipient) => this.callbacks.onTribute?.(draft, recipient) ?? { ok: false, reason: 'read-only' },
       () => this.callbacks.onSound('button_ui'));
     this.options = new OptionsDialog(this.root, ui, strings,
-      preferences => this.callbacks.onPreferences?.(preferences), () => this.callbacks.onSound('button_ui'));
+      preferences => this.callbacks.onPreferences?.(preferences), () => this.callbacks.onSound('button_ui'),
+      show => this.callbacks.onShowFps?.(show));
     this.techtree = new TechTreeDialog(this.root, ui, (category, index) => this.iconFor(category, index),
       () => this.callbacks.onSound('button_ui'));
     this.objectives = new ObjectivesBriefingDialog(this.root, ui, () => this.callbacks.onSound('button_ui'));
@@ -909,10 +912,16 @@ export class Hud {
         <button class="map-button" data-widget="ButtonFilter" data-map="filter" title="Minimap display filter: All"></button>
       </div>
       <div id="score-panel"></div>
-      <div id="match-clock" hidden role="status" aria-label="Match clock and speed">
-        <span class="match-clock-time" data-clock-time>00:00:00</span>
-        <span class="match-clock-speed" data-clock-speed>1.7x</span>
-        <span class="match-clock-detail" data-clock-detail></span>
+      <div id="topright-overlays">
+        <div id="match-clock" hidden role="status" aria-label="Match clock and speed">
+          <span class="match-clock-time" data-clock-time>00:00:00</span>
+          <span class="match-clock-speed" data-clock-speed>1.7x</span>
+          <span class="match-clock-detail" data-clock-detail></span>
+        </div>
+        <div id="perf-overlay" hidden role="status" aria-label="Live framerate and frame-budget telemetry">
+          <span class="perf-overlay-primary" data-perf-primary></span>
+          <span class="perf-overlay-detail" data-perf-detail></span>
+        </div>
       </div>
       <div id="pause-banner" hidden role="status" aria-live="polite">
         <span class="pause-banner-text" data-pause-text>Game Paused (F3 to resume)</span>
@@ -2776,6 +2785,11 @@ export class Hud {
    */
   get clockVisible(): boolean {
     return this.clockShown;
+  }
+
+  /** Mounted `#perf-overlay` badge container tucked below the top-right menu bar (#459). */
+  get perfOverlayElement(): HTMLElement | null {
+    return this.root.querySelector<HTMLElement>('#perf-overlay');
   }
 
   /** Toggle (or explicitly set) the F11 match clock + speed HUD under the top-right menu bar. */
