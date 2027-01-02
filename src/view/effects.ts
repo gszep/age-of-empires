@@ -133,6 +133,8 @@ export class EffectPlayer {
   private keyed = new Map<number, ActiveEffect>();
   private ambient = new Map<string, ActiveAmbient>();
   private packingDust = new Map<number, PackingDustInstance>();
+  private wantedAmbient = new Set<string>();
+  private wantedPacking = new Set<number>();
   private puffTexture?: THREE.DataTexture;
   private random: { seed: number };
 
@@ -162,7 +164,13 @@ export class EffectPlayer {
   private ready(effect: ParticleEffect): boolean {
     // Touch all pages while active, but do not permanently pin feedback art.
     // Visit every page even on a miss so multi-page loads start together.
-    return (effect.atlas.pages ?? [effect.atlas]).map(page => !!spriteTexture(this.assets!, page.image)).every(Boolean);
+    const pages = effect.atlas.pages;
+    if (!pages) return !!spriteTexture(this.assets!, effect.atlas.image);
+    let allReady = true;
+    for (let i = 0; i < pages.length; i++) {
+      if (!spriteTexture(this.assets!, pages[i].image)) allReady = false;
+    }
+    return allReady;
   }
 
   spawn(name: string, point: { x: number; y: number }, gameSeconds: number, realSeconds = gameSeconds,
@@ -258,7 +266,8 @@ export class EffectPlayer {
    * predates particle publication or runs in open-content mode.
    */
   syncAmbient(buildings: readonly BuildingAmbientEffect[]): void {
-    const wanted = new Set<string>();
+    const wanted = this.wantedAmbient;
+    wanted.clear();
     for (let b = 0; b < buildings.length; b++) {
       const building = buildings[b];
       for (let a = 0; a < building.anchors.length; a++) {
@@ -323,7 +332,8 @@ export class EffectPlayer {
 
   /** Synchronize subtle low-ground assembly dust wisps under packing/unpacking siege engines (#442). */
   syncPackingDust(anchors: readonly PackingDustAnchor[]): void {
-    const wanted = new Set<number>();
+    const wanted = this.wantedPacking;
+    wanted.clear();
     for (let i = 0; i < anchors.length; i++) {
       const anchor = anchors[i];
       wanted.add(anchor.entityId);
