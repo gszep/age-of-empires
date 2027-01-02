@@ -97,7 +97,7 @@ try {
   await page.click('#menu-dialog [data-menu="setup"]');
   await page.waitForSelector('#lab-dialog[open]');
   assert(await menuShown(), 'the pause dialog stays behind the lab surface');
-  assert.equal(await page.$eval('#lab-title', e => e.textContent), 'Game Setup (Lab)');
+  assert.equal(await page.$eval('#lab-title', e => e.textContent), 'Unranked Game');
   assert(await page.$eval('#map-setup', e => !!e.closest('#lab-dialog')), 'the form lives in the lab surface');
   assert.equal(await page.$eval('#map-setup', e => e.closest('#menu-dialog') !== null), false,
     'the form is out of the pause button stack');

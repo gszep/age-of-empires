@@ -1,7 +1,7 @@
 /**
- * Playable Historical Co-Op Campaign Picker (`Hastings 1066` & `Windsor 1216`)
- * with difficulty selector, live objective/briefing preview, and campaign AI
- * role wiring. Pure DOM (`createElement`/`textContent` only).
+ * Playable Historical Co-Op Campaign & Scenario Picker mounted inside Tab 2
+ * (`Scenarios`) of the Unranked Game Lobby (`#lab-dialog`).
+ * Pure DOM (`createElement`/`textContent` only).
  */
 import { assignTeamRoles, coopAiCommands, type CoopAiRole } from '../sim/ai-roles';
 import { occupiedSeats, playerFor } from '../sim/army-teams';
@@ -46,6 +46,11 @@ export interface LaunchedCampaign {
   scenarioId?: HistoricalScenarioId;
   difficulty: CampaignDifficulty;
   roles: Map<PlayerId, CoopAiRole>;
+}
+
+export interface CampaignPickerOptions {
+  onSelect?: (entry: PlayableCampaignEntry) => void;
+  onDifficultyChange?: (difficulty: CampaignDifficulty) => void;
 }
 
 const CAMPAIGN_ENTRIES: readonly PlayableCampaignEntry[] = [
@@ -119,8 +124,10 @@ export function stepCampaignAiCommands(
 }
 
 /**
- * Pure-DOM Historical Co-Op Campaign Picker panel mounted inside `#lab-dialog`.
- * Keeps all existing `#map-setup` form controls and IDs untouched.
+ * Pure-DOM Scenarios & Co-Op Battles picker mounted inside `#lab-dialog` Tab 2.
+ * Selecting any scenario syncs the Unranked Lobby's Left Players Table, Map
+ * Location, and AI Difficulty so players can customize seats/seed before clicking
+ * the unified bottom-right Start Game button (or Launch Scenario directly).
  */
 export class CampaignPickerPanel {
   readonly element: HTMLElement;
@@ -128,7 +135,6 @@ export class CampaignPickerPanel {
   private selectedId: string = 'black-forest-coop-2v3';
   private difficulty: CampaignDifficulty = 'standard';
   private cardsEl: HTMLDivElement;
-  private diffEl: HTMLDivElement;
   private previewEl: HTMLDivElement;
   private actionsEl: HTMLDivElement;
   private launchBtn: HTMLButtonElement;
@@ -141,6 +147,7 @@ export class CampaignPickerPanel {
   constructor(
     private onLaunch: (entry: PlayableCampaignEntry, difficulty: CampaignDifficulty) => void,
     private sound: () => void = () => {},
+    private options: CampaignPickerOptions = {},
   ) {
     const root = this.element = document.createElement('section');
     root.id = 'campaign-picker';
@@ -149,35 +156,19 @@ export class CampaignPickerPanel {
 
     const title = document.createElement('h3');
     title.id = 'campaign-picker-title';
-    title.textContent = 'Co-Op Campaigns & 3v2 / 2v3 Battles';
+    title.className = 'campaign-picker-sr-title';
+    title.textContent = 'Scenarios & Co-Op Battles';
 
     this.cardsEl = document.createElement('div');
-    this.cardsEl.className = 'setup-card-grid';
+    this.cardsEl.className = 'campaign-list-grid';
     this.cardsEl.setAttribute('role', 'group');
-    this.cardsEl.setAttribute('aria-label', 'Historical co-op campaigns');
-
-    this.diffEl = document.createElement('div');
-    this.diffEl.className = 'campaign-difficulty-row';
-    this.diffEl.setAttribute('role', 'group');
-    this.diffEl.setAttribute('aria-label', 'Campaign difficulty');
+    this.cardsEl.setAttribute('aria-label', 'Playable scenarios and co-op battles');
 
     this.previewEl = document.createElement('div');
     this.previewEl.className = 'campaign-preview';
 
     this.actionsEl = document.createElement('div');
     this.actionsEl.className = 'campaign-actions-row';
-
-    this.launchBtn = document.createElement('button');
-    this.launchBtn.type = 'button';
-    this.launchBtn.id = 'launch-campaign-btn';
-    this.launchBtn.className = 'campaign-launch-btn';
-    this.launchBtn.textContent = 'Launch Historical Co-Op Campaign';
-    this.launchBtn.addEventListener('click', () => {
-      if (this.launchBtn.disabled) return;
-      const active = this.entries.find(c => c.id === this.selectedId) ?? this.entries[0];
-      this.sound();
-      this.onLaunch(active, this.difficulty);
-    });
 
     this.importBtn = document.createElement('button');
     this.importBtn.type = 'button';
@@ -190,6 +181,18 @@ export class CampaignPickerPanel {
     this.importInput.id = 'campaign-file';
     this.importInput.accept = '.json';
     this.importInput.style.display = 'none';
+
+    this.launchBtn = document.createElement('button');
+    this.launchBtn.type = 'button';
+    this.launchBtn.id = 'launch-campaign-btn';
+    this.launchBtn.className = 'campaign-launch-btn';
+    this.launchBtn.textContent = 'Launch Scenario';
+    this.launchBtn.addEventListener('click', () => {
+      if (this.launchBtn.disabled) return;
+      const active = this.getSelectedEntry();
+      this.sound();
+      this.onLaunch(active, this.difficulty);
+    });
 
     this.importBtn.addEventListener('click', () => {
       if (this.importBtn.disabled) return;
@@ -209,9 +212,33 @@ export class CampaignPickerPanel {
     this.errorEl.className = 'campaign-import-error';
     this.errorEl.hidden = true;
 
-    this.actionsEl.append(this.launchBtn, this.importBtn, this.importInput);
-    root.append(title, this.cardsEl, this.diffEl, this.previewEl, this.actionsEl, this.errorEl);
+    this.actionsEl.append(this.importBtn, this.importInput, this.launchBtn);
+    root.append(title, this.cardsEl, this.previewEl, this.actionsEl, this.errorEl);
     this.render();
+  }
+
+  getSelectedEntry(): PlayableCampaignEntry {
+    return this.entries.find(c => c.id === this.selectedId) ?? this.entries[0];
+  }
+
+  getDifficulty(): CampaignDifficulty {
+    return this.difficulty;
+  }
+
+  setDifficulty(difficulty: CampaignDifficulty): void {
+    if (this.difficulty === difficulty) return;
+    this.difficulty = difficulty;
+    this.render();
+  }
+
+  /** Highlight a built-in/custom scenario entry without firing `onSelect`. */
+  selectEntryById(id: string | undefined): PlayableCampaignEntry | undefined {
+    if (!id) return undefined;
+    const match = this.entries.find(e => e.id === id || e.scenarioId === id);
+    if (!match) return undefined;
+    this.selectedId = match.id;
+    this.render();
+    return match;
   }
 
   /** Parse, validate, and register a custom battle-account JSON payload in the picker. */
@@ -238,6 +265,7 @@ export class CampaignPickerPanel {
     else this.entries.push(entry);
     this.selectedId = entry.id;
     this.render();
+    this.options.onSelect?.(entry);
     return true;
   }
 
@@ -248,90 +276,86 @@ export class CampaignPickerPanel {
   }
 
   private render(): void {
-    // In shared household mode, Player 1 (host, enabled=true) can launch any
-    // 2v1/2v2/2v3/3v2 co-op scenario for both machines; Player 2 (guest) sees it disabled.
     const playable = this.enabled;
     this.cardsEl.replaceChildren();
     for (const entry of this.entries) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'setup-card';
+      btn.className = 'setup-card campaign-card';
       btn.dataset.campaignCard = entry.id;
       btn.setAttribute('aria-pressed', String(entry.id === this.selectedId));
       btn.disabled = !playable;
+
       const head = document.createElement('span');
       head.className = 'setup-card-head';
       const name = document.createElement('strong');
-      name.textContent = entry.account.title;
+      name.className = 'campaign-card-title';
+      name.textContent = shortScenarioTitle(entry);
       const tag = document.createElement('span');
       tag.className = 'setup-card-tag setup-card-tag-historical';
       tag.textContent = entry.layoutLabel;
       head.append(name, tag);
+
       const summary = document.createElement('span');
       summary.className = 'setup-card-summary';
       summary.textContent = entry.account.summary;
+
       btn.append(head, summary);
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
         this.sound();
         this.selectedId = entry.id;
         this.render();
+        this.options.onSelect?.(entry);
       });
       this.cardsEl.append(btn);
     }
 
-    this.diffEl.replaceChildren();
-    const diffLabel = document.createElement('span');
-    diffLabel.className = 'campaign-difficulty-label';
-    diffLabel.textContent = 'Difficulty:';
-    this.diffEl.append(diffLabel);
-    for (const opt of CAMPAIGN_DIFFICULTIES) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'campaign-diff-btn';
-      btn.dataset.campaignDifficulty = opt.id;
-      btn.setAttribute('aria-pressed', String(opt.id === this.difficulty));
-      btn.disabled = !playable;
-      btn.textContent = opt.label;
-      btn.addEventListener('click', () => {
-        if (btn.disabled) return;
-        this.sound();
-        this.difficulty = opt.id;
-        this.render();
-      });
-      this.diffEl.append(btn);
-    }
-
-    const active = this.entries.find(c => c.id === this.selectedId) ?? this.entries[0];
+    const active = this.getSelectedEntry();
     this.previewEl.replaceChildren();
-    const objTitle = document.createElement('p');
-    objTitle.className = 'campaign-preview-heading';
-    objTitle.textContent = `Objectives (${active.account.year})`;
+
+    const headerRow = document.createElement('div');
+    headerRow.className = 'campaign-preview-head';
+    const heading = document.createElement('strong');
+    heading.className = 'campaign-preview-title';
+    heading.textContent = active.account.title;
+    const meta = document.createElement('span');
+    meta.className = 'campaign-preview-meta';
+    meta.textContent = `${active.layoutLabel} · ${active.account.year}`;
+    headerRow.append(heading, meta);
+
     const objList = document.createElement('ul');
     objList.className = 'campaign-preview-list';
     for (const obj of active.account.objectives) {
       const li = document.createElement('li');
-      const badge = obj.kind === 'primary' ? '[Primary] ' : '[Bonus] ';
-      li.textContent = `${badge}${obj.title}: ${obj.description}`;
+      const badge = document.createElement('span');
+      badge.className = `campaign-obj-badge campaign-obj-${obj.kind}`;
+      badge.textContent = obj.kind === 'primary' ? 'Primary' : 'Bonus';
+      const text = document.createElement('span');
+      text.textContent = ` ${obj.title}: ${obj.description}`;
+      li.append(badge, text);
       objList.append(li);
     }
-    const beatsTitle = document.createElement('p');
-    beatsTitle.className = 'campaign-preview-heading';
-    beatsTitle.textContent = 'Battle Briefing';
-    const beatsList = document.createElement('ul');
-    beatsList.className = 'campaign-preview-list';
-    for (const beat of active.account.briefingBeats) {
-      const li = document.createElement('li');
-      li.textContent = beat;
-      beatsList.append(li);
-    }
-    this.previewEl.append(objTitle, objList, beatsTitle, beatsList);
+
+    this.previewEl.append(headerRow, objList);
 
     this.launchBtn.disabled = !playable;
     this.importBtn.disabled = !playable;
-    this.launchBtn.textContent = this.shared ? 'Launch Shared Co-Op Match' : 'Launch Historical Co-Op Campaign';
+    this.launchBtn.textContent = this.shared ? 'Launch Shared Scenario' : 'Launch Scenario';
     this.launchBtn.title = playable
-      ? `Launch ${active.account.title} (${this.difficulty})${this.shared ? ' for both shared players' : ''}`
+      ? `Apply and launch ${active.account.title} (${this.difficulty})${this.shared ? ' for both shared players' : ''}`
       : 'Host (Player 1) controls shared co-op match setup.';
+  }
+}
+
+function shortScenarioTitle(entry: PlayableCampaignEntry): string {
+  switch (entry.id) {
+    case 'black-forest-coop-2v3': return 'Black Forest 2v3';
+    case 'black-forest-coop-3v2': return 'Black Forest 3v2';
+    case 'arabia-coop-3v2': return 'Arabia 3v2';
+    case 'senlac-1066': return 'Hastings (1066)';
+    case 'windsor-1216': return 'Windsor (1216)';
+    case 'windsor-1216-grand-siege': return 'Grand Siege (1216)';
+    default: return entry.account.title;
   }
 }

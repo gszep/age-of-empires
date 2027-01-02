@@ -340,4 +340,11 @@ describe('one household match', () => {
     }
     expect([...twoPlayerResidues]).toEqual([0]);
   });
+
+  it('forwards optional populationLimit through restartCampaign into state and setup (#444)', () => {
+    const match = new SharedMatch(createGame(7, FALLBACK_RULES));
+    match.restartCampaign(ARABIA_COOP_3V2_ACCOUNT, 'moderate', 325, 300);
+    expect(match.state.populationLimit).toBe(300);
+    expect(match.setup).toMatchObject({ map: 'arabia', seed: 325, populationLimit: 300 });
+  });
 });

@@ -16,8 +16,7 @@ import { formatGlobalQueueTitle } from './global-queue';
 import { widgetBox, type WidgetBox } from './layout';
 import { findWidget, installUiColors, placeFeedback } from './feedback';
 import { animateEmbers, buttonText, placeEndScreen, slices } from './native-feedback';
-import { SetupScreen } from './setup-screen';
-import { launchSeed } from '../match-setup';
+import { SetupScreen, type LobbyRosterOptions } from './setup-screen';
 import { Minimap, SEAT_DOT_COLORS, type MinimapColorMode, type MinimapFilter } from './minimap';
 import {
   MINIMAP_COLOR_LABELS,
@@ -292,7 +291,11 @@ export interface HudCallbacks {
   onSound(alias: string): void;
   onStartMatch(setup: import('../match-setup').MatchSetup): boolean;
   onSpectatorPerspective?(perspective: SpectatorPerspective): void;
-  onLaunchCampaign?(entry: import('./campaign-picker').PlayableCampaignEntry, difficulty: import('../sim/historical-scenarios').CampaignDifficulty): boolean;
+  onLaunchCampaign?(
+    entry: import('./campaign-picker').PlayableCampaignEntry,
+    difficulty: import('../sim/historical-scenarios').CampaignDifficulty,
+    options?: { seed?: number; populationLimit?: number },
+  ): boolean;
 }
 
 function escapeSelectionHtml(text: string): string {
@@ -988,14 +991,13 @@ export class Hud {
     this.messageBox = this.root.querySelector('#game-message')!;
     this.menuDialog.addEventListener('keydown', this.trapMenuFocus);
     this.stylePauseMenu();
-    // The setup surface: its own module owns the #lab-dialog DOM (#349 stage 2
-    // layout); every behaviour below stays wired exactly where it was.
+    // The setup surface: its own module owns the #lab-dialog DOM (#444 / #349);
+    // submit and campaign launches both flow through the unified lobby validator below.
+    let submitSetupForm = (_playSound?: boolean): boolean => false;
     this.setup = new SetupScreen(
       this.root,
       () => this.callbacks.onSound('button_ui'),
-      (entry, difficulty) => {
-        if (this.callbacks.onLaunchCampaign?.(entry, difficulty)) this.toggleMenu(false);
-      },
+      () => { submitSetupForm(false); },
     );
     this.endDialog = this.root.querySelector('#end-dialog')!;
     const confirmation = this.root.querySelector<HTMLDialogElement>('#confirm-dialog')!;
@@ -1062,22 +1064,55 @@ export class Hud {
       seedInput.value = '';
       seedInput.focus();
     });
+    submitSetupForm = (playSound = true): boolean => {
+      if (mapForm.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled || !mapForm.reportValidity()) {
+        return false;
+      }
+      const plan = this.setup.prepareLaunch();
+      if (!plan.ok) return false;
+      if (playSound) this.callbacks.onSound('button_ui');
+      if (plan.kind === '1v1') {
+        const started = this.callbacks.onStartMatch({
+          map: plan.map,
+          seed: plan.seed,
+          ...(plan.randomSeed ? { randomSeed: true as const } : {}),
+          civilizations: plan.civilizations,
+          mode: plan.mode,
+          populationLimit: plan.populationLimit,
+          wonderVictory: plan.wonderVictory,
+        });
+        if (started) this.toggleMenu(false);
+        return started;
+      }
+      if (this.callbacks.onLaunchCampaign) {
+        const launched = this.callbacks.onLaunchCampaign(plan.entry, plan.difficulty, {
+          seed: plan.seed,
+          populationLimit: plan.populationLimit,
+        });
+        if (launched) this.toggleMenu(false);
+        return launched;
+      }
+      if (plan.fallbackPreset) {
+        const first = this.root.querySelector<HTMLSelectElement>('#civilization-1');
+        const second = this.root.querySelector<HTMLSelectElement>('#civilization-2');
+        const civilizations = first && second ? { 1: first.value, 2: second.value } : undefined;
+        const started = this.callbacks.onStartMatch({
+          map: plan.entry.account.map,
+          seed: plan.seed,
+          civilizations,
+          mode: 'random-map',
+          populationLimit: plan.populationLimit,
+          wonderVictory: false,
+          preset: plan.fallbackPreset,
+        });
+        if (started) this.toggleMenu(false);
+        return started;
+      }
+      return false;
+    };
     mapForm.addEventListener('submit', event => {
       event.preventDefault();
-      if (mapForm.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled || !mapForm.reportValidity()) return;
-      const map = this.root.querySelector<HTMLSelectElement>('#map-choice')!.value;
-      const choice = launchSeed(seedInput.value === '' ? undefined : seedInput.valueAsNumber);
-      this.callbacks.onSound('button_ui');
-      const first = this.root.querySelector<HTMLSelectElement>('#civilization-1');
-      const second = this.root.querySelector<HTMLSelectElement>('#civilization-2');
-      const civilizations = first && second ? { 1: first.value, 2: second.value } : undefined;
-      const mode = this.root.querySelector<HTMLInputElement>('#regicide-mode')!.checked ? 'regicide' : 'random-map';
-      const limit = this.root.querySelector<HTMLSelectElement>('#population-limit')!.value;
-      const populationLimit = limit === '' ? undefined : Number(limit);
-      const wonderVictory = this.root.querySelector<HTMLInputElement>('#wonder-victory')!.checked;
-      const rawPreset = this.root.querySelector<HTMLInputElement>('#match-preset')?.value;
-      const preset = rawPreset === '2v1' || rawPreset === '2v2' ? rawPreset : undefined;
-      if (this.callbacks.onStartMatch({ map, ...choice, civilizations, mode, populationLimit, wonderVictory, ...(preset ? { preset } : {}) })) this.toggleMenu(false);
+      submitSetupForm(true);
     });
 
     this.root.addEventListener('pointerdown', event => event.stopPropagation());
@@ -1378,9 +1413,9 @@ export class Hud {
     }
     for (const control of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('#map-setup input, #map-setup select, #map-setup button')) {
       // The bottom bar's unsupported native slots (Technology Tree, Reset,
-      // Randomize) stay greyed for every player; only real controls follow
-      // the host/guest enabling.
-      if (control.dataset.unsupported !== undefined) continue;
+      // Randomize) stay greyed for every player, and tab switches stay
+      // navigable for read-only guests; only real setup controls follow host enabling.
+      if (control.dataset.unsupported !== undefined || control.dataset.lobbyTab !== undefined) continue;
       control.disabled = !enabled;
     }
     this.setup.syncSelections(setup.map, setup.preset ?? '1v1', { enabled, shared });
@@ -1393,28 +1428,21 @@ export class Hud {
   }
 
   configureCivilizations(choices: { id: string; label: string }[], selected: { 1: string; 2: string } | undefined,
-    enabled: boolean, label: string, internalName?: string, hudStyle = 'CivWest'): void {
+    enabled: boolean, _label: string, internalName?: string, hudStyle = 'CivWest'): void {
     if (internalName) this.civilizationName = internalName;
-    const form = this.root.querySelector<HTMLFormElement>('#map-setup')!;
-    const slots = form.querySelector<HTMLElement>('#setup-slots')!;
-    // #374: `undefined` selects no seats — an army roster deals its own
-    // sparse seats, so the two-slot setup leaves the Players panel empty
-    // instead of inventing seats 1 and 2; the HUD skin below still applies
-    // and a later legacy configuration rebuilds the slots it needs.
-    slots.replaceChildren();
-    if (selected !== undefined) for (const player of [1, 2] as const) {
-      const caption = document.createElement('label');
-      caption.htmlFor = `civilization-${player}`;
-      caption.textContent = `${label} ${player}`;
-      const select = document.createElement('select');
-      select.id = caption.htmlFor;
-      const slot = document.createElement('div');
-      slot.className = 'setup-slot';
-      slot.append(caption, select);
-      slots.append(slot);
-      select.replaceChildren(...choices.map(choice => new Option(choice.label, choice.id)));
-      select.value = selected[player];
-      select.disabled = !enabled;
+    if (selected !== undefined) {
+      this.setup.configureRoster({
+        choices,
+        seats: [
+          { id: 1, team: 1, civ: selected[1] },
+          { id: 2, team: 2, civ: selected[2] },
+        ],
+        enabled,
+        shared: this.setup.shared,
+      });
+    } else {
+      const slots = this.root.querySelector<HTMLElement>('#setup-slots');
+      slots?.replaceChildren();
     }
     const emblem = this.root.querySelector<HTMLElement>('#civ-emblem');
     if (emblem && internalName) emblem.style.backgroundImage = this.texture(`CivEmblem${internalName}`);
@@ -1425,6 +1453,15 @@ export class Hud {
       this.root.querySelector<HTMLElement>(`#${id}`)!.style.backgroundImage = this.texture(hudStyle + suffix);
     }
     this.syncMenuButtons();
+  }
+
+  /**
+   * Populate the 5-seat AoE2:DE Unranked Lobby Players table from the active
+   * match roster (including 2–5 seat army matches where `civilizationSelection`
+   * intentionally returns `undefined` for #374).
+   */
+  configureLobbyRoster(options: LobbyRosterOptions): void {
+    this.setup.configureRoster(options);
   }
 
   /**

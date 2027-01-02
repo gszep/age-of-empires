@@ -206,12 +206,18 @@ export class SharedMatch {
   }
 
   /** Launch a validated 2–5 seat co-op campaign or 3v2/2v3 battle account in shared lockstep. */
-  restartCampaign(account: BattleAccountSpec, difficulty: CampaignDifficulty = 'standard', seed?: number): void {
+  restartCampaign(
+    account: BattleAccountSpec,
+    difficulty: CampaignDifficulty = 'standard',
+    seed?: number,
+    populationLimit?: number,
+  ): void {
     const usedSeed = seed ?? account.defaultSeed;
     const compiled = compileBattleAccountToGame(account, {
       seed: usedSeed,
       rules: this.state.rules,
       fallbackCiv: true,
+      ...(populationLimit !== undefined ? { populationLimit } : {}),
     });
     applyScenarioDifficulty(compiled.state, difficulty, 1);
     playerFor(compiled.state, 1).autoReseedFarms = true;

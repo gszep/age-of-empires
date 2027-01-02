@@ -1,10 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { mapChoices, validMatchSetup } from '../match-setup';
 import { createArmyGame } from '../sim/army-scenario';
+import { compileBattleAccountToGame, HASTINGS_1066_ACCOUNT, validateBattleAccount } from '../sim/battle-account';
 import { FALLBACK_RULES } from '../sim/data';
 import { applyCommand, stepGame } from '../sim/game';
 import {
-  buildCoopSeats, mapSummaryText, setupBottomBar, setupMapCards, setupMatchPresets, soloArmyAiCommands,
+  buildCoopSeats,
+  buildLobbyLaunchPlan,
+  detectQuickTeam,
+  mapDimensionsText,
+  mapSummaryText,
+  quickTeamTemplate,
+  setupBottomBar,
+  setupMapCards,
+  setupMatchPresets,
+  soloArmyAiCommands,
+  type LobbySeatConfig,
 } from './setup-screen';
 
 describe('setup bottom bar (#349)', () => {
@@ -121,5 +132,139 @@ describe('historical map cards and co-op presets', () => {
         expect(activeVillagers.length, `${preset} seat ${seat} has active villagers`).toBeGreaterThan(0);
       }
     }
+  });
+});
+
+describe('AoE2:DE Unranked Game Lobby roster, quick teams, and launch validation (#444)', () => {
+  const makeSeats = (preset: '1v1' | '2v1' | '2v2' | '2v3' | '3v2', civs?: Partial<Record<1 | 2 | 3 | 4 | 5, string>>): LobbySeatConfig[] =>
+    quickTeamTemplate(preset).map(t => ({
+      id: t.id,
+      active: t.active,
+      team: t.team,
+      civ: civs?.[t.id] ?? (t.id % 2 === 0 ? 'incas' : 'britons'),
+    }));
+
+  it('detects quick team presets and reports accurate map dimensions', () => {
+    for (const preset of ['1v1', '2v1', '2v2', '2v3', '3v2'] as const) {
+      expect(detectQuickTeam(makeSeats(preset))).toBe(preset);
+    }
+    const custom1v3 = makeSeats('2v2');
+    custom1v3[1].team = 2;
+    expect(detectQuickTeam(custom1v3)).toBeUndefined();
+
+    expect(mapDimensionsText('black-forest', 2)).toBe('120×120');
+    expect(mapDimensionsText('black-forest', 5)).toBe('200×200');
+    expect(mapDimensionsText('arabia', 5)).toBe('200×200');
+    expect(mapDimensionsText('windsor', 5)).toBe('392×392');
+    expect(mapDimensionsText('senlac', 3)).toBe('120×120');
+  });
+
+  it('routes 2-seat opposing setups to classic 1v1 MatchSetup with Regicide/Wonder/Population intact', () => {
+    const plan = buildLobbyLaunchPlan({
+      seats: makeSeats('1v1', { 1: 'britons', 2: 'incas' }),
+      map: 'islands',
+      explicitSeed: 91,
+      regicide: true,
+      wonderVictory: true,
+      populationLimit: 150,
+      difficulty: 'standard',
+    });
+    expect(plan).toEqual({
+      ok: true,
+      kind: '1v1',
+      map: 'islands',
+      seed: 91,
+      civilizations: { 1: 'britons', 2: 'incas' },
+      mode: 'regicide',
+      populationLimit: 150,
+      wonderVictory: true,
+    });
+  });
+
+  it('builds a validated 5-seat BattleAccountSpec honoring per-seat civs, teams, map, seed, difficulty, and populationLimit', () => {
+    const seats = makeSeats('2v3', { 1: 'britons', 2: 'incas', 3: 'incas', 4: 'britons', 5: 'incas' });
+    const plan = buildLobbyLaunchPlan({
+      seats,
+      map: 'black-forest',
+      mapLabel: 'Black Forest',
+      explicitSeed: 777,
+      regicide: false,
+      wonderVictory: false,
+      populationLimit: 300,
+      difficulty: 'hard',
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || plan.kind !== 'army') throw new Error('expected army launch plan');
+    expect(plan.difficulty).toBe('hard');
+    expect(plan.seed).toBe(777);
+    expect(plan.populationLimit).toBe(300);
+    expect(validateBattleAccount(plan.entry.account).ok).toBe(true);
+    expect(plan.entry.account.sides[0].seats.map(s => [s.id, s.civ])).toEqual([[1, 'britons'], [2, 'incas']]);
+    expect(plan.entry.account.sides[1].seats.map(s => [s.id, s.civ])).toEqual([[3, 'incas'], [4, 'britons'], [5, 'incas']]);
+
+    const compiled = compileBattleAccountToGame(plan.entry.account, {
+      seed: plan.seed,
+      rules: FALLBACK_RULES,
+      fallbackCiv: true,
+      populationLimit: plan.populationLimit,
+    });
+    expect(compiled.state.populationLimit).toBe(300);
+    expect(compiled.state.armies?.seats).toEqual([
+      { id: 1, team: 1 }, { id: 2, team: 1 }, { id: 3, team: 2 }, { id: 4, team: 2 }, { id: 5, team: 2 },
+    ]);
+  });
+
+  it('preserves historical scenario metadata while honoring lobby seat civ, seed, and population overrides', () => {
+    const seats = makeSeats('2v1', { 1: 'britons', 2: 'incas', 3: 'britons' });
+    const plan = buildLobbyLaunchPlan({
+      seats,
+      map: 'senlac',
+      explicitSeed: 2066,
+      regicide: false,
+      wonderVictory: false,
+      populationLimit: 125,
+      difficulty: 'moderate',
+      selectedScenario: {
+        id: 'senlac-1066',
+        scenarioId: 'senlac-1066',
+        account: HASTINGS_1066_ACCOUNT,
+        layoutLabel: '2v1 Co-Op',
+      },
+    });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || plan.kind !== 'army') throw new Error('expected scenario launch plan');
+    expect(plan.entry.scenarioId).toBe('senlac-1066');
+    expect(plan.seed).toBe(2066);
+    expect(plan.populationLimit).toBe(125);
+    expect(plan.entry.account.objectives).toEqual(HASTINGS_1066_ACCOUNT.objectives);
+    expect(plan.entry.account.sides[0].seats.find(s => s.id === 2)?.civ).toBe('incas');
+    expect(plan.entry.account.sides[0].seats.find(s => s.id === 2)?.startingUnits?.length).toBeGreaterThan(0);
+  });
+
+  it('fails closed on same-team rosters, unsupported multi-seat maps, and Regicide/Wonder with 3+ seats', () => {
+    const sameTeam = makeSeats('2v3').map(s => ({ ...s, team: 1 as const }));
+    const errTeam = buildLobbyLaunchPlan({
+      seats: sameTeam, map: 'black-forest', regicide: false, wonderVictory: false, difficulty: 'standard',
+    });
+    expect(errTeam.ok).toBe(false);
+    if (!errTeam.ok) expect(errTeam.error).toMatch(/Team 1.*Team 2/i);
+
+    const errMap = buildLobbyLaunchPlan({
+      seats: makeSeats('2v3'), map: 'islands', mapLabel: 'Islands', regicide: false, wonderVictory: false, difficulty: 'standard',
+    });
+    expect(errMap.ok).toBe(false);
+    if (!errMap.ok) expect(errMap.error).toMatch(/Islands/i);
+
+    const errRegicide = buildLobbyLaunchPlan({
+      seats: makeSeats('2v2'), map: 'arabia', regicide: true, wonderVictory: false, difficulty: 'standard',
+    });
+    expect(errRegicide.ok).toBe(false);
+    if (!errRegicide.ok) expect(errRegicide.error).toMatch(/Regicide/i);
+
+    const errWonder = buildLobbyLaunchPlan({
+      seats: makeSeats('3v2'), map: 'black-forest', regicide: false, wonderVictory: true, difficulty: 'standard',
+    });
+    expect(errWonder.ok).toBe(false);
+    if (!errWonder.ok) expect(errWonder.error).toMatch(/Wonder/i);
   });
 });

@@ -1621,11 +1621,20 @@ export function sharedMatchPlugin(
                 if (seed !== undefined && (!Number.isInteger(seed) || seed < 1 || seed > MAX_MAP_SEED)) {
                   error('Invalid map seed'); return;
                 }
+                const populationLimit = message.populationLimit;
+                if (!validPopulationLimit(populationLimit)) {
+                  error('Invalid population limit'); return;
+                }
                 const check = validateBattleAccount(message.account);
                 if (!check.ok) {
                   error(`Invalid co-op battle account: ${check.errors[0]}`); return;
                 }
-                match.restartCampaign(message.account as BattleAccountSpec, difficulty as CampaignDifficulty, seed);
+                match.restartCampaign(
+                  message.account as BattleAccountSpec,
+                  difficulty as CampaignDifficulty,
+                  seed,
+                  populationLimit,
+                );
                 liveMind?.resetMatch();
                 updateLiveActivity();
                 broadcast(match.snapshot());

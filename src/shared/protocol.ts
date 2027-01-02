@@ -1,4 +1,6 @@
 import type { GameRules } from '../sim/data';
+import type { BattleAccountSpec } from '../sim/battle-account';
+import type { CampaignDifficulty } from '../sim/historical-scenarios';
 import type { Command, GameState, PlayerId } from '../sim/types';
 import type { MatchSetup } from '../match-setup';
 import type { ChatWire } from './chat';
@@ -73,6 +75,15 @@ export type HostMessage =
   | { type: 'error'; reason: string }
   /** Transport-only chat (#318): delivered out of band, never a tick command. */
   | { type: 'chat'; chat: ChatWire };
+
+/** Host-only client request to launch a 2–5 seat co-op campaign or custom team match (#444). */
+export interface RestartCampaignMessage {
+  type: 'restart-campaign';
+  account: BattleAccountSpec;
+  difficulty?: CampaignDifficulty;
+  seed?: number;
+  populationLimit?: number;
+}
 
 // ---------------------------------------------------------------------------
 // Cross-environment (Node + Browser) lean-sync helpers (#443)

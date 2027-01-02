@@ -459,13 +459,18 @@ describe('shared multi-seat 3v2 / 2v3 co-op matches', () => {
       expect(guestErr.reason).toContain('Only Player 1');
       const badErr = await one.request({ type: 'restart-campaign', account: { id: 'bad' }, difficulty: 'standard' }, 'error');
       expect(badErr.reason).toContain('Invalid co-op battle account');
+      const badPopErr = await one.request({ type: 'restart-campaign', account: ARABIA_COOP_3V2_ACCOUNT, difficulty: 'standard', populationLimit: 999 }, 'error');
+      expect(badPopErr.reason).toContain('Invalid population limit');
 
-      // Host launches 5-seat 3v2 (Team 1: seats 1, 2, 3; Team 2: seats 4, 5).
+      // Host launches 5-seat 3v2 (Team 1: seats 1, 2, 3; Team 2: seats 4, 5) with explicit populationLimit.
       const snapOneP = once(one.packets, 'snapshot', { signal: AbortSignal.timeout(15_000) });
       const snapTwoP = once(two.packets, 'snapshot', { signal: AbortSignal.timeout(15_000) });
-      one.socket.send(JSON.stringify({ type: 'restart-campaign', account: ARABIA_COOP_3V2_ACCOUNT, difficulty: 'standard' }));
-      const snapOne = (await snapOneP)[0] as { state: GameState };
-      const snapTwo = (await snapTwoP)[0] as { state: GameState };
+      one.socket.send(JSON.stringify({ type: 'restart-campaign', account: ARABIA_COOP_3V2_ACCOUNT, difficulty: 'standard', populationLimit: 300 }));
+      const snapOne = (await snapOneP)[0] as { state: GameState; setup?: { populationLimit?: number } };
+      const snapTwo = (await snapTwoP)[0] as { state: GameState; setup?: { populationLimit?: number } };
+      expect(snapOne.state.populationLimit).toBe(300);
+      expect(snapTwo.state.populationLimit).toBe(300);
+      expect(snapOne.setup?.populationLimit).toBe(300);
       expect(occupiedSeats(snapOne.state)).toEqual([1, 2, 3, 4, 5]);
       expect(occupiedSeats(snapTwo.state)).toEqual([1, 2, 3, 4, 5]);
       expect([1, 2, 3].map(s => teamOfSeat(snapOne.state, s as 1 | 2 | 3))).toEqual([1, 1, 1]);
