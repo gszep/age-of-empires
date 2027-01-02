@@ -417,6 +417,10 @@ interface VisStateCache {
   losRulesEpoch: number;
   losRulesRef: GameState['rules'] | undefined;
   readonly losByOwner: (Record<string, number>)[];
+  readonly losAge: Int8Array;
+  readonly losResCount: Int16Array;
+  readonly losLastRes: (string | undefined)[];
+  readonly losCiv: (string | undefined)[];
   spatialRef: SpatialEntityIndex | undefined;
   gen: number;
 }
@@ -1077,6 +1081,10 @@ function createVisStateCache(
       Object.create(null), Object.create(null), Object.create(null),
       Object.create(null), Object.create(null), Object.create(null),
     ],
+    losAge: new Int8Array([-1, -1, -1, -1, -1, -1]),
+    losResCount: new Int16Array([-1, -1, -1, -1, -1, -1]),
+    losLastRes: [undefined, undefined, undefined, undefined, undefined, undefined],
+    losCiv: [undefined, undefined, undefined, undefined, undefined, undefined],
     spatialRef: undefined,
     gen: 0,
   };
@@ -1134,12 +1142,36 @@ function diffActiveSightsAndCollectLingering(
 
   const rulesEpoch = activeRulesCacheEpoch();
   const losByOwner = cache.losByOwner;
-  if (!canReuseLosCache || rulesEpoch === 0 || cache.losRulesEpoch !== rulesEpoch || cache.losRulesRef !== state.rules) {
+  const resetAllLos = !canReuseLosCache || rulesEpoch === 0
+    || cache.losRulesEpoch !== rulesEpoch || cache.losRulesRef !== state.rules;
+  if (resetAllLos) {
     for (let i = 0; i < players.length; i++) {
-      losByOwner[players[i]] = Object.create(null);
+      const p = players[i];
+      const pl = state.players[p]!;
+      const resLen = pl.researched.length;
+      losByOwner[p] = Object.create(null);
+      cache.losAge[p] = pl.age;
+      cache.losResCount[p] = resLen;
+      cache.losLastRes[p] = resLen > 0 ? pl.researched[resLen - 1] : undefined;
+      cache.losCiv[p] = pl.civilization;
     }
     cache.losRulesEpoch = canReuseLosCache ? rulesEpoch : -1;
     cache.losRulesRef = state.rules;
+  } else {
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      const pl = state.players[p]!;
+      const resLen = pl.researched.length;
+      const lastRes = resLen > 0 ? pl.researched[resLen - 1] : undefined;
+      if (cache.losAge[p] !== pl.age || cache.losResCount[p] !== resLen
+        || cache.losLastRes[p] !== lastRes || cache.losCiv[p] !== pl.civilization) {
+        losByOwner[p] = Object.create(null);
+        cache.losAge[p] = pl.age;
+        cache.losResCount[p] = resLen;
+        cache.losLastRes[p] = lastRes;
+        cache.losCiv[p] = pl.civilization;
+      }
+    }
   }
 
   const lingersDicts: (Record<string, boolean> | undefined)[] = [

@@ -239,7 +239,6 @@ type ArmySeatRecord = ArmyMatch['seats'][number];
  */
 interface RosterIndex {
   readonly bySeat: readonly (ArmySeatRecord | undefined)[];
-  readonly teams: Float64Array;
 }
 
 const rosterIndexByRoster = new WeakMap<readonly ArmySeatRecord[], RosterIndex>();
@@ -247,7 +246,9 @@ const rosterIndexByRoster = new WeakMap<readonly ArmySeatRecord[], RosterIndex>(
 let lastRosterSeats: readonly ArmySeatRecord[] | undefined;
 let lastRosterEntry: RosterIndex | undefined;
 
-/** Build or fetch the roster's seat→entry and seat→team index, first match winning. */
+/** Build or fetch the roster's seat→entry index, first match winning. Reads
+ * live `entry.team` from the roster records so in-place test/diplomacy updates
+ * are always reflected immediately without stale copies. */
 function rosterIndex(state: Teams): RosterIndex | undefined {
   const seats = state.armies?.seats;
   if (seats === undefined) return undefined;
@@ -256,21 +257,11 @@ function rosterIndex(state: Teams): RosterIndex | undefined {
   let entry = rosterIndexByRoster.get(seats);
   if (entry === undefined) {
     const bySeat: (ArmySeatRecord | undefined)[] = [];
-    let maxId = SEAT_MAX;
     for (let i = 0, len = seats.length; i < len; i++) {
       const seat = seats[i];
-      if (seat && bySeat[seat.id] === undefined) {
-        bySeat[seat.id] = seat;
-        if (seat.id > maxId) maxId = seat.id;
-      }
+      if (seat && bySeat[seat.id] === undefined) bySeat[seat.id] = seat;
     }
-    const teams = new Float64Array(maxId + 1);
-    teams.fill(NaN);
-    for (let id = 0; id < bySeat.length; id++) {
-      const rec = bySeat[id];
-      if (rec !== undefined && rec.team !== undefined) teams[id] = rec.team;
-    }
-    entry = { bySeat, teams };
+    entry = { bySeat };
     rosterIndexByRoster.set(seats, entry);
   }
   lastRosterSeats = seats;
@@ -291,15 +282,15 @@ export function sameSide(state: Teams, a: PlayerId | 0, b: PlayerId | 0): boolea
   const armies = state.armies;
   if (!armies || !a || !b) return false;
   const seats = armies.seats;
-  let teams: Float64Array | undefined;
+  let bySeat: readonly (ArmySeatRecord | undefined)[] | undefined;
   if (seats === lastRosterSeats && lastRosterEntry !== undefined) {
-    teams = lastRosterEntry.teams;
+    bySeat = lastRosterEntry.bySeat;
   } else {
-    teams = rosterIndex(state)?.teams;
+    bySeat = rosterIndex(state)?.bySeat;
   }
-  if (teams === undefined) return false;
-  const ta = teams[a];
-  return ta !== undefined && ta === teams[b];
+  if (bySeat === undefined) return false;
+  const ta = bySeat[a]?.team;
+  return ta !== undefined && ta === bySeat[b]?.team;
 }
 
 export function hostileTarget(state: Teams, actor: PlayerId | 0, target: PlayerId | 0): boolean {
@@ -315,10 +306,10 @@ export function teamOfSeat(state: Pick<GameState, 'armies' | 'players'>, seat: P
 /** Whether two seats play on the same team of an army match. */
 export function seatsAllied(state: Pick<GameState, 'armies' | 'players'>, a: PlayerId, b: PlayerId): boolean {
   if (!hasSeat(state.players, a) || !hasSeat(state.players, b)) return false;
-  const teams = rosterIndex(state)?.teams;
-  if (teams === undefined) return false;
-  const ta = teams[a];
-  return ta !== undefined && ta === teams[b];
+  const bySeat = rosterIndex(state)?.bySeat;
+  if (bySeat === undefined) return false;
+  const ta = bySeat[a]?.team;
+  return ta !== undefined && ta === bySeat[b]?.team;
 }
 
 /**
@@ -328,15 +319,15 @@ export function seatsAllied(state: Pick<GameState, 'armies' | 'players'>, a: Pla
  */
 export function alliedSeats(state: Pick<GameState, 'players' | 'armies'>, player: PlayerId): PlayerId[] {
   if (!state.armies || !hasSeat(state.players, player)) return [];
-  const teams = rosterIndex(state)?.teams;
-  if (teams === undefined) return [];
-  const team = teams[player];
-  if (team === undefined || Number.isNaN(team)) return [];
+  const bySeat = rosterIndex(state)?.bySeat;
+  if (bySeat === undefined) return [];
+  const team = bySeat[player]?.team;
+  if (team === undefined) return [];
   const seats = occupiedSeatsReadonly(state);
   const out: PlayerId[] = [];
   for (let i = 0; i < seats.length; i++) {
     const seat = seats[i];
-    if (seat !== player && teams[seat] === team) out.push(seat);
+    if (seat !== player && bySeat[seat]?.team === team) out.push(seat);
   }
   return out;
 }

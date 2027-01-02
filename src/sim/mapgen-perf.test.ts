@@ -157,12 +157,21 @@ describe('bit-identical mapgen optimization parity across map types, versions, a
     type Version = 0 | 1 | 2 | 3 | 4 | 5;
     const game = (map: string, mode: 'random-map' | 'regicide' = 'random-map',
       version?: Version, gridSpawn?: 0 | 1) =>
-      (seed: number): string => checksumState(createGame(seed, FALLBACK_RULES, undefined,
-        map, mode, undefined, undefined, version, gridSpawn));
+      (seed: number): string => {
+        const s = createGame(seed, FALLBACK_RULES, undefined,
+          map, mode, undefined, undefined, version, gridSpawn);
+        // Pin Format 20 solidResourceVersion for this frozen Format-20 mapgen golden table.
+        s.solidResourceVersion = 2;
+        return checksumState(s);
+      };
     const army = (roster: typeof seats5, map: 'arabia' | 'black-forest', mapgenVersion?: 4 | 5) =>
-      (seed: number): string => checksumState(createArmyGame(seed, FALLBACK_RULES, roster, {
-        map, ...(mapgenVersion ? { mapgenVersion } : {}),
-      }));
+      (seed: number): string => {
+        const s = createArmyGame(seed, FALLBACK_RULES, roster, {
+          map, ...(mapgenVersion ? { mapgenVersion } : {}),
+        });
+        s.solidResourceVersion = 2;
+        return checksumState(s);
+      };
     const generators: [string, (seed: number) => string][] = [
       ['arabia-v5', game('arabia')],
       ['arabia-v5-regicide', game('arabia', 'regicide')],
