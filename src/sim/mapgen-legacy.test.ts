@@ -53,7 +53,7 @@ for (const [map, expected] of Object.entries(hashes)) it(`${map}: legacy seeds a
       expect(siphonsVersion).toBe(1);
       expect(trebuchetTargetingVersion).toBe(1);
       expect(controlFeelVersion).toBe(1);
-      expect(solidResourceVersion).toBe(2);
+      expect(solidResourceVersion).toBe(3);
       expect(herdClaimVersion).toBe(1);
       expect(settlementReseedVersion).toBe(1);
       expect(farmMotionVersion).toBe(1);

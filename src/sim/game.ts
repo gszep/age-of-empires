@@ -243,9 +243,9 @@ export function createGame(
     orderQueueVersion: 1,
     buildingPrereqVersion: 1,
     controlFeelVersion: 1,
-    // v20: villagers stand off from every solid gold/stone/berries/tree node
-    // while approaching, working and banking (#413, #381).
-    solidResourceVersion: 2,
+    // v21: villagers stand off from every solid gold/stone/berries/tree node
+    // and prioritize the inner working rim before outer overflow (#413, #381, #427).
+    solidResourceVersion: 3,
     ...(gridSpawnVersion ? { gridSpawnVersion: 1 as const } : {}),
     ...(map === 'arabia' && generation >= 5 ? { mapgenVersion: 5 as const }
       : map === 'arabia' && generation >= 1 ? { mapgenVersion: 1 as const }

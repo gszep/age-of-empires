@@ -33,7 +33,7 @@ function v14Hash(state: ReturnType<typeof createGame>) {
   // The same holds for every marker newer than the archived format,
   // including v19's orderQueue preemption (#406).
   expect(state.controlFeelVersion).toBe(1);
-  expect(state.solidResourceVersion).toBe(2);
+  expect(state.solidResourceVersion).toBe(3);
   expect(state.attackMotionVersion).toBe(1);
   expect(state.movingSeparationVersion).toBe(2);
   expect(state.boardingSeparationVersion).toBe(1);

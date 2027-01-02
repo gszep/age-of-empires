@@ -37,6 +37,7 @@ it('preserves v15 and v16 and records the same walk without jumps in v20', async
     expect(jumps).toBe(wire.version === 15 ? 6 : 0);
     expect(replayRecord({ ...wire, version: wire.version === 15 ? 16 : 15 }).ok).toBe(false);
     if (wire.version >= 16) expect(replayRecord({ ...wire, version: wire.version === 16 ? 17 : 16 }).ok).toBe(false);
+    if (wire.version >= 21) expect(replayRecord({ ...wire, version: 20 }).ok).toBe(false);
     if (wire.version >= 20) expect(replayRecord({ ...wire, version: 19 }).ok).toBe(false);
     if (wire.version >= 19) expect(replayRecord({ ...wire, version: 18 }).ok).toBe(false);
     if (wire.version >= 18) expect(replayRecord({ ...wire, version: 17 }).ok).toBe(false);

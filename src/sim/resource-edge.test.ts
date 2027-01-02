@@ -654,7 +654,7 @@ it('v17 keeps anchored control; v19 stands off', () => {
     mode: 'random-map' }).solidResourceVersion).toBeUndefined();
   const current = createReplayGame({ version: MATCH_FORMAT_VERSION, seed: 7,
     civilizations: { 1: 'open', 2: 'open' }, mode: 'random-map' });
-  expect(current.solidResourceVersion).toBe(2);
+  expect(current.solidResourceVersion).toBe(3);
 
   const inside = (): Scene => {
     const scene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 33.5, y: 66 }) });
@@ -688,7 +688,7 @@ it('a v19 mining match is deterministic through a JSON snapshot', () => {
   for (let t = 0; t < 500; t++) stepGame(scene.state);
   const restored = JSON.parse(canonicalSnapshot(scene.state)) as GameState;
   restored.rules = scene.state.rules;   // a snapshot names the rules by origin; restore the live table
-  expect(restored.solidResourceVersion).toBe(2);
+  expect(restored.solidResourceVersion).toBe(3);
   for (let t = 0; t < 300; t++) {
     stepGame(scene.state);
     stepGame(restored);
@@ -741,46 +741,53 @@ it.each(['gold', 'stone', 'berries'] as const)(
   },
 );
 
-it('every worker banks three real berry-cluster loads in 2600 ticks, including across JSON restore', () => {
-  const scene = miningScene('berries', { cluster: true });
-  const { state, workers, piles, camp } = scene;
-  const target = piles[0]!, start = playerFor(state, 1).food;
-  order(scene, target);
-  const banked = workers.map(() => 0);
-  let minPile = Infinity, minPair = Infinity, peakStep = 0, mostWorking = 0;
-  let restored: GameState | undefined;
-  for (let t = 0; t < 2600; t++) {
-    const before = workers.map(worker => ({ ...worker.position, load: worker.carrying?.amount }));
-    stepGame(state);
-    if (restored) stepGame(restored);
-    if (t === 799) {
-      restored = JSON.parse(canonicalSnapshot(state)) as GameState;
-      restored.rules = state.rules;
-    }
-    if (restored && t % 200 === 199) expect(checksumState(restored)).toBe(checksumState(state));
-    const working = workers.filter(worker => worker.activity === 'gathering');
-    mostWorking = Math.max(mostWorking, working.length);
-    for (const [i, worker] of workers.entries()) {
-      expect(worker.order).toEqual({ kind: 'gather', targetId: target.id });
-      if (before[i]!.load && !worker.carrying) {
-        expect(before[i]!.load).toBe(10);
-        expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
-        banked[i]!++;
+it('every worker banks three real berry-cluster loads in 2600 ticks (v20) and 2650 ticks on inner Ring 0 (v21), including across JSON restore', () => {
+  for (const [solidVersion, tickBudget] of [[2, 2600], [3, 2650]] as const) {
+    const scene = miningScene('berries', { cluster: true });
+    scene.state.solidResourceVersion = solidVersion;
+    const { state, workers, piles, camp } = scene;
+    const target = piles[0]!, start = playerFor(state, 1).food;
+    order(scene, target);
+    const banked = workers.map(() => 0);
+    let minPile = Infinity, minPair = Infinity, minWorking = Infinity, peakStep = 0, mostWorking = 0;
+    let restored: GameState | undefined;
+    for (let t = 0; t < tickBudget; t++) {
+      const before = workers.map(worker => ({ ...worker.position, load: worker.carrying?.amount }));
+      stepGame(state);
+      if (restored) stepGame(restored);
+      if (t === 799) {
+        restored = JSON.parse(canonicalSnapshot(state)) as GameState;
+        restored.rules = state.rules;
       }
-      peakStep = Math.max(peakStep, distance(before[i]!, worker.position));
-      minPile = Math.min(minPile, ...piles.map(pile => distance(worker.position, pile.position)));
-      for (const other of worker.activity === 'gathering' ? working : []) {
-        if (worker.id < other.id) minPair = Math.min(minPair, distance(worker.position, other.position));
+      if (restored && t % 200 === 199) expect(checksumState(restored)).toBe(checksumState(state));
+      const working = workers.filter(worker => worker.activity === 'gathering');
+      mostWorking = Math.max(mostWorking, working.length);
+      for (const [i, worker] of workers.entries()) {
+        expect(worker.order).toEqual({ kind: 'gather', targetId: target.id });
+        if (before[i]!.load && !worker.carrying) {
+          expect(before[i]!.load).toBe(10);
+          expect(distance(worker.position, camp.position)).toBeLessThanOrEqual(worker.radius + camp.radius + 0.3);
+          banked[i]!++;
+        }
+        peakStep = Math.max(peakStep, distance(before[i]!, worker.position));
+        minPile = Math.min(minPile, ...piles.map(pile => distance(worker.position, pile.position)));
+        if (worker.activity === 'gathering') {
+          minWorking = Math.min(minWorking, distance(worker.position, target.position));
+        }
+        for (const other of worker.activity === 'gathering' ? working : []) {
+          if (worker.id < other.id) minPair = Math.min(minPair, distance(worker.position, other.position));
+        }
       }
     }
+    expect(banked).toEqual([3, 3, 3, 3, 3, 3]);
+    expect(playerFor(state, 1).food - start).toBe(180);
+    expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+    expect(minPair).toBeGreaterThanOrEqual(CONTACT - 1e-7);
+    if (solidVersion === 3) expect(minWorking).toBeLessThan(0.705);
+    expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
+    expect(mostWorking).toBe(6);
+    expect(checksumState(restored!)).toBe(checksumState(state));
   }
-  expect(banked).toEqual([3, 3, 3, 3, 3, 3]);
-  expect(playerFor(state, 1).food - start).toBe(180);
-  expect(minPile).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
-  expect(minPair).toBeGreaterThanOrEqual(CONTACT - 1e-7);
-  expect(peakStep).toBeLessThanOrEqual(0.04 + 1e-7);
-  expect(mostWorking).toBe(6);
-  expect(checksumState(restored!)).toBe(checksumState(state));
 });
 
 it('arrival retains a work-slot claim until work starts, including a boundary separation nudge', () => {
@@ -1129,4 +1136,139 @@ it('direct-range approach skirts an intervening straggler tree and mid-tick tree
   invalidateSolidPiles(state);
   expect(solidPilesFor(state).some(p => p.id === straggler.id)).toBe(false);
   expect(solidContext(state).piles.some(p => p.id === straggler.id)).toBe(false);
+});
+
+it.each(['gold', 'stone', 'berries', 'tree'] as const)(
+  'v21 prioritizes inner Ring 0 (~0.701t) for six co-gatherers on %s with >=0.39t spacing and real banking (#427)',
+  kind => {
+    const state = createGame(SEED);
+    state.entities = state.entities.filter(e => e.kind === 'town-center');
+    state.terrain.fill(0);
+    state.elevation.fill(0);
+    expect(state.solidResourceVersion).toBe(3);
+    const rules = state.rules.units.villager;
+    const venue = kind === 'berries' ? 'mill' : kind === 'tree' ? 'lumber-camp' : 'mining-camp';
+    const bRules = state.rules.buildings[venue];
+    const camp = {
+      id: state.nextId++, kind: venue, owner: 1, hp: bRules.hp, maxHp: bRules.hp,
+      radius: bRules.radius, position: { x: 28, y: 66 }, order: { kind: 'idle' }, activity: 'idle',
+    } as Entity;
+    const resourceKind = kind === 'berries' ? 'food' : kind === 'tree' ? 'wood' : kind;
+    const node = {
+      id: state.nextId++, kind: 'resource', owner: 0, hp: 1, maxHp: 1, radius: 0.5,
+      amount: 10000, node: kind, resourceKind, position: { x: 34.5, y: 66.5 },
+      order: { kind: 'idle' }, activity: 'idle',
+    } as Entity;
+    const workers = Array.from({ length: 6 }, (_, i): Entity => ({
+      id: state.nextId++, kind: 'villager', owner: 1, hp: rules.hp, maxHp: rules.hp,
+      radius: rules.radius, position: { x: 30.5, y: 65.25 + i * 0.5 },
+      order: { kind: 'idle' }, activity: 'idle',
+    } as Entity));
+    state.entities.push(camp, node, ...workers);
+    updateVisibility(state);
+    expect(applyCommand(state, {
+      kind: 'order', player: 1, entityIds: workers.map(w => w.id),
+      target: { ...node.position }, targetId: node.id,
+    }).ok).toBe(true);
+
+    const budget = stepBudget(state, workers[0]!);
+    const beforeBank = playerFor(state, 1)[resourceKind];
+    let minWorkingDist = Infinity;
+    let maxWorkingDist = 0;
+    let minWorkingPair = Infinity;
+    let minPileClearance = Infinity;
+    let peakStep = 0;
+    let workingSamples = 0;
+
+    for (let t = 0; t < 1600; t++) {
+      const prev = workers.map(w => ({ ...w.position }));
+      stepGame(state);
+      const working = workers.filter(w => w.activity === 'gathering');
+      for (const [i, w] of workers.entries()) {
+        peakStep = Math.max(peakStep, distance(prev[i]!, w.position));
+        minPileClearance = Math.min(minPileClearance, distance(w.position, node.position));
+        if (w.activity === 'gathering') {
+          const d = distance(w.position, node.position);
+          minWorkingDist = Math.min(minWorkingDist, d);
+          maxWorkingDist = Math.max(maxWorkingDist, d);
+          workingSamples++;
+        }
+        for (const other of w.activity === 'gathering' ? working : []) {
+          if (w.id < other.id) minWorkingPair = Math.min(minWorkingPair, distance(w.position, other.position));
+        }
+      }
+    }
+
+    expect(workingSamples).toBeGreaterThan(200);
+    expect(minWorkingDist).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+    expect(minWorkingDist).toBeLessThan(0.705);
+    expect(maxWorkingDist).toBeLessThan(0.71);
+    expect(minWorkingPair).toBeGreaterThanOrEqual(0.39);
+    expect(minPileClearance).toBeGreaterThanOrEqual(STAND_OFF - 1e-7);
+    expect(peakStep).toBeLessThanOrEqual(budget + 1e-7);
+    expect(playerFor(state, 1)[resourceKind] - beforeBank).toBeGreaterThanOrEqual(60);
+  },
+);
+
+it('v21 overflows cleanly to outer Ring 1 when Ring 0 is full or locally blocked, while v20 preserves Ring 1 selection (#427)', () => {
+  // On a clustered bank where adjacent piles narrow the inner rim, Ring 0 fills
+  // first (~0.701t) and excess workers overflow cleanly to outer Ring 1 (~1.000t).
+  const scene = miningScene('gold', { cluster: true, workers: 6, workerAt: i => ({ x: 30.0, y: 65.0 + i * 0.5 }) });
+  const { state, workers, piles: [pile] } = scene;
+  const grid = buildNavGrid(state);
+
+  // Under v20 (`solidResourceVersion: 2`), an approaching worker picks Ring 1 (~1.000t).
+  state.solidResourceVersion = 2;
+  const v20Slot = solidWorkSlot(state, grid, workers[0]!, pile, solidContext(state)).point!;
+  expect(distance(v20Slot, pile.position)).toBeCloseTo(STAND_OFF + 0.3, 3);
+
+  // Under v21 (`solidResourceVersion: 3`), free Ring 0 (~0.701t) wins until full,
+  // then remaining co-gatherers overflow to Ring 1 (~1.000t) with >=0.40t spacing.
+  state.solidResourceVersion = 3;
+  const ctx = solidContext(state);
+  const claimed: Point[] = [];
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i]!;
+    w.order = { kind: 'gather', targetId: pile.id };
+    w.activity = 'moving';
+    const slot = solidWorkSlot(state, grid, w, pile, ctx);
+    expect(slot.standing).toBe(true);
+    expect(slot.point).toBeDefined();
+    w.pathGoal = { ...slot.point! };
+    claimed.push(slot.point!);
+  }
+  const ring0 = claimed.filter(p => distance(p, pile.position) < 0.72);
+  const ring1 = claimed.filter(p => distance(p, pile.position) > 0.95);
+  expect(ring0.length).toBeGreaterThanOrEqual(3);
+  expect(ring1.length).toBeGreaterThanOrEqual(1);
+  for (let i = 0; i < claimed.length; i++) {
+    for (let j = i + 1; j < claimed.length; j++) {
+      expect(distance(claimed[i]!, claimed[j]!)).toBeGreaterThanOrEqual(CONTACT - 1e-7);
+    }
+  }
+
+  // If Ring 0 is locally walled off by water on every inner tile while a Ring 1
+  // slot remains standable, solidWorkSlot falls back cleanly to Ring 1.
+  const blockedScene = miningScene('gold', { workers: 1, workerAt: () => ({ x: 31.5, y: 66.5 }) });
+  const bState = blockedScene.state;
+  const bPile = blockedScene.piles[0]!;
+  // Surround the pile's immediate 3x3 ring except the outer west tile at x=32 (distance 1.0 reaches x=32.5).
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      bState.terrain[(66 + dy) * bState.width + (33 + dx)] = TERRAIN_WATER;
+    }
+  }
+  // Unblock west tile (32, 66), but block inner Ring 0 on (32, 66) with a stationary ally at (32.8, 66.5)
+  // while leaving Ring 1 at (32.5, 66.5) still reachable if offset — even simpler, place two allies
+  // covering all Ring 0 points inside tile (32, 66) while leaving Ring 1 at (32.5, 66.5) clear:
+  bState.terrain[66 * bState.width + 32] = 0;
+  const ally1 = { ...blockedScene.workers[0]!, id: bState.nextId++, position: { x: 32.82, y: 66.22 }, activity: 'idle' } as Entity;
+  const ally2 = { ...blockedScene.workers[0]!, id: bState.nextId++, position: { x: 32.82, y: 66.78 }, activity: 'idle' } as Entity;
+  bState.entities.push(ally1, ally2);
+  updateVisibility(bState);
+  const fallbackSlot = solidWorkSlot(bState, buildNavGrid(bState), blockedScene.workers[0]!, bPile, solidContext(bState));
+  expect(fallbackSlot.standing).toBe(true);
+  expect(fallbackSlot.point).toBeDefined();
+  expect(distance(fallbackSlot.point!, bPile.position)).toBeGreaterThan(0.95);
 });

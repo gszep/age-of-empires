@@ -244,6 +244,19 @@ describe('sim units/garrison/nav/observe/AI optimization parity (#438)', () => {
       .toBe(solidWorkSlot(state, grid, worker, sealedGold, ctx).standing);
     expect(solidWorkStanding(state, grid, worker, sealedGold, ctx)).toBe(false);
 
+    // Same parity under v21 (`solidResourceVersion: 3`), plus inner Ring 0 selection:
+    state.solidResourceVersion = 3;
+    const ctxV3 = solidContext(state);
+    const openSlotV3 = solidWorkSlot(state, grid, worker, openGold, ctxV3);
+    expect(solidWorkStanding(state, grid, worker, openGold, ctxV3)).toBe(openSlotV3.standing);
+    expect(openSlotV3.standing).toBe(true);
+    expect(Math.hypot(openSlotV3.point!.x - openGold.position.x, openSlotV3.point!.y - openGold.position.y))
+      .toBeLessThan(0.71);
+    expect(solidWorkStanding(state, grid, worker, sealedGold, ctxV3))
+      .toBe(solidWorkSlot(state, grid, worker, sealedGold, ctxV3).standing);
+    expect(solidWorkStanding(state, grid, worker, sealedGold, ctxV3)).toBe(false);
+    state.solidResourceVersion = 2;
+
     // Unsnapped mill spillover approach cells exist initially and shrink immediately
     // when a wall is placed onto one of those spillover tiles.
     const approachBefore = solidDropApproach(state, worker, mill);
@@ -417,28 +430,44 @@ describe('sim units/garrison/nav/observe/AI optimization parity (#438)', () => {
       { id: 5 as PlayerId, team: 2 as const, civ: 'britons' },
     ];
 
+    // Frozen v20 (`solidResourceVersion: 2`) ground-truth hashes: never regenerate.
     const bfA = createArmyGame(42, rules, seats, { map: 'black-forest', mapgenVersion: 4, populationLimit: 200 });
+    bfA.solidResourceVersion = 2;
     for (let i = 0; i < 100; i++) stepGame(bfA);
     expect(checksumState(bfA)).toBe('ec11b404');
     expect(synchronizationHash(bfA)).toBe('a2547a7a');
 
-    const bfB = createArmyGame(42, rules, seats, { map: 'black-forest', mapgenVersion: 4, populationLimit: 200 });
-    const roles = new Map([...assignTeamRoles(bfB, 1), ...assignTeamRoles(bfB, 2)]);
-    const aiSeats = occupiedSeats(bfB).filter(id => id !== 1 && id !== 2);
-    let applied = 0;
-    for (let i = 0; i < 100; i++) {
-      if (bfB.tick % 10 === 0) {
-        for (const seat of aiSeats) {
-          const obs = observe(bfB, seat);
-          for (const cmd of coopAiCommands(obs, { role: roles.get(seat) })) {
-            if (applyCommand(bfB, cmd).ok) applied++;
+    const runBfAi = (solidVersion: 2 | 3) => {
+      const bf = createArmyGame(42, rules, seats, { map: 'black-forest', mapgenVersion: 4, populationLimit: 200 });
+      bf.solidResourceVersion = solidVersion;
+      const roles = new Map([...assignTeamRoles(bf, 1), ...assignTeamRoles(bf, 2)]);
+      const aiSeats = occupiedSeats(bf).filter(id => id !== 1 && id !== 2);
+      let applied = 0;
+      for (let i = 0; i < 100; i++) {
+        if (bf.tick % 10 === 0) {
+          for (const seat of aiSeats) {
+            const obs = observe(bf, seat);
+            for (const cmd of coopAiCommands(obs, { role: roles.get(seat) })) {
+              if (applyCommand(bf, cmd).ok) applied++;
+            }
           }
         }
+        stepGame(bf);
       }
-      stepGame(bfB);
-    }
-    expect(applied).toBe(26);
-    expect(checksumState(bfB)).toBe('cec8733a');
-    expect(synchronizationHash(bfB)).toBe('a965ad4c');
+      return { bf, applied, checksum: checksumState(bf), sync: synchronizationHash(bf) };
+    };
+
+    const bfB = runBfAi(2);
+    expect(bfB.applied).toBe(26);
+    expect(bfB.checksum).toBe('cec8733a');
+    expect(bfB.sync).toBe('a965ad4c');
+
+    // Current v21 (`solidResourceVersion: 3`) 5-seat Black Forest AI determinism coverage (#427):
+    const bfV3Run1 = runBfAi(3);
+    const bfV3Run2 = runBfAi(3);
+    expect(bfV3Run1.bf.solidResourceVersion).toBe(3);
+    expect(bfV3Run1.applied).toBeGreaterThanOrEqual(20);
+    expect(bfV3Run1.checksum).toBe(bfV3Run2.checksum);
+    expect(bfV3Run1.sync).toBe(bfV3Run2.sync);
   });
 });
