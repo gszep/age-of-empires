@@ -9,8 +9,8 @@ import {
 import type { Command } from '../sim/types';
 import type { HostMessage } from './protocol';
 
-const tick = (number: number, speed = 0, commands?: Command[]): Extract<HostMessage, { type: 'tick' }> => ({
-  type: 'tick', tick: number, commands: commands ?? [], settings: { speed, paused: false, generation: 0 },
+const tick = (number: number, speed = 0, commands?: Command[], hash?: string): Extract<HostMessage, { type: 'tick' }> => ({
+  type: 'tick', tick: number, commands: commands ?? [], settings: { speed, paused: false, generation: 0 }, hash,
 });
 
 describe('bounded network playback', () => {
@@ -239,5 +239,55 @@ describe('bounded network playback', () => {
       t += nominal;
     }
     expect(playback.targetDelayMs).toBe(PLAYBACK_MIN_DELAY_MS);
+  });
+
+  it('steps at most one heavy 8ms tick per slice during deep-backlog catch-up and keeps chaining', () => {
+    const playback = new TickPlayback();
+    for (let i = 1; i <= 40; i++) playback.enqueue(tick(i, 2), 0);
+    let now = 1000; // Deep backlog: every deadline is already far in the past.
+    const perSlice: number[] = [];
+    const delays: number[] = [];
+    while (playback.pendingTicks > 0) {
+      let stepped = 0;
+      const delay = playback.drain(() => now, message => {
+        if (message.type === 'tick') { stepped++; now += 8; } // 8 ms stepGame
+      });
+      perSlice.push(stepped);
+      if (delay === undefined) break;
+      delays.push(delay);
+      if (delay > 0) now += delay;
+    }
+    // Never 2-3 heavy ticks in one slice: the old budget let 8+8=16 ms slip
+    // through and stacked the next backlog behind it.
+    expect(perSlice).toEqual(Array.from({ length: 40 }, () => 1));
+    // Every slice reschedules immediately, so a genuinely deep backlog still
+    // drains tick-by-tick instead of freezing the timeline.
+    expect(delays.every(value => value === 0)).toBe(true);
+    expect(playback.pendingTicks).toBe(0);
+  });
+
+  it('never couples the periodic 15ms hash verification onto a slice that already stepped a tick', () => {
+    const playback = new TickPlayback();
+    for (let i = 1; i <= 30; i++) playback.enqueue(tick(i, 2, [], i % 10 === 0 ? 'host-hash' : undefined), 0);
+    let now = 1000;
+    const slices: number[][] = [];
+    while (playback.pendingTicks > 0) {
+      const slice: number[] = [];
+      const delay = playback.drain(() => now, message => {
+        if (message.type === 'tick') {
+          slice.push(message.tick);
+          // 8 ms stepGame plus a 15 ms synchronizationHash on every 10th tick.
+          now += message.hash !== undefined ? 8 + 15 : 8;
+        }
+      });
+      if (slice.length) slices.push(slice);
+      if (delay === undefined) break;
+      if (delay > 0) now += delay;
+    }
+    // Every hash tick gets its own slice: the worst frame is one tick plus
+    // its hash, never several ticks plus the hash (the old 31-45 ms stall).
+    expect(slices.every(slice => slice.length === 1)).toBe(true);
+    expect(slices.flat()).toEqual(Array.from({ length: 30 }, (_, index) => index + 1));
+    expect(playback.pendingTicks).toBe(0);
   });
 });
