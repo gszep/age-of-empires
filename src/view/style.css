@@ -805,23 +805,28 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
   font: inherit; text-align: center;
 }
 #confirm-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.72)); }
-#confirm-dialog button {
+#confirm-dialog button { font: inherit; padding: 0.5em 2em; cursor: pointer; }
+#confirm-dialog:not(.owned-confirmation):not(.native-confirmation) button {
   font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.04em; text-transform: uppercase;
-  padding: 9px 22px; cursor: pointer;
+  padding: 9px 22px;
   border: 1.5px solid #e69f1a; color: #ffebc2;
   background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.28);
 }
-#confirm-dialog button:hover { filter: brightness(1.16); border-color: #ffd966; }
-#confirm-dialog button:active { filter: brightness(0.92); }
-#confirm-dialog.owned-confirmation { padding: 0; background: transparent; border: 0; box-shadow: none; color: #391c1b; }
+#confirm-dialog:not(.owned-confirmation):not(.native-confirmation) button:hover { filter: brightness(1.16); border-color: #ffd966; }
+#confirm-dialog:not(.owned-confirmation):not(.native-confirmation) button:active { filter: brightness(0.92); }
+#confirm-dialog.owned-confirmation {
+  padding: 0; width: calc(1280px * var(--ui-scale));
+  background: transparent; background-size: 100% 100%;
+  border: 0; box-shadow: none; color: #391c1b;
+}
 #confirm-dialog.owned-confirmation p { margin: 0; display: grid; place-items: center; }
 #confirm-dialog.owned-confirmation button {
-  border: 0; padding: 0; box-shadow: none; text-transform: none; letter-spacing: 0; color: inherit;
+  font: inherit; border: 0; padding: 0;
   background: var(--normal) center / 100% 100%;
 }
-#confirm-dialog.owned-confirmation button:hover { background-image: var(--hover); filter: none; }
-#confirm-dialog.owned-confirmation button:active { background-image: var(--pressed); filter: none; }
+#confirm-dialog.owned-confirmation button:hover { background-image: var(--hover); }
+#confirm-dialog.owned-confirmation button:active { background-image: var(--pressed); }
 
 /* WPFG uses actual XAML font sizes, independently of the widget/SDF text scale. */
 .native-frame { position: absolute; inset: 0; display: grid; pointer-events: none; z-index: -1; }
@@ -1250,22 +1255,27 @@ canvas.battlefield { display: block; position: absolute; inset: 0; background: #
 }
 #popup-dialog::backdrop { background: var(--ui-Black50, rgba(0, 0, 0, 0.72)); }
 #popup-dialog #popup-message { margin: 0 0 16px; line-height: 1.45; white-space: pre-wrap; }
-#popup-dialog button {
+#popup-dialog button { font: inherit; padding: 0.5em 2em; cursor: pointer; }
+#popup-dialog:not(.owned-popup) button {
   font: bold 13px 'AoE2 button', Georgia, serif; letter-spacing: 0.05em; text-transform: uppercase;
-  padding: 9px 28px; cursor: pointer;
+  padding: 9px 28px;
   border: 1.5px solid #e69f1a; color: #ffebc2;
   background: linear-gradient(180deg, #8b0d14 0%, #580509 100%);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 198, 120, 0.28);
 }
-#popup-dialog button:hover { filter: brightness(1.16); border-color: #ffd966; }
-#popup-dialog.owned-popup { padding: 0; background: transparent; border: 0; box-shadow: none; color: #391c1b; width: calc(1280px * var(--ui-scale)); }
+#popup-dialog:not(.owned-popup) button:hover { filter: brightness(1.16); border-color: #ffd966; }
+#popup-dialog.owned-popup {
+  padding: 0; width: calc(1280px * var(--ui-scale));
+  background: transparent; background-size: 100% 100%;
+  border: 0; box-shadow: none; color: #391c1b;
+}
 #popup-dialog.owned-popup #popup-message { margin: 0; display: grid; place-items: center; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 #popup-dialog.owned-popup button {
-  border: 0; padding: 0; box-shadow: none; text-transform: none; letter-spacing: 0; color: inherit;
+  font: inherit; border: 0; padding: 0;
   background: var(--normal) center / 100% 100%;
 }
-#popup-dialog.owned-popup button:hover { background-image: var(--hover); filter: none; --active-font-size: var(--hover-font-size); }
-#popup-dialog.owned-popup button:active { background-image: var(--pressed); filter: none; --active-font-size: var(--pressed-font-size); }
+#popup-dialog.owned-popup button:hover { background-image: var(--hover); --active-font-size: var(--hover-font-size); }
+#popup-dialog.owned-popup button:active { background-image: var(--pressed); --active-font-size: var(--pressed-font-size); }
 #defeat-notification {
   position: absolute; left: 30%; top: 10%; isolation: isolate;
   width: calc(520px * var(--ui-scale)); min-height: calc(100px * var(--ui-scale));
