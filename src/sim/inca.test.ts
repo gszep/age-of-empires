@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { FALLBACK_RULES, isBuilding, rulesFromManifest, type ContentManifest, type GameRules, type NodeKind } from './data';
 import { applyCommand, createGame, stepGame, carryCapacityFor, addNode, placementLegal, rulesForPlayer } from './game';
@@ -5,8 +6,9 @@ import { checksumState } from './checksum';
 import { buildMenu } from '../view/build-menu';
 import { replayRecord, runMatch } from '../headless/runner';
 import { SharedMatch } from '../shared/match';
+import { BLACK_FOREST_COOP_2V3_ACCOUNT, compileBattleAccountToGame } from './battle-account';
+import { playerFor, visibilityFor } from './army-teams';
 import type { BuildingKind, Entity, GameState, PlayerId, ResourceKind, UnitKind } from './types';
-import { playerFor } from './army-teams';
 
 const sides = { 1: 'inca', 2: 'britons' } as const;
 
@@ -207,5 +209,139 @@ describe('Inca simulation support', () => {
       { 1: idle, 2: idle }, rules);
     expect(replayRecord(JSON.parse(JSON.stringify(record)), JSON.parse(JSON.stringify(rules))))
       .toMatchObject({ ok: true, checked: 1 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Artemis Seat 2 playtest smoke (#322 audit): tomorrow's exact Black Forest
+// v5 co-op workflow — the 2v3 preset on seed 523 with the owned Inca profile.
+// One end-to-end pass through the Andean opening, the Settlement drop-off
+// auto-task (#430), farm distribution (#436) and the +10 Inca house (the
+// automatic-495 civilisation bonus). The per-mechanic logic tests live in
+// eco-playtest-fixes.test.ts; this one proves they compose on the real
+// generated board Artemis actually plays.
+// ---------------------------------------------------------------------------
+const ownedManifestPath = process.env.CIV_PROFILE_CONTENT ?? 'public/imported/aoe2/manifest.json';
+const ownedRules = existsSync(ownedManifestPath)
+  ? rulesFromManifest(JSON.parse(readFileSync(ownedManifestPath, 'utf8')) as ContentManifest)
+  : undefined;
+
+describe.skipIf(!ownedRules?.civilizations?.incas)('Artemis Seat 2 Black Forest v5 smoke (2v3 seed 523)', () => {
+  /** First legal, explored site in a ring around `near`, or undefined. */
+  function legalSpot(state: GameState, kind: BuildingKind, near: Entity['position'],
+    minRadius: number, maxRadius: number): { x: number; y: number } | undefined {
+    const explored = visibilityFor(state, 2).explored;
+    for (let radius = minRadius; radius <= maxRadius; radius++) {
+      for (let step = 0; step < 24; step++) {
+        const angle = (step / 24) * 2 * Math.PI;
+        const x = Math.floor(near.x + Math.cos(angle) * radius) + 0.5;
+        const y = Math.floor(near.y + Math.sin(angle) * radius) + 0.5;
+        if (!explored[Math.floor(y) * state.width + Math.floor(x)]) continue;
+        const at = { x, y };
+        if (placementLegal(state, kind, at, 'x', 2).ok) return at;
+      }
+    }
+    return undefined;
+  }
+
+  function untilBounded(state: GameState, done: () => boolean, ticks: number): void {
+    for (let i = 0; i < ticks && !done(); i++) stepGame(state);
+    expect(done()).toBe(true);
+  }
+
+  it('runs the Andean opening, Settlement auto-task, farm distribution and +10 house end to end', () => {
+    const { state } = compileBattleAccountToGame(BLACK_FOREST_COOP_2V3_ACCOUNT, { seed: 523, rules: ownedRules! });
+    const seat = playerFor(state, 2);
+    const tc = state.entities.find(e => e.owner === 2 && e.kind === 'town-center')!;
+    const villagers = state.entities.filter(e => e.owner === 2 && e.kind === 'villager');
+    const llamas = state.entities.filter(e => e.owner === 2
+      && (e.kind === 'dat-unit-305' || e.kind === 'dat-unit-1963'));
+
+    // The Andean opening: TC + 3 villagers + Champi Scout + llama, no Militia.
+    expect(seat.civilization).toBe('incas');
+    expect(villagers).toHaveLength(3);
+    expect(state.entities.filter(e => e.owner === 2 && e.kind === 'dat-unit-2550')).toHaveLength(1);
+    expect(llamas).toHaveLength(1);
+    expect(state.entities.filter(e => e.owner === 2 && e.kind === 'militia')).toHaveLength(0);
+    expect(state.entities.filter(e => e.owner === 2 && e.kind === 'scout-cavalry')).toHaveLength(0);
+    expect(seat.populationCap).toBe(5); // the Inca TC carries no house bonus
+
+    // Seat 1 (Ysgramor, Britons) keeps the generic scout and no llama.
+    expect(state.entities.filter(e => e.owner === 1 && e.kind === 'scout-cavalry')).toHaveLength(1);
+    expect(state.entities.filter(e => e.owner === 1 && ['dat-unit-305', 'dat-unit-1963'].includes(e.kind)))
+      .toHaveLength(0);
+
+    // The workflow smoke grants raw resources: it exercises the mechanics,
+    // not the Dark-Age economy that fed them.
+    Object.assign(seat, { wood: seat.wood + 1000, food: seat.food + 1000 });
+
+    // A Settlement by the start's forest/gold/berries is the universal
+    // drop-off: the pinned DAT accepts all four resources.
+    const settlementSpot = legalSpot(state, 'settlement', tc.position, 6, 14);
+    expect(settlementSpot, 'a legal settlement site near the Artemis start').toBeDefined();
+    expect(new Set(rulesForPlayer(state, 2).buildings.settlement.accepts))
+      .toEqual(new Set(['food', 'wood', 'gold', 'stone']));
+    expect(applyCommand(state, { kind: 'build', player: 2, builderIds: villagers.map(v => v.id),
+      building: 'settlement', target: settlementSpot! }).ok).toBe(true);
+    const settlement = state.entities.find(e => e.owner === 2 && e.kind === 'settlement'
+      && e.buildProgress !== undefined)!;
+    expect(settlement).toBeDefined();
+    untilBounded(state, () => settlement.buildProgress === undefined, 4000);
+    // The automatic-495 Inca bonus adds +5 population support to both the
+    // house and the settlement: each is a 10-pop building, not a 5-pop one.
+    expect(seat.populationCap).toBe(15);
+
+    // #430: the builders auto-task onto the single nearest resource stand.
+    untilBounded(state, () => villagers.every(v => v.order.kind === 'gather'), 200);
+    const targets = new Set(villagers.map(v => v.order.kind === 'gather' ? v.order.targetId : -1));
+    expect(targets.size).toBe(1);
+    const nearest = state.entities.find(e => e.id === [...targets][0])!;
+    expect(nearest.kind).toBe('resource');
+    expect(['food', 'wood', 'gold', 'stone']).toContain(nearest.resourceKind!);
+    expect(Math.hypot(nearest.position.x - settlement.position.x, nearest.position.y - settlement.position.y))
+      .toBeLessThan(12); // the start's own forest/gold/berries, not a far vein
+    // And they bank through the Settlement (the universal drop-off).
+    const banked = { food: seat.food, wood: seat.wood, gold: seat.gold };
+    untilBounded(state, () => seat.food > banked.food || seat.wood > banked.wood
+      || seat.gold > banked.gold, 4000);
+
+    // #436: three farms around the Settlement distribute one Inca villager
+    // per farm with none left idle beside empty farms.
+    const farmSpots: { x: number; y: number }[] = [];
+    for (const radius of [3, 4, 5, 6]) {
+      for (let step = 0; step < 24 && farmSpots.length < 3; step++) {
+        const angle = (step / 24) * 2 * Math.PI;
+        const at = { x: Math.floor(settlement.position.x + Math.cos(angle) * radius) + 0.5,
+          y: Math.floor(settlement.position.y + Math.sin(angle) * radius) + 0.5 };
+        if (!visibilityFor(state, 2).explored[Math.floor(at.y) * state.width + Math.floor(at.x)]) continue;
+        if (farmSpots.some(s => Math.hypot(s.x - at.x, s.y - at.y) < 2.5)) continue;
+        if (placementLegal(state, 'farm', at, 'x', 2).ok) farmSpots.push(at);
+      }
+    }
+    expect(farmSpots.length, 'three legal farm sites around the Settlement').toBe(3);
+    for (const spot of farmSpots) {
+      expect(applyCommand(state, { kind: 'build', player: 2,
+        builderIds: villagers.map(v => v.id), building: 'farm', target: spot }).ok).toBe(true);
+    }
+    const farms = state.entities.filter(e => e.owner === 2 && e.kind === 'farm');
+    expect(farms).toHaveLength(3);
+    untilBounded(state, () => farms.every(f => f.buildProgress === undefined)
+      && villagers.every(v => v.order.kind === 'gather'), 5000);
+    const assigned = new Set(villagers.map(v => v.order.kind === 'gather' ? v.order.targetId : -1));
+    expect(assigned.size).toBe(3);
+    for (const farm of farms) expect(assigned.has(farm.id)).toBe(true);
+    expect(villagers.filter(v => v.order.kind === 'idle')).toHaveLength(0);
+    const foodWhileFarming = seat.food;
+    untilBounded(state, () => seat.food > foodWhileFarming, 4000);
+
+    // The Inca house carries 5 + 5 (automatic-495): one house is +10 cap.
+    const houseSpot = legalSpot(state, 'house', tc.position, 5, 12);
+    expect(houseSpot, 'a legal house site near the Artemis start').toBeDefined();
+    expect(applyCommand(state, { kind: 'build', player: 2, builderIds: [villagers[0].id],
+      building: 'house', target: houseSpot! }).ok).toBe(true);
+    const house = state.entities.find(e => e.owner === 2 && e.kind === 'house'
+      && e.buildProgress !== undefined)!;
+    untilBounded(state, () => house.buildProgress === undefined, 4000);
+    expect(seat.populationCap).toBe(25); // 5 TC + 10 Settlement + 10 house
   });
 });
