@@ -128,7 +128,7 @@ import { downloadReplayRecord } from './view/replay-export';
 import { formatQueueItemStatus } from './view/queue-progress';
 import { costLabel, displayName as nameFrom, plainHelp } from './view/names';
 import { contextCursor, cursorCss } from './view/cursors';
-import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, styleGhostPatch, type EntityView } from './view/sprites';
+import { artKey, chooseAnimation, createEntityView, refreshEntityTextures, dimFogSnapshot, gatherTargetResource, playerColorHex, portraitIconId, createFlagView, createProjectileView, updateEntityView, updateFlagView, updateProjectileView, updateOcclusion, entityKey, gateBoxKey, importedEntityFor, packingProgress, styleGhostPatch, type EntityView } from './view/sprites';
 import { createBattlefieldScene, createGround, createFog, createFootprint, updateFootprint, createSelectionOutline, updateSelectionOutline, createSelectionRing, updateSelectionRing, resolveSelectionMarker, elevatedWorldToIso, elevatedIsoToWorld, interpolatedElevationAt, ELEVATION_PIXELS, ATTACK_MOVE_RING_COLOR, PATROL_RING_COLOR, groundRingPulseSample } from './view/world';
 import { evaluatePlacementGhost, evaluateWallDragPreview } from './view/build-ghost';
 import { createScatter, fillScatter } from './view/scatter';
@@ -140,7 +140,8 @@ import { ConstructionCues } from './view/construction-cues';
 import { buildingDamageTier, buildingDamageTierLabel, constructionStage } from './view/damage-fx';
 import { AudioPlayer } from './view/audio';
 import { MusicPlayer } from './view/music';
-import { EffectPlayer } from './view/effects';
+import { collectBuildingAmbientEffects } from './view/building-ambient-fx';
+import { EffectPlayer, type PackingDustAnchor } from './view/effects';
 import { HerdableCues, resolveHerdableCollectionCue } from './view/herdable-cues';
 import {
   SPECTATOR_READ_ONLY_REASON,
@@ -345,6 +346,7 @@ const applyCommand: typeof applyLocalCommand = (state, command) => {
   if (result.ok && !shared) {
     effectCache.invalidate();
     lastVisResTick = -1;
+    lastAmbientTick = -1;
     if (!replay) recordedCommands.push({ tick: state.tick, command });
   }
   cursorStamp = ''; // commands may change hover meaning even while paused
@@ -562,6 +564,7 @@ function resetFeedbackEffects(): void {
   effectCache.reset();
   orderFeedbackDeduper.reset();
   effectPlayer.reset(game.seed);
+  lastAmbientTick = -1;
   rallyOverlay.clear();
 }
 
@@ -3337,6 +3340,12 @@ let lastVisResPlayer: PlayerId | undefined;
 let lastVisResReveal = false;
 let lastVisResLen = -1;
 let lastVisMemoryRef: Record<number, RememberedEntity> | undefined;
+let lastAmbientTick = -1;
+let lastAmbientGame: GameState | undefined;
+let lastAmbientPlayer: PlayerId | undefined;
+let lastAmbientReveal = false;
+let lastAmbientLen = -1;
+let lastAmbientAssets: typeof assets;
 let cachedNonResRefs: Entity[] = [];
 let cachedVisibleResources: Entity[] = [];
 let cachedVisResIsoX = new Float32Array(0);
@@ -3363,6 +3372,8 @@ function invalidateFrameCaches(): void {
   lastVisResTick = -1;
   lastVisResGame = undefined;
   lastVisMemoryRef = undefined;
+  lastAmbientTick = -1;
+  lastAmbientGame = undefined;
   staticResources.invalidate();
 }
 
@@ -3473,6 +3484,34 @@ function syncScene(time: number): void {
         cachedFogMemIsoY[i] = worldPointElevatedIsoY(r.x, r.y, elevation, mapW, mapH);
       }
     }
+  }
+  if (lastAmbientGame !== game || lastAmbientTick !== game.tick
+    || lastAmbientPlayer !== localPlayer || lastAmbientReveal !== revealMap
+    || lastAmbientLen !== game.entities.length || lastAmbientAssets !== assets) {
+    lastAmbientGame = game;
+    lastAmbientTick = game.tick;
+    lastAmbientPlayer = localPlayer;
+    lastAmbientReveal = revealMap;
+    lastAmbientLen = game.entities.length;
+    lastAmbientAssets = assets;
+    const ambient = collectBuildingAmbientEffects(
+      game,
+      localPlayer,
+      entity => importedEntityFor(assets, entity),
+      { revealAll: revealMap, allowOpenFallback: !assets },
+    );
+    effectPlayer.syncAmbient(ambient);
+    const packingAnchors: PackingDustAnchor[] = [];
+    for (let i = 0, len = cachedNonResRefs.length; i < len; i++) {
+      const entity = cachedNonResRefs[i];
+      if (entity.dead || entity.packingTicks === undefined || entity.packingTicks <= 0) continue;
+      if (!entityVisibleFast(entity)) continue;
+      const packing = packingProgress(game, entity);
+      if (packing) {
+        packingAnchors.push({ entityId: entity.id, position: entity.position, progress: packing.progress });
+      }
+    }
+    effectPlayer.syncPackingDust(packingAnchors);
   }
   const syncLiveEntity = (entity: Entity, sample: Point = shared?.renderPosition(entity) ?? entity.position): void => {
     visibleLiveEntities.push(entity);

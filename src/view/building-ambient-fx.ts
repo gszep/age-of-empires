@@ -21,7 +21,7 @@ import type { ParticleEffect } from './assets';
 import { isOccupied, sameSide } from '../sim/army-teams';
 import { isBuilding } from '../sim/data';
 import type { BuildingKind, Entity, GameState, PlayerId, Point, ReadonlyGameState } from '../sim/types';
-import { isTileExplored, isTileVisible } from '../sim/visibility';
+import { getSpatialEntities, isTileExplored, isTileVisible } from '../sim/visibility';
 import { ELEVATION_PIXELS, elevatedWorldToIso, interpolatedElevationAt } from './world';
 
 /** One emitter a building's standing art plays, as the importer publishes it
@@ -36,7 +36,8 @@ export interface AmbientEmitterSpec {
 /** The slice of an imported entity this helper reads. `ambientParticles` is
  *  keyed by idle art name (`idle`, `idle-castle`, ...), like `damageStages`. */
 export type AmbientImportedEntity = {
-  ambientParticles?: Record<string, readonly AmbientEmitterSpec[]>;
+  readonly category?: string;
+  readonly ambientParticles?: Record<string, readonly AmbientEmitterSpec[]>;
 };
 
 export interface AmbientAnchorPoint {
@@ -165,6 +166,7 @@ function resolveAmbient(
   state: ReadonlyGameState,
   entity: AmbientBuildingEntity,
   imported: AmbientImportedEntity | undefined,
+  allowOpenFallback: boolean,
 ): ResolvedAmbient | undefined {
   const chain = ambientIdleArtChain(state, entity);
   if (imported) {
@@ -180,12 +182,17 @@ function resolveAmbient(
     }
     // A manifest published before #441 added `ambientParticles`: bridge it
     // with the DAT's own chimney placement, and only for the building the
-    // issue is about. Open content resolves nothing, so it invents nothing.
+    // issue is about.
     if (entity.kind === 'blacksmith') {
       for (const name of chain) {
         const specs = BLACKSMITH_CHIMNEY_FALLBACK[name];
         if (specs) return { specs, animationName: name, source: 'fallback' };
       }
+    }
+  } else if (allowOpenFallback && entity.kind === 'blacksmith') {
+    for (const name of chain) {
+      const specs = BLACKSMITH_CHIMNEY_FALLBACK[name];
+      if (specs) return { specs, animationName: name, source: 'fallback' };
     }
   }
   return undefined;
@@ -199,23 +206,27 @@ function resolveAmbient(
  * `importedFor` resolves the imported manifest entity for a game building
  * (sprites.ts's `importedEntityFor`). Its own `ambientParticles` always win;
  * a resolved entity published before #441 carries none, so the blacksmith is
- * bridged by the DAT's own chimney placement -- and without imported content
- * nothing is invented at all. The result is positional only: drawing it is
- * the caller's, with `ambientAnimationFrame` for the flipbook frame.
+ * bridged by the DAT's own chimney placement. Without imported content,
+ * nothing is invented unless `options.allowOpenFallback` is enabled for the
+ * renderer's procedural smoke fallback. Uses `getSpatialEntities(state).nonResRefs`
+ * so dense forests (22k+ trees on Black Forest) are never scanned.
  */
 export function collectBuildingAmbientEffects(
   state: ReadonlyGameState,
   viewer: PlayerId,
   importedFor: (entity: AmbientBuildingEntity) => AmbientImportedEntity | undefined = () => undefined,
-  options: { revealAll?: boolean } = {},
+  options: { revealAll?: boolean; allowOpenFallback?: boolean } = {},
 ): BuildingAmbientEffect[] {
   const revealAll = !!options.revealAll;
+  const allowOpenFallback = !!options.allowOpenFallback;
   if (!revealAll && !isOccupied(state, viewer)) return [];
   const results: BuildingAmbientEffect[] = [];
-  for (const entity of state.entities) {
+  const entities = getSpatialEntities(state).nonResRefs;
+  for (let i = 0, len = entities.length; i < len; i++) {
+    const entity = entities[i];
     if (!isAmbientBuilding(entity)) continue;
     if (!isAmbientVisibleToViewer(state, viewer, entity, revealAll)) continue;
-    const resolved = resolveAmbient(state, entity, importedFor(entity));
+    const resolved = resolveAmbient(state, entity, importedFor(entity), allowOpenFallback);
     if (!resolved) continue;
     const { x, y } = entity.position;
     const world: Point = { x, y };
