@@ -1,10 +1,12 @@
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { callTransport, discoverHouseholdClient, OpenCodeError, type HouseholdService, type OpenCodeModelRef, type VerifyLocation } from '../headless/opencode-client';
-import { VerificationError, type LiveControllerOptions, type LiveStrategy } from './live-controller';
+import { VerificationError, type LiveControllerOptions } from './live-controller';
 import { LiveAiMindStore } from './live-mind';
 import { opencodeLiveFactory, validateModel, type OpenCodeLiveOptions } from './opencode-live';
 import { groveLiveFactory } from './grove/seat';
 import { skillCommanderFactory } from './skills/coder';
+import { SkillLibrary } from './skills/library';
 import type { LiveSeatOutboundSink, SharedLiveOptions, SharedLiveSeatOptions } from './server';
 import type { AuthorizedModelSeat } from './lobby-live';
 import type { Strategy } from '../headless/runner';
@@ -61,6 +63,8 @@ export interface ParsedMultiLiveHost {
 export interface SkillStrategyFactoryOptions extends OpenCodeLiveOptions {
   player: PlayerId;
   skillLibraryPath?: string;
+  /** Shared singleton SkillLibrary across all live skill seats on this host (#461). */
+  skillLibrary?: SkillLibrary;
   outbound?: LiveSeatOutboundSink;
 }
 
@@ -197,11 +201,25 @@ export function parseLiveHost(env: NodeJS.ProcessEnv): ParsedSingleLiveHost | Pa
 // The SDK has no immutable plan tier. The separate Gemini API key integration
 // can also have an OAuth login: only the plan-specific Google route qualifies.
 const providers = new Set(['openai', 'anthropic', 'google-ai-plan']);
-function apiKey(key: string) {
-  const compact = key.replace(/[^a-z0-9]/gi, '');
-  return /openai|anthropic|claude|google|gemini/i.test(compact) && /key|token|secret/i.test(compact);
+const PROVIDER_API_KEY_VARS = new Set([
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'GOOGLE_GENAI_API_KEY',
+  'GOOGLE_AI_PLAN_API_KEY',
+  'GOOGLE_AI_API_KEY',
+]);
+function apiKey(key: string): boolean {
+  return PROVIDER_API_KEY_VARS.has(key.trim().toUpperCase());
 }
 const removeKeys = 'Remove OpenAI, Anthropic, Google and Gemini API key environment variables before live play';
+
+class OAuthRefreshingError extends Error {
+  constructor() { super('OAuth connection is temporarily refreshing'); }
+}
 
 export type Discover = (verify: VerifyLocation) => Promise<HouseholdService>;
 export type { VerifyLocation, HouseholdService };
@@ -228,7 +246,7 @@ async function verify<T>(read: (signal: AbortSignal) => Promise<T>, message: str
 
 /** Accept the connection list only if *every* possible account on the chosen
  * route qualifies. Do not guess which one will be active during the match. */
-function checkConnections(provider: string, integrations: unknown) {
+function checkConnections(provider: string, integrations: unknown, allowRefreshRetry = false) {
   // A long-running service can have a different environment from this host.
   if (Array.isArray(integrations) && integrations.some(row => Array.isArray(row?.connections)
     && row.connections.some((c: { type?: string; name?: string }) => c?.type === 'env' && apiKey(c.name ?? '')))) {
@@ -241,7 +259,11 @@ function checkConnections(provider: string, integrations: unknown) {
     throw new LiveHostError('Expected one connected OAuth integration for the selected provider');
   }
   for (const connection of row.connections) {
-    if (connection?.type !== 'credential' || connection.method !== 'oauth' || connection.status !== undefined) {
+    if (connection?.type !== 'credential' || connection.method !== 'oauth') {
+      throw new LiveHostError('Every connection on the selected provider must be a healthy OAuth sign-in');
+    }
+    if (connection.status !== undefined) {
+      if (allowRefreshRetry) throw new OAuthRefreshingError();
       throw new LiveHostError('Every connection on the selected provider must be a healthy OAuth sign-in');
     }
   }
@@ -341,16 +363,35 @@ export async function liveHostOptions(
       return PLAYER_IDS.flatMap(seat => seatsMap[seat] ? [[seat, seatsMap[seat]!] as [PlayerId, ParsedLiveSeat]] : []);
     })()
     : [[2, config]];
+  // Share ONE singleton SkillLibrary per resolved libraryPath across all seats on this host
+  // so concurrent seats never clobber each other's saved skills on disk (#461).
+  const sharedSkillLibraries = new Map<string, SkillLibrary>();
+  const getSharedSkillLibrary = (libraryPath?: string): SkillLibrary => {
+    const key = libraryPath !== undefined ? resolve(libraryPath) : '__memory__';
+    let lib = sharedSkillLibraries.get(key);
+    if (!lib) {
+      lib = new SkillLibrary(libraryPath !== undefined ? { filePath: libraryPath } : {});
+      sharedSkillLibraries.set(key, lib);
+    }
+    return lib;
+  };
+  const useCustomSkillFactory = Boolean(extra && 'skillStrategyFactory' in extra);
   const skillFactory: SkillStrategyFactory | undefined =
-    extra && 'skillStrategyFactory' in extra
-      ? extra.skillStrategyFactory
+    useCustomSkillFactory
+      ? extra!.skillStrategyFactory
       : (opts => skillCommanderFactory({
           ...opts,
           fallbackBaseline: true,
+          library: opts.skillLibrary ?? getSharedSkillLibrary(opts.skillLibraryPath),
           ...(opts.skillLibraryPath !== undefined ? { libraryPath: opts.skillLibraryPath } : {}),
           ...(opts.outbound
             ? {
-                onChatReply: text => { opts.outbound?.onChatReply?.(text); },
+                onChatReply: (text, _gameTime, audience, targetSeat) => {
+                  const send = opts.outbound?.onChatReply as
+                    | ((text: string, audience?: 'all' | 'team', targetSeat?: PlayerId) => void)
+                    | undefined;
+                  send?.(text, audience, targetSeat);
+                },
                 onFlare: flare => { opts.outbound?.onFlare?.(flare.x, flare.y); },
               }
             : {}),
@@ -372,22 +413,45 @@ export async function liveHostOptions(
   }
   if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
 
-  const checkRouteFor = async (model: OpenCodeModelRef, scope: HouseholdService, signal?: AbortSignal, cold = false) => {
+  const checkRouteFor = async (
+    model: OpenCodeModelRef,
+    scope: HouseholdService,
+    signal?: AbortSignal,
+    cold = false,
+    tolerateRefresh = false,
+  ) => {
     const { providerID } = model;
-    const route = await verify(async bounded => {
-      // Startup validates the catalogue in the factory below. During play,
-      // repeat both reads on every attempt, not just the one that failed.
-      if (signal) await validateModel(scope.client, model, bounded);
-      return scope.route(providerID, bounded);
-    }, 'Cannot verify OpenCode routing and model on the approved provider', signal, cold);
-    if (route.providerID !== providerID || route.integrationID !== providerID || route.disabled !== false) {
-      throw new LiveHostError('OpenCode provider does not resolve to the selected integration');
+    const refreshDelays = tolerateRefresh ? [250, 500] : [];
+    for (let refreshAttempt = 0; ; refreshAttempt++) {
+      const route = await verify(async bounded => {
+        if (signal) await validateModel(scope.client, model, bounded);
+        return scope.route(providerID, bounded);
+      }, 'Cannot verify OpenCode routing and model on the approved provider', signal, cold);
+      if (route.providerID !== providerID || route.integrationID !== providerID || route.disabled !== false) {
+        throw new LiveHostError('OpenCode provider does not resolve to the selected integration');
+      }
+      if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
+      try {
+        checkConnections(providerID, route.integrations, refreshAttempt < refreshDelays.length);
+        return;
+      } catch (error) {
+        if (error instanceof OAuthRefreshingError && refreshAttempt < refreshDelays.length) {
+          await delay(refreshDelays[refreshAttempt], undefined, { signal });
+          continue;
+        }
+        if (error instanceof LiveHostError) throw error;
+        throw new LiveHostError('Every connection on the selected provider must be a healthy OAuth sign-in');
+      }
     }
-    if (Object.keys(env).some(apiKey)) throw new LiveHostError(removeKeys);
-    checkConnections(providerID, route.integrations);
   };
-  const reverifyFor = async (model: OpenCodeModelRef, scope: HouseholdService, signal: AbortSignal, cold = false) => {
-    try { await checkRouteFor(model, scope, signal, cold); }
+  const reverifyFor = async (
+    model: OpenCodeModelRef,
+    scope: HouseholdService,
+    signal: AbortSignal,
+    cold = false,
+    tolerateRefresh = false,
+  ) => {
+    try { await checkRouteFor(model, scope, signal, cold, tolerateRefresh); }
     catch (error) {
       signal.throwIfAborted();
       throw new OpenCodeError(error instanceof LiveHostError ? error.code : 'route-refused', 'Live authorization failed');
@@ -398,7 +462,7 @@ export async function liveHostOptions(
     for (const [, seatConfig] of seatConfigs) {
       if (checked.has(seatConfig.model.providerID)) continue;
       checked.add(seatConfig.model.providerID);
-      await reverifyFor(seatConfig.model, scope, signal, true);
+      await reverifyFor(seatConfig.model, scope, signal, true, false);
     }
   }), 'Cannot reach the running OpenCode service or list its connections');
   const { client } = service;
@@ -411,11 +475,15 @@ export async function liveHostOptions(
     attachInternalMind: boolean,
   ): Promise<SharedLiveSeatOptions> => {
     const { providerID, id } = seatConfig.model;
-    await checkRouteFor(seatConfig.model, service, undefined, true);
+    await checkRouteFor(seatConfig.model, service, undefined, true, false);
     const grove = seatConfig.strategy === 'grove';
     const skills = seatConfig.strategy === 'skills';
     const outbound: LiveSeatOutboundSink | undefined = skills ? {} : undefined;
     let requestsUsed = 0;
+    // Startup admission already verified OAuth & catalogue for generation 0.
+    // Match restarts flip this true so the next match's first outbound LLM
+    // call re-verifies OAuth once (never on local 3-second JS skill ticks!).
+    let needsMatchStartVerify = false;
     const mind = (enableMindHttp || attachInternalMind) ? new LiveAiMindStore({
       seat: player,
       strategy: seatConfig.strategy,
@@ -424,6 +492,9 @@ export async function liveHostOptions(
       requestLimit: config.lifetimeRequestCap,
       requestsUsed: () => requestsUsed,
     }) : undefined;
+    const sharedLibrary = skills && !useCustomSkillFactory
+      ? getSharedSkillLibrary(config.skillLibraryPath)
+      : undefined;
     const controller = await verify(admissionSignal => {
       const baseOpts: OpenCodeLiveOptions = {
         player,
@@ -435,7 +506,13 @@ export async function liveHostOptions(
         client,
         authorize: true,
         admissionSignal,
-        reverify: signal => reverifyFor(seatConfig.model, service, signal),
+        reverify: signal => reverifyFor(seatConfig.model, service, signal, false, false),
+        beforeMatchSend: async signal => {
+          if (!needsMatchStartVerify) return;
+          await reverifyFor(seatConfig.model, service, signal, false, true);
+          needsMatchStartVerify = false;
+        },
+        onAuthError: signal => reverifyFor(seatConfig.model, service, signal, false, true),
         onRequest(used) { requestsUsed = used; },
         mind,
       };
@@ -443,6 +520,7 @@ export async function liveHostOptions(
         return skillFactory!({
           ...baseOpts,
           player,
+          ...(sharedLibrary ? { skillLibrary: sharedLibrary } : {}),
           ...(outbound ? { outbound } : {}),
           ...(config.skillLibraryPath !== undefined ? { skillLibraryPath: config.skillLibraryPath } : {}),
         });
@@ -452,33 +530,15 @@ export async function liveHostOptions(
     return {
       ...controller,
       commandSeat: player,
-      // The adapter still enforces the configured generation timeout. Give
-      // metadata its own bounded window even for very short model deadlines.
-      timeoutMs: Math.min(300_000, (controller.timeoutMs ?? 30_000) + attempts * readMs + (attempts - 1) * retryMs),
+      timeoutMs: Math.min(300_000, controller.timeoutMs ?? 30_000),
+      onReset(generation) {
+        needsMatchStartVerify = true;
+        controller.onReset?.(generation);
+      },
+      // Do NOT poll OpenCode on every local 3-second JS/Grove tick. Startup and
+      // match-start admission + on-demand auth-error recovery enforce OAuth only.
       createStrategy(onReview) {
-        // The controller's factory is synchronous. Defer creation of the real
-        // strategy (and its armed grant) until the first fresh check succeeds.
-        // No cached approval: repeat before every decision, including restarts.
-        const lifecycle = new AbortController();
-        const { signal } = lifecycle;
-        let strategy: LiveStrategy | undefined;
-        return {
-          async decide(input) {
-            await checkRouteFor(seatConfig.model, service, signal);
-            signal.throwIfAborted();
-            strategy ??= controller.createStrategy(onReview);
-            return strategy.decide(input);
-          },
-          async stop() {
-            lifecycle.abort();
-            const stopped = strategy?.stop?.();
-            if (strategy?.backgroundReviews) await Promise.all([stopped, strategy.drain()]);
-            else await stopped;
-          },
-          // The wrapper is async; Grove/Skills routines must not wait for a background
-          // review between decisions. Retirement above still owns its raw drain.
-          async drain() { if (!strategy?.backgroundReviews) await strategy?.drain?.(); },
-        };
+        return controller.createStrategy(onReview);
       },
       seat: {
         providerID,

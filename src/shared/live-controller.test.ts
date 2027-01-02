@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LiveController, MAX_LIVE_COMMANDS, type LiveControllerStatus } from './live-controller';
+import { LiveController, MAX_LIVE_COMMANDS, type LiveControllerStatus, type ReviewResult } from './live-controller';
 import type { Strategy } from '../headless/runner';
 import type { StrategyInputMessage } from '../protocol/types';
 import type { Command, PlayerId } from '../sim/types';
@@ -8,7 +8,7 @@ import { observe } from '../sim/observe';
 import { TICK_SECONDS } from '../sim/data';
 import { MatchGrant } from '../agents/protocol';
 import { opencodeStrategy } from '../headless/opencode-strategy';
-import { OpenCodeClient } from '../headless/opencode-client';
+import { OpenCodeClient, OpenCodeError } from '../headless/opencode-client';
 import { fakeOpenCodeTransport, hangingUntilAbort, textWire } from '../headless/opencode-fake';
 
 const input: StrategyInputMessage = {
@@ -93,21 +93,22 @@ describe('LiveController', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('fails closed on an unprovable physical drain and retains sanitized failure through activity changes', async () => {
+  it('sanitizes drain failures without permanently bricking reset() across match restarts (#461)', async () => {
+    const statuses: LiveControllerStatus[] = [];
     const factory = vi.fn((): Strategy => ({
       decide: () => [], drain: async () => { throw new Error('private raw failure'); },
     }));
-    const controller = new LiveController({ createStrategy: factory });
+    const controller = new LiveController({ createStrategy: factory, onStatus: s => statuses.push(s) });
     await controller.requestDecision(input, 0, 0);
     await vi.advanceTimersByTimeAsync(0);
-    expect(controller.failureReason).toBe('drain-failed');
-    controller.setActive(false); controller.setActive(true);
-    expect(controller.failureReason).toBe('drain-failed');
+    expect(statuses).toContainEqual({ phase: 'discarded', reason: 'drain-failed' });
+    expect(JSON.stringify(statuses)).not.toContain('private raw failure');
+    expect(controller.failureReason).toBeUndefined();
     controller.reset(1);
-    expect(controller.failureReason).toBe('drain-failed');
+    expect(controller.failureReason).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1000);
     await controller.requestDecision(input, 0, 1);
-    expect(factory).toHaveBeenCalledTimes(1); // failed drain never releases ownership
+    expect(factory).toHaveBeenCalledTimes(2);
     controller.stop();
   });
 
@@ -181,23 +182,27 @@ describe('LiveController', () => {
   });
 
   it.each([
-    'null', '{}', '[{"kind":"move","player":2}]',
-    '[{"kind":"stop","player":2}]',
-    '[{"kind":"stop","player":1,"entityIds":[1]}]',
-    '[{"kind":"stop","player":3,"entityIds":[1]}]',
-    '[{"kind":"tribute","player":2,"recipient":3,"resource":"food","amount":1}]',
-    JSON.stringify([command, { kind: 'order', player: 2, entityIds: [1], target: { x: 'bad', y: 0 } }]),
-    JSON.stringify(Array.from({ length: MAX_LIVE_COMMANDS + 1 }, () => command)),
-  ])('rejects the entire malformed/wrong-player/oversized JSON batch: %s', async json => {
+    ['null', [], 'invalid-command-batch'],
+    ['{}', [], 'invalid-command-batch'],
+    ['[{"kind":"move","player":2}]', [], 'invalid-command-dropped'],
+    ['[{"kind":"stop","player":2}]', [], 'invalid-command-dropped'],
+    ['[{"kind":"stop","player":1,"entityIds":[1]}]', [], 'invalid-command-dropped'],
+    ['[{"kind":"stop","player":3,"entityIds":[1]}]', [], 'invalid-command-dropped'],
+    ['[{"kind":"tribute","player":2,"recipient":3,"resource":"food","amount":1}]', [], 'invalid-command-dropped'],
+    [JSON.stringify([command, { kind: 'order', player: 2, entityIds: [1], target: { x: 'bad', y: 0 } }]), [command], 'invalid-command-dropped'],
+    [JSON.stringify(Array.from({ length: MAX_LIVE_COMMANDS + 1 }, () => command)), Array.from({ length: MAX_LIVE_COMMANDS }, () => command), 'invalid-command-dropped'],
+  ] as const)('drops invalid/foreign/excess commands without permanently killing the seat (#461): %s', async (json, expected, expectedReason) => {
     const statuses: LiveControllerStatus[] = [];
     // Deliberately exercise the runtime JSON boundary, not a fake Command cast.
     const controller = new LiveController({
       createStrategy: () => ({ decide: () => JSON.parse(json) }), onStatus: s => statuses.push(s),
     });
     await controller.requestDecision(input, 0, 0);
-    expect(controller.dequeueCommands(1, 0)).toEqual([]);
-    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
-    expect(controller.canRequest()).toBe(false);
+    expect(controller.dequeueCommands(1, 0)).toEqual(expected);
+    expect(statuses).toContainEqual({ phase: 'discarded', reason: expectedReason });
+    expect(controller.failureReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(controller.canRequest()).toBe(true);
     controller.stop();
   });
 
@@ -265,7 +270,7 @@ describe('LiveController', () => {
     controller.stop();
   });
 
-  it.each(['factory', 'sync', 'async', 'cleanup-sync', 'cleanup-async'] as const)('sanitizes %s failures and handles rejection without a retry loop', async mode => {
+  it.each(['factory', 'sync', 'async', 'cleanup-sync', 'cleanup-async'] as const)('sanitizes %s failures without leaking secrets', async mode => {
     const statuses: LiveControllerStatus[] = [];
     const secret = 'private provider diagnostic';
     const createStrategy = vi.fn((): Strategy => {
@@ -287,6 +292,9 @@ describe('LiveController', () => {
     await controller.requestDecision(input, 1, 0);
     expect(createStrategy).toHaveBeenCalledTimes(1);
     expect(statuses.some(s => s.phase === 'failed')).toBe(true);
+    if (mode === 'cleanup-sync' || mode === 'cleanup-async') {
+      expect(statuses).toContainEqual({ phase: 'discarded', reason: 'cleanup-failed' });
+    }
     expect(JSON.stringify(statuses)).not.toContain(secret);
     expect(vi.getTimerCount()).toBe(0);
     controller.stop();
@@ -329,17 +337,18 @@ describe('LiveController', () => {
     controller.stop();
   });
 
-  it('refuses army-seat batches without a scoped gate, and a scoped gate never lets a seat speak for another', async () => {
+  it('drops army-seat orders without a scoped gate and drops spoofed foreign-seat orders without permanently failing the seat (#461)', async () => {
     const statuses: LiveControllerStatus[] = [];
     // The default gate stays the legacy two-player wire validator: seats 3..5
-    // are refused with no fallback admission; a scoped gate is what admits them.
+    // are strictly dropped with no fallback admission; a scoped gate is what admits them.
     const legacy = new LiveController({
       createStrategy: () => ({ decide: () => [{ kind: 'stop', player: 3, entityIds: [1] }] }),
       onStatus: status => statuses.push(status),
     });
     await legacy.requestDecision(input, 0, 0);
     expect(legacy.dequeueCommands(1, 0)).toEqual([]);
-    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
+    expect(statuses).toContainEqual({ phase: 'discarded', reason: 'invalid-command-dropped' });
+    expect(legacy.failureReason).toBeUndefined();
     legacy.stop();
     const spoofer = new LiveController({
       commandSeat: 4,
@@ -349,7 +358,8 @@ describe('LiveController', () => {
     });
     await spoofer.requestDecision(input, 0, 0);
     expect(spoofer.dequeueCommands(1, 0)).toEqual([]);
-    expect(statuses).toContainEqual({ phase: 'failed', reason: 'invalid-command-batch' });
+    expect(statuses).toContainEqual({ phase: 'discarded', reason: 'invalid-command-dropped' });
+    expect(spoofer.failureReason).toBeUndefined();
     spoofer.stop();
     expect(() => new LiveController({
       commandSeat: 9 as unknown as PlayerId, createStrategy: () => ({ decide: () => [] }),
@@ -357,5 +367,58 @@ describe('LiveController', () => {
     expect(() => new LiveController({
       createStrategy: () => ({ decide: () => [] }), decisionIntervalMs: 0,
     })).toThrow('cadence');
+  });
+
+  it('keeps background-review strategies alive across draft-rejected & transient LLM errors, failing only on terminal errors (#461)', async () => {
+    const statuses: LiveControllerStatus[] = [];
+    const onReset = vi.fn();
+    let emitReview: ((result: ReviewResult) => void) | undefined;
+    const stop = vi.fn(async () => {});
+    const controller = new LiveController({
+      onStatus: s => statuses.push(s),
+      onReset,
+      createStrategy(onReview) {
+        emitReview = onReview;
+        return {
+          backgroundReviews: true,
+          decide: () => [command],
+          stop,
+          drain: async () => {},
+        };
+      },
+    });
+    await controller.requestDecision(input, 0, 0);
+    expect(controller.dequeueCommands(1, 0)).toEqual([command]);
+
+    // 5 consecutive draft-rejected reviews NEVER trip INVALID_REVIEW_LIMIT or fail the seat.
+    for (let i = 0; i < 5; i++) emitReview?.('draft-rejected');
+    expect(controller.failureReason).toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    // Transient errors NEVER dispose the background-review strategy.
+    for (const code of ['timeout', 'provider-rate-limit', 'network', 'service-unavailable', 'provider-error', 'verification-unavailable', 'stale-reply'] as const) {
+      emitReview?.(new OpenCodeError(code, 'transient'));
+    }
+    expect(controller.failureReason).toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+
+    // Pause/resume does not invoke onReset; match restart does!
+    controller.setActive(false);
+    controller.setActive(true);
+    expect(onReset).not.toHaveBeenCalled();
+
+    // Re-attach strategy and verify terminal auth error DOES fail closed.
+    await vi.advanceTimersByTimeAsync(1000);
+    await controller.requestDecision(input, 20, 0);
+    emitReview?.(new OpenCodeError('route-refused', 'revoked'));
+    expect(controller.failureReason).toBe('route-refused');
+    expect(controller.isFailed).toBe(true);
+
+    // Explicit match restart invokes onReset and clears terminal failure cleanly.
+    controller.reset(1);
+    expect(onReset).toHaveBeenCalledExactlyOnceWith(1);
+    expect(controller.failureReason).toBeUndefined();
+    expect(controller.isFailed).toBe(false);
+    controller.stop();
   });
 });

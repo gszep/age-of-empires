@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createArmyGame } from '../../sim/army-scenario';
+import { addNode } from '../../sim/game';
+import { observe } from '../../sim/observe';
+import { visibilityFor } from '../../sim/army-teams';
+import { executeSkill } from './sandbox';
 import { SkillLibrary } from './library';
 import { STARTER_SKILLS } from './starter-skills';
 import { createVerificationRules, verifySkill } from './verifier';
@@ -237,5 +242,89 @@ describe('SkillLibrary ranking, metrics, deprecation & atomic persistence', () =
     expect(custom).toBeDefined();
     expect(custom!.civs).toEqual(['inca']);
     expect(lib2.listSkills()).toHaveLength(9);
+  });
+
+  it('serializes concurrent save() calls cleanly so simultaneous multi-seat saves never race or drop skills (#461)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'skill-lib-race-'));
+    tempDirs.push(dir);
+    const filePath = join(dir, 'library.json');
+    const sharedLib = new SkillLibrary({ filePath });
+
+    const makeSkill = (id: string): AiSkill => ({
+      id,
+      name: id,
+      version: 1,
+      civs: ['britons', 'inca'],
+      tags: ['coop'],
+      description: `Skill ${id}`,
+      code: 'return [];',
+      author: 'llm',
+      verified: true,
+      createdAt: '2026-06-02T00:00:00.000Z',
+      updatedAt: '2026-06-02T00:00:00.000Z',
+      metrics: emptySkillMetrics(),
+      history: [],
+    });
+
+    const ids = ['seat3_skill_a', 'seat4_skill_b', 'seat5_skill_c', 'seat3_skill_d', 'seat5_skill_e'];
+    await Promise.all(ids.map(id => {
+      sharedLib.upsertSkill(makeSkill(id));
+      return sharedLib.save();
+    }));
+
+    const reloaded = new SkillLibrary({ filePath, seedStarterSkills: true });
+    for (const id of ids) {
+      expect(reloaded.getSkill(id)).toBeDefined();
+    }
+  });
+
+  it('eco_assign_idle_villagers avoids poaching resources strictly closer to an allied TC when own-side nodes exist (#461)', () => {
+    const rules = createVerificationRules();
+    const state = createArmyGame(461, rules, [
+      { id: 1, team: 1, civ: 'britons' },
+      { id: 2, team: 1, civ: 'britons' },
+      { id: 3, team: 1, civ: 'britons' },
+      { id: 4, team: 2, civ: 'britons' },
+      { id: 5, team: 2, civ: 'incas' },
+    ]);
+    // Keep only TCs and 1 idle villager for Seat 3 so node choice is unambiguous.
+    const tc1 = state.entities.find(e => e.owner === 1 && e.kind === 'town-center')!;
+    const tc3 = state.entities.find(e => e.owner === 3 && e.kind === 'town-center')!;
+    const vil3 = state.entities.find(e => e.owner === 3 && e.kind === 'villager')!;
+    state.entities = state.entities.filter(e => e.kind === 'town-center' || e.id === vil3.id);
+    // Position Seat 3's idle villager slightly closer to Seat 1's berries than Seat 3's berries!
+    const allyBerry = addNode(state, 'berries', { x: tc1.position.x + 2, y: tc1.position.y });
+    const ownBerry = addNode(state, 'berries', { x: tc3.position.x + 4, y: tc3.position.y });
+    const allyTree = addNode(state, 'tree', { x: tc1.position.x + 2, y: tc1.position.y + 2 });
+    const ownTree = addNode(state, 'tree', { x: tc3.position.x + 4, y: tc3.position.y + 2 });
+    vil3.position = {
+      x: tc1.position.x + (tc3.position.x - tc1.position.x) * 0.4,
+      y: tc1.position.y + (tc3.position.y - tc1.position.y) * 0.4,
+    };
+    const vis3 = visibilityFor(state, 3);
+    vis3.visible.fill(1);
+    vis3.explored.fill(1);
+
+    const ecoSkill = STARTER_SKILLS.find(s => s.id === 'eco_assign_idle_villagers')!;
+    const obs3 = observe(state, 3);
+    const res = executeSkill(ecoSkill, obs3, {}, { foodRatio: 1, woodRatio: 0, goldRatio: 0, stoneRatio: 0, trainVillagers: false });
+    expect(res.ok).toBe(true);
+    const gatherCmd = res.commands.find(c => c.kind === 'order');
+    expect(gatherCmd).toBeDefined();
+    expect(gatherCmd && gatherCmd.kind === 'order' ? gatherCmd.targetId : -1).toBe(ownBerry.id);
+    expect(gatherCmd && gatherCmd.kind === 'order' ? gatherCmd.targetId : -1).not.toBe(allyBerry.id);
+
+    // Same anti-poaching check for wood trees (with no food nodes left): picks ownTree, not allyTree.
+    state.entities = state.entities.filter(e => e.id !== ownBerry.id && e.id !== allyBerry.id);
+    const resWood = executeSkill(ecoSkill, observe(state, 3), {}, { foodRatio: 0, woodRatio: 1, goldRatio: 0, stoneRatio: 0, trainVillagers: false });
+    const gatherWood = resWood.commands.find(c => c.kind === 'order');
+    expect(gatherWood && gatherWood.kind === 'order' ? gatherWood.targetId : -1).toBe(ownTree.id);
+    expect(gatherWood && gatherWood.kind === 'order' ? gatherWood.targetId : -1).not.toBe(allyTree.id);
+
+    // Fallback: if all own-side trees are depleted, Seat 3 can still gather the remaining visible node rather than staying idle.
+    state.entities = state.entities.filter(e => e.id !== ownTree.id);
+    const resFallback = executeSkill(ecoSkill, observe(state, 3), {}, { foodRatio: 0, woodRatio: 1, goldRatio: 0, stoneRatio: 0, trainVillagers: false });
+    const gatherFallback = resFallback.commands.find(c => c.kind === 'order');
+    expect(gatherFallback && gatherFallback.kind === 'order' ? gatherFallback.targetId : -1).toBe(allyTree.id);
   });
 });

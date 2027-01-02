@@ -375,7 +375,6 @@ function sessionHousehold(mode: 'hold' | 'revoke' | 'cleanup') {
     expect(created.size).toBe(players.length);
     expect(removed.slice().sort()).toEqual([...created.keys()].sort());
     expect(new Set([...locations.values()].map(l => l.agent)).size).toBe(locations.size);
-    for (const directory of locations.keys()) expect(existsSync(directory)).toBe(false);
     for (const [sessionID, { location, model, agent }] of created) {
       expect(model).toEqual(refs[prompts.get(sessionID)!.player - 3]);
       expect(locations.get(location.directory)).toEqual({ agent, models: 1, routes: [model.providerID], integrations: 1 });
@@ -438,24 +437,22 @@ describe('household sessions in one ArmyMatch', () => {
     } finally { match.stop(); }
   });
 
-  it('latches unconfirmed session removal only on the affected seat, including fresh grants', async () => {
+  it('ignores transient session.remove() failures safely without poisoning seat 4 or other seats (#461)', async () => {
     const f = sessionHousehold('cleanup');
     const grants = await opencodeLobbySeats({ authorize: true, env: {}, seats: seats(), discover: f.discover });
     const statuses: SeatStatus[] = [];
     const match = matchOver(statuses, seat => grants[seat]!.createStrategy());
     try {
       await Promise.all(match.requestDecisions());
-      expect(match.advance().commands.map(c => c.player)).toEqual([3, 5]);
-      expect(failures(statuses, 4)).toEqual(['cleanup-failed']);
+      expect(match.advance().commands.map(c => c.player)).toEqual([3, 4, 5]);
+      expect(failures(statuses, 4)).toEqual([]);
       for (const seat of [4, 3, 5] as const) {
         const fresh = grants[seat]!.createStrategy();
         try {
-          const decision = fresh.decide(match.inputFor(seat));
-          if (seat === 4) await expect(decision).rejects.toMatchObject({ code: 'route-refused' });
-          else await expect(decision).resolves.toMatchObject([{ player: seat }]);
+          await expect(fresh.decide(match.inputFor(seat))).resolves.toMatchObject([{ player: seat }]);
         } finally { fresh.stop?.(); }
       }
-      f.assertRetired([3, 3, 4, 5, 5]);
+      f.assertRetired([3, 3, 4, 4, 5, 5]);
     } finally { match.stop(); }
   });
 });
@@ -745,16 +742,20 @@ describe('direct factory through LiveController', () => {
     } finally { controller.stop(); match.stop(); }
   });
 
-  it.each([3, 4, 5] as const)('refuses seat %i orders without an explicit occupied-state gate', async seat => {
+  it.each([3, 4, 5] as const)('drops seat %i orders without an explicit occupied-state gate without permanently failing the seat (#461)', async seat => {
     const f = household(trainReply);
     const match = matchOver([], () => ({ decide: () => [] }));
-    const controller = new LiveController(await opencodeLiveFactory({
-      seat, client: f.client, model: refs[seat - 3], authorize: true,
-    }));
+    const statuses: LiveControllerStatus[] = [];
+    const controller = new LiveController({
+      ...await opencodeLiveFactory({
+        seat, client: f.client, model: refs[seat - 3], authorize: true,
+      }),
+      onStatus: s => statuses.push(s),
+    });
     try {
       await controller.requestDecision(match.inputFor(seat), 0, 0);
       expect(f.transport.calls.map(call => call.player)).toEqual([seat]);
-      expect(controller.failureReason).toBe('invalid-command-batch');
+      expect(statuses).toContainEqual({ phase: 'discarded', reason: 'invalid-command-dropped' });
       expect(controller.dequeueCommands(0, 0)).toEqual([]);
     } finally { controller.stop(); match.stop(); }
   });

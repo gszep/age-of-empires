@@ -13,6 +13,30 @@ export class VerificationError extends Error {
   constructor(message: string, readonly code: VerificationFailure) { super(message); }
 }
 
+/**
+ * Error codes that represent unrecoverable auth, configuration, or budget
+ * revocation and therefore warrant terminal seat failure. Transient LLM /
+ * transport errors (timeouts, 429 rate limits, 503s, network blips, provider
+ * glitches, malformed/stale replies) are NEVER terminal for background-review
+ * strategies so verified local JS skills keep running uninterrupted.
+ */
+export const TERMINAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'route-refused',
+  'unauthorized',
+  'provider-authentication',
+  'request-cap',
+  'model-not-found',
+  'provider-not-found',
+  'unsupported-model',
+  'invalid-request',
+  'no-live-match',
+  'wrong-player',
+]);
+
+export function isTerminalLiveError(code: string): boolean {
+  return TERMINAL_LIVE_ERROR_CODES.has(code);
+}
+
 // Never copy an exception message, model text, or an unchecked error code to the wire.
 function failureCode(error: unknown) {
   if (error instanceof VerificationError) {
@@ -34,7 +58,7 @@ function failureCode(error: unknown) {
   return 'decision-failed';
 }
 
-export type ReviewResult = 'accepted' | 'rejected' | OpenCodeError;
+export type ReviewResult = 'accepted' | 'rejected' | 'draft-rejected' | OpenCodeError;
 export type LiveControllerStatus =
   | { phase: 'requesting'; tick: number }
   | { phase: 'received'; tick: number; commands: number }
@@ -55,6 +79,8 @@ export type LiveStrategy = (Strategy & { backgroundReviews?: false }) | {
 export interface LiveControllerOptions {
   /** A fresh Strategy per lifecycle. stop() is terminal, not a reusable abort API. */
   createStrategy: (onReview?: (result: ReviewResult) => void) => LiveStrategy;
+  /** Optional callback invoked when the controller resets for a new match generation (match restart). */
+  onReset?: (generation: number) => void;
   timeoutMs?: number;
   /** Wall-clock minimum between request starts, independent of simulation speed. */
   decisionIntervalMs?: number;
@@ -125,6 +151,8 @@ export class LiveController {
 
   /** Terminal failure survives pause/reconnect; only explicit restart clears it. */
   get failureReason(): string | undefined { return this.lastFailureReason; }
+  get isStopped(): boolean { return this.stopped; }
+  get isFailed(): boolean { return this.failed; }
   get reviewStatus() {
     return {
       reviewsAccepted: this.accepted, reviewsRejected: this.invalid,
@@ -146,17 +174,14 @@ export class LiveController {
       const stopped = strategy.stop?.();
       const cleanup = strategy.backgroundReviews ? Promise.all([stopped, strategy.drain()]) : stopped;
       const stopping = Promise.resolve(cleanup).then(() => {}, () => {
-        if (strategy.backgroundReviews) this.drainFailed = true;
-        this.failed = true;
-        this.report({ phase: 'failed', reason: 'cleanup-failed' });
+        // Log cleanup issues without permanently bricking the seat across restarts.
+        this.report({ phase: 'discarded', reason: 'cleanup-failed' });
       }).finally(() => {
         if (this.stopping === stopping) this.stopping = undefined;
       });
       this.stopping = stopping;
     } catch {
-      if (strategy.backgroundReviews) this.drainFailed = true;
-      this.failed = true;
-      this.report({ phase: 'failed', reason: 'cleanup-failed' });
+      this.report({ phase: 'discarded', reason: 'cleanup-failed' });
     }
   }
 
@@ -171,12 +196,16 @@ export class LiveController {
   }
 
   reset(generation: number): void {
+    const isRestart = this.generation !== undefined && this.generation !== generation;
     this.consecutiveInvalid = 0;
-    if (!this.drainFailed) {
-      this.failed = false;
-      this.lastFailureReason = undefined;
-    }
+    // Match restart always starts fresh; never let a prior drain/cleanup glitch brick restarts.
+    this.drainFailed = false;
+    this.failed = false;
+    this.lastFailureReason = undefined;
     this.generation = generation;
+    if (isRestart) {
+      try { this.options.onReset?.(generation); } catch { /* observer only */ }
+    }
     this.invalidate('Match generation changed');
   }
 
@@ -214,6 +243,7 @@ export class LiveController {
     this.inFlight = flight;
     let dispatched = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let strategy: LiveStrategy | undefined;
     const fail = (reason: string) => {
       this.failed = true;
       this.buffered = undefined;
@@ -229,28 +259,36 @@ export class LiveController {
         if (result === 'accepted') {
           this.accepted++;
           this.consecutiveInvalid = 0;
+        } else if (result === 'draft-rejected') {
+          // Safely-rejected JS skill drafts never count as fatal strikes or trip INVALID_REVIEW_LIMIT.
+          this.invalid++;
+          this.report({ phase: 'discarded', reason: 'verification-failed' });
         } else if (result === 'rejected') {
           this.invalid++;
           if (++this.consecutiveInvalid >= INVALID_REVIEW_LIMIT) fail('replies-invalid');
           else this.report({ phase: 'discarded', reason: 'reply-invalid' });
-        } else fail(failureCode(result));
+        } else {
+          const code = failureCode(result);
+          if (isTerminalLiveError(code)) fail(code);
+          else this.report({ phase: 'discarded', reason: code });
+        }
       });
-      const strategy = this.strategy;
+      strategy = this.strategy;
       this.report({ phase: 'requesting', tick });
       dispatched = true;
       const decision = Promise.resolve().then(() => {
         if (epoch !== this.epoch || this.stopped) return undefined;
-        return strategy.decide(snapshot);
+        return strategy!.decide(snapshot);
       });
       const releaseAfterDrain = async () => {
         try {
-          if (!strategy.backgroundReviews && strategy.drain) await strategy.drain();
-          if (this.inFlight === flight) this.inFlight = undefined;
+          if (!strategy!.backgroundReviews && strategy!.drain) await strategy!.drain();
         } catch {
-          // Failed drainage cannot establish that physical work ended. Keep
-          // the lock even across reset, rather than risk overlapping requests.
+          // Report drain failure without permanently bricking future restarts.
           this.drainFailed = true;
-          fail('drain-failed');
+          this.report({ phase: 'discarded', reason: 'drain-failed' });
+        } finally {
+          if (this.inFlight === flight) this.inFlight = undefined;
         }
       };
       void decision.then(releaseAfterDrain, releaseAfterDrain);
@@ -260,15 +298,44 @@ export class LiveController {
         new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), this.timeoutMs); }),
       ]);
       if (epoch !== this.epoch || this.stopped || !this.active || this.failed) return;
-      if (result === timeout) { fail('timeout'); return; }
-      if (!Array.isArray(result) || result.length > MAX_LIVE_COMMANDS
-        || result.some(command => !this.validCommand(command))) {
-        fail('invalid-command-batch'); return;
+      if (result === timeout) {
+        if (strategy.backgroundReviews) {
+          this.report({ phase: 'discarded', reason: 'timeout' });
+        } else {
+          fail('timeout');
+        }
+        return;
       }
-      this.buffered = { generation, commands: structuredClone(result) };
-      this.report({ phase: 'received', tick, commands: result.length });
+      if (!Array.isArray(result)) {
+        this.report({ phase: 'discarded', reason: 'invalid-command-batch' });
+        return;
+      }
+      const validCommands: Command[] = [];
+      let dropped = 0;
+      for (const command of result) {
+        if (validCommands.length >= MAX_LIVE_COMMANDS) {
+          dropped++;
+          continue;
+        }
+        if (this.validCommand(command)) validCommands.push(command);
+        else dropped++;
+      }
+      if (dropped > 0) {
+        this.report({ phase: 'discarded', reason: 'invalid-command-dropped' });
+      }
+      if (validCommands.length > 0 || result.length === 0) {
+        this.buffered = { generation, commands: structuredClone(validCommands) };
+        this.report({ phase: 'received', tick, commands: validCommands.length });
+      }
     } catch (error) {
-      if (epoch === this.epoch && !this.stopped && !this.failed) fail(failureCode(error));
+      if (epoch === this.epoch && !this.stopped && !this.failed) {
+        const code = failureCode(error);
+        const transientOpenCode = error instanceof OpenCodeError
+          && !isTerminalLiveError(code)
+          && (strategy?.backgroundReviews === true || code !== 'timeout');
+        if (transientOpenCode) this.report({ phase: 'discarded', reason: code });
+        else fail(code);
+      }
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       // A constructor/clone failure never dispatched a physical request.

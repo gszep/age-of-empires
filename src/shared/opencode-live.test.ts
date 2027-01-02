@@ -198,8 +198,8 @@ describe('opencodeLiveFactory admission', () => {
 });
 
 describe('factory through one real controller and abort-ignoring raw transport', () => {
-  it.each(['fulfill', 'reject'] as const)('retains ownership across pause, reset and timeout; exact lifetime cap (late raw %s)', async settlement => {
-    const { controller, match, wire, statuses } = await fixture(6);
+  it.each(['fulfill', 'reject'] as const)('retains ownership across pause, reset and timeout; enforces per-match cap across pause and resets on match restart (late raw %s)', async settlement => {
+    const { controller, match, wire, statuses } = await fixture(2);
     for (const [round, transition] of ['pause', 'reset', 'timeout'].entries()) {
       const { pending, index } = await start(controller, match, wire);
       counts(wire, round * 2 + 1, round * 2);
@@ -209,8 +209,8 @@ describe('factory through one real controller and abort-ignoring raw transport',
         expect(controller.canRequest()).toBe(false);
         controller.setActive(true);
       } else if (transition === 'reset') {
-        match.restart(375, 'arabia'); // Calls this same controller.reset(1).
-        expect(match.settings.generation).toBe(1);
+        match.restart(375, 'arabia'); // Calls this same controller.reset(2) and resets per-match budget.
+        expect(match.settings.generation).toBe(2);
       } else {
         await vi.advanceTimersByTimeAsync(500);
         expect(controller.failureReason).toBe('timeout');
@@ -237,25 +237,24 @@ describe('factory through one real controller and abort-ignoring raw transport',
         expect(controller.canRequest()).toBe(false);
         await noRawRequest(controller, match, wire);
         counts(wire, 5, 5); // Terminal failure does not auto-retry after drainage/resume.
-        controller.reset(++match.settings.generation); // Explicit restart, not resume.
+        controller.reset(++match.settings.generation); // Explicit restart resets budget & clears failure.
         expect(controller.failureReason).toBeUndefined();
       }
       await fresh(controller, match, wire);
+      if (transition === 'pause') {
+        // Same match generation: 2 requests (1 cancelled + 1 fresh) hit cap=2 and pause/resume does NOT reset it!
+        await vi.advanceTimersByTimeAsync(100);
+        await noRawRequest(controller, match, wire);
+        expect(controller.failureReason).toBe('request-cap');
+        controller.setActive(false); controller.setActive(true);
+        await noRawRequest(controller, match, wire);
+        expect(controller.failureReason).toBe('request-cap');
+        // Restarting for the next round resets the per-match budget cleanly.
+        controller.reset(++match.settings.generation);
+      }
     }
     expect(statuses.filter(status => status.phase === 'received')).toHaveLength(3);
     counts(wire, 6, 6);
-    await vi.advanceTimersByTimeAsync(100);
-    await noRawRequest(controller, match, wire); // Seventh decision must not reach raw transport.
-    expect(controller.failureReason).toBe('request-cap');
-    counts(wire, 6, 6);
-    controller.setActive(false); controller.setActive(true);
-    await noRawRequest(controller, match, wire);
-    controller.reset(++match.settings.generation);
-    await vi.advanceTimersByTimeAsync(100);
-    await noRawRequest(controller, match, wire);
-    expect(controller.failureReason).toBe('request-cap');
-    counts(wire, 6, 6); // Neither resume nor generation reset replenishes the cap.
-    advance(match, []);
     controller.stop();
     controller.reset(++match.settings.generation);
     await noRawRequest(controller, match, wire);
@@ -289,7 +288,7 @@ describe('factory through one real controller and abort-ignoring raw transport',
     counts(wire, 1, 1);
   });
 
-  it('provider failure stays terminal until explicit restart, and consumes the same lifetime budget', async () => {
+  it('provider auth failure stays terminal until explicit restart, which resets the per-match budget cleanly (#461)', async () => {
     const { controller, match, wire } = await fixture(2);
     const { pending, index } = await start(controller, match, wire);
     wire.calls[index].raw.reject({ _tag: 'ProviderRequestError', reason: 'authentication' });
@@ -300,16 +299,18 @@ describe('factory through one real controller and abort-ignoring raw transport',
     await noRawRequest(controller, match, wire);
     counts(wire, 1, 1);
     advance(match, []);
+    // Match restart clears auth failure AND resets per-match cap=2 cleanly.
     controller.reset(++match.settings.generation);
     await fresh(controller, match, wire);
-    controller.reset(++match.settings.generation);
+    await fresh(controller, match, wire);
+    // Third call in the restarted match exhausts cap=2.
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
     expect(controller.failureReason).toBe('request-cap');
-    counts(wire, 2, 2);
+    counts(wire, 3, 3);
   });
 
-  it('explicit restart after timeout still waits for the old raw call before dispatching', async () => {
+  it('explicit restart after timeout still waits for the old raw call before dispatching and gets a fresh per-match budget', async () => {
     const { controller, match, wire } = await fixture(2);
     const { pending, index } = await start(controller, match, wire);
     await vi.advanceTimersByTimeAsync(500);
@@ -327,10 +328,11 @@ describe('factory through one real controller and abort-ignoring raw transport',
     advance(match, []);
     counts(wire, 1, 1);
     await fresh(controller, match, wire);
+    await fresh(controller, match, wire);
     await vi.advanceTimersByTimeAsync(100);
     await noRawRequest(controller, match, wire);
     expect(controller.failureReason).toBe('request-cap');
-    counts(wire, 2, 2);
+    counts(wire, 3, 3);
   });
 });
 

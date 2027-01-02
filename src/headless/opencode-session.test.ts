@@ -76,7 +76,21 @@ it('denies model capabilities without a step cap or blocking service plugins', a
   expect(session.prompt).toHaveBeenCalledWith({ ...ref, text: prompt, files: [], skills: [], agents: [] });
   expect(session.interrupt).not.toHaveBeenCalled();
   expect(session.remove).toHaveBeenCalledWith(ref);
-  expect(existsSync(f.directory)).toBe(false);
+  // Verified deny-all seat directory is reused cleanly across subsequent calls
+  // without re-running the 4+ capability/route RPCs on every LLM prompt (#461).
+  expect(existsSync(f.directory)).toBe(true);
+  const firstDir = f.directory;
+  expect(await f.client.generateText(prompt, { model })).toBe('no');
+  expect(f.directory).toBe(firstDir);
+  expect(f.sdk.agent.list).toHaveBeenCalledOnce();
+  expect(f.sdk.config.get).toHaveBeenCalledOnce();
+  expect(f.sdk.mcp.list).toHaveBeenCalledOnce();
+  expect(f.sdk.skill.list).toHaveBeenCalledOnce();
+  expect(f.verify).toHaveBeenCalledOnce();
+  expect(session.create).toHaveBeenCalledTimes(2);
+  expect(session.prompt).toHaveBeenCalledTimes(2);
+  expect(session.remove).toHaveBeenCalledTimes(2);
+  rmSync(firstDir, { recursive: true, force: true });
 });
 
 it('allows host-global skills and MCP catalogues when seat permissions and policies strictly deny execution', async () => {
@@ -116,17 +130,19 @@ it('allows host-global skills and MCP catalogues when seat permissions and polic
   expect(f.sdk.session.prompt).toHaveBeenCalledWith({ ...ref, text: prompt, files: [], skills: [], agents: [] });
 
   // Older OpenCode 2.2.x servers omit `websearch.use` from parsed policy arrays while enforcing `websearch: false`.
-  f.sdk.config.get.mockImplementationOnce(async input => {
-    const docs = await getConfig(input);
+  const f22 = fixture();
+  const getConfig22 = f22.sdk.config.get.getMockImplementation()!;
+  f22.sdk.config.get.mockImplementationOnce(async input => {
+    const docs = await getConfig22(input);
     const seat = (docs[0] as { type: 'document'; path: string; info: Record<string, any> }).info;
     seat.policies = seat.policies.filter((p: { action: string }) => p.action !== 'websearch.use');
     return docs;
   });
-  f.sdk.skill.list.mockImplementationOnce(async () => ({
-    location: { directory: f.directory },
+  f22.sdk.skill.list.mockImplementationOnce(async () => ({
+    location: { directory: f22.directory },
     data: [{ id: 'paseo', name: 'paseo', path: '/home/host/.agents/skills/paseo/SKILL.md', content: '# Paseo' }],
   }));
-  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+  await expect(f22.client.generateText(prompt, { model })).resolves.toBe('no');
 });
 
 type ConfigDocs = Array<{ type: 'document'; path: string; info: Record<string, any> } | { type: 'directory'; path: string }>;
@@ -158,7 +174,8 @@ it('accepts an OpenCode 2.0.x seat that enforces wildcard deny without a policie
   await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
   expect(f.sdk.session.create).toHaveBeenCalledOnce();
   expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
-  expect(existsSync(f.directory)).toBe(false);
+  expect(existsSync(f.directory)).toBe(true);
+  rmSync(f.directory, { recursive: true, force: true });
 });
 
 it('refuses an OpenCode 2.0.x seat when any MCP server is listed without an mcp.use policy', async () => {
@@ -310,19 +327,22 @@ it.each([
   expect(existsSync(f.directory)).toBe(false);
 });
 
-it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', 'foreign request', 'second answer', 'switch',
-  'second user', 'missing answer', 'missing idle', 'length', 'tool-calls'])(
+it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', 'shell', 'agent-switched', 'location-switched', 'foreign request', 'second answer', 'switch',
+  'second user', 'missing answer', 'missing idle', 'tool-calls'])(
   'rejects a mismatched or unsafe transcript: %s', async change => {
     const f = fixture();
     if (change === 'tool') f.answer.content.push({ type: 'tool', text: 'never read this' });
     else if (change === 'user-skill') f.messages[0] = { type: 'user', id: 'request', skills: [{ id: 'paseo', name: 'paseo' }] };
     else if (change === 'skill-message') f.messages.splice(1, 0, { type: 'skill', id: 'sk', skill: 'paseo', name: 'paseo', text: 'x' });
+    else if (change === 'shell') f.messages.splice(1, 0, { type: 'shell', id: 'sh', shellID: 's1', command: 'ls', status: 'exited' });
+    else if (change === 'agent-switched') f.messages.push({ type: 'agent-switched', id: 'as', agent: 'other' });
+    else if (change === 'location-switched') f.messages.push({ type: 'location-switched', id: 'ls', location: { directory: '/tmp' } });
     else if (change === 'foreign request') f.messages[0] = { type: 'user', id: 'other' };
     else if (change === 'second answer') f.messages.splice(2, 0, f.answer);
     else if (change === 'second user') f.messages.unshift(f.messages[0]);
     else if (change === 'missing answer') f.messages.splice(1, 1);
     else if (change === 'missing idle') f.messages.pop();
-    else if (change === 'length' || change === 'tool-calls') f.answer.finish = change;
+    else if (change === 'tool-calls') f.answer.finish = change;
     else if (change === 'switch') f.messages.push({ type: 'model-switched', id: 'other' });
     else f.answer.model = { ...model, [change]: 'other' };
     await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
@@ -333,8 +353,26 @@ it.each(['providerID', 'id', 'variant', 'tool', 'user-skill', 'skill-message', '
     expect(session.interrupt.mock.invocationCallOrder[0]).toBeLessThan(idle);
     expect(session.remove).toHaveBeenCalledExactlyOnceWith(ref);
     expect(session.remove.mock.invocationCallOrder[0]).toBeGreaterThan(idle);
-    expect(existsSync(f.directory)).toBe(false);
+    rmSync(f.directory, { recursive: true, force: true });
   });
+
+it('handles finish === length and benign metadata messages cleanly without fatal route-refused (#461)', async () => {
+  const f = fixture();
+  f.answer.finish = 'length';
+  f.messages.splice(1, 0, { type: 'system', id: 'sys-1', text: 'notice' });
+  f.messages.push({ type: 'compaction', id: 'cmp-1', status: 'completed' });
+  let capturedReasoning: string | undefined;
+  await expect(f.client.generateText(prompt, { model, onReasoning: r => { capturedReasoning = r; } })).resolves.toBe('no');
+  expect(capturedReasoning).toBe('ignore');
+
+  // When truncated before emitting any text tokens, capture reasoning and throw retryable malformed-reply (never route-refused!).
+  f.answer.content = [{ type: 'thinking', text: 'long thought before cutoff' } as unknown as { type: string; text: string }];
+  let truncatedReasoning: string | undefined;
+  await expect(f.client.generateText(prompt, { model, onReasoning: r => { truncatedReasoning = r; } }))
+    .rejects.toMatchObject({ code: 'malformed-reply' });
+  expect(truncatedReasoning).toBe('long thought before cutoff');
+  rmSync(f.directory, { recursive: true, force: true });
+});
 
 it.each(['mcp', 'skill', 'authorization'])('does not create a session after failed %s check', async change => {
   const f = fixture();
@@ -403,19 +441,25 @@ it('shares one bound across absent agents, stuck reads and transient errors', as
 });
 
 it('accepts narrower denials but refuses a later exception to the wildcard', async () => {
-  const f = fixture();
-  const list = f.sdk.agent.list.getMockImplementation()!;
   for (const effect of ['deny', 'ask', 'allow']) {
+    const f = fixture();
+    const list = f.sdk.agent.list.getMockImplementation()!;
     f.sdk.agent.list.mockImplementationOnce(async input => {
       const result = await list(input);
       result.data[0].permissions.push({ action: 'shell', resource: '*', effect });
       return result;
     });
     const pending = f.client.generateText(prompt, { model });
-    if (effect === 'deny') await expect(pending).resolves.toBe('no');
-    else await expect(pending).rejects.toMatchObject({ code: 'route-refused' });
+    if (effect === 'deny') {
+      await expect(pending).resolves.toBe('no');
+      expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
+      rmSync(f.directory, { recursive: true, force: true });
+    } else {
+      await expect(pending).rejects.toMatchObject({ code: 'route-refused' });
+      expect(f.sdk.session.prompt).not.toHaveBeenCalled();
+      expect(existsSync(f.directory)).toBe(false);
+    }
   }
-  expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
 });
 
 it.each(['timeout', 'aborted'])('interrupts on %s but retains ownership until idle and removal', async code => {
@@ -446,31 +490,35 @@ it.each(['timeout', 'aborted'])('interrupts on %s but retains ownership until id
   expect(settled).toBe(false);
   remove();
   await transport;
-  expect(existsSync(f.directory)).toBe(false);
+  rmSync(f.directory, { recursive: true, force: true });
 });
 
-it('blocks new sessions after unconfirmed cleanup', async () => {
+it('ignores transient session.remove() cleanup errors safely without poisoning future calls or seats (#461)', async () => {
   const f = fixture();
   f.sdk.session.remove.mockRejectedValueOnce(Error('private'));
-  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'cleanup-failed' });
-  await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
-  expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
+  // Completed reply still returns cleanly and subsequent sessions continue uninterrupted!
+  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+  await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
+  expect(f.sdk.session.prompt).toHaveBeenCalledTimes(2);
+  expect(f.sdk.agent.list).toHaveBeenCalledOnce();
+  rmSync(f.directory, { recursive: true, force: true });
 });
 
-it('latches failed directory cleanup even after successful session removal', async () => {
+it('ignores failed temp-dir rm during failed verification without poisoning subsequent verified calls (#461)', async () => {
   const f = fixture();
+  f.verify.mockRejectedValueOnce(new OpenCodeError('route-refused', 'denied'));
   vi.mocked(rm).mockRejectedValueOnce(Error('private'));
+  let leakedDir = '';
   try {
-    await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({
-      code: 'cleanup-failed', message: expect.not.stringContaining('private'),
-    });
-    expect(f.sdk.session.remove).toHaveBeenCalledExactlyOnceWith(ref);
-    expect(existsSync(f.directory)).toBe(true);
     await expect(f.client.generateText(prompt, { model })).rejects.toMatchObject({ code: 'route-refused' });
-    expect(f.sdk.agent.list).toHaveBeenCalledOnce();
+    leakedDir = f.directory;
+    expect(f.sdk.session.create).not.toHaveBeenCalled();
+    // Subsequent call after verification recovers is NOT poisoned!
+    await expect(f.client.generateText(prompt, { model })).resolves.toBe('no');
     expect(f.sdk.session.prompt).toHaveBeenCalledOnce();
   } finally {
-    if (f.directory) rmSync(f.directory, { recursive: true, force: true });
+    if (leakedDir) rmSync(leakedDir, { recursive: true, force: true });
+    if (f.directory && f.directory !== leakedDir) rmSync(f.directory, { recursive: true, force: true });
   }
 });
 

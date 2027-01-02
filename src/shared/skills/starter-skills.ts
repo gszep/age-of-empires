@@ -88,19 +88,42 @@ for (let i = 0; i < idleVils.length; i++) {
 }
 
 // 2. Gather visible food/wood/gold/stone candidates (land-only food).
-const foodNodes = api.resources('food').filter(r => r.node !== 'fish');
+// Co-op hygiene: avoid poaching resource nodes strictly closer to an allied TC
+// than to our own TC whenever own-side resources exist.
+const myTcs = api.myBuildings('town-center');
+const allyTcs = api.allyBuildings('town-center');
+function preferOwnTerritory(nodes) {
+  if (!myTcs.length || !allyTcs.length || !nodes.length) return nodes;
+  const ownSide = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const nearMine = api.nearest(node, myTcs);
+    const nearAlly = api.nearest(node, allyTcs);
+    if (!nearMine || !nearAlly || api.dist(node, nearMine) <= api.dist(node, nearAlly)) {
+      ownSide.push(node);
+    }
+  }
+  return ownSide.length > 0 ? ownSide : nodes;
+}
+
+const foodNodes = preferOwnTerritory(api.resources('food').filter(r => r.node !== 'fish'));
 const farms = api.myBuildings('farm').filter(f => f.buildProgress === undefined && (f.amount === undefined || f.amount > 0));
-const livestock = obs.entities.filter(e =>
+const ownLivestock = obs.entities.filter(e =>
   (e.livestock === true || e.kind === 'sheep' || e.kind === 'deer') &&
-  (e.owner === obs.player || e.owner === 0) &&
+  e.owner === obs.player &&
   e.hp > 0
 );
-const foodTargets = farms.concat(livestock, foodNodes);
+const wildLivestock = preferOwnTerritory(obs.entities.filter(e =>
+  (e.livestock === true || e.kind === 'sheep' || e.kind === 'deer') &&
+  e.owner === 0 &&
+  e.hp > 0
+));
+const foodTargets = farms.concat(ownLivestock, wildLivestock, foodNodes);
 const byKind = {
   food: foodTargets,
-  wood: api.resources('wood'),
-  gold: api.resources('gold'),
-  stone: api.resources('stone'),
+  wood: preferOwnTerritory(api.resources('wood')),
+  gold: preferOwnTerritory(api.resources('gold')),
+  stone: preferOwnTerritory(api.resources('stone')),
 };
 
 const counts = { food: 0, wood: 0, gold: 0, stone: 0 };

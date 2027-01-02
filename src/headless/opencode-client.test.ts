@@ -154,4 +154,53 @@ describe('OpenCode client boundary', () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ code: 'aborted' });
   });
+
+  it('captures model reasoning/thinking from reasoning, thinking, or content part fields', async () => {
+    const payloads = [
+      { data: { text: 'ok-1', reasoning: 'step 1 reasoning' } },
+      { data: { text: 'ok-2', thinking: 'step 2 thinking' } },
+      {
+        data: {
+          text: 'ok-3',
+          content: [
+            { type: 'thinking', thinking: 'part A' },
+            { type: 'reasoning', text: 'part B' },
+            { type: 'text', text: 'ok-3' },
+          ],
+        },
+      },
+    ];
+    let idx = 0;
+    const client = new OpenCodeClient({
+      listModels: async () => catalogueWire([]),
+      generateText: async () => payloads[idx++],
+    });
+    const captured: string[] = [];
+    expect(await client.generateText('p1', { model, onReasoning: t => captured.push(t) })).toBe('ok-1');
+    expect(await client.generateText('p2', { model, onReasoning: t => captured.push(t) })).toBe('ok-2');
+    expect(await client.generateText('p3', { model, onReasoning: t => captured.push(t) })).toBe('ok-3');
+    expect(captured).toEqual(['step 1 reasoning', 'step 2 thinking', 'part A\npart B']);
+  });
+
+  it('withAuthRecovery runs beforeFirstSend and recovers once on auth errors when onAuthError succeeds', async () => {
+    let calls = 0;
+    let beforeChecks = 0;
+    let authChecks = 0;
+    const base = new OpenCodeClient({
+      listModels: async () => catalogueWire([]),
+      generateText: async () => {
+        calls++;
+        if (calls === 1) throw declaredError('ProviderRequestError', 'expired token', { reason: 'authentication' });
+        return textWire('recovered');
+      },
+    });
+    const wrapped = base.withAuthRecovery({
+      beforeFirstSend: async () => { beforeChecks++; },
+      onAuthError: async () => { authChecks++; },
+    });
+    expect(await wrapped.generateText('hi', { model })).toBe('recovered');
+    expect(beforeChecks).toBe(1);
+    expect(authChecks).toBe(1);
+    expect(calls).toBe(2);
+  });
 });

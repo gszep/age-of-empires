@@ -104,12 +104,17 @@ export interface AuthoredSkillDraft {
   code: string;
 }
 
+export type SkillChatAudience = 'all' | 'team';
+
 export type SkillCoderAction =
   | {
     action: 'compose';
     summary: string;
     skills: SkillSlot[];
     chatReply?: string;
+    allChatReply?: string;
+    replyAudience?: SkillChatAudience;
+    replyTarget?: PlayerId;
   }
   | {
     action: 'author_skill';
@@ -117,6 +122,9 @@ export type SkillCoderAction =
     skill: AuthoredSkillDraft;
     activate?: SkillSlot[];
     chatReply?: string;
+    allChatReply?: string;
+    replyAudience?: SkillChatAudience;
+    replyTarget?: PlayerId;
   }
   | {
     action: 'improve_skill';
@@ -128,7 +136,41 @@ export type SkillCoderAction =
     tags?: string[];
     activate?: SkillSlot[];
     chatReply?: string;
+    allChatReply?: string;
+    replyAudience?: SkillChatAudience;
+    replyTarget?: PlayerId;
   };
+
+/** Additive trace payload emitted after each LLM review cycle for Issue #462 match logging. */
+export interface SkillReviewTrace {
+  seat: PlayerId;
+  gameTime: number;
+  event: string;
+  prompt: string;
+  thinking?: string;
+  rawReply?: string;
+  parsedAction?: SkillCoderAction;
+  verificationReport?: SkillVerificationReport;
+  authoredCodeDiff?: {
+    skillId: string;
+    previousVersion?: number;
+    nextVersion: number;
+    previousCode?: string;
+    nextCode: string;
+  };
+  chatReply?: string;
+  allChatReply?: string;
+  status: 'accepted' | 'rejected' | 'failed';
+  errorCode?: string;
+  durationMs: number;
+}
+
+/** Persistent per-seat memory snapshot exported/imported across host restarts (#462). */
+export interface PersistedSeatMemory {
+  activeSlots: SkillSlot[];
+  recentSummaries: string[];
+  recentEvents: SkillDirectiveEvent[];
+}
 
 /** Lightweight UI/telemetry summary of a stored skill (omits code/history by default). */
 export interface SkillSummary {

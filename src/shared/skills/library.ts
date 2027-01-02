@@ -144,6 +144,8 @@ export class SkillLibrary {
   readonly filePath?: string;
   private readonly now: () => string;
   private readonly skills = new Map<string, AiSkill>();
+  /** Serialized async write queue so concurrent multi-seat saves never race on temp rename (#461). */
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(options: SkillLibraryOptions = {}) {
     this.filePath = options.filePath;
@@ -192,25 +194,32 @@ export class SkillLibrary {
     this.seedStarterSkills();
   }
 
-  /** Atomically persist the full library to disk via temp file + rename. */
+  /** Atomically persist the full library to disk via a serialized write queue + temp file rename. */
   async save(): Promise<void> {
     if (!this.filePath) return;
-    const dir = dirname(this.filePath);
-    await mkdir(dir, { recursive: true });
-    const payload: PersistedLibraryPayload = {
-      formatVersion: 1,
-      savedAt: this.now(),
-      skills: [...this.skills.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    const filePath = this.filePath;
+    const run = async () => {
+      const dir = dirname(filePath);
+      await mkdir(dir, { recursive: true });
+      const payload: PersistedLibraryPayload = {
+        formatVersion: 1,
+        savedAt: this.now(),
+        skills: [...this.skills.values()].sort((a, b) => a.id.localeCompare(b.id)),
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        await writeFile(tmpPath, serialized, 'utf8');
+        await rename(tmpPath, filePath);
+      } catch (err) {
+        try { await unlink(tmpPath); } catch { /* ignore cleanup errors */ }
+        throw err;
+      }
     };
-    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
-    try {
-      await writeFile(tmpPath, serialized, 'utf8');
-      await rename(tmpPath, this.filePath);
-    } catch (err) {
-      try { await unlink(tmpPath); } catch { /* ignore cleanup errors */ }
-      throw err;
-    }
+    const next = this.saveChain.then(run, run);
+    // Keep the queue alive for subsequent saves even if one write rejects.
+    this.saveChain = next.catch(() => {});
+    return next;
   }
 
   getSkill(id: string): AiSkill | undefined {

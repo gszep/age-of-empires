@@ -41,10 +41,17 @@ export function constructionScreen(o: PlayerObservation) {
   const dangerous = (at: Point, margin = 0) => threats.some(e => distance(e, at) < 7 + margin);
   // The regular imported Market has radius 2, not the public Market's 1.5.
   // Its placement fields match the public workshop exactly (asserted in tests).
-  // Alias both requested and observed Markets for geometry only, not gameplay.
-  const geometry = (kind: BuildingKind) => kind === 'market' ? 'siege-workshop' : kind;
+  // Inca Settlement is a 3x3 drop-off building (radius 1.5, matching barracks),
+  // whereas FALLBACK_RULES.buildings.settlement is an inert radius-0 placeholder.
+  // Alias both requested and observed Markets/Settlements for geometry only, not gameplay.
+  const geometry = (kind: BuildingKind): BuildingKind =>
+    kind === 'market' ? 'siege-workshop'
+      : kind === 'settlement' ? 'barracks'
+      : kind;
   const obstacle = <T extends { kind: string }>(e: T) =>
-    e.kind === 'market' ? { ...e, kind: 'siege-workshop' as const } : e;
+    e.kind === 'market' ? { ...e, kind: 'siege-workshop' as const }
+      : e.kind === 'settlement' ? { ...e, kind: 'barracks' as const }
+      : e;
   const legal = observedBuildingSites({ ...o, entities: o.entities.map(obstacle), memory: o.memory.map(obstacle) });
   const clear = (kind: BuildingKind, at: Point) => !dangerous(at, FALLBACK_RULES.buildings[geometry(kind)].radius);
   const validSite = (kind: BuildingKind, at: Point) => clear(kind, at) && legal(geometry(kind), at);

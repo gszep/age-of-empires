@@ -188,9 +188,23 @@ function textOf(raw: unknown): string {
 
 function reasoningOf(raw: unknown): string | undefined {
   const data = typeof raw === 'object' && raw !== null ? (raw as { data?: unknown }).data : undefined;
-  const reasoning = typeof data === 'object' && data !== null ? (data as { reasoning?: unknown }).reasoning : undefined;
-  if (typeof reasoning !== 'string' || !reasoning) return undefined;
-  return reasoning.length <= MAX_REPLY_TEXT ? reasoning : reasoning.slice(0, MAX_REPLY_TEXT);
+  if (typeof data !== 'object' || data === null) return undefined;
+  const obj = data as { reasoning?: unknown; thinking?: unknown; content?: unknown };
+  const direct = typeof obj.reasoning === 'string' && obj.reasoning
+    ? obj.reasoning
+    : (typeof obj.thinking === 'string' && obj.thinking ? obj.thinking : undefined);
+  if (direct) return direct.length <= MAX_REPLY_TEXT ? direct : direct.slice(0, MAX_REPLY_TEXT);
+  if (Array.isArray(obj.content)) {
+    const joined = obj.content
+      .filter((part): part is { type: string; text?: unknown; thinking?: unknown } =>
+        Boolean(part) && typeof part === 'object'
+        && ((part as { type?: unknown }).type === 'reasoning' || (part as { type?: unknown }).type === 'thinking'))
+      .map(part => (typeof part.text === 'string' ? part.text : (typeof part.thinking === 'string' ? part.thinking : '')))
+      .filter(Boolean)
+      .join('\n');
+    if (joined) return joined.length <= MAX_REPLY_TEXT ? joined : joined.slice(0, MAX_REPLY_TEXT);
+  }
+  return undefined;
 }
 
 export interface OpenCodeCallOptions {
@@ -261,17 +275,42 @@ export class OpenCodeClient {
    * model after verification can mean a cold service. Never retry any other
    * failure, or retry without another verification and paid grant claim. */
   withColdRetry(recheckAndClaim: (signal: AbortSignal) => Promise<void>) {
+    return this.withAuthRecovery({ onColdModel: recheckAndClaim });
+  }
+
+  /**
+   * Wrap outbound `generateText` calls with optional match-start verification,
+   * cold-service model retry, and on-demand OAuth recovery when an outbound
+   * call fails with an authentication error (`unauthorized` or
+   * `provider-authentication`). Never runs on local JS ticks.
+   */
+  withAuthRecovery(hooks: {
+    beforeFirstSend?: (signal: AbortSignal) => Promise<void>;
+    onColdModel?: (signal: AbortSignal) => Promise<void>;
+    onAuthError?: (signal: AbortSignal) => Promise<void>;
+  }): OpenCodeClient {
     return new OpenCodeClient({
       listModels: signal => this.transport.listModels(signal),
       generateText: async (request, signal) => {
+        if (hooks.beforeFirstSend) {
+          await hooks.beforeFirstSend(signal);
+          signal.throwIfAborted();
+        }
         try { return await this.transport.generateText(request, signal); }
         catch (error) {
           const { code } = toOpenCodeError(error);
-          if (code !== 'model-not-found' && code !== 'provider-not-found') throw error;
-          await delay(800, undefined, { signal });
-          await recheckAndClaim(signal);
-          signal.throwIfAborted();
-          return this.transport.generateText(request, signal);
+          if ((code === 'model-not-found' || code === 'provider-not-found') && hooks.onColdModel) {
+            await delay(800, undefined, { signal });
+            await hooks.onColdModel(signal);
+            signal.throwIfAborted();
+            return this.transport.generateText(request, signal);
+          }
+          if ((code === 'unauthorized' || code === 'provider-authentication') && hooks.onAuthError) {
+            await hooks.onAuthError(signal);
+            signal.throwIfAborted();
+            return this.transport.generateText(request, signal);
+          }
+          throw error;
         }
       },
     }, this.defaults);

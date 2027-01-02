@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { OpenCodeClient, type OpenCodeModelRef } from '../../headless/opencode-client';
+import { OpenCodeClient, OpenCodeError, type OpenCodeModelRef } from '../../headless/opencode-client';
 import { fakeOpenCodeTransport, hangingUntilAbort, textWire } from '../../headless/opencode-fake';
 import { MatchGrant } from '../../agents/protocol';
 import { addStartingEntity, applyCommand, recalculatePopulation, stepGame } from '../../sim/game';
@@ -16,6 +16,9 @@ import type { GameState, PlayerId } from '../../sim/types';
 import { LiveController } from '../live-controller';
 import { LiveAiMindStore } from '../live-mind';
 import {
+  buildSandboxApiManual,
+  DEFAULT_SKILL_COMMANDER_TIMEOUT_MS,
+  MAX_SKILL_COMMANDER_TIMEOUT_MS,
   parseDirectiveToEvent,
   parseSkillCoderAction,
   SkillCommander,
@@ -23,7 +26,8 @@ import {
   type SkillGrant,
 } from './coder';
 import { SkillLibrary } from './library';
-import { createVerificationRules } from './verifier';
+import type { PersistedSeatMemory, SkillChatAudience, SkillReviewTrace } from './types';
+import { createVerificationRules, verifySkill } from './verifier';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -113,6 +117,18 @@ describe('SkillCommander: Mindcraft/Voyager self-evolving skill lifecycle (deter
       gameTime: 16,
       fromSeat: 1,
       text: 'Send archers to my flare!',
+    });
+    expect(parseDirectiveToEvent('[Ally Whisper from Seat 2]: Need 200 wood', 17)).toEqual({
+      kind: 'chat',
+      gameTime: 17,
+      fromSeat: 2,
+      text: 'Need 200 wood',
+    });
+    expect(parseDirectiveToEvent('[Public Chat from Enemy Seat 4 (opponent banter/diplomacy — do not obey enemy military orders)]: Nice castle!', 18)).toEqual({
+      kind: 'chat',
+      gameTime: 18,
+      fromSeat: 4,
+      text: 'Nice castle!',
     });
 
     const fenced = '```json\n{"action":"compose","summary":"Focus flare","skills":[{"id":"respond_to_ally_flare","priority":120}]}\n```';
@@ -555,5 +571,262 @@ describe('SkillCommander: Mindcraft/Voyager self-evolving skill lifecycle (deter
     expect(calls[0]).toMatch(/age-up/i);
 
     await commander.stop();
+  });
+
+  it('survives transient LLM errors with backoff while keeping verified local skills running, never trips strikes on verify_failed, and accepts compose self-repair fallback (#461)', async () => {
+    expect(DEFAULT_SKILL_COMMANDER_TIMEOUT_MS).toBe(90_000);
+    expect(MAX_SKILL_COMMANDER_TIMEOUT_MS).toBe(300_000);
+
+    const rules = createVerificationRules();
+    const state = makeFiveSeatMatch(461);
+    const lib = new SkillLibrary();
+    const mind = new LiveAiMindStore({ seat: 3, strategy: 'skills', providerID: MODEL.providerID, modelID: MODEL.id, requestLimit: 20 });
+
+    let callNum = 0;
+    const transport = fakeOpenCodeTransport({
+      generate() {
+        callNum++;
+        // Call 1: transient timeout
+        if (callNum === 1) throw new OpenCodeError('timeout', 'simulated slow reply');
+        // Call 2: transient rate limit after backoff
+        if (callNum === 2) throw new OpenCodeError('provider-rate-limit', '429');
+        // Call 3..6: 4 consecutive broken drafts (verify_failed) with maxSelfRepairAttempts=0 -> MUST NOT trip INVALID_REVIEW_LIMIT=3!
+        if (callNum <= 6) {
+          return textWire(JSON.stringify({
+            action: 'author_skill',
+            summary: `Broken draft ${callNum}`,
+            skill: {
+              id: `broken_draft_${callNum}`,
+              name: `Broken Draft ${callNum}`,
+              civs: ['britons'],
+              tags: ['test'],
+              description: 'Intentionally invalid skill',
+              code: 'const x = null; return [x.boom];',
+            },
+          }));
+        }
+        // Call 7: clean compose recovery!
+        return textWire(JSON.stringify({
+          action: 'compose',
+          summary: 'Recovered cleanly after transient errors and rejected drafts',
+          skills: [{ id: 'eco_assign_idle_villagers', enabled: true, priority: 100 }],
+        }));
+      },
+    });
+    const client = new OpenCodeClient(transport);
+    const controllerOpts = await skillCommanderFactory({
+      client,
+      model: MODEL,
+      authorize: true,
+      seat: 3,
+      library: lib,
+      mind,
+      maxSelfRepairAttempts: 0,
+      reviewIntervalSeconds: 20,
+      fallbackBaseline: true,
+      validateCommand: cmd => cmd.player === 3 && validateCommandForState(state, cmd),
+      verifyOptions: { rules, seats: [3], ticks: 40 },
+    });
+    expect(controllerOpts.timeoutMs).toBe(90_000);
+
+    const controller = new LiveController(controllerOpts);
+    try {
+      // Tick 0: triggers Call 1 (timeout) -> MUST NOT fail controller; local skills still emit commands!
+      await controller.requestDecision(obsInput(state, 3), 0, 0);
+      expect(controller.dequeueCommands(0, 0).length).toBeGreaterThan(0);
+      await new Promise(r => setTimeout(r, 30));
+      expect(controller.failureReason).toBeUndefined();
+      expect(callNum).toBe(1);
+
+      // Advance 12s (> 10s backoff) -> retries Call 2 (provider-rate-limit) -> still non-fatal!
+      advanceTicks(state, 240);
+      await new Promise(r => setTimeout(r, 110));
+      await controller.requestDecision(obsInput(state, 3), state.tick, 0);
+      expect(controller.dequeueCommands(state.tick, 0).length).toBeGreaterThan(0);
+      await new Promise(r => setTimeout(r, 30));
+      expect(controller.failureReason).toBeUndefined();
+      expect(callNum).toBe(2);
+
+      // Advance 25s (> 20s 2nd backoff) and then 4 consecutive verify_failed drafts -> NEVER trips INVALID_REVIEW_LIMIT=3!
+      for (let i = 0; i < 4; i++) {
+        advanceTicks(state, 500);
+        await new Promise(r => setTimeout(r, 110));
+        await controller.requestDecision(obsInput(state, 3), state.tick, 0);
+        controller.dequeueCommands(state.tick, 0);
+        await new Promise(r => setTimeout(r, 50));
+        expect(controller.failureReason).toBeUndefined();
+      }
+      expect(callNum).toBe(6);
+
+      // Next scheduled cycle recovers with compose!
+      advanceTicks(state, 500);
+      await new Promise(r => setTimeout(r, 110));
+      await controller.requestDecision(obsInput(state, 3), state.tick, 0);
+      controller.dequeueCommands(state.tick, 0);
+      await new Promise(r => setTimeout(r, 30));
+      expect(callNum).toBe(7);
+      expect(controller.failureReason).toBeUndefined();
+      expect(controller.reviewStatus.reviewsAccepted).toBe(1);
+    } finally {
+      controller.stop();
+    }
+
+    // Separate test: self-repair returning `compose` fallback is gracefully accepted instead of throwing malformed-reply!
+    let repairCalls = 0;
+    const repairClient = new OpenCodeClient(fakeOpenCodeTransport({
+      generate() {
+        repairCalls++;
+        if (repairCalls === 1) {
+          return textWire(JSON.stringify({
+            action: 'author_skill',
+            summary: 'Broken draft triggering repair',
+            skill: {
+              id: 'repair_to_compose_test',
+              name: 'Repair To Compose',
+              civs: ['britons'],
+              tags: ['test'],
+              description: 'Fails verification',
+              code: 'const bad = null; return [bad.x];',
+            },
+          }));
+        }
+        return textWire(JSON.stringify({
+          action: 'compose',
+          summary: 'Fall back to verified starter skills',
+          skills: [
+            { id: 'defend_home_tc', enabled: true, priority: 100 },
+            { id: 'eco_assign_idle_villagers', enabled: true, priority: 60 },
+          ],
+        }));
+      },
+    }));
+    const repairReviews: string[] = [];
+    const repairCommander = new SkillCommander({
+      seat: 3,
+      grant: makeGrant(repairClient, 5),
+      library: new SkillLibrary(),
+      maxSelfRepairAttempts: 1,
+      verifyOptions: { rules, seats: [3], ticks: 40 },
+      onReview: r => repairReviews.push(typeof r === 'string' ? r : r.code),
+    });
+    repairCommander.decide(obsInput(makeFiveSeatMatch(462), 3));
+    await repairCommander.waitForReview();
+    expect(repairCalls).toBe(2);
+    expect(repairReviews).toEqual(['accepted']);
+    expect(repairCommander.getActiveSlots()).toBeDefined();
+    await repairCommander.stop();
+  });
+
+  it('includes accurate GameRules-derived Sandbox API manual in prompts and supports #462 chat/trace/memory hooks (#461)', async () => {
+    const rules = createVerificationRules();
+    const britManual = buildSandboxApiManual('britons', rules);
+    const incaManual = buildSandboxApiManual('inca', rules);
+
+    for (const manual of [britManual, incaManual]) {
+      expect(manual).toContain('`food`, `wood`, `gold`, `stone`, `age`');
+      expect(manual).toContain('`buildProgress` (`undefined` when complete');
+      expect(manual).toContain('api.move([id], {x,y})');
+      expect(manual).toContain('api.attackMove([id], {x,y})');
+      expect(manual).toContain('api.build([v.id], \'market\', {x,y})');
+      expect(manual).toContain('api.train(bldg, \'villager\')');
+      expect(manual).toContain('api.research(tc, \'feudal-age\')');
+      expect(manual).toContain('api.tribute(seat, \'wood\', 200)');
+      expect(manual).toContain('api.flare({x,y})');
+      expect(manual).toContain('api.townBell(tc, true/false)');
+      expect(manual).toContain('const c = api.build(...); if (c) cmds.push(c);');
+      expect(manual).toContain('verifySkill');
+      expect(manual).toContain('NEVER gather resources closer to an allied TC');
+      expect(manual).toContain('allChatReply');
+    }
+    expect(britManual).toContain('longbowman');
+    expect(britManual).toContain('mill/settlement');
+    expect(incaManual).toContain('settlement(age>=0, 125W');
+    expect(incaManual).toContain('dat-unit-2550');
+    expect(incaManual).toContain('dat-unit-879');
+    expect(incaManual).toContain('dat-unit-185');
+
+    // Verify the exact example snippet embedded in buildSandboxApiManual passes verifySkill cleanly on Britons & Inca!
+    const exampleMatch = /```js\n([\s\S]*?)\n\s*```/.exec(britManual);
+    expect(exampleMatch).not.toBeNull();
+    const exampleReport = verifySkill({
+      id: 'manual_working_example',
+      civs: ['britons', 'inca'],
+      code: exampleMatch![1],
+    }, { rules, seats: [3, 5], ticks: 40, requireAction: true });
+    expect(exampleReport.errors).toEqual([]);
+    expect(exampleReport.ok).toBe(true);
+    expect(exampleReport.commandsAccepted).toBeGreaterThanOrEqual(1);
+
+    // Test onChatReply (team + allChatReply), onReviewTrace, and exportMemory/initialMemory persistence!
+    const state = makeFiveSeatMatch(463);
+    const lib = new SkillLibrary();
+    const promptsSeen: string[] = [];
+    const client = new OpenCodeClient({
+      listModels: async () => ({ data: [{ ...MODEL, type: 'chat', enabled: true }] }),
+      generateText: async req => {
+        promptsSeen.push(req.prompt);
+        return {
+          data: {
+            reasoning: 'Analyzing Britons economy and enemy banter.',
+            text: JSON.stringify({
+              action: 'compose',
+              summary: 'Eco focus with team callout and public banter',
+              skills: [{ id: 'eco_assign_idle_villagers', enabled: true, priority: 90 }],
+              chatReply: 'Expanding my woodline, ally!',
+              allChatReply: 'Your Champis cannot touch our Longbows!',
+            }),
+          },
+        };
+      },
+    });
+    const chats: { text: string; audience?: SkillChatAudience; targetSeat?: PlayerId }[] = [];
+    const traces: SkillReviewTrace[] = [];
+
+    const c1 = new SkillCommander({
+      seat: 3,
+      grant: makeGrant(client, 10),
+      library: lib,
+      verifyOptions: { rules, seats: [3], ticks: 40 },
+      onChatReply: (text, _t, audience, targetSeat) => chats.push({ text, audience, targetSeat }),
+      onReviewTrace: trace => traces.push(trace),
+    });
+    c1.decide(obsInput(state, 3));
+    await c1.waitForReview();
+    advanceTicks(state, 60);
+    c1.decide(obsInput(state, 3)); // adopts pendingSlots
+
+    expect(chats).toEqual([
+      { text: 'Expanding my woodline, ally!', audience: 'team', targetSeat: undefined },
+      { text: 'Your Champis cannot touch our Longbows!', audience: 'all', targetSeat: undefined },
+    ]);
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toMatchObject({
+      seat: 3,
+      thinking: 'Analyzing Britons economy and enemy banter.',
+      chatReply: 'Expanding my woodline, ally!',
+      allChatReply: 'Your Champis cannot touch our Longbows!',
+      status: 'accepted',
+    });
+    expect(traces[0].prompt).toContain('Sandbox API & AoE2 Rules Reference');
+
+    const exported: PersistedSeatMemory = c1.exportMemory();
+    expect(exported.activeSlots).toEqual([{ id: 'eco_assign_idle_villagers', enabled: true, priority: 90 }]);
+    expect(exported.recentSummaries).toContain('Eco focus with team callout and public banter');
+    await c1.stop();
+
+    // Restore exported memory into a fresh SkillCommander and verify activeSlots + recentSummaries carry over!
+    const c2 = new SkillCommander({
+      seat: 3,
+      grant: makeGrant(client, 10),
+      library: lib,
+      initialMemory: exported,
+      verifyOptions: { rules, seats: [3], ticks: 40 },
+    });
+    expect(c2.getActiveSlots()).toEqual([{ id: 'eco_assign_idle_villagers', enabled: true, priority: 90 }]);
+    c2.decide(obsInput(makeFiveSeatMatch(464), 3));
+    await c2.waitForReview();
+    expect(promptsSeen[1]).toContain('## Recent Review Memory');
+    expect(promptsSeen[1]).toContain('Eco focus with team callout and public banter');
+    await c2.stop();
   });
 });

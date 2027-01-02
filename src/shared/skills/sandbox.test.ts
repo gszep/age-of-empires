@@ -8,6 +8,8 @@ import {
   lintSkillCode,
   MAX_SKILL_COMMANDS,
   MAX_SKILL_MEMORY_BYTES,
+  SKILL_HARD_TIMEOUT_MS,
+  SKILL_SOFT_TIMEOUT_MS,
 } from './sandbox';
 import { createVerificationRules } from './verifier';
 import type { SkillDirectiveEvent, SkillObservationInput } from './types';
@@ -91,7 +93,9 @@ describe('JS Skill Sandbox security & hardening', () => {
     expect(res.commands[0].kind).toBe('stop');
   });
 
-  it('kills infinite loops within the hard VM timeout without hanging', () => {
+  it('kills infinite loops within the hard VM timeout without hanging and uses 15ms default GC headroom (#461)', () => {
+    expect(SKILL_HARD_TIMEOUT_MS).toBe(15);
+    expect(SKILL_SOFT_TIMEOUT_MS).toBe(2);
     const obs = makeObs(2);
     const start = performance.now();
     const res = executeSkill(

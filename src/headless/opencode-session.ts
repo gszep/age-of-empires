@@ -1,9 +1,25 @@
+import { existsSync, rmSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ConfigEntry, OpenCodeClient as Service, SessionMessageInfo } from '@opencode/client';
 import { callTransport, OpenCodeError, type OpenCodeModelRef, type OpenCodeTransport } from './opencode-client';
+
+const liveSeatDirs = new Set<string>();
+let exitCleanupRegistered = false;
+
+function registerTempDirForExitCleanup(directory: string): void {
+  liveSeatDirs.add(directory);
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const dir of liveSeatDirs) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort exit cleanup */ }
+    }
+    liveSeatDirs.clear();
+  });
+}
 
 const deny = { action: '*', resource: '*', effect: 'deny' } as const;
 const system = 'You are a text-only strategy engine. Return only the requested answer. Never take actions.';
@@ -149,13 +165,58 @@ async function verifyCapabilities(service: Service, directory: string, agent: st
   }
 }
 
+const FORBIDDEN_TRANSCRIPT_TYPES = new Set([
+  'skill',
+  'shell',
+  'tool',
+  'tool-call',
+  'tool-result',
+  'model-switched',
+  'agent-switched',
+  'location-switched',
+]);
+
+type AssistantContentPartLike = {
+  type?: unknown;
+  text?: unknown;
+  thinking?: unknown;
+};
+
 function reply(messages: SessionMessageInfo[], userID: string, agent: string, model: OpenCodeModelRef) {
-  const [user, answer, idle] = messages;
-  if (messages.length !== 3 || user?.type !== 'user' || user.id !== userID
+  if (!Array.isArray(messages)) refuse();
+  let user: Extract<SessionMessageInfo, { type: 'user' }> | undefined;
+  let answer: Extract<SessionMessageInfo, { type: 'assistant' }> | undefined;
+  let idle: Extract<SessionMessageInfo, { type: 'idle' }> | undefined;
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') refuse();
+    const type = (msg as { type?: unknown }).type;
+    if (typeof type !== 'string' || FORBIDDEN_TRANSCRIPT_TYPES.has(type)) refuse();
+    if (type === 'user') {
+      if (user) refuse();
+      user = msg as Extract<SessionMessageInfo, { type: 'user' }>;
+    } else if (type === 'assistant') {
+      if (answer) refuse();
+      answer = msg as Extract<SessionMessageInfo, { type: 'assistant' }>;
+    } else if (type === 'idle') {
+      if (idle) refuse();
+      idle = msg as Extract<SessionMessageInfo, { type: 'idle' }>;
+    }
+    // Benign extra metadata messages (e.g. system/synthetic/compaction/usage) are ignored safely.
+  }
+
+  if (!user || !answer || !idle
+    || user.id !== userID
     || user.files?.length || user.agents?.length || user.skills?.length
-    || answer?.type !== 'assistant' || answer.agent !== agent || idle?.type !== 'idle'
-    || answer.content.some(part => part.type !== 'text' && part.type !== 'reasoning')) refuse();
+    || answer.agent !== agent
+    || !Array.isArray(answer.content)) refuse();
+
+  const parts = answer.content as ReadonlyArray<AssistantContentPartLike>;
+  if (parts.some(part => !part || (part.type !== 'text' && part.type !== 'reasoning' && part.type !== 'thinking'))) {
+    refuse();
+  }
   pinned(answer.model, model);
+
   const error = answer.error ?? idle.error;
   if (error || idle.outcome === 'failed' || answer.finish === 'error') {
     const code = error?.status === 429 ? 'provider-rate-limit'
@@ -164,28 +225,66 @@ function reply(messages: SessionMessageInfo[], userID: string, agent: string, mo
       : error?.status === 404 || error?.type === 'ModelNotFoundError' ? 'model-not-found' : 'provider-error';
     throw new OpenCodeError(code, 'Session generation failed');
   }
-  if (idle.outcome !== 'succeeded' || answer.finish !== 'stop') refuse();
-  const text = answer.content.filter(part => part.type === 'text').map(part => part.text).join('');
-  const reasoning = answer.content.filter(part => part.type === 'reasoning').map(part => part.text).join('');
-  return { data: { text, ...(reasoning ? { reasoning } : {}) } };
+
+  if (answer.finish === 'tool-calls' || idle.outcome !== 'succeeded') refuse();
+
+  const text = parts
+    .filter(part => part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text as string)
+    .join('');
+  const reasoning = parts
+    .filter(part => part.type === 'reasoning' || part.type === 'thinking')
+    .map(part => (typeof part.text === 'string' ? part.text : (typeof part.thinking === 'string' ? part.thinking : '')))
+    .filter(Boolean)
+    .join('\n');
+
+  if (answer.finish === 'stop') {
+    return { data: { text, ...(reasoning ? { reasoning } : {}) } };
+  }
+  // Truncated (`length`) or non-tool finish: NEVER throw fatal `route-refused`!
+  // Return extracted text/reasoning so complete JSON succeeds, truncated JSON
+  // becomes retryable `malformed-reply`, and empty text with reasoning still
+  // surfaces reasoning before `OpenCodeClient` throws retryable `malformed-reply`.
+  if (text || reasoning) {
+    return { data: { text, ...(reasoning ? { reasoning } : {}) } };
+  }
+  throw new OpenCodeError('malformed-reply', 'Session generation did not produce a text reply');
 }
 
-/** One new location and one single-turn session. Never inherit repository
- * agents. Check the effective agent and catalogues, not just the file we
- * wrote: a cold service initially returns only its built-in agents. */
+interface VerifiedSeatDir {
+  readonly directory: string;
+  readonly agent: string;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new OpenCodeError('aborted', 'request cancelled'));
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new OpenCodeError('aborted', 'request cancelled'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
+/**
+ * Isolated deny-all session generator. Verifies the deny-all seat directory
+ * and capabilities ONCE per host/generator instance and reuses that verified
+ * directory across subsequent single-turn LLM sessions, avoiding per-call temp
+ * dir + 8-RPC capability storms and never poisoning seats on cleanup glitches.
+ */
 export function sessionGeneration(service: Service, verify: (directory: string, signal: AbortSignal) => Promise<void>):
   OpenCodeTransport['generateText'] {
-  let unsafe = false;
-  function cleanupFailed(): never {
-    unsafe = true;
-    throw new OpenCodeError('cleanup-failed', 'Could not retire live session');
-  }
-  return async ({ prompt, model }, signal) => {
-    if (unsafe) refuse();
+  const permissions = [deny];
+  let verifiedSeat: VerifiedSeatDir | undefined;
+  let pendingInit: Promise<VerifiedSeatDir> | undefined;
+
+  async function initVerifiedSeat(signal: AbortSignal): Promise<VerifiedSeatDir> {
     const directory = await mkdtemp(join(tmpdir(), 'empires-seat-'));
-    const location = { directory };
     const agent = `seat-${directory.slice(-6).toLowerCase()}`;
-    const permissions = [deny];
     try {
       await writeFile(join(directory, 'opencode.json'), JSON.stringify({
         // A one-step cap adds an assistant prefill rejected by Claude and Gemini.
@@ -196,53 +295,88 @@ export function sessionGeneration(service: Service, verify: (directory: string, 
       await verifyCapabilities(service, directory, agent, signal);
       await verify(directory, signal);
       signal.throwIfAborted();
-      // Don't lose the session ID by racing creation against cancellation.
-      const session = await service.session.create({ title: 'Live strategy review', location, agent, model, permissions });
-      const ref = { sessionID: session.id };
-      let active = false;
-      let interruption: Promise<boolean> | undefined;
-      const interrupt = () => {
-        interruption ??= service.session.interrupt({ ...ref, resume: false })
-          .then(result => result.interrupted, () => false);
-      };
-      try {
-        pinned(session.model, model);
-        if (session.location.directory !== directory || session.agent !== agent
-          || session.permissions?.length !== 1 || !denied(session.permissions[0])) refuse();
-        signal.throwIfAborted();
-        active = true;
-        // Interrupt even if the enqueue acknowledgement or wait is stuck.
-        // Keep the original operations in the physical transport lifetime.
-        signal.addEventListener('abort', interrupt, { once: true });
-        const user = await service.session.prompt({ ...ref, text: prompt, files: [], agents: [], skills: [] });
-        if (user.sessionID !== session.id || user.type !== 'user') refuse();
-        signal.throwIfAborted();
-        await service.experimental.session.wait(ref, { signal });
-        signal.throwIfAborted();
-        // Cursors also mark page boundaries on a complete result. Ask for one
-        // more than the only valid sequence: user, assistant, idle.
-        const messages = await service.message.list({ ...ref, order: 'asc', limit: 4 }, { signal });
-        signal.throwIfAborted();
-        const result = reply(messages.data, user.id, agent, model);
-        active = false; // Unverified transcripts still require interruption.
-        return result;
-      } finally {
-        signal.removeEventListener('abort', interrupt);
-        // Cleanup deliberately outlives the caller's timeout. The transport
-        // settlement passed to drain() includes interruption, idle and removal.
-        try {
-          try {
-            if (active || interruption) {
-              // An abort racing enqueue can find nothing to interrupt yet.
-              if (!await interruption) await service.session.interrupt({ ...ref, resume: false });
-              await service.experimental.session.wait(ref);
-            }
-          } finally { await service.session.remove(ref); }
-        } catch { cleanupFailed(); }
+      const seat: VerifiedSeatDir = { directory, agent };
+      verifiedSeat = seat;
+      registerTempDirForExitCleanup(directory);
+      return seat;
+    } catch (error) {
+      try { await rm(directory, { recursive: true, force: true }); } catch { /* ignore cleanup error */ }
+      throw error;
+    }
+  }
+
+  async function ensureVerifiedSeat(signal: AbortSignal): Promise<VerifiedSeatDir> {
+    while (true) {
+      signal.throwIfAborted();
+      if (verifiedSeat && existsSync(join(verifiedSeat.directory, 'opencode.json'))) {
+        return verifiedSeat;
       }
+      if (pendingInit) {
+        const inFlight = pendingInit;
+        try {
+          return await raceWithAbort(inFlight, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof OpenCodeError && error.code === 'aborted') continue;
+          throw error;
+        }
+      }
+      const init = initVerifiedSeat(signal).finally(() => {
+        if (pendingInit === init) pendingInit = undefined;
+      });
+      pendingInit = init;
+      return await init;
+    }
+  }
+
+  return async ({ prompt, model }, signal) => {
+    signal.throwIfAborted();
+    const { directory, agent } = await ensureVerifiedSeat(signal);
+    const location = { directory };
+    signal.throwIfAborted();
+    // Don't lose the session ID by racing creation against cancellation.
+    const session = await service.session.create({ title: 'Live strategy review', location, agent, model, permissions });
+    const ref = { sessionID: session.id };
+    let active = false;
+    let interruption: Promise<boolean> | undefined;
+    const interrupt = () => {
+      interruption ??= service.session.interrupt({ ...ref, resume: false })
+        .then(result => result.interrupted, () => false);
+    };
+    try {
+      pinned(session.model, model);
+      if (session.location.directory !== directory || session.agent !== agent
+        || session.permissions?.length !== 1 || !denied(session.permissions[0])) refuse();
+      signal.throwIfAborted();
+      active = true;
+      // Interrupt even if the enqueue acknowledgement or wait is stuck.
+      // Keep the original operations in the physical transport lifetime.
+      signal.addEventListener('abort', interrupt, { once: true });
+      const user = await service.session.prompt({ ...ref, text: prompt, files: [], agents: [], skills: [] });
+      if (user.sessionID !== session.id || user.type !== 'user') refuse();
+      signal.throwIfAborted();
+      await service.experimental.session.wait(ref, { signal });
+      signal.throwIfAborted();
+      const messages = await service.message.list({ ...ref, order: 'asc', limit: 16 }, { signal });
+      signal.throwIfAborted();
+      const result = reply(messages.data, user.id, agent, model);
+      active = false; // Unverified transcripts still require interruption.
+      return result;
     } finally {
-      try { await rm(directory, { recursive: true, force: true }); }
-      catch { cleanupFailed(); }
+      signal.removeEventListener('abort', interrupt);
+      // Cleanup deliberately outlives the caller's timeout. The transport
+      // settlement passed to drain() includes interruption, idle and removal.
+      // Never fail a completed call or poison other seats on a cleanup glitch.
+      try {
+        if (active || interruption) {
+          // An abort racing enqueue can find nothing to interrupt yet.
+          if (!await interruption) await service.session.interrupt({ ...ref, resume: false });
+          await service.experimental.session.wait(ref);
+        }
+      } catch { /* best-effort interrupt/wait cleanup */ }
+      try {
+        await service.session.remove(ref);
+      } catch { /* best-effort session removal; never poison seats */ }
     }
   };
 }
