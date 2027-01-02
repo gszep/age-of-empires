@@ -2049,6 +2049,7 @@ export function sharedMatchPlugin(
                 const rawAudience = chatAudienceOf(message.audience);
                 const rawTo = message.to !== undefined ? chatTargetSeatOf(message.to) : undefined;
                 if (!rawAudience) { error('Invalid chat message'); return; }
+                if (rawAudience !== 'whisper' && message.to !== undefined) { error('Invalid chat recipient'); return; }
                 if (message.to !== undefined && rawTo === undefined) { error('Invalid chat recipient'); return; }
                 let audience: ChatAudience = rawAudience;
                 let to: PlayerId | undefined = rawTo !== undefined && isSeat(rawTo) ? rawTo : undefined;

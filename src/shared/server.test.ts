@@ -650,6 +650,13 @@ describe('unified chat, enemy banter, MatchLogger, AI memory sidecar & stale che
       // Confirm Seat 2 never received Seat 1's earlier whisper to Seat 3!
       expect(two.chats.some(c => c.text === 'guard my gold')).toBe(false);
 
+      // 3b. Fail closed on spurious `to` for non-whisper audiences so `@allies` cannot be bypassed (#462).
+      expect((await one.request({ type: 'chat', audience: 'all', to: 3, text: '@allies secret leak' }, 'error')).reason)
+        .toBe('Invalid chat recipient');
+      expect((await one.request({ type: 'chat', audience: 'team', to: 3, text: 'spurious target' }, 'error')).reason)
+        .toBe('Invalid chat recipient');
+      expect(two.chats.some(c => c.text === '@allies secret leak' || c.text === 'spurious target')).toBe(false);
+
       // 4. Public `all` chat routes to ally Seat 3 AND to enemy Seat 5 with prompt-injection framing,
       //    and rapid follow-up spam is throttled by enemyChatCooldownMs!
       const pubTwo = once(two.packets, 'chat', { signal: AbortSignal.timeout(10_000) });
@@ -732,6 +739,7 @@ describe('unified chat, enemy banter, MatchLogger, AI memory sidecar & stale che
       .map(line => JSON.parse(line));
     expect(events[0]).toMatchObject({ type: 'match-restart', seed: 462, generation: 1 });
     expect(events.some(e => e.type === 'chat' && e.from === 1 && e.audience === 'team' && e.text === 'sneak attack north' && e.isAi === false)).toBe(true);
+    expect(events.some(e => e.type === 'chat' && (e.text === '@allies secret leak' || e.text === 'spurious target'))).toBe(false);
     expect(events.some(e => e.type === 'chat' && e.from === 5 && e.audience === 'all' && e.isAi === true)).toBe(true);
     expect(events.some(e => e.type === 'ai-review' && e.seat === 3 && e.kind === 'review-rejected')).toBe(true);
     expect(events.some(e => e.type === 'telemetry' && e.seats['1'] && e.seats['5'])).toBe(true);
