@@ -47,7 +47,15 @@ export interface UnitRules {
   secondAttackReleaseSeconds?: number;
   abilityFlags?: number;
   interceptRadius?: number;
-  volley?: { count: number; intervalSeconds: number; secondary?: ProjectileRules };
+  volley?: {
+    count: number;
+    intervalSeconds: number;
+    secondary?: ProjectileRules;
+    /** DAT `break_off_combat & 16`: release all secondary projectiles simultaneously with the primary. */
+    bulk?: boolean;
+    /** DAT `projectile_spawning_area`: [width, length, randomness] in tiles around the primary aim. */
+    spawnArea?: readonly [number, number, number];
+  };
   alternateAttack?: AlternateAttack;
   /** Owned non-depleting task133: speed boost during an attack approach. */
   attackApproach?: { minimumDistance: number; maximumDistance: number; speedMultiplier: number };
@@ -835,6 +843,24 @@ export const DEFAULT_BUILDING_PREREQUISITES: Readonly<Partial<Record<BuildingKin
 };
 
 /**
+ * Authoritative AoE2:DE DAT (`empires2_x2_p1.dat`) simultaneous bulk-salvo
+ * defaults (`break_off_combat & 16` + `projectile_spawning_area`) for the
+ * mangonel line (#467). Used when a manifest predates explicit volley `bulk` /
+ * `spawnArea` fields, and kept separate from `FALLBACK_RULES.units` so the
+ * frozen pre-#118 `FALLBACK_RULES` checkpoint hash stays byte-identical.
+ */
+export const DEFAULT_BULK_VOLLEY: Readonly<Partial<Record<string, {
+  readonly count: number;
+  readonly intervalSeconds: number;
+  readonly bulk: true;
+  readonly spawnArea: readonly [number, number, number];
+}>>> = {
+  mangonel: { count: 6, intervalSeconds: 1 / 6, bulk: true, spawnArea: [1.0, 1.0, 99] },
+  onager: { count: 8, intervalSeconds: 1 / 8, bulk: true, spawnArea: [1.25, 1.25, 99] },
+  'dat-unit-588': { count: 10, intervalSeconds: 0.07, bulk: true, spawnArea: [1.5, 1.5, 99] },
+};
+
+/**
  * Open fallback rules for users without the owned game. Values approximate the
  * AoE2DE Dark Age slice; when the imported manifest is available,
  * `rulesFromManifest` replaces them with DAT-backed data.
@@ -1583,7 +1609,13 @@ Object.defineProperty(FALLBACK_RULES.buildings, 'settlement', {
 
 interface ManifestEntity {
   packingWork?: number;
-  volley?: { count: number; intervalSeconds: number; secondaryId?: number };
+  volley?: {
+    count: number;
+    intervalSeconds: number;
+    secondaryId?: number;
+    bulk?: boolean;
+    spawnArea?: [number, number, number];
+  };
   alternateAttack?: Omit<AlternateAttack, 'projectile'> & { projectileId: number };
   fireCharge?: FireChargeRules;
   attackApproach?: UnitRules['attackApproach'];
@@ -1794,6 +1826,19 @@ export function rulesFromManifest(manifest: ContentManifest): GameRules {
   for (const [key, entity] of Object.entries(e)) {
     if (entity.id !== undefined && key in FALLBACK_RULES.buildings) buildingKindOf.set(entity.id, key as BuildingKind);
   }
+  const resolveVolley = (key: string): UnitRules['volley'] => {
+    const raw = e[key].volley;
+    if (!raw) return undefined;
+    const defaults = DEFAULT_BULK_VOLLEY[key];
+    const bulk = raw.bulk ?? (defaults?.bulk ?? (((e[key].combat?.abilityFlags ?? 0) & 16) !== 0 ? true : undefined));
+    const spawnArea = raw.spawnArea ?? defaults?.spawnArea;
+    return {
+      ...raw,
+      secondary: projectiles[projectileArtById.get(raw.secondaryId ?? -1) ?? ''],
+      ...(bulk !== undefined ? { bulk } : {}),
+      ...(spawnArea !== undefined ? { spawnArea: [spawnArea[0], spawnArea[1], spawnArea[2]] as const } : {}),
+    };
+  };
   // A manifest generated before an entity existed must not break the game: fall
   // back to that entity's open-content rules and keep everything else imported.
   const unit = (key: string, trainedAt: BuildingKind): UnitRules => {
@@ -1808,7 +1853,7 @@ export function rulesFromManifest(manifest: ContentManifest): GameRules {
       abilityFlags: e[key].combat?.abilityFlags,
       fireCharge: e[key].fireCharge,
       attackApproach: e[key].attackApproach,
-      volley: e[key].volley ? { ...e[key].volley!, secondary: projectiles[projectileArtById.get(e[key].volley!.secondaryId ?? -1) ?? ''] } : undefined,
+      volley: resolveVolley(key),
       alternateAttack: e[key].alternateAttack ? { ...e[key].alternateAttack!, projectile: projectiles[projectileArtById.get(e[key].alternateAttack!.projectileId)!] } : undefined,
       radius: e[key].collision[0],
       speed: e[key].speedTilesPerSecond ?? 0.8,
