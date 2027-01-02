@@ -99,7 +99,7 @@ it('runs the real launcher, reserves P2, publishes only safe status and broadcas
     ],
   }) }));
   const config = (phase: string, requestsUsed: number) => ({ ...normal,
-    liveSeat: { providerID: 'openai', modelID: 'test', phase, requestsUsed, requestLimit: 1,
+    liveSeat: { providerID: 'openai', modelID: 'test', strategy: 'direct', phase, requestsUsed, requestLimit: 1,
       reviewsAccepted: 0, reviewsRejected: 0, reason: phase === 'failed' ? 'request-cap' : null } });
   expect(await host.config()).toEqual(config('idle', 0));
   const p2 = await host.connect(2);
@@ -173,7 +173,7 @@ it.each(['before join', 'mid-match', 'restart', 'route unavailable', 'model rema
     expect(failure).toEqual({ type: 'error', reason: `Live player 2: ${reason}` });
     const used = change === 'before join' ? 0 : 1;
     expect((await host.config()).liveSeat).toEqual({
-      providerID: 'openai', modelID: 'test', phase: 'failed', requestsUsed: used, requestLimit: 4,
+      providerID: 'openai', modelID: 'test', strategy: 'direct', phase: 'failed', requestsUsed: used, requestLimit: 4,
       reviewsAccepted: 0, reviewsRejected: 0, reason,
     });
     const p2 = await host.connect(2);
@@ -234,13 +234,13 @@ it.each(['cap', 'revoked', 'malformed', 'before join'])('defaults to Grove with 
     await until('routine survives invalid review', () => checks >= check + 2);
     const seat = (await host.config()).liveSeat;
     expect(seat.phase).not.toBe('failed');
-    expect(seat).toEqual({ providerID: 'openai', modelID: 'test', phase: seat.phase,
+    expect(seat).toEqual({ providerID: 'openai', modelID: 'test', strategy: 'grove', phase: seat.phase,
       requestsUsed: 1, requestLimit: 1, reviewsAccepted: 0, reviewsRejected: 1, reason });
     expect(generateText).toHaveBeenCalledOnce();
     return;
   }
   expect((await host.config()).liveSeat).toEqual({
-    providerID: 'openai', modelID: 'test', phase: 'failed', requestsUsed: used, requestLimit: 1,
+    providerID: 'openai', modelID: 'test', strategy: 'grove', phase: 'failed', requestsUsed: used, requestLimit: 1,
     reviewsAccepted: used, reviewsRejected: 0, reason,
   });
   expect(generateText).toHaveBeenCalledTimes(used);
