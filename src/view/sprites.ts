@@ -342,6 +342,11 @@ export interface EntityView {
   /** Hysteresis latch for occlusion contour visibility so frame-to-frame
    * animation bbox jitter near HIDDEN_FRACTION does not strobe contours (#445). */
   occluded?: boolean;
+  /** Highest non-flame sprite piece offset (+0.25 margin) drawn on this view at
+   * its depth, recorded directly from `updateEntityView`'s actual piece orders
+   * so `updateOcclusion` stays in lockstep with both `annexes` and
+   * `animationLayers` buildings (#463). */
+  occluderTopPiece?: number;
   /** Last `group.visible` observed by the scene's ground-shadow dirty gate. */
   syncedGroupVisible?: boolean;
   /** True for pooled projectile views (`createProjectileView`). */
@@ -1940,21 +1945,22 @@ interface OcclusionUnitCandidate {
  */
 function occluderTopPieceForView(view: EntityView, isBuildingOccluder: boolean): number {
   if (!isBuildingOccluder) return 0.5;
+  if (view.occluderTopPiece !== undefined) return view.occluderTopPiece;
   let top = 0.25;
   if (view.color.mesh.visible) top = 1.25;
   if (view.damage?.mesh.visible) top = 1.75;
   if (view.garrisonFlags) {
     for (let i = 0; i < view.garrisonFlags.length; i++) {
-      if (view.garrisonFlags[i].mesh.visible) { top = 2.25; break; }
+      if (view.garrisonFlags[i].mesh.visible) { top = 2.35; break; }
     }
   }
   for (let i = 0; i < view.annexes.length; i++) {
     const pieceTop = view.layerDamage?.[i]?.mesh.visible
       ? 2 + i * 2 + 1.75
       : view.annexColors[i]?.mesh.visible
-        ? 2 + i * 2 + 0.25
+        ? 3 + i * 2 + 0.25
         : view.annexes[i].mesh.visible
-          ? 1 + i * 2 + 0.25
+          ? 2 + i * 2 + 0.25
           : 0;
     if (pieceTop > top) top = pieceTop;
   }
@@ -2713,6 +2719,7 @@ export function updateEntityView(
     return;
   }
   if (view.fallback || !assets) {
+    view.occluderTopPiece = 0.25;
     retireAllExtraShadows();
     if (shadowChanged) bumpShadowVersion(view);
     retirePackGhost();
@@ -3384,6 +3391,27 @@ export function updateEntityView(
   // technology as the building itself, so each follows the same chain.
   const annexAge = isBuilding(entity.kind) ? ageChain(state, entity) : ['idle'];
   let hasAnimatedExtraLayers = false;
+  let maxNonFlamePiece = 0;
+  if (view.color.mesh.visible || view.color.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, 1);
+  if (view.damage && (view.damage.mesh.visible || view.damage.pendingTexture)) {
+    maxNonFlamePiece = Math.max(maxNonFlamePiece, 1.5);
+  }
+  if (view.garrisonColors) {
+    for (let i = 0; i < view.garrisonColors.length; i++) {
+      if (view.garrisonColors[i].mesh.visible || view.garrisonColors[i].pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2.1);
+        break;
+      }
+    }
+  }
+  if (maxNonFlamePiece < 2 && view.garrisonFlags) {
+    for (let i = 0; i < view.garrisonFlags.length; i++) {
+      if (view.garrisonFlags[i].mesh.visible || view.garrisonFlags[i].pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2);
+        break;
+      }
+    }
+  }
   for (let index = 0, len = view.annexes.length; index < len; index++) {
     const piece = view.annexes[index];
     const shadowPiece = view.annexShadows?.[index];
@@ -3408,6 +3436,7 @@ export function updateEntityView(
       applyFrame(piece, assets, sheet, frame, position, 0xffffff, raise, layer.x, -layer.y);
       piece.mesh.renderOrder = order;
       (piece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
+      if (piece.mesh.visible || piece.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder);
       const layerShadowSheet = imported.atlases[`${layer.animation}-shadow`];
       if (layerShadowPiece && layer.shadow !== false && layerShadowSheet && !entity.dead) {
         if (applyFrame(layerShadowPiece, assets, layerShadowSheet, frame, position, SHADOW_TINT_DEFERRED, raise, layer.x, -layer.y)) {
@@ -3433,6 +3462,9 @@ export function updateEntityView(
         applyFrame(colorPiece, assets, mask, frame, position, colorPiece.mapNode ? 0xffffff : PLAYER_COLORS[entity.owner], raise, layer.x, -layer.y);
         colorPiece.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1);
         (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = anim.alpha ?? 1;
+        if (colorPiece.mesh.visible || colorPiece.pendingTexture) {
+          maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder + 1);
+        }
       }
       const lost = buildingDamageFraction(entity);
       const damage = view.layerDamage?.[index];
@@ -3441,6 +3473,9 @@ export function updateEntityView(
         applyFrame(damage, assets, damageAtlas, frame, entity.position, 0x000000, raise, layer.x, -layer.y);
         damage.mesh.renderOrder = spriteLayerOrder(depth, pieceOrder + 1.5);
         (damage.mesh.material as THREE.MeshBasicMaterial).opacity = lost;
+        if (damage.mesh.visible || damage.pendingTexture) {
+          maxNonFlamePiece = Math.max(maxNonFlamePiece, pieceOrder + 1.5);
+        }
       }
       continue;
     }
@@ -3457,9 +3492,11 @@ export function updateEntityView(
     }
     // Annex art is anchored by its own frame hotspot; the DAT misplacement
     // is display-order metadata here, not an additional world offset.
-    const order = spriteLayerOrder(depth, 1 + index * 2);
+    const annexPieceOrder = 1 + index * 2;
+    const order = spriteLayerOrder(depth, annexPieceOrder);
     applyFrame(piece, assets, annexAtlas, 0, entity.position, 0xffffff, raise);
     piece.mesh.renderOrder = order;
+    if (piece.mesh.visible || piece.pendingTexture) maxNonFlamePiece = Math.max(maxNonFlamePiece, annexPieceOrder);
     // A mask fits only the art it was decoded with. The Asian Castle/Imperial
     // front pieces have no player-colour layer, and borrowing the Dark Age
     // mask drew stray bands across their roofs (#294).
@@ -3471,6 +3508,9 @@ export function updateEntityView(
       );
       colorPiece.mesh.renderOrder = spriteLayerOrder(depth, 2 + index * 2);
       (colorPiece.mesh.material as THREE.MeshBasicMaterial).opacity = 1;
+      if (colorPiece.mesh.visible || colorPiece.pendingTexture) {
+        maxNonFlamePiece = Math.max(maxNonFlamePiece, 2 + index * 2);
+      }
     } else if (colorPiece) {
       colorPiece.mesh.visible = false;
     }
@@ -3490,6 +3530,7 @@ export function updateEntityView(
       if (retirePiece(shadowPiece)) shadowChanged = true;
     }
   }
+  view.occluderTopPiece = maxNonFlamePiece + 0.25;
   if (view.annexShadows) {
     for (let i = view.annexes.length; i < view.annexShadows.length; i++) {
       if (retirePiece(view.annexShadows[i])) shadowChanged = true;

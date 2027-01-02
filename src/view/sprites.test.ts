@@ -982,4 +982,107 @@ describe('trebuchet unpack and repack animations (#442)', () => {
     updateEntityView(view, assets, state, treb, 1.05);
     expect(view.body.textureImage).toBe('treb/unpacked-attack.png');
   });
+
+  it('sorts behind-building outlines above all visible animationLayers pieces on undamaged Stone Gates while staying below foreground units (#463)', () => {
+    const assets = fakeAssets();
+    const unitFrames = [{ x: 0, y: 0, w: 60, h: 56, cx: 30, cy: 50 }];
+    const gateFrames = [{ x: 0, y: 0, w: 220, h: 180, cx: 110, cy: 140 }];
+    assets.entities.cavalier = {
+      category: 'unit',
+      animations: { idle: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 } },
+      atlases: {
+        idle: { image: 'cavalier/idle.png', size: [60, 56], framesInFile: 1, frames: unitFrames },
+        'idle-outline': { image: 'cavalier/idle-outline.png', size: [60, 56], framesInFile: 1, frames: unitFrames },
+      },
+    };
+    assets.entities['stone-gate'] = {
+      category: 'building',
+      animations: {
+        idle: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 },
+        pillar: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 },
+        wall: { frames: 1, directions: 1, frameSeconds: 0, mirroringMode: 0 },
+      },
+      atlases: {
+        idle: { image: 'gate/base.png', size: [220, 180], framesInFile: 1, frames: gateFrames },
+        pillar: { image: 'gate/pillar.png', size: [220, 180], framesInFile: 1, frames: gateFrames },
+        'pillar-playercolor': { image: 'gate/pillar-pc.png', size: [220, 180], framesInFile: 1, frames: gateFrames },
+        wall: { image: 'gate/wall.png', size: [220, 180], framesInFile: 1, frames: gateFrames },
+        'wall-playercolor': { image: 'gate/wall-pc.png', size: [220, 180], framesInFile: 1, frames: gateFrames },
+      },
+      animationLayers: {
+        idle: [
+          { animation: 'idle', x: 0, y: 0 },
+          { animation: 'pillar', x: 0, y: 0 },
+          { animation: 'wall', x: 0, y: 0 },
+        ],
+      },
+    };
+    addTextures(assets.textures, [
+      'cavalier/idle.png', 'cavalier/idle-outline.png',
+      'gate/base.png', 'gate/pillar.png', 'gate/pillar-pc.png', 'gate/wall.png', 'gate/wall-pc.png',
+    ]);
+
+    const state = createGame(463);
+    const gate: Entity = {
+      id: state.nextId++,
+      kind: 'stone-gate',
+      owner: 2,
+      position: { x: 20, y: 20 },
+      hp: 2750,
+      maxHp: 2750, // undamaged!
+      radius: 1.5,
+      footprint: { x: 2, y: 0.5 },
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    const behindUnit: Entity = {
+      id: state.nextId++,
+      kind: 'cavalier',
+      owner: 1,
+      position: { x: 19.5, y: 19.0 }, // behind gate (depth 38.5 < 40)
+      hp: 120,
+      maxHp: 120,
+      radius: 0.35,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    const frontUnit: Entity = {
+      id: state.nextId++,
+      kind: 'cavalier',
+      owner: 1,
+      position: { x: 20.5, y: 20.9 }, // strictly in front of +y edge (20.5) -> depth 41.4 > 40
+      hp: 120,
+      maxHp: 120,
+      radius: 0.35,
+      activity: 'idle',
+      order: { kind: 'idle' },
+    };
+    state.entities = [gate, behindUnit, frontUnit];
+
+    const views = new Map<string, EntityView>();
+    for (const e of state.entities) {
+      const v = createEntityView(assets, e);
+      updateEntityView(v, assets, state, e, 0);
+      views.set(`e${e.id}`, v);
+    }
+
+    updateOcclusion(views, state);
+
+    const gateView = views.get(`e${gate.id}`)!;
+    const behindView = views.get(`e${behindUnit.id}`)!;
+    const frontView = views.get(`e${frontUnit.id}`)!;
+
+    expect(frontView.outline.mesh.visible).toBe(false);
+    expect(behindView.outline.mesh.visible).toBe(true);
+    // Must sort strictly above the base AND every visible animationLayers annex & playercolor piece!
+    expect(behindView.outline.mesh.renderOrder).toBeGreaterThan(gateView.body.mesh.renderOrder);
+    for (let i = 0; i < gateView.annexes.length; i++) {
+      expect(gateView.annexes[i].mesh.visible).toBe(true);
+      expect(gateView.annexColors[i].mesh.visible).toBe(true);
+      expect(behindView.outline.mesh.renderOrder).toBeGreaterThan(gateView.annexes[i].mesh.renderOrder);
+      expect(behindView.outline.mesh.renderOrder).toBeGreaterThan(gateView.annexColors[i].mesh.renderOrder);
+    }
+    // Yet strictly underneath the foreground unit standing in front of the gate!
+    expect(behindView.outline.mesh.renderOrder).toBeLessThan(frontView.body.mesh.renderOrder);
+  });
 });
