@@ -2,16 +2,25 @@
  * Hardened `node:vm` sandbox for Mindcraft/Voyager JS skills (#457).
  *
  * Defense-in-depth layers:
- * 1. Static security pre-check (`lintSkillCode`): strips comments and rejects
- *    dangerous globals, dynamic/static imports, prototype-chain escape tokens,
- *    and oversized source before compilation.
+ * 1. Static security pre-check (`lintSkillCode`): strips comments and string
+ *    literals while descending into template literal `${...}` expression holes
+ *    so interpolated code is still scanned for dangerous globals, imports,
+ *    async/await, `with`, and prototype-chain escape tokens before compilation.
  * 2. Isolated VM realm (`vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })`):
- *    NO host functions or host prototypes are ever passed into the VM context.
- *    The entire `SkillApi` helper object is built inside the VM realm itself,
- *    and observation/memory/params/events are transferred across the boundary
- *    as frozen null-prototype or pure VM-realm data.
- * 3. Hard execution watchdog (`timeout: 5 ms` default on `INVOKE_SCRIPT.runInContext`),
- *    plus soft `2 ms` telemetry warning and `16 KB` cap on serialized `mem`.
+ *    - Deletes dangerous globals (`globalThis`, `eval`, `Function`, `Proxy`, `Reflect`,
+ *      `WebAssembly`, `SharedArrayBuffer`, `Atomics`), freezes all reachable intrinsic
+ *      constructors & prototypes, and locks every remaining global binding on `root`
+ *      as `{ writable: false, configurable: false }` so no skill can poison `Math`,
+ *      `JSON`, `Object`, etc. across calls.
+ *    - Captures immutable local built-in references inside `VM_BOOTSTRAP_SOURCE`.
+ *    - Compiles skills strictly as function bodies via `vm.compileFunction(..., { parsingContext })`
+ *      so zero user code executes at compile time and wrapper breakouts are syntax errors.
+ *    - Zero host functions or host prototypes ever cross into the VM context.
+ * 3. Hard execution watchdog (`timeout: 5 ms` default on `INVOKE_SCRIPT.runInContext`):
+ *    - Skill exceptions and JSON serialization run INSIDE `__invokeSkill` under the VM
+ *      timeout watchdog with getter-free error extraction; the host NEVER invokes
+ *      `String(err)` or `String(rawResult)` on untrusted VM values.
+ *    - Enforces `2 ms` soft telemetry warning and `16 KB` cap on serialized `mem`.
  * 4. Strict output sanitization: command count cap (`32` per skill, `64` total),
  *    strict `command.player === obs.player`, JSON-schema validation across seats
  *    1..5 (plus optional injected `validateCommand`), and fog privacy enforcement
@@ -94,71 +103,179 @@ const BLOCKED_ID_REGEX = new RegExp(`\\b(${BLOCKED_IDENTIFIERS.join('|')})\\b`, 
 const BLOCKED_LITERAL_REGEX = /(__proto__|constructor|child_process|node:fs|node:child_process|node:vm)/i;
 
 /**
- * Strip JS single-line and block comments while preserving string/template literals
- * so harmless words in comments (e.g. `// process idle workers`) do not trip static lint,
- * while code tokens and dangerous string-bracket escape literals are still inspected.
+ * Strip JS single-line and block comments and plain string contents while
+ * descending into backtick template literal `${...}` expression holes (including
+ * nested braces, nested quotes, comments, and nested templates).
+ *
+ * Harmless words inside comments do not trip static lint, while ALL executable
+ * code — including inside `${...}` interpolations — stays in `stripped` and
+ * every string/template literal chunk is inspected for dangerous escape keys.
  */
 function stripCommentsAndExtractStrings(code: string): { stripped: string; stringLiterals: string[] } {
   const out: string[] = [];
   const strings: string[] = [];
+  const n = code.length;
   let i = 0;
+
+  function scanCode(stopAtClosingBrace: boolean): void {
+    let braceDepth = 0;
+    while (i < n) {
+      const ch = code[i];
+      const next = code[i + 1];
+
+      // Single-line comment
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < n && code[i] !== '\n') i++;
+        out.push(' ');
+        continue;
+      }
+      // Block comment
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+        i += 2;
+        out.push(' ');
+        continue;
+      }
+      // Single / double quoted string literals
+      if (ch === '\'' || ch === '"') {
+        const quote = ch;
+        let buf = '';
+        i++;
+        while (i < n) {
+          const c = code[i];
+          if (c === '\\') {
+            buf += c + (code[i + 1] ?? '');
+            i += 2;
+            continue;
+          }
+          if (c === quote) {
+            i++;
+            break;
+          }
+          buf += c;
+          i++;
+        }
+        strings.push(buf);
+        out.push('""');
+        continue;
+      }
+      // Template literal: scan static chunks into `strings` and recursively scan `${...}` as live code!
+      if (ch === '`') {
+        i++;
+        scanTemplateLiteral();
+        continue;
+      }
+      if (stopAtClosingBrace) {
+        if (ch === '{') {
+          braceDepth++;
+        } else if (ch === '}') {
+          if (braceDepth === 0) {
+            i++;
+            out.push(' ');
+            return;
+          }
+          braceDepth--;
+        }
+      }
+      out.push(ch);
+      i++;
+    }
+  }
+
+  function scanTemplateLiteral(): void {
+    let chunk = '';
+    out.push('""');
+    while (i < n) {
+      const c = code[i];
+      if (c === '\\') {
+        chunk += c + (code[i + 1] ?? '');
+        i += 2;
+        continue;
+      }
+      if (c === '`') {
+        i++;
+        if (chunk) strings.push(chunk);
+        return;
+      }
+      if (c === '$' && code[i + 1] === '{') {
+        if (chunk) {
+          strings.push(chunk);
+          chunk = '';
+        }
+        i += 2;
+        out.push(' ( ');
+        scanCode(true);
+        out.push(' ) ');
+        continue;
+      }
+      chunk += c;
+      i++;
+    }
+    if (chunk) strings.push(chunk);
+  }
+
+  scanCode(false);
+  return { stripped: out.join(''), stringLiterals: strings };
+}
+
+/** Check whether a trimmed string is a single balanced function expression with no trailing breakout statements. */
+function isSingleBalancedFunction(code: string): boolean {
+  const openBrace = code.indexOf('{');
+  if (openBrace < 0) return false;
+  let depth = 0;
+  let i = openBrace;
   const n = code.length;
   while (i < n) {
     const ch = code[i];
     const next = code[i + 1];
-    // Single-line comment
     if (ch === '/' && next === '/') {
       i += 2;
       while (i < n && code[i] !== '\n') i++;
-      out.push(' ');
       continue;
     }
-    // Block comment
     if (ch === '/' && next === '*') {
       i += 2;
       while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
       i += 2;
-      out.push(' ');
       continue;
     }
-    // String / template literals
     if (ch === '\'' || ch === '"' || ch === '`') {
-      const quote = ch;
-      let buf = '';
+      const q = ch;
       i++;
       while (i < n) {
-        const c = code[i];
-        if (c === '\\') {
-          buf += c + (code[i + 1] ?? '');
-          i += 2;
-          continue;
-        }
-        if (c === quote) {
-          i++;
-          break;
-        }
-        buf += c;
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === q) { i++; break; }
         i++;
       }
-      strings.push(buf);
-      out.push('""');
       continue;
     }
-    out.push(ch);
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        const rest = code.slice(i + 1).trim();
+        return rest === '' || rest === ';';
+      }
+    }
     i++;
   }
-  return { stripped: out.join(''), stringLiterals: strings };
+  return false;
 }
 
-/** Normalize an LLM-authored skill body or function expression into an executable body. */
+/** Normalize an LLM-authored skill body or single function expression into a function body. */
 export function normalizeSkillCode(rawCode: string): string {
   let code = rawCode.trim();
   if (code.startsWith('export default ')) {
     code = code.slice('export default '.length).trim();
   }
-  // Support `(obs, mem, params, api) => { ... }` or `function name(obs, ...) { ... }`
-  if (/^(?:async\s+)?(?:\(\s*obs\b[^)]*\)\s*=>|function\s*[a-zA-Z0-9_$]*\s*\(\s*obs\b)/.test(code)) {
-    return `return (${code})(obs, mem, params, api);`;
+  if (
+    /^(?:\(\s*obs\b[^)]*\)\s*=>\s*\{|function\s*[a-zA-Z0-9_$]*\s*\(\s*obs\b[^)]*\)\s*\{)/.test(code)
+    && isSingleBalancedFunction(code)
+  ) {
+    const trimmedExpr = code.endsWith(';') ? code.slice(0, -1).trim() : code;
+    return `return (${trimmedExpr})(obs, mem, params, api);`;
   }
   return code;
 }
@@ -172,10 +289,10 @@ export function lintSkillCode(rawCode: string): string[] {
   if (rawCode.length > MAX_SKILL_CODE_CHARS) {
     violations.push(`Skill code exceeds maximum length of ${MAX_SKILL_CODE_CHARS} characters`);
   }
-  if (/\basync\s+function\b|\basync\s*\(|\bawait\b/.test(stripCommentsAndExtractStrings(rawCode).stripped)) {
+  const { stripped, stringLiterals } = stripCommentsAndExtractStrings(rawCode);
+  if (/\basync\s+function\b|\basync\s*\(|\bawait\b/.test(stripped)) {
     violations.push('Async/await is forbidden in reactive JS skills (must be synchronous <2ms)');
   }
-  const { stripped, stringLiterals } = stripCommentsAndExtractStrings(rawCode);
   const seen = new Set<string>();
   for (const match of stripped.matchAll(BLOCKED_ID_REGEX)) {
     const token = match[1];
@@ -191,7 +308,6 @@ export function lintSkillCode(rawCode: string): string[] {
       violations.push(`Forbidden prototype/module literal: ${m[1]}`);
     }
   }
-  // Disallow `with (...)` statement even before strict-mode compile
   if (/\bwith\s*\(/.test(stripped)) {
     violations.push('Forbidden statement: with');
   }
@@ -200,19 +316,51 @@ export function lintSkillCode(rawCode: string): string[] {
 
 /**
  * Pure VM-realm bootstrap source defining `SkillApi`, deep-freeze, and
- * execution harness completely INSIDE the isolated V8 realm.
- * Zero host functions or host prototypes ever cross into the context!
+ * hardened execution harness completely INSIDE the isolated V8 realm.
+ *
+ * Security invariants:
+ * - Captures all built-in functions into immutable local closure variables BEFORE
+ *   any user code can ever run.
+ * - Deletes dangerous globals (`globalThis`, `eval`, `Function`, `Proxy`, `Reflect`,
+ *   `WebAssembly`, `SharedArrayBuffer`, `Atomics`), freezes all reachable intrinsic
+ *   constructors & prototypes, and locks all remaining global bindings on `root` as
+ *   `{ writable: false, configurable: false }`.
+ * - Catches skill throws and runs `JSON.stringify` INSIDE `__invokeSkill` (under
+ *   V8's `hardTimeoutMs` watchdog) using getter-free error extraction, returning
+ *   only a primitive JSON string to the host.
  */
 const VM_BOOTSTRAP_SOURCE = `
 "use strict";
 (function (root) {
-  const ANIMAL_KINDS = { sheep: true, deer: true, boar: true };
+  const _Object = Object;
+  const _Object_create = Object.create;
+  const _Object_freeze = Object.freeze;
+  const _Object_keys = Object.keys;
+  const _Object_isFrozen = Object.isFrozen;
+  const _Object_defineProperty = Object.defineProperty;
+  const _Object_getOwnPropertyNames = Object.getOwnPropertyNames;
+  const _Object_getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const _Object_getPrototypeOf = Object.getPrototypeOf;
+  const _JSON_parse = JSON.parse;
+  const _JSON_stringify = JSON.stringify;
+  const _Math_hypot = Math.hypot;
+  const _Math_abs = Math.abs;
+  const _Math_floor = Math.floor;
+  const _Array_isArray = Array.isArray;
+  const _Number = Number;
+  const _Number_isFinite = Number.isFinite;
+  const _Number_isInteger = Number.isInteger;
+  const _Boolean = Boolean;
+  const _String = String;
+  const _Infinity = Infinity;
+
+  const ANIMAL_KINDS = _Object_freeze({ sheep: true, deer: true, boar: true });
 
   function deepFreeze(val) {
     if (!val || typeof val !== 'object') return val;
-    if (Object.isFrozen(val)) return val;
-    Object.freeze(val);
-    const keys = Object.keys(val);
+    if (_Object_isFrozen(val)) return val;
+    _Object_freeze(val);
+    const keys = _Object_keys(val);
     for (let i = 0; i < keys.length; i++) {
       deepFreeze(val[keys[i]]);
     }
@@ -220,7 +368,7 @@ const VM_BOOTSTRAP_SOURCE = `
   }
 
   function isFinitePoint(p) {
-    return !!p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y);
+    return !!p && typeof p.x === 'number' && typeof p.y === 'number' && _Number_isFinite(p.x) && _Number_isFinite(p.y);
   }
 
   function pt(p) {
@@ -230,15 +378,15 @@ const VM_BOOTSTRAP_SOURCE = `
 
   function normalizeIds(input) {
     if (typeof input === 'number') {
-      return Number.isInteger(input) && input > 0 ? [input] : [];
+      return _Number_isInteger(input) && input > 0 ? [input] : [];
     }
-    if (!Array.isArray(input)) return [];
+    if (!_Array_isArray(input)) return [];
     const out = [];
-    const seen = Object.create(null);
+    const seen = _Object_create(null);
     for (let i = 0; i < input.length; i++) {
       const v = input[i];
       const id = typeof v === 'number' ? v : (v && typeof v.id === 'number' ? v.id : -1);
-      if (Number.isInteger(id) && id > 0 && !seen[id]) {
+      if (_Number_isInteger(id) && id > 0 && !seen[id]) {
         seen[id] = true;
         out.push(id);
       }
@@ -247,21 +395,43 @@ const VM_BOOTSTRAP_SOURCE = `
   }
 
   function idOf(ref) {
-    if (typeof ref === 'number') return Number.isInteger(ref) && ref > 0 ? ref : -1;
-    if (ref && typeof ref.id === 'number' && Number.isInteger(ref.id) && ref.id > 0) return ref.id;
+    if (typeof ref === 'number') return _Number_isInteger(ref) && ref > 0 ? ref : -1;
+    if (ref && typeof ref.id === 'number' && _Number_isInteger(ref.id) && ref.id > 0) return ref.id;
     return -1;
+  }
+
+  /** Extract a safe primitive error string without ever invoking getters or untrusted .toString(). */
+  function safeErrorMessage(err) {
+    if (typeof err === 'string') return err;
+    if (err && typeof err === 'object') {
+      const nameDesc = _Object_getOwnPropertyDescriptor(err, 'name');
+      const msgDesc = _Object_getOwnPropertyDescriptor(err, 'message');
+      const proto = _Object_getPrototypeOf(err);
+      const protoNameDesc = proto ? _Object_getOwnPropertyDescriptor(proto, 'name') : undefined;
+      const name = (nameDesc && 'value' in nameDesc && typeof nameDesc.value === 'string')
+        ? nameDesc.value
+        : (protoNameDesc && 'value' in protoNameDesc && typeof protoNameDesc.value === 'string'
+          ? protoNameDesc.value
+          : 'Error');
+      if (msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string') {
+        return name + ': ' + msgDesc.value;
+      }
+      return name + ': Skill threw non-Error value';
+    }
+    if (typeof err === 'number' || typeof err === 'boolean') return _String(err);
+    return 'Skill threw an error';
   }
 
   function makeApi(obs, events, allies, civ, unitKindsMap, buildingKindsMap, outFlares) {
     const player = obs.player;
-    const allySet = Object.create(null);
+    const allySet = _Object_create(null);
     for (let i = 0; i < allies.length; i++) allySet[allies[i]] = true;
 
-    const byId = Object.create(null);
+    const byId = _Object_create(null);
     for (let i = 0; i < obs.entities.length; i++) {
       byId[obs.entities[i].id] = obs.entities[i];
     }
-    const memById = Object.create(null);
+    const memById = _Object_create(null);
     for (let i = 0; i < obs.memory.length; i++) {
       memById[obs.memory[i].id] = obs.memory[i];
     }
@@ -283,39 +453,39 @@ const VM_BOOTSTRAP_SOURCE = `
       if (ref && typeof ref === 'object' && typeof ref.id === 'number') {
         const x = typeof ref.x === 'number' ? ref.x : (fallbackPos ? fallbackPos.x : NaN);
         const y = typeof ref.y === 'number' ? ref.y : (fallbackPos ? fallbackPos.y : NaN);
-        if (Number.isFinite(x) && Number.isFinite(y)) return { id: ref.id, x: x, y: y };
+        if (_Number_isFinite(x) && _Number_isFinite(y)) return { id: ref.id, x: x, y: y };
       }
       const id = idOf(ref);
       if (id <= 0) return null;
       const found = byId[id] || memById[id];
-      if (found && Number.isFinite(found.x) && Number.isFinite(found.y)) {
+      if (found && _Number_isFinite(found.x) && _Number_isFinite(found.y)) {
         return { id: id, x: found.x, y: found.y };
       }
       if (isFinitePoint(fallbackPos)) return { id: id, x: fallbackPos.x, y: fallbackPos.y };
       return null;
     }
 
-    const api = Object.create(null);
+    const api = _Object_create(null);
     api.events = deepFreeze(events);
     api.allies = deepFreeze(allies);
     api.civ = civ;
 
     api.dist = function dist(a, b) {
-      if (!isFinitePoint(a) || !isFinitePoint(b)) return Infinity;
-      return Math.hypot(a.x - b.x, a.y - b.y);
+      if (!isFinitePoint(a) || !isFinitePoint(b)) return _Infinity;
+      return _Math_hypot(a.x - b.x, a.y - b.y);
     };
 
     api.nearest = function nearest(pos, list) {
-      if (!isFinitePoint(pos) || !Array.isArray(list) || list.length === 0) return undefined;
+      if (!isFinitePoint(pos) || !_Array_isArray(list) || list.length === 0) return undefined;
       let best = undefined;
-      let bestDist = Infinity;
-      let bestId = Infinity;
+      let bestDist = _Infinity;
+      let bestId = _Infinity;
       for (let i = 0; i < list.length; i++) {
         const item = list[i];
         if (!isFinitePoint(item)) continue;
-        const d = Math.hypot(item.x - pos.x, item.y - pos.y);
+        const d = _Math_hypot(item.x - pos.x, item.y - pos.y);
         const id = typeof item.id === 'number' ? item.id : i;
-        if (d < bestDist - 1e-9 || (Math.abs(d - bestDist) <= 1e-9 && id < bestId)) {
+        if (d < bestDist - 1e-9 || (_Math_abs(d - bestDist) <= 1e-9 && id < bestId)) {
           bestDist = d;
           bestId = id;
           best = item;
@@ -498,20 +668,20 @@ const VM_BOOTSTRAP_SOURCE = `
       const cmd = { kind: 'ungarrison', player: player, buildingId: bid };
       const p = pt(target);
       if (p) cmd.target = p;
-      if (typeof unitId === 'number' && Number.isInteger(unitId) && unitId > 0) cmd.unitId = unitId;
+      if (typeof unitId === 'number' && _Number_isInteger(unitId) && unitId > 0) cmd.unitId = unitId;
       return cmd;
     };
 
     api.townBell = function townBell(townCenter, enabled) {
       const bid = idOf(townCenter);
       if (bid <= 0) return null;
-      return { kind: 'town-bell', player: player, buildingId: bid, enabled: Boolean(enabled) };
+      return { kind: 'town-bell', player: player, buildingId: bid, enabled: _Boolean(enabled) };
     };
 
     api.tribute = function tribute(recipient, resource, amount) {
-      const amt = Math.floor(Number(amount));
-      if (!Number.isInteger(recipient) || recipient < 1 || recipient > 5) return null;
-      if (typeof resource !== 'string' || !Number.isInteger(amt) || amt < 1 || amt > 10000) return null;
+      const amt = _Math_floor(_Number(amount));
+      if (!_Number_isInteger(recipient) || recipient < 1 || recipient > 5) return null;
+      if (typeof resource !== 'string' || !_Number_isInteger(amt) || amt < 1 || amt > 10000) return null;
       return { kind: 'tribute', player: player, recipient: recipient, resource: resource, amount: amt };
     };
 
@@ -560,23 +730,54 @@ const VM_BOOTSTRAP_SOURCE = `
       return null;
     };
 
-    return Object.freeze(api);
+    return _Object_freeze(api);
   }
 
-  const intrinsicsToFreeze = [
-    Object, Object.prototype,
-    Array, Array.prototype,
-    Function, Function.prototype,
-    String, String.prototype,
-    Number, Number.prototype,
-    Boolean, Boolean.prototype,
-    RegExp, RegExp.prototype,
-    Map, Map.prototype,
-    Set, Set.prototype,
-    Math, JSON,
+  // 1. Delete dangerous globals from the VM realm completely.
+  const removeGlobals = [
+    'globalThis', 'eval', 'Function', 'Proxy', 'Reflect',
+    'WebAssembly', 'SharedArrayBuffer', 'Atomics',
   ];
-  for (let i = 0; i < intrinsicsToFreeze.length; i++) {
-    if (intrinsicsToFreeze[i]) Object.freeze(intrinsicsToFreeze[i]);
+  for (let i = 0; i < removeGlobals.length; i++) {
+    try { delete root[removeGlobals[i]]; } catch {}
+  }
+
+  // 2. Freeze all reachable built-in constructors and prototypes.
+  const intrinsicNames = [
+    'Object', 'Array', 'String', 'Number', 'Boolean', 'RegExp', 'Map', 'Set',
+    'WeakMap', 'WeakSet', 'Error', 'TypeError', 'RangeError', 'SyntaxError',
+    'ReferenceError', 'URIError', 'EvalError', 'Promise', 'Date', 'Symbol',
+    'ArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array', 'Int16Array',
+    'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+    'BigInt', 'Math', 'JSON',
+  ];
+  for (let i = 0; i < intrinsicNames.length; i++) {
+    const val = root[intrinsicNames[i]];
+    if (!val || (typeof val !== 'object' && typeof val !== 'function')) continue;
+    try { _Object_freeze(val); } catch {}
+    if (val.prototype) {
+      try { _Object_freeze(val.prototype); } catch {}
+    }
+  }
+  try { _Object_freeze(_Object_getPrototypeOf(function () {})); } catch {}
+
+  // 3. Lock every remaining global binding on root as non-writable and non-configurable
+  //    so no skill can overwrite Math, JSON, Object, Array, etc. for subsequent skills.
+  const rootNames = _Object_getOwnPropertyNames(root);
+  for (let i = 0; i < rootNames.length; i++) {
+    const k = rootNames[i];
+    const desc = _Object_getOwnPropertyDescriptor(root, k);
+    if (!desc || !desc.configurable) continue;
+    if ('value' in desc) {
+      try {
+        _Object_defineProperty(root, k, {
+          value: desc.value,
+          writable: false,
+          enumerable: desc.enumerable,
+          configurable: false,
+        });
+      } catch {}
+    }
   }
 
   let cachedObsKey = 0;
@@ -586,10 +787,10 @@ const VM_BOOTSTRAP_SOURCE = `
   let cachedUnitKinds = null;
   let cachedBuildingKinds = null;
 
-  Object.defineProperty(root, '__initKinds', {
+  _Object_defineProperty(root, '__initKinds', {
     value: function __initKinds(kindsJson) {
       if (cachedUnitKinds) return;
-      const parsed = JSON.parse(kindsJson);
+      const parsed = _JSON_parse(kindsJson);
       cachedUnitKinds = deepFreeze(parsed.unitKinds);
       cachedBuildingKinds = deepFreeze(parsed.buildingKinds);
     },
@@ -598,31 +799,31 @@ const VM_BOOTSTRAP_SOURCE = `
     configurable: false,
   });
 
-  Object.defineProperty(root, '__pendingFn', {
+  _Object_defineProperty(root, '__pendingFn', {
     value: undefined,
     writable: true,
     enumerable: false,
     configurable: false,
   });
-  Object.defineProperty(root, '__pendingObsKey', {
+  _Object_defineProperty(root, '__pendingObsKey', {
     value: 0,
     writable: true,
     enumerable: false,
     configurable: false,
   });
-  Object.defineProperty(root, '__pendingObsJson', {
+  _Object_defineProperty(root, '__pendingObsJson', {
     value: '',
     writable: true,
     enumerable: false,
     configurable: false,
   });
-  Object.defineProperty(root, '__pendingCallJson', {
+  _Object_defineProperty(root, '__pendingCallJson', {
     value: '',
     writable: true,
     enumerable: false,
     configurable: false,
   });
-  Object.defineProperty(root, '__invokeSkill', {
+  _Object_defineProperty(root, '__invokeSkill', {
     value: function __invokeSkill() {
       const fn = root.__pendingFn;
       const obsKey = root.__pendingObsKey;
@@ -632,23 +833,31 @@ const VM_BOOTSTRAP_SOURCE = `
       root.__pendingObsJson = '';
       root.__pendingCallJson = '';
       if (obsKey !== cachedObsKey || !cachedObs) {
-        const obsPkg = JSON.parse(obsJson);
+        const obsPkg = _JSON_parse(obsJson);
         cachedObs = deepFreeze(obsPkg.obs);
         cachedAllies = deepFreeze(obsPkg.allies);
         cachedCiv = obsPkg.civ;
         cachedObsKey = obsKey;
       }
-      const callPkg = JSON.parse(callJson);
+      const callPkg = _JSON_parse(callJson);
       const mem = callPkg.mem;
       const params = deepFreeze(callPkg.params);
       const flares = [];
       const api = makeApi(cachedObs, callPkg.events, cachedAllies, cachedCiv, cachedUnitKinds, cachedBuildingKinds, flares);
-      const rawCommands = fn(cachedObs, mem, params, api);
-      return JSON.stringify({
-        commands: rawCommands,
-        mem: mem,
-        flares: flares,
-      });
+      try {
+        const rawCommands = fn(cachedObs, mem, params, api);
+        return _JSON_stringify({
+          ok: true,
+          commands: rawCommands,
+          mem: mem,
+          flares: flares,
+        });
+      } catch (err) {
+        return _JSON_stringify({
+          ok: false,
+          error: safeErrorMessage(err),
+        });
+      }
     },
     writable: false,
     enumerable: false,
@@ -659,28 +868,6 @@ const VM_BOOTSTRAP_SOURCE = `
 
 const BOOTSTRAP_SCRIPT = new vm.Script(VM_BOOTSTRAP_SOURCE, { filename: 'skill-sandbox-bootstrap.js' });
 const INVOKE_SCRIPT = new vm.Script('__invokeSkill()', { filename: 'skill-sandbox-invoke.js' });
-
-let sharedVmContext: vm.Context | undefined;
-
-function getSharedVmContext(): vm.Context {
-  if (sharedVmContext) return sharedVmContext;
-  // Null-prototype global object + frozen intrinsics + codeGeneration disabled.
-  const sandboxGlobal = Object.create(null) as Record<string, unknown>;
-  const ctx = vm.createContext(sandboxGlobal, {
-    name: 'skill-sandbox-realm',
-    codeGeneration: { strings: false, wasm: false },
-  });
-  BOOTSTRAP_SCRIPT.runInContext(ctx, { timeout: 100 });
-  (ctx as Record<string, unknown>).__pendingObsJson = JSON.stringify({
-    unitKinds: KNOWN_UNIT_KINDS,
-    buildingKinds: KNOWN_BUILDING_KINDS,
-  });
-  new vm.Script('__initKinds(__pendingObsJson); __pendingObsJson = "";').runInContext(ctx, { timeout: 50 });
-  // Pre-warm Ajv's compiled command validator JIT once during realm init so tick 0 stays < 2ms.
-  validateArmyCommandSchema({ kind: 'stop', player: 1, entityIds: [1] });
-  sharedVmContext = ctx;
-  return ctx;
-}
 
 // Build unit/building kind lookup tables once from authoritative sim predicates.
 const KNOWN_UNIT_KINDS: Record<string, true> = Object.create(null);
@@ -705,6 +892,46 @@ for (const k of ALL_STATIC_KINDS) {
   if (isBuilding(k)) KNOWN_BUILDING_KINDS[k] = true;
 }
 
+let sharedVmContext: vm.Context | undefined;
+
+function getSharedVmContext(): vm.Context {
+  if (sharedVmContext) return sharedVmContext;
+  // Null-prototype global object + locked globals + frozen intrinsics + codeGeneration disabled.
+  const sandboxGlobal = Object.create(null) as Record<string, unknown>;
+  const ctx = vm.createContext(sandboxGlobal, {
+    name: 'skill-sandbox-realm',
+    codeGeneration: { strings: false, wasm: false },
+  });
+  BOOTSTRAP_SCRIPT.runInContext(ctx, { timeout: 100 });
+  (ctx as Record<string, unknown>).__pendingObsJson = JSON.stringify({
+    unitKinds: KNOWN_UNIT_KINDS,
+    buildingKinds: KNOWN_BUILDING_KINDS,
+  });
+  new vm.Script('__initKinds(__pendingObsJson); __pendingObsJson = "";').runInContext(ctx, { timeout: 50 });
+  // Pre-warm Ajv's compiled command validator JIT once during realm init so tick 0 stays < 2ms.
+  validateArmyCommandSchema({ kind: 'stop', player: 1, entityIds: [1] });
+  sharedVmContext = ctx;
+  return ctx;
+}
+
+/**
+ * Safely extract an error message on the host without ever calling `.toString()`
+ * or arbitrary property getters on an untrusted VM value.
+ */
+function safeHostVmError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const msgDesc = Object.getOwnPropertyDescriptor(err, 'message');
+    if (msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string') {
+      return msgDesc.value;
+    }
+    if (err instanceof Error && typeof err.message === 'string') {
+      return err.message;
+    }
+  }
+  return 'VM execution failed';
+}
+
 export interface CompiledSkill {
   readonly id: string;
   readonly hash: string;
@@ -716,8 +943,8 @@ const COMPILED_CACHE = new Map<string, CompiledSkill>();
 const MAX_COMPILED_CACHE = 128;
 
 /**
- * Compile and cache a JS skill inside the hardened, frozen `node:vm` realm
- * with `codeGeneration: { strings: false, wasm: false }` and zero host prototypes.
+ * Compile and cache a JS skill strictly as a function body inside the hardened,
+ * locked-global `node:vm` realm via `vm.compileFunction`. Zero user code runs at compile time.
  */
 export function compileSkill(id: string, rawCode: string): { ok: true; compiled: CompiledSkill } | { ok: false; securityViolations: string[]; error: string } {
   const securityViolations = lintSkillCode(rawCode);
@@ -737,14 +964,16 @@ export function compileSkill(id: string, rawCode: string): { ok: true; compiled:
   const context = getSharedVmContext();
   let fn: unknown;
   try {
-    const compileScript = new vm.Script(
-      `(function skill(obs, mem, params, api) {\n"use strict";\n${normalized}\n})`,
-      { filename: `skill:${id}.js` },
+    fn = vm.compileFunction(
+      `"use strict";\n${normalized}`,
+      ['obs', 'mem', 'params', 'api'],
+      {
+        parsingContext: context,
+        filename: `skill:${id}.js`,
+      },
     );
-    fn = compileScript.runInContext(context, { timeout: 50 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, securityViolations: [], error: `Compilation failed: ${message}` };
+    return { ok: false, securityViolations: [], error: `Compilation failed: ${safeHostVmError(err)}` };
   }
 
   const compiled: CompiledSkill = { id, hash, context, fn };
@@ -930,13 +1159,13 @@ export function executeSkill(
   ctx.__pendingObsJson = prepared.obsPackageJson;
   ctx.__pendingCallJson = callJson;
 
-  let rawResultJson: string;
+  let rawResult: unknown;
   const started = performance.now();
   try {
-    rawResultJson = String(INVOKE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs }));
+    rawResult = INVOKE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs });
   } catch (err) {
     const durationMs = performance.now() - started;
-    const message = err instanceof Error ? err.message : String(err);
+    const message = safeHostVmError(err);
     const timedOut = /timed out/i.test(message);
     const isEvalBlock = /Code generation from strings disallowed/i.test(message);
     return {
@@ -958,9 +1187,24 @@ export function executeSkill(
   }
   const durationMs = performance.now() - started;
 
-  let parsed: { commands: unknown; mem: unknown; flares: unknown };
+  if (typeof rawResult !== 'string') {
+    return {
+      ok: false,
+      commands: [],
+      flares: [],
+      durationMs,
+      softTimeoutExceeded: durationMs > softTimeoutMs,
+      timedOut: false,
+      memBytes: Buffer.byteLength(JSON.stringify(mem), 'utf8'),
+      error: 'Skill harness returned non-string payload',
+      securityViolations: [],
+      rejectedCommands: [],
+    };
+  }
+
+  let parsed: { ok?: boolean; error?: string; commands?: unknown; mem?: unknown; flares?: unknown };
   try {
-    parsed = JSON.parse(rawResultJson) as { commands: unknown; mem: unknown; flares: unknown };
+    parsed = JSON.parse(rawResult) as { ok?: boolean; error?: string; commands?: unknown; mem?: unknown; flares?: unknown };
   } catch {
     return {
       ok: false,
@@ -972,6 +1216,23 @@ export function executeSkill(
       memBytes: Buffer.byteLength(JSON.stringify(mem), 'utf8'),
       error: 'Skill returned non-serializable result',
       securityViolations: [],
+      rejectedCommands: [],
+    };
+  }
+
+  if (parsed.ok === false) {
+    const message = typeof parsed.error === 'string' ? parsed.error : 'Skill threw an error';
+    const isEvalBlock = /Code generation from strings disallowed/i.test(message);
+    return {
+      ok: false,
+      commands: [],
+      flares: [],
+      durationMs,
+      softTimeoutExceeded: durationMs > softTimeoutMs,
+      timedOut: false,
+      memBytes: Buffer.byteLength(JSON.stringify(mem), 'utf8'),
+      error: message,
+      securityViolations: isEvalBlock ? [`Runtime code generation blocked: ${message}`] : [],
       rejectedCommands: [],
     };
   }

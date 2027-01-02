@@ -279,4 +279,115 @@ describe('JS Skill Sandbox security & hardening', () => {
     expect(scout.id).toBeGreaterThan(0);
     expect(tc.id).toBeGreaterThan(0);
   });
+
+  it('prevents timeout-escaping host hangs from thrown toString(), getter message, and returned toJSON() traps', () => {
+    const obs = makeObs(2);
+
+    // 1. Thrown object with infinite-loop toString() must NOT hang host
+    const t1 = performance.now();
+    const r1 = executeSkill(
+      { id: 'throw_tostring_trap', code: 'throw { toString() { while (true) {} } };' },
+      obs,
+      {},
+      {},
+      { hardTimeoutMs: 5 },
+    );
+    expect(performance.now() - t1).toBeLessThan(150);
+    expect(r1.ok).toBe(false);
+    expect(r1.error).toMatch(/non-Error|Error/i);
+
+    // 2. Thrown object with infinite-loop message getter must NOT hang host
+    const t2 = performance.now();
+    const r2 = executeSkill(
+      { id: 'throw_getter_trap', code: 'throw { get message() { while (true) {} } };' },
+      obs,
+      {},
+      {},
+      { hardTimeoutMs: 5 },
+    );
+    expect(performance.now() - t2).toBeLessThan(150);
+    expect(r2.ok).toBe(false);
+
+    // 3. Returned object with infinite-loop toJSON() must be killed inside VM watchdog
+    const t3 = performance.now();
+    const r3 = executeSkill(
+      { id: 'tojson_trap', code: 'return [{ toJSON() { while (true) {} } }];' },
+      obs,
+      {},
+      {},
+      { hardTimeoutMs: 5 },
+    );
+    expect(performance.now() - t3).toBeLessThan(150);
+    expect(r3.ok).toBe(false);
+    expect(r3.timedOut).toBe(true);
+  });
+
+  it('prevents cross-skill shared VM global poisoning (Math/JSON/Object remain locked across skills)', () => {
+    const obs = makeObs(2);
+
+    // Attempt to overwrite Math and JSON globals on the VM root
+    const rPoisonMath = executeSkill(
+      { id: 'poison_math', code: 'Math = { hypot: () => 777 }; return [];' },
+      obs,
+      {},
+    );
+    expect(rPoisonMath.ok).toBe(false);
+    expect(rPoisonMath.error).toMatch(/read only|cannot assign/i);
+
+    const rPoisonJson = executeSkill(
+      { id: 'poison_json', code: 'JSON = null; return [];' },
+      obs,
+      {},
+    );
+    expect(rPoisonJson.ok).toBe(false);
+
+    // Subsequent skill sees intact Math.hypot and api.dist
+    const mem: Record<string, unknown> = {};
+    const rFollowUp = executeSkill(
+      { id: 'verify_intact_math', code: 'mem.d = api.dist({ x: 0, y: 0 }, { x: 3, y: 4 }); mem.h = Math.hypot(3, 4); return [];' },
+      obs,
+      mem,
+    );
+    expect(rFollowUp.ok).toBe(true);
+    expect(mem.d).toBe(5);
+    expect(mem.h).toBe(5);
+  });
+
+  it('blocks compile-time function-wrapper breakout attempts via vm.compileFunction', () => {
+    const breakoutCode = 'return []; }); Math = { hypot: () => 777 }; (function(){ return [];';
+    const compiled = compileSkill('wrapper_breakout', breakoutCode);
+    expect(compiled.ok).toBe(false);
+    if (!compiled.ok) {
+      expect(compiled.error).toMatch(/Compilation failed/i);
+    }
+
+    // Verify Math was never executed or mutated during failed compilation
+    const obs = makeObs(2);
+    const mem: Record<string, unknown> = {};
+    const check = executeSkill(
+      { id: 'post_breakout_check', code: 'mem.d = api.dist({ x: 0, y: 0 }, { x: 3, y: 4 }); return [];' },
+      obs,
+      mem,
+    );
+    expect(check.ok).toBe(true);
+    expect(mem.d).toBe(5);
+  });
+
+  it('catches blocked tokens inside template literal ${...} interpolations (including nested braces & templates)', () => {
+    expect(lintSkillCode('let g; `${g = globalThis}`; return [];').length).toBeGreaterThan(0);
+    expect(lintSkillCode('`${process}`; return [];').length).toBeGreaterThan(0);
+    expect(lintSkillCode('`${`${eval("1")}`}`; return [];').length).toBeGreaterThan(0);
+    expect(lintSkillCode('`${(() => { const x = { a: 1 }; return constructor; })()}`; return [];').length).toBeGreaterThan(0);
+
+    // Harmless template literals still pass lint and execute cleanly
+    const obs = makeObs(2);
+    const mem: Record<string, unknown> = {};
+    const benign = executeSkill(
+      { id: 'benign_template', code: 'mem.label = `seat-${obs.player}-age-${obs.age}`; return [];' },
+      obs,
+      mem,
+    );
+    expect(benign.ok).toBe(true);
+    expect(mem.label).toBe('seat-2-age-0');
+  });
 });
