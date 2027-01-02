@@ -255,7 +255,7 @@ describe('manual-derived public score (#139)', () => {
     expect(synchronizationHash(s)).toBe(beforeRead);
   });
 
-  it('retains a foundation receipt through a later price change and awards nothing for a deleted foundation', () => {
+  it('retains a foundation receipt through a later price change and refunds cancelled foundations without asset score', () => {
     const s = fixture(), before = score(s).economy;
     s.rules.buildings.house.cost.wood = 13;
     const site = build(s, 'house');
@@ -264,9 +264,17 @@ describe('manual-derived public score (#139)', () => {
     until(s, () => site.buildProgress === undefined);
     expect(score(s).economy - before).toBeCloseTo(1.3);
     command(s, { kind: 'delete', player: 1, entityIds: [site.id] });
-    const next = build(s, 'house'), placed = score(s);
+    const beforeCancel = score(s);
+    const next = build(s, 'house');
+    expect(score(s).economy).toBeCloseTo(beforeCancel.economy - 20);
+    // Cancelling an untouched foundation refunds 100% of stockpile cost and awards no building asset score (#446).
     command(s, { kind: 'delete', player: 1, entityIds: [next.id] });
-    expect(score(s)).toEqual(placed); // Delete is not a construction refund.
+    expect(score(s)).toEqual(beforeCancel);
+    // Cancelling a half-built foundation refunds 50% of stockpile cost without awarding asset score.
+    const partial = build(s, 'house');
+    partial.buildProgress = 0.5;
+    command(s, { kind: 'delete', player: 1, entityIds: [partial.id] });
+    expect(score(s).economy).toBeCloseTo(beforeCancel.economy - 10);
   });
 
   it('research uses the paid discount even if the current quote changes before completion', () => {

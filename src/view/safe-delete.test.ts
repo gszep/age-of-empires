@@ -293,6 +293,19 @@ describe('SafeDeleteGuard for completed Town Center, Castle, and Wonder', () => 
     expect(domBtn.classList.contains('active')).toBe(true);
     expect(domBtn.dataset.guardBadge).toBe('confirm');
     expect(domBtn.querySelector('.command-guard-badge')!.textContent).toBe('CONFIRM');
+
+    // Unfinished building foundations show Cancel Construction with pro-rata refund copy (#446).
+    const foundation = makeBuilding(state, 'barracks', 1, 0.3);
+    const cancelBtn = buildDeleteCommandButton([foundation], 1, { armed: false })!;
+    expect(cancelBtn.id).toBe('delete');
+    expect(cancelBtn.label).toBe('Cancel Construction');
+    expect(cancelBtn.tooltip!.title).toBe('Cancel Construction');
+    expect(cancelBtn.tooltip!.body!.join(' ')).toContain('refund resources pro-rata');
+
+    // Mixed selection of a completed TC + unfinished foundation preserves critical guard & mentions both behaviors.
+    const mixedBtn = buildDeleteCommandButton([tc, foundation], 1, { armed: false })!;
+    expect(mixedBtn.label).toBe('Delete Selected');
+    expect(mixedBtn.tooltip!.body!.join(' ')).toContain('unfinished foundations refund resources pro-rata');
   });
 });
 

@@ -408,6 +408,38 @@ function spend(state: GameState, player: PlayerId, kind: UnitKind | BuildingKind
 }
 
 /**
+ * Pro-rata resource refund when a player cancels/deletes an incomplete
+ * building foundation (#446). Matches AoE2:DE:
+ * - Only unfinished buildings (`buildProgress !== undefined && buildProgress < 1`)
+ *   refund resources; completed buildings (`buildProgress === undefined`) and
+ *   units refund nothing.
+ * - Refunds the unbuilt fraction `clamp(1 - buildProgress, 0, 1)` of the
+ *   building's effective discounted cost (`buildingRulesForEntity`), floored
+ *   to whole resources with a `+1e-9` IEEE-754 guard and capped at the cost
+ *   so cancellation can never create resources.
+ */
+export function constructionCancelRefund(
+  state: ReadonlyGameState,
+  entity: DeepReadonly<Entity>,
+): Cost | undefined {
+  if (entity.owner === 0 || entity.dead || !isBuilding(entity.kind)
+    || entity.buildProgress === undefined || !Number.isFinite(entity.buildProgress)) {
+    return undefined;
+  }
+  const remaining = Math.max(0, Math.min(1, 1 - entity.buildProgress));
+  if (remaining <= 0) return undefined;
+  const cost = buildingRulesForEntity(state, entity).cost;
+  const part = (amount: number): number =>
+    amount <= 0 ? 0 : Math.min(amount, Math.floor(amount * remaining + 1e-9));
+  return {
+    food: part(cost.food),
+    wood: part(cost.wood),
+    gold: part(cost.gold),
+    stone: part(cost.stone),
+  };
+}
+
+/**
  * Does this player's civilisation have the thing at all? An AoE2 civilisation
  * is mostly defined by what it withholds -- the Britons get no Thumb Ring, no
  * Paladin, no Hussar -- and the depot's own tech tree marks each of those
@@ -1595,14 +1627,22 @@ function applyCommandBody(state: GameState, command: Command): CommandResult {
   }
 
   if (command.kind === 'delete') {
-    // The reference's Delete: your own thing, gone, with nothing back. It is
-    // deliberately not a refund — that is what cancelling a queued unit is —
-    // and it cannot name anything that is not yours, which is the whole of the
-    // safety this command needs.
+    // Delete destroys your own units and buildings and cannot name anything
+    // that is not yours. Completed buildings and units give nothing back,
+    // while cancelling an unfinished building foundation refunds resources
+    // pro-rata for the unbuilt fraction (#446), matching AoE2:DE.
     const doomed = state.entities.filter(e =>
       command.entityIds.includes(e.id) && e.owner === command.player && !e.dead);
     if (!doomed.length) return rejected('nothing of yours was named');
+    const player = playerFor(state, command.player);
     for (const entity of doomed) {
+      const refund = constructionCancelRefund(state, entity);
+      if (refund) {
+        player.food += refund.food;
+        player.wood += refund.wood;
+        player.gold += refund.gold;
+        player.stone += refund.stone;
+      }
       // Through the same door as any other death, so a corpse, its decay and
       // the population it freed all behave as they would in a fight.
       entity.hp = 0;
