@@ -2757,6 +2757,40 @@ function workAfterBuilding(state: GameState, grid: NavGrid, builder: Entity, sit
   return best;
 }
 
+/** Maximum center-to-center distance (tiles) a builder scans from either its
+ * own position or the just-completed building for another unfinished own
+ * foundation of any compatible building type (#454). */
+const BUILD_CONTINUE_RANGE = 10;
+
+/** Nearest visible unfinished own building foundation of any compatible kind
+ * within `BUILD_CONTINUE_RANGE` of `builder` or the just-finished `site` (#454). */
+function nearbyFoundation(state: GameState, site: Entity, builder: Entity): Entity | undefined {
+  if (builder.dead || builder.owner === 0 || builder.owner !== site.owner) return undefined;
+  const owner = builder.owner as PlayerId;
+  const ownerRules = rulesForPlayer(state, owner);
+  const range = Math.min(BUILD_CONTINUE_RANGE, autoContinueRange(state, builder));
+  let best: Entity | undefined;
+  let bestDistance = Infinity;
+  const blds = buildingsOf(state);
+  for (let i = 0, len = blds.length; i < len; i++) {
+    const candidate = blds[i];
+    if (candidate.dead || candidate.owner !== owner || candidate.id === site.id) continue;
+    if (!isBuilding(candidate.kind)) continue;
+    if (candidate.buildProgress === undefined || candidate.buildProgress >= 1) continue;
+    const neededBuilder = ownerRules.buildings[candidate.kind]?.builderKind ?? 'villager';
+    if (builder.kind !== neededBuilder) continue;
+    if (!isEntityVisible(state, owner, candidate)) continue;
+    const dBuilder = distance(builder.position, candidate.position);
+    const dSite = distance(site.position, candidate.position);
+    if (dBuilder > range && dSite > range) continue;
+    if (dBuilder < bestDistance - 1e-9 || (Math.abs(dBuilder - bestDistance) <= 1e-9 && best && candidate.id < best.id)) {
+      best = candidate;
+      bestDistance = dBuilder;
+    }
+  }
+  return best;
+}
+
 /** Nearest visible unfinished own farm foundation within gather-continuation
  * range of `builder` or the just-finished `site` (#436). Unlike `adjacentSite`,
  * this bridges farms placed on opposite sides of a TC/Mill/Settlement. */
@@ -6542,16 +6576,26 @@ function stepGameBody(state: GameState): void {
               }
             }
           }
+          const v20Build = ecoPlaytestV20(state);
           for (let bi = 0; bi < postActive.length; bi++) {
             const builder = postActive[bi];
             if (builder.order.kind === 'build' && builder.order.targetId === site.id) {
+              if (builder.orderQueue?.length) { becomeIdle(builder); continue; }
+              if (v20Build) {
+                const nextFoundation = nearbyFoundation(state, site, builder);
+                if (nextFoundation) {
+                  clearPath(builder);
+                  builder.order = { kind: 'build', targetId: nextFoundation.id };
+                  builder.activity = 'moving';
+                  continue;
+                }
+              }
               const work = workAfterBuilding(state, gridFor(builder), builder, site);
               if (work) {
                 assignOrder(state, builder, work.position, work);
                 continue;
               }
-              if (builder.orderQueue?.length) { becomeIdle(builder); continue; }
-              if (ecoPlaytestV20(state) && site.kind === 'farm' && !builder.dead
+              if (v20Build && site.kind === 'farm' && !builder.dead
                 && builder.kind === 'villager' && builder.owner === site.owner) {
                 const nextFarmSite = nearbyFarmFoundation(state, site, builder);
                 if (nextFarmSite) {
@@ -6568,8 +6612,11 @@ function stepGameBody(state: GameState): void {
                 }
               }
               const next = adjacentSite(state, site, builder);
-              if (next) { builder.order = { kind: 'build', targetId: next.id }; builder.activity = 'moving'; }
-              else becomeIdle(builder);
+              if (next) {
+                if (v20Build) clearPath(builder);
+                builder.order = { kind: 'build', targetId: next.id };
+                builder.activity = 'moving';
+              } else becomeIdle(builder);
             }
           }
           recalculatePopulation(state);
